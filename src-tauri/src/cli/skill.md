@@ -64,7 +64,9 @@ in the JSON); every other command exits with 4.
 
 Another machine paired over the tailnet: `tyba hosts` lists the paired devices,
 and `tyba session ls -S <device>` (also `tab ls`, `pane ls`) lists its sessions,
-read-only (`"source": "host"` in the JSON). `-S` needs TYBA open on both.
+read-only (`"source": "host"` and `"host": {"id", "name"}`, the device that
+answered, in the JSON; panes have no label or agent, kind `unknown`). `-S`
+needs TYBA open on both.
 
 ## Follow changes
 

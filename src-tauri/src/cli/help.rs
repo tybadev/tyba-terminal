@@ -106,7 +106,7 @@ With TYBA closed, it lists what the session daemon keeps (macOS, Linux);
 
 With -S D, it lists the sessions of paired device D over the tailnet (see
 `tyba hosts`; needs TYBA open here and on D). Read-only; --json adds
-\"source\": \"host\" and \"host\".
+\"source\": \"host\" and \"host\": {\"id\", \"name\"}.
 
 Options
   -S, --server D    The sessions of paired device D
@@ -130,9 +130,10 @@ With TYBA closed, it lists what the session daemon keeps (macOS, Linux);
 an untitled terminal tab has no label, and --json adds
 \"source\": \"daemon\".
 
-With -S D, it lists the sessions of paired device D over the tailnet (see
-`tyba hosts`; needs TYBA open here and on D). Read-only; --json adds
-\"source\": \"host\" and \"host\".
+With -S D, it lists them on paired device D over the tailnet (see
+`tyba hosts`; needs TYBA open here and on D). Read-only, from D's session
+list: panes have no label or agent and kind `unknown`. --json adds
+\"source\": \"host\" and \"host\": {\"id\", \"name\"}.
 
 Options
   -s, --session S    Only the tabs of session S
@@ -157,9 +158,10 @@ With TYBA closed, it lists what the session daemon keeps (macOS, Linux):
 panes have no label or agent and kind `unknown`, and --json adds
 \"source\": \"daemon\".
 
-With -S D, it lists the sessions of paired device D over the tailnet (see
-`tyba hosts`; needs TYBA open here and on D). Read-only; --json adds
-\"source\": \"host\" and \"host\".
+With -S D, it lists them on paired device D over the tailnet (see
+`tyba hosts`; needs TYBA open here and on D). Read-only, from D's session
+list: panes have no label or agent and kind `unknown`. --json adds
+\"source\": \"host\" and \"host\": {\"id\", \"name\"}.
 
 Options
   -s, --session S    Only the panes of session S

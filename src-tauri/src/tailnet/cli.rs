@@ -18,13 +18,56 @@ use tauri::AppHandle;
 use super::gate::registry::{peer_layout, visible_ptys};
 use super::service::{DeviceView, Service};
 use crate::cli::from_daemon::listing_from_registry;
-use crate::cli::{ControlResponse, HostEntry, Listing, EXIT_FAILURE, EXIT_TARGET, EXIT_USAGE};
+use crate::cli::{
+    ControlResponse, HostEntry, HostListing, HostRef, Listing, EXIT_FAILURE, EXIT_TARGET,
+    EXIT_USAGE,
+};
 use crate::daemon::client::foreign_label;
 use crate::daemon::client::{Connector, DaemonClient};
 use crate::session::redact::redact;
 
 /// O prazo de spawn do cliente de uma conexão só de leitura (não abre nada).
 const READ_ONLY_SPAWN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// O prazo total do `-S`, do dial ao fim da lista: abaixo do teto de 10 s
+/// com que a CLI espera o app (gate de correção da S6a). Os prazos do link
+/// das abas remotas não mudam; só este atendimento desiste antes.
+pub const LISTING_DEADLINE: Duration = Duration::from_secs(8);
+
+/// Por que a lista de um aparelho não veio.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// O portão de lá não atendeu (ou não no prazo).
+    Unreachable(String),
+    /// Atendeu, mas a lista não serviu (recusa, layout inválido).
+    Refused(String),
+}
+
+/// Conecta por `connector` e lê a lista, tudo dentro de `deadline`. Passado
+/// o prazo, responde sem esperar: a tentativa segue numa thread até os
+/// prazos dela e é largada (a conexão fecha quando ela acaba).
+pub fn read_within(connector: Connector, deadline: Duration) -> Result<Listing, ReadFailure> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("tyba-cli-tailnet".into())
+        .spawn(move || {
+            let r = match DaemonClient::connect_via(connector, READ_ONLY_SPAWN_TIMEOUT) {
+                Ok(client) => remote_listing(&client).map_err(ReadFailure::Refused),
+                Err(e) => Err(ReadFailure::Unreachable(e.to_string())),
+            };
+            let _ = tx.send(r);
+        });
+    if spawned.is_err() {
+        return Err(ReadFailure::Unreachable("no thread".into()));
+    }
+    match rx.recv_timeout(deadline) {
+        Ok(r) => r,
+        Err(_) => Err(ReadFailure::Unreachable(format!(
+            "no answer in {} s",
+            deadline.as_secs()
+        ))),
+    }
+}
 
 const TAILNET_OFF: &str =
     "the tailnet is off in this TYBA (turn on [experimental] tailnet in ~/.tyba/config.toml)";
@@ -171,22 +214,22 @@ pub fn listing(app: &AppHandle, op: &str, server: &str) -> ControlResponse {
         Ok(x) => x,
         Err(code) => return failed(code),
     };
-    let name = foreign_label(name).unwrap_or_else(|| id.clone());
-    let client = match DaemonClient::connect_via(
-        Connector::Tailnet(Arc::new(dial)),
-        READ_ONLY_SPAWN_TIMEOUT,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            return ControlResponse::error(
-                EXIT_FAILURE,
-                format!("could not reach {name}: {}", clean(&e.to_string())),
-            )
-        }
+    let host = HostRef {
+        id: id.clone(),
+        name: foreign_label(name),
     };
-    match remote_listing(&client) {
-        Ok(listing) => to_response(&listing),
-        Err(e) => ControlResponse::error(EXIT_FAILURE, format!("{name}: {}", clean(&e))),
+    let shown = host.name.clone().unwrap_or_else(|| id.clone());
+    match read_within(Connector::Tailnet(Arc::new(dial)), LISTING_DEADLINE) {
+        // A resposta leva o aparelho resolvido: é o que a CLI exige para
+        // dizer que a lista é dele ([`HostListing`]).
+        Ok(listing) => to_response(&HostListing { host, listing }),
+        Err(ReadFailure::Unreachable(e)) => ControlResponse::error(
+            EXIT_FAILURE,
+            format!("could not reach {shown}: {}", clean(&e)),
+        ),
+        Err(ReadFailure::Refused(e)) => {
+            ControlResponse::error(EXIT_FAILURE, format!("{shown}: {}", clean(&e)))
+        }
     }
 }
 
@@ -323,6 +366,40 @@ mod tests {
             assert!(!json.contains(bad), "{bad:?} saiu: {json:?}");
         }
         assert_eq!(listing.workspaces[0].panes[0].id, pty.to_string());
+    }
+
+    /// Um portão que aceita a conexão e nunca responde (aparelho fora do
+    /// ar, ou travado).
+    struct Silent(std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>);
+
+    impl crate::daemon::client::Dial for Silent {
+        fn dial(
+            &self,
+        ) -> Result<(std::os::unix::net::UnixStream, crate::daemon::client::Keep), String> {
+            let (ours, theirs) =
+                std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+            self.0.lock().unwrap().push(theirs);
+            Ok((ours, Arc::new(())))
+        }
+    }
+
+    /// Gate de correção da S6a: o `-S` responde "não alcançou" dentro do
+    /// prazo dele, sem esperar os prazos do cliente remoto (20 s e mais).
+    #[test]
+    fn an_unreachable_device_answers_within_the_deadline() {
+        let dial = Arc::new(Silent(Default::default()));
+        let started = std::time::Instant::now();
+        let r = read_within(Connector::Bridge(dial), Duration::from_millis(300));
+        assert!(matches!(r, Err(ReadFailure::Unreachable(_))), "{r:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            LISTING_DEADLINE < Duration::from_secs(10),
+            "abaixo do teto da CLI"
+        );
     }
 
     /// As mensagens de erro vindas do par também saem sem bidi e invisíveis.

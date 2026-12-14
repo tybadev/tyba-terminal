@@ -15,8 +15,9 @@
 //!   sem pane sai junto ([`Layout::prune_ptys`]).
 //! - **Só os campos que a lista precisa**, remontados campo a campo sem
 //!   `..` (um campo novo no registro quebra a compilação aqui): rótulo da
-//!   sessão e título da aba limpos e redigidos com a redação do app
-//!   ([`foreign_label`]: literais do Orbit, impressões, padrões); da tela
+//!   sessão e título da aba sem controle nem invisível, redigidos com a
+//!   redação do app (literais do Orbit, impressões, padrões) e no teto do
+//!   registro ([`peer_text`]); da tela
 //!   opaca da aba (`view`), só o tipo (`diff`, `git`…). A pasta
 //!   (`repo_root`), a cor, o grupo, o painel ao lado (`side_view`) e a
 //!   configuração de abertura nunca saem.
@@ -31,8 +32,11 @@ use tyba_ptyd::protocol::{
 use tyba_registry::{Layout, Session, Tab};
 use uuid::Uuid;
 
+use tyba_ptyd::protocol::invisible;
+use tyba_registry::layout::MAX_LABEL_BYTES;
+
 use super::Gate;
-use crate::daemon::client::foreign_label;
+use crate::session::redact::redact;
 
 /// O portão pode servir o registro agora? Ver o topo.
 pub type RegistryServe = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -59,10 +63,28 @@ pub fn view_kind(view: &str) -> Option<String> {
     ok.then(|| kind.to_string())
 }
 
-/// O texto que sai: limpo (controle, bidi, teto) e redigido pela redação do
-/// app.
-fn peer_text(text: Option<String>) -> Option<String> {
-    foreign_label(text)
+/// O texto que sai na visão do par: sem controle nem formatação invisível
+/// (bidi, largura zero, seletores), redigido pela redação do app e cortado
+/// em fronteira de caractere no teto do registro. Ao contrário do
+/// `clean_label` (que descarta o texto inteiro, regra dos outros usos dele),
+/// aqui se tiram só os caracteres: `⚙️ infra` e `👩‍💻 api` continuam
+/// legíveis (gate de correção da S6a). Vazio só se nada sobrar. A ordem é a
+/// da segurança: tirar antes de redigir junta um segredo partido por um
+/// invisível, e cortar depois não desfaz uma marca.
+pub fn peer_text(text: Option<String>) -> Option<String> {
+    let shown: String = text?
+        .chars()
+        .filter(|c| !c.is_control() && !invisible(*c))
+        .collect();
+    let mut out = redact(&shown).into_owned();
+    if out.len() > MAX_LABEL_BYTES {
+        let mut end = MAX_LABEL_BYTES;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    (!out.trim().is_empty()).then_some(out)
 }
 
 fn peer_tab(tab: Tab) -> Tab {
@@ -329,6 +351,32 @@ mod tests {
                 .is_none_or(|t| !t.contains('\u{202e}')),
             "{:?}",
             s.tabs[0].title
+        );
+    }
+
+    /// Gate de correção da S6a: emoji com seletor (FE0F) ou ZWJ e texto
+    /// acima de 256 bytes não somem; o invisível sai, o resto fica.
+    #[test]
+    fn emoji_and_long_titles_survive_without_their_invisibles() {
+        let mut l = layout();
+        l.sessions[0].label = "⚙\u{FE0F} infra".into();
+        l.sessions[0].tabs[0].title = Some("👩\u{200D}💻 api".into());
+        let long = "t".repeat(300);
+        l.sessions[0].tabs[2].title = Some(long.clone());
+        let view = peer_layout(l, &HashSet::from([GRID]));
+        let s = &view.sessions[0];
+        assert_eq!(s.label, "⚙ infra");
+        assert_eq!(s.tabs[0].title.as_deref(), Some("👩💻 api"));
+        assert_eq!(s.tabs[1].title.as_deref(), Some(long.as_str()));
+        // Acima do teto: cortado em fronteira de caractere, nunca no meio.
+        let cut = peer_text(Some("é".repeat(MAX_LABEL_BYTES))).unwrap();
+        assert!(cut.len() <= MAX_LABEL_BYTES && cut.chars().all(|c| c == 'é'));
+        // Só invisíveis: nada sobra.
+        assert_eq!(peer_text(Some("\u{202E}\u{200B}".into())), None);
+        // O bidi continua saindo limpo.
+        assert_eq!(
+            peer_text(Some("ok\u{202E}txt.exe".into())).as_deref(),
+            Some("oktxt.exe")
         );
     }
 

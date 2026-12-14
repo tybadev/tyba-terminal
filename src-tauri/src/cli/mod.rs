@@ -124,6 +124,30 @@ pub struct ControlRequest {
     pub server: Option<String>,
 }
 
+/// O aparelho que o app resolveu e alcançou num `-S` (S6): a forma única
+/// dele, nunca o texto digitado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRef {
+    /// `tailnet:<chave>`.
+    pub id: String,
+    /// O nome no tailnet, limpo e redigido.
+    pub name: Option<String>,
+}
+
+/// A resposta do app a um `ls` com `-S`: a lista **e** o aparelho que a
+/// deu. A CLI só a aceita com o `host`: um app anterior à S6 ignora o
+/// `server` e responde a lista desta máquina, que nunca pode sair como se
+/// fosse a do aparelho.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostListing {
+    pub host: HostRef,
+    pub listing: Listing,
+}
+
+/// A CLI pediu `-S` e o app respondeu sem confirmar o aparelho.
+pub const SERVER_UNSUPPORTED: &str =
+    "this TYBA does not support -S (it is older than this CLI); restart TYBA to update it";
+
 /// Um aparelho pareado do tailnet (`tyba hosts`, S6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostEntry {
@@ -1704,14 +1728,21 @@ pub fn run_styled(
     }
     let result = response.result.unwrap_or(serde_json::Value::Null);
     if let Some(view) = invocation.list {
+        // Com `-S`, a origem vem da resposta: sem o aparelho confirmado, o
+        // app não atendeu pelo `-S` (é anterior à S6) e a lista é a daqui.
+        if invocation.request.server.is_some() {
+            return match serde_json::from_value::<HostListing>(result) {
+                Ok(HostListing { host, listing }) => {
+                    print_list(view, &invocation, listing, Source::Host(host), out, err)
+                }
+                Err(_) => {
+                    let _ = writeln!(err, "tyba: {SERVER_UNSUPPORTED}");
+                    EXIT_FAILURE
+                }
+            };
+        }
         return match serde_json::from_value::<Listing>(result) {
-            Ok(listing) => {
-                let source = match &invocation.request.server {
-                    Some(host) => Source::Host(host.clone()),
-                    None => Source::App,
-                };
-                print_list(view, &invocation, listing, source, out, err)
-            }
+            Ok(listing) => print_list(view, &invocation, listing, Source::App, out, err),
             Err(e) => {
                 let _ = writeln!(err, "tyba: unexpected response from TYBA: {e}");
                 EXIT_FAILURE
@@ -2056,8 +2087,8 @@ enum Source {
     App,
     /// O registro do daemon, com o app fechado.
     Daemon,
-    /// Um aparelho pareado pelo tailnet (`-S`), como o dono o digitou.
-    Host(String),
+    /// Um aparelho pareado pelo tailnet (`-S`), como o app o resolveu.
+    Host(HostRef),
 }
 
 /// `tyba session|tab|pane ls`: recorta o `ls` que veio do app, do registro
@@ -2092,7 +2123,7 @@ fn print_list(
             Source::Daemon => json["source"] = "daemon".into(),
             Source::Host(host) => {
                 json["source"] = "host".into();
-                json["host"] = host.as_str().into();
+                json["host"] = serde_json::json!({ "id": host.id, "name": host.name });
             }
         }
         json.to_string() + "\n"

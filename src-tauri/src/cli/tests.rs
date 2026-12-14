@@ -2745,9 +2745,45 @@ fn serve_recording(dir: &Path) -> (ControlServer, PathBuf, Arc<Mutex<Vec<Control
             ];
             return ControlResponse::ok(serde_json::to_value(hosts).unwrap());
         }
-        ControlResponse::ok(serde_json::to_value(build_listing(&layout, &sessions)).unwrap())
+        let listing = build_listing(&layout, &sessions);
+        // O app da S6 confirma o aparelho que atendeu o `-S`.
+        if req.server.is_some() {
+            let host = HostRef {
+                id: "tailnet:aaaa".into(),
+                name: Some("tyba-a1b2c3".into()),
+            };
+            return ControlResponse::ok(
+                serde_json::to_value(HostListing { host, listing }).unwrap(),
+            );
+        }
+        ControlResponse::ok(serde_json::to_value(listing).unwrap())
     });
     (ControlServer::bind(&socket, handler).unwrap(), socket, seen)
+}
+
+/// Gate de correção da S6a: um app anterior à S6 ignora o `server` e
+/// responde o `ls` daqui. A CLI nunca o imprime como se fosse do aparelho:
+/// erro claro, saída ≠ 0, nada no stdout.
+#[test]
+fn an_app_that_ignores_the_server_never_passes_its_list_as_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let (layout, sessions) = fixture();
+    let handler: ControlHandler = Arc::new(move |_, _| {
+        ControlResponse::ok(serde_json::to_value(build_listing(&layout, &sessions)).unwrap())
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    for list in [
+        &["session", "ls", "-S", "tyba-a1b2c3"][..],
+        &["pane", "ls", "-S", "tyba-a1b2c3", "--json"],
+    ] {
+        let (code, out, err) = run_capture(list, &socket);
+        assert_eq!(code, EXIT_FAILURE, "{list:?}");
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("older than this CLI"), "{err}");
+    }
+    // Sem `-S`, o mesmo app segue respondendo.
+    assert_eq!(run_capture(&["session", "ls"], &socket).0, EXIT_OK);
 }
 
 /// `-S` só vale nos `session|tab|pane ls` e vai no pedido; nos outros
@@ -2757,11 +2793,15 @@ fn the_server_flag_is_only_for_the_list_commands() {
     let dir = tempfile::tempdir().unwrap();
     let (_server, socket, seen) = serve_recording(dir.path());
 
-    let (code, out, err) = run_capture(&["session", "ls", "-S", "tyba-a1b2c3", "--json"], &socket);
+    let (code, out, err) = run_capture(&["session", "ls", "-S", " tyba-a1b2c3", "--json"], &socket);
     assert_eq!(code, EXIT_OK, "{err}");
     let json: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(json["source"], "host");
-    assert_eq!(json["host"], "tyba-a1b2c3");
+    // A identidade que o app resolveu, não o texto digitado.
+    assert_eq!(
+        json["host"],
+        serde_json::json!({ "id": "tailnet:aaaa", "name": "tyba-a1b2c3" })
+    );
     let (code, _, err) = run_capture(
         &["pane", "ls", "--server=tailnet:aaaa", "-s", "api"],
         &socket,
@@ -2770,7 +2810,7 @@ fn the_server_flag_is_only_for_the_list_commands() {
     let seen_now = seen.lock().unwrap().clone();
     assert_eq!(seen_now.len(), 2);
     assert_eq!(seen_now[0].op, "ls");
-    assert_eq!(seen_now[0].server.as_deref(), Some("tyba-a1b2c3"));
+    assert_eq!(seen_now[0].server.as_deref(), Some(" tyba-a1b2c3"));
     assert_eq!(seen_now[1].server.as_deref(), Some("tailnet:aaaa"));
     assert_eq!(seen_now[1].session.as_deref(), Some("api"));
 
