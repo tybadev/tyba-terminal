@@ -71,10 +71,16 @@ pub fn view_kind(view: &str) -> Option<String> {
 /// legíveis (gate de correção da S6a). Vazio só se nada sobrar. A ordem é a
 /// da segurança: tirar antes de redigir junta um segredo partido por um
 /// invisível, e cortar depois não desfaz uma marca.
+/// ZWJ e seletores de variação montam emoji (`👩‍💻`, `⚙️`) e não invertem
+/// direção nem escondem texto: ficam. O resto dos invisíveis sai.
+fn composes(c: char) -> bool {
+    matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
+}
+
 pub fn peer_text(text: Option<String>) -> Option<String> {
     let shown: String = text?
         .chars()
-        .filter(|c| !c.is_control() && !invisible(*c))
+        .filter(|c| !c.is_control() && (composes(*c) || !invisible(*c)))
         .collect();
     let mut out = redact(&shown).into_owned();
     if out.len() > MAX_LABEL_BYTES {
@@ -357,7 +363,7 @@ mod tests {
     /// Gate de correção da S6a: emoji com seletor (FE0F) ou ZWJ e texto
     /// acima de 256 bytes não somem; o invisível sai, o resto fica.
     #[test]
-    fn emoji_and_long_titles_survive_without_their_invisibles() {
+    fn emoji_and_long_titles_survive_whole() {
         let mut l = layout();
         l.sessions[0].label = "⚙\u{FE0F} infra".into();
         l.sessions[0].tabs[0].title = Some("👩\u{200D}💻 api".into());
@@ -365,14 +371,22 @@ mod tests {
         l.sessions[0].tabs[2].title = Some(long.clone());
         let view = peer_layout(l, &HashSet::from([GRID]));
         let s = &view.sessions[0];
-        assert_eq!(s.label, "⚙ infra");
-        assert_eq!(s.tabs[0].title.as_deref(), Some("👩💻 api"));
+        assert_eq!(s.label, "⚙\u{FE0F} infra");
+        assert_eq!(s.tabs[0].title.as_deref(), Some("👩\u{200D}💻 api"));
         assert_eq!(s.tabs[1].title.as_deref(), Some(long.as_str()));
         // Acima do teto: cortado em fronteira de caractere, nunca no meio.
         let cut = peer_text(Some("é".repeat(MAX_LABEL_BYTES))).unwrap();
         assert!(cut.len() <= MAX_LABEL_BYTES && cut.chars().all(|c| c == 'é'));
         // Só invisíveis: nada sobra.
         assert_eq!(peer_text(Some("\u{202E}\u{200B}".into())), None);
+        // Largura zero que não compõe sai.
+        assert_eq!(
+            peer_text(Some(
+                "a\u{200B}b\u{200C}c\u{2060}d\u{FEFF}e\u{200E}f\u{061C}g".into()
+            ))
+            .as_deref(),
+            Some("abcdefg")
+        );
         // O bidi continua saindo limpo.
         assert_eq!(
             peer_text(Some("ok\u{202E}txt.exe".into())).as_deref(),
