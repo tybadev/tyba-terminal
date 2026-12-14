@@ -438,6 +438,40 @@ fn stop_interrupts_a_slow_up_at_once() {
     );
 }
 
+/// "Sair do tailnet" (T7): o `logout` vai ao auxiliar, que sai sozinho
+/// (aqui fechando o canal no meio): o nó fica `Off`, o auxiliar some e a
+/// saída não vira `Failed`.
+#[test]
+fn logout_reaches_the_helper_and_its_exit_is_not_a_failure() {
+    let base = private_base();
+    let (pid_tx, pid_rx) = mpsc::channel();
+    let (seen, log) = recorder();
+    let s = script(|op| match op {
+        "logout" => Reply::Hangup,
+        _ => running(),
+    });
+    let node = Node::start_with(
+        on(base.path()),
+        log,
+        fake(base.path().into(), 0, s, pid_tx),
+        FAST,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.me().is_none() {
+        assert!(Instant::now() < deadline, "Running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = pid_rx.recv().unwrap();
+    assert_eq!(node.logout().unwrap_err(), "closed");
+    assert_eq!(node.state(), NodeState::Off);
+    wait_gone(pid);
+    let seen = seen.lock().unwrap();
+    assert!(
+        !seen.iter().any(|s| matches!(s, NodeState::Failed { .. })),
+        "sair não é cair: {seen:?}"
+    );
+}
+
 #[test]
 fn panic_in_on_change_does_not_leave_the_helper_alive() {
     let base = private_base();

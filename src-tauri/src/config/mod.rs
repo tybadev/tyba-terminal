@@ -117,6 +117,8 @@ pub struct Changes {
     pub theme: bool,
     pub prefs: bool,
     pub app_icon: bool,
+    /// A flag do tailnet mudou: o serviço liga/desliga em runtime (T7).
+    pub tailnet: bool,
     /// `Some` só quando a lista de avisos mudou: salvar de novo o mesmo arquivo
     /// com o mesmo erro não vira outro toast.
     pub warnings: Option<Vec<String>>,
@@ -140,23 +142,24 @@ pub struct ConfigManager {
     state: Mutex<State>,
 }
 
-/// (tema, prefs, ícone) — cada grupo tem o seu evento.
-fn diff(old: &Values, new: &Values) -> (bool, bool, bool) {
+/// (tema, prefs, ícone, tailnet) — cada grupo tem o seu evento.
+fn diff(old: &Values, new: &Values) -> (bool, bool, bool, bool) {
     let mut theme = false;
     let mut prefs = false;
     let mut app_icon = false;
+    let mut tailnet = false;
     for key in schema::FILE_KEYS {
         if old.get(key) != new.get(key) {
-            if *key == schema::KEY_ORBIT_NOTES_DIR
+            if *key == schema::KEY_EXPERIMENTAL_TAILNET {
+                // O serviço liga/desliga na hora (T7): desligar para o nó.
+                tailnet = true;
+            } else if *key == schema::KEY_ORBIT_NOTES_DIR
                 || *key == schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER
-                || *key == schema::KEY_EXPERIMENTAL_TAILNET
                 || *key == schema::KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON
                 || *key == schema::KEY_SECURITY_GIT_JAIL
             {
                 // Lidas a cada uso (notas do Orbit, sessão do Codex): sem evento.
-                // A do tailnet é lida só no `Node::start`: desligar em runtime
-                // não para um nó já de pé até o T7 ligar a troca ao `stop`.
-                // A do registro no daemon também é só do boot.
+                // A do registro no daemon é só do boot.
                 continue;
             } else if key.starts_with("pref.") {
                 prefs = true;
@@ -167,7 +170,7 @@ fn diff(old: &Values, new: &Values) -> (bool, bool, bool) {
             }
         }
     }
-    (theme, prefs, app_icon)
+    (theme, prefs, app_icon, tailnet)
 }
 
 /// Só as entradas que o arquivo aceita: um atalho antigo estranho no SQLite não
@@ -370,7 +373,12 @@ impl ConfigManager {
     ) -> Changes {
         let mut changes = Changes::default();
         if let Some(values) = values {
-            (changes.theme, changes.prefs, changes.app_icon) = diff(&state.values, &values);
+            (
+                changes.theme,
+                changes.prefs,
+                changes.app_icon,
+                changes.tailnet,
+            ) = diff(&state.values, &values);
             crate::sandbox::git::set_always_caged(crate::sandbox::git::always_caged_from(
                 values
                     .get(schema::KEY_SECURITY_GIT_JAIL)
@@ -633,6 +641,7 @@ mod tests {
                 theme: true,
                 prefs: false,
                 app_icon: false,
+                tailnet: false,
                 warnings: None
             }
         );
@@ -643,6 +652,7 @@ mod tests {
                 theme: false,
                 prefs: true,
                 app_icon: false,
+                tailnet: false,
                 warnings: None
             }
         );
@@ -654,6 +664,20 @@ mod tests {
         );
         assert!(cfg.set(KEY_FONT_SIZE, "50").is_err());
         assert_eq!(cfg.get(KEY_FONT_SIZE).as_deref(), Some("16"));
+    }
+
+    /// A flag do tailnet vira `tailnet` (o serviço liga/desliga na hora, T7),
+    /// e só ela: tema, prefs e ícone ficam quietos.
+    #[test]
+    fn the_tailnet_flag_is_reported_on_its_own() {
+        let (_d, root, store) = setup();
+        let cfg = ConfigManager::open(root.clone(), &store);
+        let ch = cfg.set(KEY_EXPERIMENTAL_TAILNET, "true").unwrap();
+        assert!(ch.tailnet && !ch.theme && !ch.prefs && !ch.app_icon);
+        let ch = cfg.set(KEY_EXPERIMENTAL_TAILNET, "false").unwrap();
+        assert!(ch.tailnet);
+        let ch = cfg.set(KEY_FONT_SIZE, "15").unwrap();
+        assert!(!ch.tailnet);
     }
 
     #[test]

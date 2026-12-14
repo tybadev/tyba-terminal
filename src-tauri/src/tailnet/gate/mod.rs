@@ -169,6 +169,10 @@ pub type PairHook = Arc<dyn Fn(PeerInfo, UnixStream) + Send + Sync>;
 /// [`Gate::sessions`]).
 pub type OnSessions = Arc<dyn Fn() + Send + Sync>;
 
+/// Avisado quando o portão barra um par pelo WhoIs (outra conta, tag,
+/// compartilhado) com a janela de pareamento aberta.
+pub type PairRefused = Arc<dyn Fn(Refusal) + Send + Sync>;
+
 /// Abre uma conexão nova com o `tyba-ptyd` local.
 pub type DaemonDial = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
 /// A pasta de hooks do guarda-corpo, conferida (e regravada) agora.
@@ -280,7 +284,9 @@ pub struct Gate {
     known: Arc<Known>,
     sessions: Sessions,
     pairing: Mutex<Option<PairHook>>,
+    pair_refused: Mutex<Option<PairRefused>>,
     on_sessions: Mutex<Option<OnSessions>>,
+    on_conns: Mutex<Option<OnSessions>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -312,7 +318,9 @@ impl Gate {
             known: Default::default(),
             sessions,
             pairing: Mutex::new(None),
+            pair_refused: Mutex::new(None),
             on_sessions: Mutex::new(None),
+            on_conns: Mutex::new(None),
         };
         // As de antes que o daemon não tem mais saem. Sem daemon agora,
         // ficam: matar um id que já não existe não faz mal.
@@ -376,6 +384,25 @@ impl Gate {
         *lock(&self.pairing) = hook;
     }
 
+    /// Quem é avisado quando o portão barra um par pelo WhoIs com a janela
+    /// aberta (o serviço fecha a janela e mostra o motivo).
+    pub fn set_pair_refused(&self, hook: Option<PairRefused>) {
+        *lock(&self.pair_refused) = hook;
+    }
+
+    /// Quem é avisado quando uma conexão de aparelho entra (`admit`) ou cai:
+    /// a contagem "conectado agora" da tela muda.
+    pub fn on_conns(&self, f: Option<OnSessions>) {
+        *lock(&self.on_conns) = f;
+    }
+
+    fn conns_changed(&self) {
+        let f = lock(&self.on_conns).clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
     /// Quem é avisado quando a tabela de [`Gate::sessions`] muda.
     pub fn on_sessions(&self, f: Option<OnSessions>) {
         *lock(&self.on_sessions) = f;
@@ -416,7 +443,16 @@ impl Gate {
         let lim = &self.cfg.limits;
         let me = lock(&self.me).clone().ok_or(Refused::NotServing)?;
         let raw = peer.clone();
-        let peer = check_peer(&me, &peer).map_err(Refused::Peer)?;
+        let peer = match check_peer(&me, &peer) {
+            Ok(p) => p,
+            Err(why) => {
+                let hook = lock(&self.pair_refused).clone();
+                if let Some(hook) = hook {
+                    hook(why);
+                }
+                return Err(Refused::Peer(why));
+            }
+        };
         if !self.rate.take(peer.stable_node_id(), Instant::now()) {
             return Err(Refused::Rate);
         }
@@ -502,8 +538,13 @@ impl Gate {
             Ok(l) => l,
             Err(e) => return End::Admit(e),
         };
+        self.conns_changed();
         let end = self.bridge(stream, transport, key);
-        if live.revoked() {
+        let revoked = live.revoked();
+        // A conexão sai da contagem antes do aviso: quem relê vê o número novo.
+        drop(live);
+        self.conns_changed();
+        if revoked {
             End::Revoked
         } else {
             end

@@ -420,6 +420,9 @@ pub struct Ctx<'a> {
     pub peer: &'a PeerInfo,
     pub store: &'a Pairings,
     pub confirm_timeout: Duration,
+    /// Chamado quando o `CONFIRM` do outro lado chega antes do deste (a tela
+    /// mostra "já confirmou lá", escolha 31).
+    pub on_peer_confirm: Option<&'a (dyn Fn() + Sync)>,
 }
 
 impl Ctx<'_> {
@@ -580,7 +583,13 @@ fn confirm<C: Conn>(
             _ => Input::Timeout,
         };
         pump_ended |= matches!(input, Input::Remote(Err(_)));
+        let remote_before = state.remote;
         let step = state.step(input);
+        if !remote_before && state.remote && step.end.is_none() {
+            if let Some(f) = ctx.on_peer_confirm {
+                f();
+            }
+        }
         if let Some(b) = step.send {
             // `CANCEL` que não sai não muda a falha; `CONFIRM` que não sai
             // (inclusive o último, que acabaria em `Ok`) é falha de canal: o
