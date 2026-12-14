@@ -789,6 +789,17 @@ impl Gate {
                         let Some(f) = filter::reply(f, &gate.known, &pending, mask, spawned) else {
                             continue;
                         };
+                        // Quem está nesta sessão (T7b): o `Attached` vivo entra
+                        // antes de chegar ao par, para quem o recebe já ver a
+                        // presença; se a escrita falhar, o fim da ponte o tira.
+                        if let Reply::Attached {
+                            id, exited: None, ..
+                        } = &f.header
+                        {
+                            if !peer_gone {
+                                gate.attach(conn, device, *id);
+                            }
+                        }
                         if !peer_gone && write_frame(&mut *lock(&to_peer), &f).is_err() {
                             peer_gone = true;
                             let _ = peer_closer.shutdown(Shutdown::Both);
@@ -796,14 +807,9 @@ impl Gate {
                         if peer_gone {
                             lock(&undelivered).extend(born);
                         }
-                        // Quem está nesta sessão (T7b): o `Attached` vivo que
-                        // chegou ao par entra, o `Exit` dela sai.
-                        match &f.header {
-                            Reply::Attached {
-                                id, exited: None, ..
-                            } if !peer_gone => gate.attach(conn, device, *id),
-                            Reply::Exit { id, .. } => gate.detach(conn, Some(*id)),
-                            _ => {}
+                        // O `Exit` dela sai.
+                        if let Reply::Exit { id, .. } = &f.header {
+                            gate.detach(conn, Some(*id));
                         }
                     }
                     let _ = peer_closer.shutdown(Shutdown::Both);

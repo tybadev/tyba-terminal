@@ -2256,6 +2256,7 @@ impl SessionManager {
     /// O dono do aparelho de lá derrubou a conexão desta sessão (gate do
     /// T7b, C1): a aba diz isso no véu até voltar. Sem IPC: quem emite é o
     /// [`Self::set_connection`] que vem logo depois.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn mark_dropped_by_owner(&self, id: SessionId) {
         if let Some(s) = self.sessions.write().get_mut(&id) {
             s.connection_failure = Some(crate::ssh::classify::CanoFailure {
