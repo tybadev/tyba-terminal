@@ -48,16 +48,22 @@ function MarkdownCode({ code, lang, dark }: { code: string; lang: string | null;
   );
 }
 
-/** Markdown renderizado (GFM). Imagem remota não carrega; link não navega. */
+/**
+ * Markdown renderizado (GFM). Imagem remota não carrega; link não navega,
+ * a não ser que `onLink` decida o que fazer com ele.
+ */
 export function MarkdownView({
   text,
   dark,
   compact = false,
+  onLink,
 }: {
   text: string;
   dark: boolean;
   /** Sem o respiro do editor e com títulos menores (PR, comentário). */
   compact?: boolean;
+  /** Clique num link (o `href` como está no texto). */
+  onLink?: (href: string) => void;
 }) {
   const components = useMemo<Components>(
     () => ({
@@ -72,7 +78,13 @@ export function MarkdownView({
       a(props) {
         const { href, children } = props;
         return (
-          <a href={href || undefined} onClick={(e) => e.preventDefault()}>
+          <a
+            href={href || undefined}
+            onClick={(e) => {
+              e.preventDefault();
+              if (href && onLink) onLink(href);
+            }}
+          >
             {children}
           </a>
         );
@@ -92,7 +104,7 @@ export function MarkdownView({
         );
       },
     }),
-    [dark],
+    [dark, onLink],
   );
   return (
     <div className={compact ? "files-markdown tyba-md-compact" : "files-markdown"}>
