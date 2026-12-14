@@ -502,7 +502,6 @@
   --tyba-mk-danger: #c21f3a;
   --tyba-amber-tint: var(--tyba-spark-soft);
   --tyba-red-tint: var(--tyba-danger-soft);
-  /* Robô dos quadros Sidebar e Agents, lilás. */
   --tyba-robot-accent: #a08af5;
   --tyba-robot-body: #e6e1f7;
   --tyba-robot-eye: #2a2275;
