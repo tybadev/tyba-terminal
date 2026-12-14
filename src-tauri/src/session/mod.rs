@@ -434,6 +434,19 @@ pub(crate) fn shell_profile_pick(
     explicit.or_else(|| split_origin.map(|origin| inherited_profile(origin.as_ref())))
 }
 
+impl Session {
+    /// Há um agente na frente do pane: a sessão é de agente, a tela mostra um
+    /// (palpite do observador, o mesmo da lateral) ou o hook diz que há turno
+    /// aberto ou espera do dono. Na dúvida conta como agente: matar um
+    /// agente é pior que deixar um shell sem reabrir.
+    pub fn has_foreground_agent(&self) -> bool {
+        matches!(self.kind, SessionKind::Agent { .. })
+            || self.observed.is_some()
+            || self.turn_open
+            || matches!(self.status, SessionStatus::AwaitingInput { .. })
+    }
+}
+
 /// O perfil que o registro grava: o que o spawn marcou; sem marca (religar
 /// no daemon, host), o que a sessão já tinha — ela não troca de perfil.
 fn mark_or_previous(mark: Option<ProfileMark>, previous: Option<&Session>) -> ProfileMark {
@@ -559,6 +572,10 @@ pub struct SessionManager {
     pending_remote_agent: parking_lot::Mutex<HashMap<SessionId, PendingRemoteAgent>>,
     /// Ver [`ProfileMark`].
     profile_marks: parking_lot::Mutex<HashMap<SessionId, ProfileMark>>,
+    /// Quando o processo de cada sessão subiu nesta execução; `None` = religado
+    /// do daemon, subiu antes dela. Só memória: é o que diz quais panes ficaram
+    /// sem o acesso total ao disco liberado depois (ver [`crate::permissions`]).
+    spawned_at: parking_lot::Mutex<HashMap<SessionId, Option<std::time::Instant>>>,
 }
 
 /// Quanto o `Agent` de uma sessão ainda não registrada espera pelo registro.
@@ -654,6 +671,7 @@ impl SessionManager {
             elsewhere: Default::default(),
             pending_remote_agent: Default::default(),
             profile_marks: Default::default(),
+            spawned_at: Default::default(),
         }
     }
 
@@ -1425,7 +1443,7 @@ impl SessionManager {
         if let Some(token) = &info.meta {
             self.restore_pane_token(id, &token.0);
         }
-        Ok(self.register_spawned(
+        Ok(self.mark_reattached(self.register_spawned(
             &app,
             id,
             old.kind,
@@ -1436,7 +1454,7 @@ impl SessionManager {
             SessionOwner::Grid,
             ConnectionState::Live,
             None,
-        ))
+        )))
     }
 
     /// D5 fatia 3: o agente de um nó do Orbit que seguiu vivo no daemon volta
@@ -1462,7 +1480,7 @@ impl SessionManager {
             self.restore_pane_token(id, &token.0);
         }
         let repo_root = crate::repo::toplevel(&cwd).map(|r| crate::repo::canonicalize_or(&r));
-        Ok(self.register_spawned(
+        Ok(self.mark_reattached(self.register_spawned(
             &app,
             id,
             kind,
@@ -1473,7 +1491,7 @@ impl SessionManager {
             SessionOwner::Orbit,
             ConnectionState::Live,
             None,
-        ))
+        )))
     }
 
     /// D5 fatia 3: o status em que a sessão religada estava quando o app
@@ -1644,9 +1662,40 @@ impl SessionManager {
             login_for: mark.login_for,
         };
         self.sessions.write().insert(id, session.clone());
+        self.spawned_at
+            .lock()
+            .insert(id, Some(std::time::Instant::now()));
         self.persist(&session);
         emit_status(app, &session);
         session
+    }
+
+    /// O PTY religado do daemon subiu antes desta execução.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn mark_reattached(&self, session: Session) -> Session {
+        self.spawned_at.lock().insert(session.id, None);
+        session
+    }
+
+    /// Shells e agentes locais vivos da grade com o instante em que o processo
+    /// subiu (`None`: antes desta execução). Os de SSH, host e container rodam
+    /// fora do processo do TYBA e não entram; os de nó do Orbit não têm pane
+    /// na grade para reabrir.
+    pub fn live_local_spawns(&self) -> Vec<(SessionId, Option<std::time::Instant>)> {
+        let spawned = self.spawned_at.lock();
+        self.sessions
+            .read()
+            .values()
+            .filter(|s| matches!(s.kind, SessionKind::Shell | SessionKind::Agent { .. }))
+            .filter(|s| s.owner == SessionOwner::Grid)
+            .filter(|s| {
+                !matches!(
+                    s.status,
+                    SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                )
+            })
+            .map(|s| (s.id, spawned.get(&s.id).copied().flatten()))
+            .collect()
     }
 
     /// Grava a sessão no banco, salvo a do Orbit ([`SessionOwner`]).
@@ -2458,6 +2507,7 @@ impl SessionManager {
         crate::agent::prompt_queue::book().forget(id);
         self.canos.lock().remove(&id);
         self.pane_tokens.lock().remove(&id);
+        self.spawned_at.lock().remove(&id);
         self.turns.forget(id);
         crate::history::forget_session_host(&id.to_string());
         // O canal por Host sobrevive à sessão (ele é do Host), então o que é
@@ -2619,6 +2669,7 @@ impl SessionManager {
         self.sessions.write().remove(&id);
         self.canos.lock().remove(&id);
         self.pane_tokens.lock().remove(&id);
+        self.spawned_at.lock().remove(&id);
         self.turns.forget(id);
         let _ = self.store.remove_session(id);
     }
@@ -5207,6 +5258,73 @@ echo beta
             .collect();
         assert_eq!(left, vec![theirs.id]);
         assert!(manager.get(theirs.id).is_none(), "sai da memória deste app");
+    }
+
+    /// Permissões do Mac: só shell e agente locais vivos entram, com o
+    /// instante do spawn (`None` = religado ou sem marca).
+    #[test]
+    fn live_local_spawns_lists_only_live_local_processes() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let t = std::time::Instant::now();
+        let shell = make(SessionKind::Shell, SessionStatus::Running);
+        let reattached = make(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::ClaudeCode,
+            },
+            SessionStatus::Running,
+        );
+        let dead = make(SessionKind::Shell, SessionStatus::Exited { code: 0 });
+        let mut orbit = make(SessionKind::Shell, SessionStatus::Running);
+        orbit.owner = SessionOwner::Orbit;
+        let ssh = make(
+            SessionKind::Ssh {
+                host_id: "h".into(),
+            },
+            SessionStatus::Running,
+        );
+        for s in [&shell, &reattached, &dead, &orbit, &ssh] {
+            manager.sessions.write().insert(s.id, s.clone());
+        }
+        manager.spawned_at.lock().insert(shell.id, Some(t));
+        manager.spawned_at.lock().insert(reattached.id, None);
+        let mut got = manager.live_local_spawns();
+        got.sort_by_key(|(id, _)| *id);
+        let mut want = vec![(shell.id, Some(t)), (reattached.id, None)];
+        want.sort_by_key(|(id, _)| *id);
+        assert_eq!(got, want);
+    }
+
+    /// "Reabrir os N panes" deixa de fora o pane com agente na frente.
+    #[test]
+    fn foreground_agent_keeps_the_pane_out_of_reopen() {
+        let shell = make(SessionKind::Shell, SessionStatus::Running);
+        assert!(!shell.has_foreground_agent());
+        let agent = make(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::Codex,
+            },
+            SessionStatus::Idle { summary: None },
+        );
+        assert!(agent.has_foreground_agent());
+        let mut typed = make(SessionKind::Shell, SessionStatus::Running);
+        typed.observed = Some(ObservedAgent {
+            agent: "claude".into(),
+            state: None,
+            kind: None,
+        });
+        assert!(typed.has_foreground_agent());
+        let mut hooked = make(SessionKind::Shell, SessionStatus::Running);
+        hooked.turn_open = true;
+        assert!(hooked.has_foreground_agent());
+        let waiting = make(
+            SessionKind::Shell,
+            SessionStatus::AwaitingInput {
+                hint: None,
+                reason: Default::default(),
+            },
+        );
+        assert!(waiting.has_foreground_agent());
     }
 
     /// SSH fase 2, bloco 7: o estado do agente remoto só vale na sessão
