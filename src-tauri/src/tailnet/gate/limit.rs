@@ -325,14 +325,17 @@ impl Sessions {
         open
     }
 
-    /// Esquece as abertas que o daemon não tem mais vivas.
-    pub fn retain_alive(&self, alive: &[Uuid]) {
+    /// Esquece as abertas que o daemon não tem mais vivas. `true` se
+    /// alguma saiu.
+    pub fn retain_alive(&self, alive: &[Uuid]) -> bool {
         let mut m = self.lock();
         let before = m.len();
         m.retain(|id, (_, phase)| *phase == Phase::Opening || alive.contains(id));
-        if m.len() != before {
+        let changed = m.len() != before;
+        if changed {
             let _ = self.persist(&m);
         }
+        changed
     }
 
     /// As sessões abertas e o aparelho de cada uma (para a T7).

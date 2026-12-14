@@ -108,6 +108,8 @@ impl Side {
 #[derive(Clone, Copy)]
 enum Plan {
     Confirm,
+    /// Confirma depois de o outro lado já ter cancelado e fechado.
+    ConfirmLate,
     Cancel,
     Nothing,
 }
@@ -115,6 +117,10 @@ enum Plan {
 fn act(c: &Control, p: Plan) {
     match p {
         Plan::Confirm => c.confirm(),
+        Plan::ConfirmLate => {
+            thread::sleep(Duration::from_millis(300));
+            c.confirm()
+        }
         Plan::Cancel => c.cancel(),
         Plan::Nothing => {}
     }
@@ -199,6 +205,24 @@ fn cancel_on_either_side_saves_nothing() {
         &b,
         &Window::open(),
         (Plan::Confirm, Plan::Cancel),
+        (5000, 5000),
+    );
+    assert_eq!(rb.unwrap_err(), Failure::Cancelled);
+    assert_eq!(ra.unwrap_err(), Failure::RemoteCancelled);
+    assert!(a.store.list().is_empty() && b.store.list().is_empty());
+}
+
+/// A corrida do CI (bug `tailnet-pairing-cancel-instavel`): A confirma
+/// quando B já cancelou e fechou. A tem de ver o cancelamento de B (que está
+/// no buffer dele), não a escrita do `CONFIRM` quebrando.
+#[test]
+fn confirm_after_the_other_side_cancelled_shows_remote_cancelled() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let ((ra, _), (rb, _)) = run(
+        &a,
+        &b,
+        &Window::open(),
+        (Plan::ConfirmLate, Plan::Cancel),
         (5000, 5000),
     );
     assert_eq!(rb.unwrap_err(), Failure::Cancelled);
@@ -359,10 +383,8 @@ fn slow_drip_cannot_stretch_the_window() {
         panic!("sem SAS")
     });
     let took = started.elapsed();
-    assert!(
-        matches!(r, Err(Failure::Handshake(noise::Error::Io(_)))),
-        "{r:?}"
-    );
+    // Sem msg 1 inteira até o prazo: a janela venceu (nenhuma a tomou).
+    assert_eq!(r.unwrap_err(), Failure::WindowExpired);
     assert!(took < Duration::from_millis(1500), "{took:?}");
     assert!(!w.is_open());
     assert!(b.store.list().is_empty());
@@ -460,6 +482,9 @@ impl Conn for FailWrite {
     fn shutdown(&self) {
         Conn::shutdown(&self.inner)
     }
+    fn shutdown_write(&self) {
+        Conn::shutdown_write(&self.inner)
+    }
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(d)
     }
@@ -493,5 +518,103 @@ fn final_confirm_that_is_not_sent_saves_nothing() {
     });
     assert!(matches!(rb, Err(Failure::Channel(_))), "{rb:?}");
     assert!(matches!(ra, Err(Failure::Channel(_))), "{ra:?}");
+    assert!(a.store.list().is_empty() && b.store.list().is_empty());
+}
+
+// --- achados do gate do T6b -----------------------------------------------------
+
+/// O `pump` do auxiliar Go (`tailnet/server.go`): copia nos dois sentidos e,
+/// quando um lado acaba (EOF ou erro), fecha os dois. Sem meio-fechamento.
+fn go_pump(a: UnixStream, b: UnixStream) {
+    let copy = |mut from: UnixStream, mut to: UnixStream, ends: [UnixStream; 2]| {
+        thread::spawn(move || {
+            let _ = io::copy(&mut from, &mut to);
+            for s in ends {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        })
+    };
+    let ends = || [a.try_clone().unwrap(), b.try_clone().unwrap()];
+    let (e1, e2) = (ends(), ends());
+    copy(a.try_clone().unwrap(), b.try_clone().unwrap(), e1);
+    copy(b, a, e2);
+}
+
+/// Uma conexão cuja leitura demora depois de receber (a thread que lê do
+/// lado de A ainda não chegou ao `CANCEL` quando o `CONFIRM` quebra).
+struct SlowRead {
+    inner: UnixStream,
+    slow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Read for SlowRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.slow.load(std::sync::atomic::Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(150));
+        }
+        Ok(n)
+    }
+}
+
+impl Write for SlowRead {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Conn for SlowRead {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(SlowRead {
+            inner: self.inner.try_clone()?,
+            slow: self.slow.clone(),
+        })
+    }
+    fn shutdown(&self) {
+        Conn::shutdown(&self.inner)
+    }
+    fn shutdown_write(&self) {
+        Conn::shutdown_write(&self.inner)
+    }
+    fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(d)
+    }
+}
+
+/// O caminho real (gate do T6b): entre A e B, o `pump` do auxiliar. B
+/// cancela; o `pump` vê o EOF de B e fecha a conexão de A inteira. A
+/// confirma quando o `CANCEL` já está no buffer dele, mas ainda não foi
+/// lido: o `CONFIRM` quebra na escrita, e A tem de ler até achar o `CANCEL`
+/// em vez de dizer falha de canal.
+#[test]
+fn confirm_through_the_helper_pump_after_cancel_shows_remote_cancelled() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let (ta, ra) = UnixStream::pair().unwrap();
+    let (rb, tb) = UnixStream::pair().unwrap();
+    go_pump(ra, rb);
+    let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ta = SlowRead {
+        inner: ta,
+        slow: slow.clone(),
+    };
+    let w = Window::open();
+    let (ra, rb) = thread::scope(|s| {
+        let ha = s.spawn(|| {
+            initiate(&a.ctx(Duration::from_secs(5)), ta, |_, _, c| {
+                slow.store(true, std::sync::atomic::Ordering::SeqCst);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(100));
+                    c.confirm();
+                });
+            })
+        });
+        let hb = s.spawn(|| respond(&w, &b.ctx(Duration::from_secs(5)), tb, |_, _, c| c.cancel()));
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    assert_eq!(rb.unwrap_err(), Failure::Cancelled);
+    assert_eq!(ra.unwrap_err(), Failure::RemoteCancelled);
     assert!(a.store.list().is_empty() && b.store.list().is_empty());
 }

@@ -32,11 +32,24 @@
 //! Cancelar durante o handshake (antes do SAS) é fechar a conexão: no lado
 //! que atende, [`Window::close`]; no que disca, quem chama derruba a conexão
 //! (um `try_clone` dela, guardado antes).
+//!
+//! **Fim da confirmação:** quem acaba fecha só a escrita (o outro lado lê o
+//! que foi mandado e depois EOF) e segue lendo até o EOF do outro lado, por
+//! no máximo [`LINGER`], antes de fechar tudo. Sem isso, o lado que cancela
+//! fechava a conexão inteira logo depois do `CANCEL`, e um `CONFIRM` do outro
+//! lado ainda a caminho quebrava na escrita (`EPIPE`, ou o `RST` do TCP, que
+//! ainda descarta o `CANCEL` não lido): a tela de lá mostrava falha de canal
+//! em vez de "o outro lado cancelou" (bug `tailnet-pairing-cancel-instavel`).
+//! E o lado cujo `CONFIRM` não sai lê o canal até o EOF (por até [`LINGER`])
+//! antes de dizer falha de canal: o `CANCEL` do outro lado vem antes do EOF,
+//! mas o auxiliar Go não fecha só metade (no EOF de um lado, o `pump` dele
+//! fecha a conexão inteira), então a escrita daqui pode quebrar antes de a
+//! leitura chegar ao `CANCEL`.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::super::identity::DeviceKey;
@@ -50,6 +63,8 @@ pub const WINDOW: Duration = Duration::from_secs(120);
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 /// Prazo do handshake inteiro (msg 1 até o SAS), contado do começo.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Quanto o fim da confirmação espera o EOF do outro lado.
+pub const LINGER: Duration = Duration::from_secs(2);
 
 const CONFIRM: u8 = 1;
 const CANCEL: u8 = 2;
@@ -186,6 +201,44 @@ impl<C: Conn> Write for Until<'_, C> {
     }
 }
 
+/// Conta o que o handshake leu, para saber se a msg 1 chegou inteira (o
+/// `claim` da janela vem logo depois dela, sem outra leitura no meio).
+struct Msg1<R> {
+    io: R,
+    /// O tamanho da msg 1 (os 2 primeiros bytes).
+    head: [u8; 2],
+    read: usize,
+}
+
+impl<R> Msg1<R> {
+    fn whole(&self) -> bool {
+        let len = u16::from_be_bytes(self.head) as usize;
+        len > 0 && self.read >= 2 + len
+    }
+}
+
+impl<R: Read> Read for Msg1<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.io.read(buf)?;
+        for (i, b) in buf[..n].iter().enumerate() {
+            if let Some(h) = self.head.get_mut(self.read + i) {
+                *h = *b;
+            }
+        }
+        self.read += n;
+        Ok(n)
+    }
+}
+
+impl<R: Write> Write for Msg1<R> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.io.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.io.flush()
+    }
+}
+
 /// Por que o pareamento não gravou. [`Failure::code`] vai para a tela.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
@@ -196,6 +249,10 @@ pub enum Failure {
     /// O prazo da janela passou.
     WindowExpired,
     Handshake(noise::Error),
+    /// A conexão caiu (ou errou) antes de uma msg 1 inteira: não tomou a
+    /// janela, que segue aberta para outra (regra do T3). Mesmo código de
+    /// [`Failure::Handshake`] na tela; quem atende não acaba a tentativa.
+    BeforeMsg1(noise::Error),
     /// O dono deste lado cancelou.
     Cancelled,
     /// O outro lado cancelou (ou o prazo dele passou).
@@ -215,7 +272,7 @@ impl Failure {
             Failure::Refused(r) => format!("refused:{}", r.code()),
             Failure::WindowClosed => "window_closed".into(),
             Failure::WindowExpired => "window_expired".into(),
-            Failure::Handshake(e) => format!("handshake:{e}"),
+            Failure::Handshake(e) | Failure::BeforeMsg1(e) => format!("handshake:{e}"),
             Failure::Cancelled => "cancelled".into(),
             Failure::RemoteCancelled => "remote_cancelled".into(),
             Failure::TimedOut => "timed_out".into(),
@@ -319,6 +376,8 @@ impl Control {
 pub trait Conn: Read + Write + Send + Sized + 'static {
     fn try_clone(&self) -> io::Result<Self>;
     fn shutdown(&self);
+    /// Só a escrita: o outro lado lê o que já foi e depois EOF.
+    fn shutdown_write(&self);
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()>;
 }
 
@@ -328,6 +387,9 @@ impl Conn for UnixStream {
     }
     fn shutdown(&self) {
         let _ = UnixStream::shutdown(self, Shutdown::Both);
+    }
+    fn shutdown_write(&self) {
+        let _ = UnixStream::shutdown(self, Shutdown::Write);
     }
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         UnixStream::set_read_timeout(self, d)
@@ -340,6 +402,9 @@ impl Conn for TcpStream {
     }
     fn shutdown(&self) {
         let _ = TcpStream::shutdown(self, Shutdown::Both);
+    }
+    fn shutdown_write(&self) {
+        let _ = TcpStream::shutdown(self, Shutdown::Write);
     }
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         TcpStream::set_read_timeout(self, d)
@@ -366,6 +431,42 @@ impl Ctx<'_> {
     }
 }
 
+/// A escrita da confirmação. Um erro de escrita fica guardado aqui e não
+/// volta ao Noise: lá ele quebraria as duas metades (`broken`), e a leitura
+/// não chegaria ao `CANCEL` que o outro lado mandou antes de a conexão cair.
+/// Depois do erro nada mais é escrito; quem manda confere o erro guardado.
+struct Outgoing<C> {
+    conn: C,
+    failed: Arc<Mutex<Option<io::ErrorKind>>>,
+}
+
+fn lock_kind(m: &Mutex<Option<io::ErrorKind>>) -> MutexGuard<'_, Option<io::ErrorKind>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl<C: Write> Outgoing<C> {
+    fn guard(&mut self, f: impl FnOnce(&mut C) -> io::Result<usize>, n: usize) -> usize {
+        let mut failed = lock_kind(&self.failed);
+        if failed.is_none() {
+            match f(&mut self.conn) {
+                Ok(w) => return w,
+                Err(e) => *failed = Some(e.kind()),
+            }
+        }
+        n
+    }
+}
+
+impl<C: Write> Write for Outgoing<C> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(self.guard(|c| c.write(buf), buf.len()))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.guard(|c| c.flush().map(|()| 0), 0);
+        Ok(())
+    }
+}
+
 fn io_failure(e: io::Error) -> Failure {
     Failure::Channel(noise::Error::Io(e.kind()))
 }
@@ -387,12 +488,30 @@ pub fn respond<C: Conn>(
         initiator: peer.stable_node_id(),
         responder: my_id,
     };
-    let mut io = Until {
-        conn: &mut conn,
-        deadline,
+    let mut io = Msg1 {
+        io: Until {
+            conn: &mut conn,
+            deadline,
+        },
+        head: [0; 2],
+        read: 0,
     };
-    let paired =
-        noise::pair_respond(&window.once, ctx.key, &b, &mut io).map_err(|e| window.failure(e))?;
+    let paired = match noise::pair_respond(&window.once, ctx.key, &b, &mut io) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(match window.failure(e) {
+                // Sem msg 1 inteira, a janela não foi tomada por esta.
+                Failure::Handshake(e) if !io.whole() => {
+                    if Instant::now() >= window.deadline {
+                        Failure::WindowExpired
+                    } else {
+                        Failure::BeforeMsg1(e)
+                    }
+                }
+                f => f,
+            });
+        }
+    };
     match confirm(ctx, conn, paired, peer, on_sas) {
         // Derrubada pela janela: não é o outro lado que sumiu.
         Err(_) if window.cancelled() => Err(Failure::Cancelled),
@@ -434,7 +553,12 @@ fn confirm<C: Conn>(
     let reader = conn.try_clone().map_err(io_failure)?;
     let closer = conn.try_clone().map_err(io_failure)?;
     let remote = paired.remote;
-    let (mut rx, mut tx) = paired.transport.split(reader, conn);
+    let wrote = Arc::new(Mutex::new(None));
+    let out = Outgoing {
+        conn,
+        failed: wrote.clone(),
+    };
+    let (mut rx, mut tx) = paired.transport.split(reader, out);
     // A fila nasce aqui: nada posto antes do SAS chega a ela.
     let (fwd, inbox) = mpsc::channel();
     on_sas(paired.sas, &peer, Control(fwd.clone()));
@@ -449,19 +573,47 @@ fn confirm<C: Conn>(
 
     let deadline = Instant::now() + ctx.confirm_timeout;
     let mut state = Confirmation::default();
+    let mut pump_ended = false;
     let result = loop {
         let input = match deadline.checked_duration_since(Instant::now()) {
             Some(left) if !left.is_zero() => inbox.recv_timeout(left).unwrap_or(Input::Timeout),
             _ => Input::Timeout,
         };
+        pump_ended |= matches!(input, Input::Remote(Err(_)));
         let step = state.step(input);
         if let Some(b) = step.send {
             // `CANCEL` que não sai não muda a falha; `CONFIRM` que não sai
             // (inclusive o último, que acabaria em `Ok`) é falha de canal: o
             // outro lado não o recebeu, então este não grava.
-            if let Err(e) = tx.send(&[b]) {
+            let sent = tx.send(&[b]).and_then(|()| match lock_kind(&wrote).take() {
+                Some(k) => Err(noise::Error::Io(k)),
+                None => Ok(()),
+            });
+            if let Err(e) = sent {
                 if !matches!(step.end, Some(Err(_))) {
-                    break Err(Failure::Channel(e));
+                    // O outro lado pode já ter dito por quê: o `CANCEL` dele
+                    // vem antes do EOF que quebrou o canal, mas pode ainda
+                    // não ter sido lido (o auxiliar fecha a conexão inteira
+                    // no EOF de um lado, e a escrita daqui quebra antes de a
+                    // leitura chegar ao `CANCEL`). Lê até o EOF, por até
+                    // `LINGER`.
+                    let mut said = None;
+                    let linger = Instant::now() + LINGER;
+                    while !pump_ended {
+                        let Some(left) = linger.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        match inbox.recv_timeout(left) {
+                            Ok(Input::Remote(Ok(m))) if m == [CANCEL] => {
+                                said = Some(Failure::RemoteCancelled);
+                                break;
+                            }
+                            Ok(Input::Remote(Err(_))) => pump_ended = true,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    break Err(said.unwrap_or(Failure::Channel(e)));
                 }
             }
         }
@@ -469,6 +621,18 @@ fn confirm<C: Conn>(
             break end;
         }
     };
+    // Ver "Fim da confirmação" no topo: fecha a escrita e espera o EOF do
+    // outro lado (o que chegar nesse meio é ignorado; o resultado já saiu).
+    closer.shutdown_write();
+    let linger = Instant::now() + LINGER;
+    if !pump_ended {
+        while let Some(left) = linger.checked_duration_since(Instant::now()) {
+            match inbox.recv_timeout(left) {
+                Ok(Input::Remote(Err(_))) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
     closer.shutdown();
     let _ = pump.join();
     result?;
