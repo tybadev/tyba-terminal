@@ -442,18 +442,23 @@ pub fn invite_due(shown: bool, items: &[PermissionStatus]) -> bool {
             .any(|i| RECOMMENDED.contains(&i.id) && i.state != PermissionState::Granted)
 }
 
+/// O convite ainda está por decidir: o banco é o do disco e a chave não foi
+/// gravada. Barato, sem ler o sistema: quem chama confere isto antes de
+/// [`status`]. Banco caído para a memória não guarda a chave entre aberturas,
+/// então conta como decidido (o convite voltaria a cada abertura).
+pub fn invite_pending(store: &crate::session::store::Store) -> bool {
+    store.is_on_disk()
+        && store
+            .get_setting(INVITE_SHOWN_KEY)
+            .is_ok_and(|v| v.is_none_or(|v| v.is_empty()))
+}
+
 /// Decide o convite uma vez só: a primeira leitura no Mac grava a chave,
-/// mostre ou não ("Agora não" não volta a perguntar). Sem conseguir gravar,
-/// não mostra: melhor perder o convite que repeti-lo a cada abertura.
+/// mostre ou não ("Agora não" não volta a perguntar). Sem conseguir gravar
+/// no disco, não mostra: melhor perder o convite que repeti-lo a cada
+/// abertura. Fora do macOS (relatório vazio) nada é gravado.
 pub fn take_invite(store: &crate::session::store::Store, items: &[PermissionStatus]) -> bool {
-    if items.is_empty() {
-        return false;
-    }
-    let shown = store
-        .get_setting(INVITE_SHOWN_KEY)
-        .map(|v| v.is_some_and(|v| !v.is_empty()))
-        .unwrap_or(true);
-    if shown {
+    if items.is_empty() || !invite_pending(store) {
         return false;
     }
     store.set_setting(INVITE_SHOWN_KEY, "1").is_ok() && invite_due(false, items)
@@ -497,11 +502,21 @@ mod tests {
         assert!(!invite_due(false, &[]));
     }
 
+    /// O convite só vale com o banco do disco.
+    fn disk_store() -> (tempfile::TempDir, crate::session::store::Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::store::Store::open(&dir.path().join("tyba.db")).unwrap();
+        (dir, store)
+    }
+
     #[test]
     fn invite_is_decided_once_and_persisted() {
         use crate::session::store::Store;
         use PermissionState::*;
-        let store = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let store = Store::open(&path).unwrap();
+        assert!(invite_pending(&store));
         let missing = recommended(Denied, Granted, Unknown);
         assert!(take_invite(&store, &missing));
         assert_eq!(
@@ -509,13 +524,28 @@ mod tests {
             Some("1")
         );
         assert!(!take_invite(&store, &missing), "só na primeira abertura");
+        drop(store);
+        // Reabrir o app: a chave ficou no disco.
+        let reopened = Store::open(&path).unwrap();
+        assert!(!invite_pending(&reopened));
+        assert!(!take_invite(&reopened, &missing));
+    }
+
+    #[test]
+    fn invite_never_shows_on_a_memory_store() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        // O `open_store` cai para a memória quando o banco do disco não abre:
+        // a chave sumiria ao fechar e o convite voltaria a cada abertura.
+        let store = Store::open_in_memory().unwrap();
+        assert!(!invite_pending(&store));
+        assert!(!take_invite(&store, &recommended(Denied, Granted, Unknown)));
     }
 
     #[test]
     fn invite_not_due_still_counts_as_the_first_opening() {
-        use crate::session::store::Store;
         use PermissionState::*;
-        let store = Store::open_in_memory().unwrap();
+        let (_dir, store) = disk_store();
         assert!(!take_invite(
             &store,
             &recommended(Granted, Granted, Granted)
@@ -526,10 +556,10 @@ mod tests {
 
     #[test]
     fn invite_off_the_mac_touches_nothing() {
-        use crate::session::store::Store;
-        let store = Store::open_in_memory().unwrap();
+        let (_dir, store) = disk_store();
         assert!(!take_invite(&store, &[]));
         assert_eq!(store.get_setting(INVITE_SHOWN_KEY).unwrap(), None);
+        assert!(invite_pending(&store));
     }
 
     #[test]

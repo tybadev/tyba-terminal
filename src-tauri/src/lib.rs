@@ -10102,6 +10102,11 @@ async fn permissions_invite(
     app: AppHandle,
 ) -> Result<Option<permissions::PermissionsReport>, String> {
     off_main(app, |app, state| {
+        // A chave antes do sistema: já decidido, nem lê as permissões (até
+        // ~2 s no centro de avisos) a cada abertura e janela nova.
+        if !permissions::invite_pending(&state.store) {
+            return None;
+        }
         let dir = std::env::var_os("TYBA_DATA_DIR")
             .map(std::path::PathBuf::from)
             .or_else(|| app.path().app_data_dir().ok());
