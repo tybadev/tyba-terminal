@@ -4354,6 +4354,7 @@ export default function App() {
     () => new Set(tailnetHereList.filter((h) => h.here).map((h) => h.sessionId)),
     [tailnetHereList],
   );
+  const [tailnetHereOpen, setTailnetHereOpen] = useState(false);
   const dropTailnetDevice = useCallback(
     (device: string) =>
       void tailnetDropDevice(device).catch((e) =>
@@ -7035,10 +7036,23 @@ export default function App() {
     // Perfis (P4): a etiqueta do perfil na linha de estado.
     const wsProfile = isConfig || isWtView ? null : firstProfile(workspaceSessions, sessionById);
     // T4g: o aparelho do tailnet numa sessão daqui, como etiqueta azul.
-    const wsVisitor =
+    const wsVisitors =
       isConfig || isWtView
+        ? []
+        : [
+            ...new Set(
+              tailnetHereList
+                .filter((h) => h.here && workspaceSessions.has(h.sessionId))
+                .map((h) => h.device),
+            ),
+          ];
+    const wsVisitor =
+      wsVisitors.length === 0
         ? null
-        : (tailnetHereList.find((h) => h.here && workspaceSessions.has(h.sessionId)) ?? null);
+        : wsVisitors.length === 1
+          ? (tailnetHereList.find((h) => h.device === wsVisitors[0])?.name ??
+            t("tailnetDeviceFallback"))
+          : t("tailnetVisitors", { count: wsVisitors.length });
     const dot = workspaceDotOf(w);
     // O ponto do ícone (quadro: `sdot`): pedir alguém vence; depois o estado
     // do agente; um comando rodando numa sessão sem agente.
@@ -7127,7 +7141,7 @@ export default function App() {
                   {wsVisitor && (
                     <span className="inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded-[5px] bg-tyba-blue/12 px-1.5 text-tyba-blue">
                       <Laptop size={11} className="shrink-0" />
-                      <span className="min-w-0 truncate">{wsVisitor.name ?? wsVisitor.device}</span>
+                      <span className="min-w-0 truncate">{wsVisitor}</span>
                     </span>
                   )}
                   {agentStatus && agentLine ? (
@@ -7632,15 +7646,25 @@ export default function App() {
               s.kind.type === "ssh" || daemonHostId ? s.connection : undefined
             }
             connectionFailure={
-              s.kind.type === "ssh" ? s.connection_failure : null
+              s.kind.type === "ssh" || daemonHostId ? s.connection_failure : null
             }
             remoteHost={bare ? null : daemonHostAlias}
             remoteElsewhere={remoteElsewhere.has(s.id)}
             tailnetPresence={(() => {
               if (bare) return null;
-              const first = presentIn(tailnetHereList, s.id)[0];
+              const present = presentIn(tailnetHereList, s.id);
+              const first = present[0];
               if (!first) return null;
-              const name = first.name ?? first.device;
+              const nameOf = (h: { name: string | null }) => h.name ?? t("tailnetDeviceFallback");
+              // Todos pelo nome; com mais de um, Derrubar abre "Quem está
+              // aqui", que derruba um por um (gate do T7b, C2).
+              if (present.length > 1) {
+                return {
+                  message: t("tailnetPresenceMany", { names: present.map(nameOf).join(", ") }),
+                  onDrop: () => setTailnetHereOpen(true),
+                };
+              }
+              const name = nameOf(first);
               return {
                 message:
                   first.since !== null
@@ -8321,7 +8345,14 @@ export default function App() {
                 <span aria-hidden>/</span>
                 <TabBar
                   visited={tailnetVisited}
-                  trailing={<TailnetHerePill present={tailnetPresent} onDrop={dropTailnetDevice} />}
+                  trailing={
+                    <TailnetHerePill
+                      present={tailnetPresent}
+                      onDrop={dropTailnetDevice}
+                      open={tailnetHereOpen}
+                      onOpenChange={setTailnetHereOpen}
+                    />
+                  }
                   hostColors={hostColors}
                   onDetach={(id) => void detachRemote(id)}
                   tabs={activeWorkspace.tabs}

@@ -2242,7 +2242,27 @@ impl SessionManager {
             return None;
         }
         s.connection = connection;
+        // O "derrubado lá" vale só enquanto a aba está fora do ar.
+        if connection != ConnectionState::Dropped
+            && s.connection_failure
+                .as_ref()
+                .is_some_and(|f| f.reason == crate::ssh::classify::FailureReason::DroppedByOwner)
+        {
+            s.connection_failure = None;
+        }
         Some(s.clone())
+    }
+
+    /// O dono do aparelho de lá derrubou a conexão desta sessão (gate do
+    /// T7b, C1): a aba diz isso no véu até voltar. Sem IPC: quem emite é o
+    /// [`Self::set_connection`] que vem logo depois.
+    pub(crate) fn mark_dropped_by_owner(&self, id: SessionId) {
+        if let Some(s) = self.sessions.write().get_mut(&id) {
+            s.connection_failure = Some(crate::ssh::classify::CanoFailure {
+                reason: crate::ssh::classify::FailureReason::DroppedByOwner,
+                detail: String::new(),
+            });
+        }
     }
 
     /// S5: a fase da instalação do agente em todas as abas do host

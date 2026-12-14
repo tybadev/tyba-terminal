@@ -72,6 +72,8 @@ import {
 } from "@/lib/ipc";
 import { TailnetPairDialog } from "@/components/settings/TailnetPair";
 import { TailnetOpenDialog } from "@/components/TailnetOpenDialog";
+import { TailnetRevokeDialog } from "@/components/settings/TailnetSection";
+import { useTailnetHere } from "@/lib/useTailnetHere";
 import { deviceAction, deviceName } from "@/lib/tailnet";
 import {
   ColorPicker,
@@ -275,13 +277,18 @@ function useTailnetDevices(running: boolean): TailnetDevice[] {
       setDevices([]);
       return;
     }
+    // Resposta que chega depois de desmontar (ou de o nó cair) não vale.
+    let alive = true;
     const load = () =>
       void tailnetDevices()
-        .then(setDevices)
-        .catch(() => setDevices([]));
+        .then((list) => alive && setDevices(list))
+        .catch(() => alive && setDevices([]));
     load();
     const off = onTailnetDevices(load);
-    return () => void off.then((f) => f());
+    return () => {
+      alive = false;
+      void off.then((f) => f());
+    };
   }, [running]);
   return devices;
 }
@@ -322,7 +329,10 @@ export function ConnectionsView({
   const devices = useTailnetDevices(tailnet !== null);
   const [pairing, setPairing] = useState(false);
   const [opening, setOpening] = useState<TailnetDevice | null>(null);
-  const [confirmingRevoke, setConfirmingRevoke] = useState<string | null>(null);
+  const [repairing, setRepairing] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState<TailnetDevice | null>(null);
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const tailnetHere = useTailnetHere();
   const [confirmingDeleteHost, setConfirmingDeleteHost] = useState<
     string | null
   >(null);
@@ -594,8 +604,11 @@ export function ConnectionsView({
     const isOn = action === "open";
     const name = deviceName(d);
     const primary = () => {
-      if (action === "pair") setPairing(true);
-      else setOpening(d);
+      // O nó já preenchido: é ele que precisa parear de novo.
+      if (action === "pair") {
+        setRepairing(d.name ?? "");
+        setPairing(true);
+      } else setOpening(d);
     };
     return (
       <div
@@ -612,7 +625,10 @@ export function ConnectionsView({
         className={`flex flex-col gap-3 rounded-[14px] p-3.5 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${
           isOn
             ? "bg-[var(--tyba-mk-raised,color-mix(in_srgb,var(--tyba-text)_9%,transparent))] [box-shadow:var(--tyba-mk-hover-shadow,var(--tyba-edge),inset_0_0_0_1px_var(--tyba-line))]"
-            : "bg-[var(--tyba-mk-ag-bg,var(--tyba-raised))] [box-shadow:inset_0_0_0_1px_var(--tyba-line),var(--tyba-mk-shadow-glass,var(--tyba-edge))]"
+            : action === "pair"
+              ? // `.hc.need` do quadro: o contorno âmbar inteiro.
+                "bg-[var(--tyba-mk-ag-bg,var(--tyba-raised))] [box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-amber-fill)_55%,transparent),var(--tyba-mk-shadow-glass,var(--tyba-edge))]"
+              : "bg-[var(--tyba-mk-ag-bg,var(--tyba-raised))] [box-shadow:inset_0_0_0_1px_var(--tyba-line),var(--tyba-mk-shadow-glass,var(--tyba-edge))]"
         }`}
       >
         <div className="flex items-start gap-3">
@@ -640,32 +656,17 @@ export function ConnectionsView({
               {d.needsRepair ? t("tailnetCardNodeChanged") : (d.name ?? d.stableNodeId)}
             </div>
           </div>
-          <DropdownMenu
-            onOpenChange={(open) => {
-              if (!open && confirmingRevoke === d.id) setConfirmingRevoke(null);
-            }}
-          >
+          <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="icon-sm" aria-label={t("connectionsMoreActions", { alias: name })}>
                 <DotsThree weight="bold" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem
-                variant="destructive"
-                onSelect={(e) => {
-                  // O primeiro clique só arma; o menu fica aberto para confirmar.
-                  if (confirmingRevoke !== d.id) {
-                    e.preventDefault();
-                    setConfirmingRevoke(d.id);
-                    return;
-                  }
-                  setConfirmingRevoke(null);
-                  void tailnetRevoke(d.id).catch(failAction);
-                }}
-              >
+              {/* O mesmo diálogo das Configurações: nomeia o que fecha. */}
+              <DropdownMenuItem variant="destructive" onSelect={() => setRevoking(d)}>
                 <Trash />
-                {confirmingRevoke === d.id ? t("tailnetCardRevokeConfirm") : t("tailnetRevoke")}
+                {t("tailnetRevoke")}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -674,7 +675,7 @@ export function ConnectionsView({
           {isOn ? (
             <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-semibold text-tyba-green">
               <i className="block size-[7px] shrink-0 rounded-full bg-tyba-green" />
-              {t("connectionsLiveSessions", { count: live.length })}
+              {t("tailnetCardSessions", { count: live.length })}
             </span>
           ) : action === "pair" ? (
             <span className="min-w-0 truncate font-semibold text-tyba-amber">{t("tailnetStateRepair")}</span>
@@ -884,7 +885,29 @@ export function ConnectionsView({
           side="initiate"
           selfName={tailnet}
           node={tailnet}
-          onClose={() => setPairing(false)}
+          host={repairing ?? ""}
+          onClose={() => {
+            setPairing(false);
+            setRepairing(null);
+          }}
+        />
+      )}
+      {revoking && (
+        <TailnetRevokeDialog
+          device={revoking}
+          here={tailnetHere}
+          busy={revokeBusy}
+          onCancel={() => setRevoking(null)}
+          onConfirm={() => {
+            const id = revoking.id;
+            setRevokeBusy(true);
+            void tailnetRevoke(id)
+              .catch(failAction)
+              .finally(() => {
+                setRevokeBusy(false);
+                setRevoking(null);
+              });
+          }}
         />
       )}
       {opening && onOpenRemote && (

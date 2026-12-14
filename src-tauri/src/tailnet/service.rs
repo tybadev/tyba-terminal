@@ -190,8 +190,11 @@ pub struct DeviceView {
 pub struct HereView {
     pub session_id: uuid::Uuid,
     pub device: String,
-    /// O nome do aparelho (o que o dono deu lá, ou o do nó).
+    /// O nome do aparelho (o que o dono deu lá, o do nó, ou o StableNodeID);
+    /// nunca a chave. `None` só se ele saiu da lista no meio.
     pub name: Option<String>,
+    /// A conta do aparelho ("Quem está aqui": `<conta> · desde 14:02`).
+    pub login: Option<String>,
     /// O nome da sessão no daemon (o que a revogação diz que fecha).
     pub label: Option<String>,
     /// O aparelho abriu esta sessão: ela morre se ele for revogado.
@@ -597,18 +600,23 @@ impl Service {
     pub fn here(self: &Arc<Self>) -> Result<Vec<HereView>, String> {
         let core = self.core()?;
         let devices = core.pairings.list();
+        let of = |key: &PublicKey| devices.iter().find(|d| d.device_pubkey == *key);
         let name = |key: &PublicKey| {
-            devices
-                .iter()
-                .find(|d| d.device_pubkey == *key)
-                .and_then(|d| d.label.clone().or_else(|| d.name.clone()))
+            of(key).map(|d| {
+                d.label
+                    .clone()
+                    .or_else(|| d.name.clone())
+                    .unwrap_or_else(|| d.stable_node_id.clone())
+            })
         };
+        let login = |key: &PublicKey| of(key).map(|d| d.login.clone());
         let mut out: Vec<HereView> = Vec::new();
         for (session_id, key) in core.gate.sessions() {
             out.push(HereView {
                 session_id,
                 device: device_id(&key),
                 name: name(&key),
+                login: login(&key),
                 label: None,
                 opened: true,
                 here: false,
@@ -629,6 +637,7 @@ impl Service {
                     session_id: p.session,
                     device: id,
                     name: name(&p.device),
+                    login: login(&p.device),
                     label: None,
                     opened: false,
                     here: true,
@@ -859,6 +868,7 @@ impl Service {
             peer: &peer,
             store: &core.pairings,
             confirm_timeout: flow::CONFIRM_TIMEOUT,
+            hello_timeout: flow::HELLO_TIMEOUT,
             on_peer_confirm: Some(&peer_confirmed),
             label: label.as_deref(),
         };
@@ -968,6 +978,7 @@ impl Service {
             peer: &peer,
             store: &core.pairings,
             confirm_timeout: flow::CONFIRM_TIMEOUT,
+            hello_timeout: flow::HELLO_TIMEOUT,
             on_peer_confirm: Some(&peer_confirmed),
             label: label.as_deref(),
         };

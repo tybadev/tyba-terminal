@@ -190,6 +190,69 @@ function ConfirmDialog({
   );
 }
 
+/**
+ * "Revogar X?" (quadro T2c): nomeia as sessões que ele abriu aqui, que
+ * fecham, e o botão diz o número. O mesmo em Configurações e em Conexões.
+ */
+export function TailnetRevokeDialog({
+  device,
+  here,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  device: TailnetDevice;
+  here: TailnetHere[];
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  // As que caem: as que ele abriu aqui, pelo nome (gate do T7a).
+  const closing = revokedSessions(here, device.id);
+  const named = closing.flatMap((h) => (h.label ? [h.label] : []));
+  return (
+    <ConfirmDialog
+      icon={Prohibit}
+      title={t("tailnetRevokeTitle", { name: deviceName(device) })}
+      body={t("tailnetRevokeBody")}
+      busy={busy}
+      confirm={
+        closing.length > 0 ? t("tailnetRevokeConfirmSessions", { count: closing.length }) : t("tailnetRevoke")
+      }
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+      items={[
+        ...(device.connectedHere > 0 ? [{ icon: LinkBreak, text: t("tailnetRevokeDrops") }] : []),
+        ...(closing.length > 0
+          ? [
+              {
+                icon: X,
+                text:
+                  named.length === closing.length ? (
+                    <>
+                      {t("tailnetRevokeSessionsNamed", { count: closing.length })}{" "}
+                      {named.map((n, i) => (
+                        <span key={i}>
+                          {i > 0 && (i === named.length - 1 ? ` ${t("tailnetAnd")} ` : ", ")}
+                          <span className="font-mono text-tyba-text">{n}</span>
+                        </span>
+                      ))}
+                      .
+                    </>
+                  ) : (
+                    t("tailnetRevokeSessions", { count: closing.length })
+                  ),
+              },
+            ]
+          : []),
+        { icon: Check, text: t("tailnetRevokeKeeps") },
+        { icon: ArrowUpRight, text: t("tailnetRevokeConsole") },
+      ]}
+    />
+  );
+}
+
 function when(ts: number | null, t: (k: string) => string): string {
   if (ts === null) return t("tailnetNeverUsed");
   const d = new Date(ts * 1000);
@@ -655,57 +718,19 @@ export function TailnetSection() {
         />
       )}
 
-      {dialog !== null && typeof dialog === "object" && (() => {
-        // As que caem: as que ele abriu aqui, pelo nome (gate do T7a).
-        const closing = revokedSessions(here, dialog.revoke.id);
-        const named = closing.flatMap((h) => (h.label ? [h.label] : []));
-        return (
-        <ConfirmDialog
-          icon={Prohibit}
-          title={t("tailnetRevokeTitle", { name: deviceName(dialog.revoke) })}
-          body={t("tailnetRevokeBody")}
+      {dialog !== null && typeof dialog === "object" && (
+        <TailnetRevokeDialog
+          device={dialog.revoke}
+          here={here}
           busy={busy}
-          confirm={
-            closing.length > 0
-              ? t("tailnetRevokeConfirmSessions", { count: closing.length })
-              : t("tailnetRevoke")
-          }
           onCancel={() => setDialog(null)}
           onConfirm={() => {
             const id = dialog.revoke.id;
             setDialog(null);
             run(tailnetRevoke(id).then(loadDevices));
           }}
-          items={[
-            ...(dialog.revoke.connectedHere > 0 ? [{ icon: LinkBreak, text: t("tailnetRevokeDrops") }] : []),
-            ...(closing.length > 0
-              ? [
-                  {
-                    icon: X,
-                    text:
-                      named.length === closing.length ? (
-                        <>
-                          {t("tailnetRevokeSessionsNamed", { count: closing.length })}{" "}
-                          {named.map((n, i) => (
-                            <span key={i}>
-                              {i > 0 && (i === named.length - 1 ? ` ${t("tailnetAnd")} ` : ", ")}
-                              <span className="font-mono text-tyba-text">{n}</span>
-                            </span>
-                          ))}
-                          .
-                        </>
-                      ) : (
-                        t("tailnetRevokeSessions", { count: closing.length })
-                      ),
-                  },
-                ]
-              : []),
-            { icon: Check, text: t("tailnetRevokeKeeps") },
-            { icon: ArrowUpRight, text: t("tailnetRevokeConsole") },
-          ]}
         />
-        );
-      })()}
+      )}
     </>
   );
 }

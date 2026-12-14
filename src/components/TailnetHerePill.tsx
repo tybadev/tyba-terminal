@@ -14,22 +14,29 @@ import { clockTime } from "../lib/tailnet";
 export function TailnetHerePill({
   present,
   onDrop,
+  open,
+  onOpenChange,
 }: {
   present: PresentDevice[];
   onDrop: (device: string) => void;
+  /** Aberto também pelo "Derrubar" da faixa com mais de um aparelho. */
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useTranslation();
   if (present.length === 0) return null;
+  const nameOf = (d: PresentDevice) => d.name ?? t("tailnetDeviceFallback");
   const label =
     present.length === 1
-      ? t("tailnetHerePill", { name: present[0].name })
+      ? t("tailnetHerePill", { name: nameOf(present[0]) })
       : t("tailnetHerePillMany", { count: present.length });
   return (
-    <Popover>
+    <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
         <button
           type="button"
-          className="ml-2 inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full bg-tyba-blue/12 px-2.5 text-[12px] font-medium text-tyba-blue transition-colors hover:bg-tyba-blue/18"
+          // `.here` do quadro: fundo azul a 12% e contorno azul de 1px.
+          className="ml-2 inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full bg-tyba-blue/12 px-2.5 text-[12px] font-medium text-tyba-blue shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-blue)_35%,transparent)] transition-colors hover:bg-tyba-blue/18"
         >
           <Laptop size={13} />
           <span className="max-w-[160px] truncate">{label}</span>
@@ -46,9 +53,10 @@ export function TailnetHerePill({
               <Laptop size={15} />
             </span>
             <div className="min-w-0 flex-1">
-              <div className="truncate text-[13px] text-tyba-text">{d.name}</div>
+              <div className="truncate text-[13px] text-tyba-text">{nameOf(d)}</div>
               <div className="truncate text-[11px] text-tyba-text-faint">
                 {[
+                  d.login,
                   d.since !== null ? t("tailnetHereSince", { time: clockTime(d.since) }) : null,
                   t("tailnetHereSessions", { count: d.sessions.length }),
                 ]

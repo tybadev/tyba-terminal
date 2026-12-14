@@ -101,6 +101,7 @@ impl Side {
             peer: &self.peer,
             store: &self.store,
             confirm_timeout: timeout,
+            hello_timeout: HELLO_TIMEOUT,
             on_peer_confirm: None,
             label: None,
         }
@@ -791,4 +792,36 @@ fn labels_cross_in_the_pairing_and_are_saved() {
     assert_eq!(rb.1.as_deref(), Some("work-laptop"));
     assert_eq!(ra.0.unwrap().label.as_deref(), Some("⚙️ studio"));
     assert_eq!(rb.0.unwrap().label.as_deref(), Some("work-laptop"));
+}
+
+/// O probe do gate do T7b (S1): depois do XX, o par solta um byte do
+/// `HELLO` por vez, cada um antes do prazo de leitura. O prazo do `HELLO` é
+/// absoluto: a tentativa acaba logo depois dele, sem SAS e sem gravar.
+#[test]
+fn a_slow_hello_cannot_stretch_the_attempt() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let window = PairingWindow::open();
+    let mut ctx = a.ctx(Duration::from_secs(5));
+    ctx.hello_timeout = Duration::from_millis(400);
+    let started = Instant::now();
+    let r = thread::scope(|s| {
+        s.spawn(|| {
+            let mut tb = tb;
+            noise::pair_respond(&window, &b.key, &binding(), &mut tb).unwrap();
+            // Um quadro de 200 bytes anunciado e o corpo, um byte a cada 100 ms.
+            let _ = tb.write_all(&[0, 200]);
+            for _ in 0..40 {
+                if tb.write_all(&[0]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        initiate(&ctx, ta, |_, _, _| panic!("sem SAS"))
+    });
+    let took = started.elapsed();
+    assert!(matches!(r, Err(Failure::Channel(_))), "{r:?}");
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    assert!(a.store.list().is_empty());
 }

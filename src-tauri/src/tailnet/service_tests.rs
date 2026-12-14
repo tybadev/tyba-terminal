@@ -493,7 +493,8 @@ fn client_of(server: &Dev, key: Arc<DeviceKey>, base: &Path) -> (TailnetDial, Ar
 }
 
 /// Revogar pelo serviço vai pelo portão: a ponte cai e a sessão que o
-/// aparelho abriu aqui morre no daemon. "Derrubar" faz o mesmo sem revogar.
+/// aparelho abriu aqui morre no daemon. "Derrubar" (escolha 24) só fecha as
+/// conexões: as sessões ficam abertas e seguem dele.
 #[test]
 fn revoke_kills_the_device_sessions_and_drop_only_disconnects() {
     let daemon = Daemon::start();
@@ -549,6 +550,7 @@ fn revoke_kills_the_device_sessions_and_drop_only_disconnects() {
     assert_eq!(here.len(), 1, "um por (sessão, aparelho): {here:?}");
     assert_eq!(here[0].device, client_id);
     assert_eq!(here[0].name.as_deref(), Some("tyba-cli001"));
+    assert!(here[0].login.is_some(), "a conta vai a \"Quem está aqui\"");
     assert!(here[0].opened && here[0].since.is_some());
     // O nome da sessão, para a revogação dizer o que fecha (gate do T7a).
     assert_eq!(here[0].label.as_deref(), Some("build · api"));
@@ -1347,8 +1349,8 @@ fn the_side_that_has_not_confirmed_sees_the_peer_did() {
 struct SlowDial {
     me: SelfInfo,
     release: Mutex<std::sync::mpsc::Receiver<()>>,
-    /// A outra ponta da conexão entregue, para ver o que chegou nela.
-    far: Mutex<Option<UnixStream>>,
+    /// As outras pontas das conexões entregues, para ver o que chegou nelas.
+    far: Mutex<Vec<UnixStream>>,
 }
 
 impl Dialer for SlowDial {
@@ -1358,7 +1360,7 @@ impl Dialer for SlowDial {
     fn dial(&self, _host: &str, _port: u16) -> Result<(PeerInfo, OwnedFd), String> {
         let _ = self.release.lock().unwrap().recv();
         let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
-        *self.far.lock().unwrap() = Some(theirs);
+        self.far.lock().unwrap().push(theirs);
         Ok((whois("nA", "tyba-aaa"), OwnedFd::from(ours)))
     }
 }
@@ -1401,17 +1403,17 @@ fn cancel_during_the_dial_ends_at_once_and_the_late_connection_is_dropped() {
     release.send(()).unwrap();
     release.send(()).unwrap();
     let deadline = Instant::now() + WAIT;
-    let far = loop {
-        if let Some(f) = slow.far.lock().unwrap().take() {
-            break f;
-        }
-        assert!(Instant::now() < deadline, "o dial voltou");
+    while slow.far.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "os dois dial voltaram");
         std::thread::sleep(Duration::from_millis(10));
-    };
-    // No macOS dá EINVAL com o outro lado já fechado (aí a leitura volta EOF).
-    let _ = far.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 8];
-    assert_eq!(std::io::Read::read(&mut &far, &mut buf).unwrap(), 0);
+    }
+    // As duas conexões atrasadas fecham sem um byte.
+    for far in std::mem::take(&mut *slow.far.lock().unwrap()) {
+        // No macOS dá EINVAL com o outro lado já fechado (a leitura volta EOF).
+        let _ = far.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 8];
+        assert_eq!(std::io::Read::read(&mut &far, &mut buf).unwrap(), 0);
+    }
     std::thread::sleep(Duration::from_millis(100));
     let ends = pairing(&b.events)
         .into_iter()

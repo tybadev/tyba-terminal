@@ -110,7 +110,9 @@ export function revokedSessions(here: TailnetHere[], device: string): TailnetHer
 /** Um aparelho que está aqui agora (T4g, "Quem está aqui"). */
 export interface PresentDevice {
   device: string;
-  name: string;
+  /** `null`: sem nome (a tela diz "aparelho"); nunca a chave crua. */
+  name: string | null;
+  login: string | null;
   /** Segundos Unix da primeira entrada que ainda vale. */
   since: number | null;
   sessions: string[];
@@ -123,7 +125,7 @@ export function presentDevices(here: TailnetHere[]): PresentDevice[] {
     if (!h.here) continue;
     let d = out.find((x) => x.device === h.device);
     if (!d) {
-      d = { device: h.device, name: h.name ?? h.device, since: h.since, sessions: [] };
+      d = { device: h.device, name: h.name, login: h.login, since: h.since, sessions: [] };
       out.push(d);
     }
     if (h.since !== null && (d.since === null || h.since < d.since)) d.since = h.since;

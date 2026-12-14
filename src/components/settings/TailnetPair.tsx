@@ -175,6 +175,7 @@ export function TailnetPairDialog({
   side,
   selfName,
   node,
+  host: initialHost = "",
   onClose,
 }: {
   side: PairSide;
@@ -182,11 +183,13 @@ export function TailnetPairDialog({
   selfName: string;
   /** O nó deste aparelho no tailnet. */
   node: string | null;
+  /** `initiate`: o nó do outro lado já preenchido (o "Parear" de um cartão). */
+  host?: string;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
   const [state, dispatch] = useReducer(pairReducer, PAIR_START);
-  const [host, setHost] = useState("");
+  const [host, setHost] = useState(initialHost);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // Eventos que chegam antes de o `invoke` devolver o `attempt` (o

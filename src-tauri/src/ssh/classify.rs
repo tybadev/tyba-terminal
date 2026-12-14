@@ -12,6 +12,9 @@ pub enum FailureReason {
     HostUnresolved,
     NoRoute,
     Unknown,
+    /// Não é do `ssh`: o dono do aparelho do tailnet derrubou a conexão lá
+    /// (gate do T7b, C1). A aba fica em `Dropped` até o "Reconectar".
+    DroppedByOwner,
 }
 
 impl FailureReason {

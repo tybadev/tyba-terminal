@@ -253,6 +253,7 @@ const hereRow = (over: Partial<TailnetHere> = {}): TailnetHere => ({
   sessionId: "s1",
   device: "tailnet:aa",
   name: "work-laptop",
+  login: "alex@example.com",
   label: null,
   opened: false,
   here: false,
@@ -313,8 +314,8 @@ describe("quem está aqui (T4g)", () => {
       hereRow({ sessionId: "d", device: "tailnet:bb", name: null, here: true, since: 50 }),
     ];
     expect(presentDevices(here)).toEqual([
-      { device: "tailnet:bb", name: "tailnet:bb", since: 50, sessions: ["d"] },
-      { device: "tailnet:aa", name: "work-laptop", since: 100, sessions: ["a", "b"] },
+      { device: "tailnet:bb", name: null, login: "alex@example.com", since: 50, sessions: ["d"] },
+      { device: "tailnet:aa", name: "work-laptop", login: "alex@example.com", since: 100, sessions: ["a", "b"] },
     ]);
     expect(presentIn(here, "c")).toEqual([]);
     expect(presentIn(here, "a").map((h) => h.device)).toEqual(["tailnet:aa"]);

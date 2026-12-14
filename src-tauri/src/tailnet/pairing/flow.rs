@@ -212,6 +212,29 @@ impl<C: Conn> Read for Until<'_, C> {
     }
 }
 
+/// A metade que lê do canal depois do XX: enquanto há prazo (o `HELLO`),
+/// cada leitura tem só o que falta até ele, como o [`Until`]; sem prazo, lê
+/// sem limite (a confirmação tem o prazo dela, na fila).
+struct Deadline<C: Conn> {
+    conn: C,
+    until: Arc<Mutex<Option<Instant>>>,
+}
+
+impl<C: Conn> Read for Deadline<C> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let until = *self.until.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = until {
+            let left = d.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // EINVAL no macOS com o par já fechado: ver o `Until`.
+            let _ = self.conn.set_read_timeout(Some(left));
+        }
+        self.conn.read(buf)
+    }
+}
+
 impl<C: Conn> Write for Until<'_, C> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.conn.write(buf)
@@ -443,6 +466,9 @@ pub struct Ctx<'a> {
     pub peer: &'a PeerInfo,
     pub store: &'a Pairings,
     pub confirm_timeout: Duration,
+    /// Prazo do `HELLO` depois do XX ([`HELLO_TIMEOUT`]); absoluto, como o
+    /// do handshake, e nunca além do prazo do handshake (até o SAS).
+    pub hello_timeout: Duration,
     /// Chamado quando o `CONFIRM` do outro lado chega antes do deste (a tela
     /// mostra "já confirmou lá", escolha 31).
     pub on_peer_confirm: Option<&'a (dyn Fn() + Sync)>,
@@ -555,7 +581,8 @@ pub fn respond<C: Conn>(
     let my_id = ctx.my_id()?;
     // Até o fim (confirmação inclusive): fechar a janela derruba a tentativa.
     let _entered = window.enter(&conn)?;
-    let deadline = window.deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
+    let sas_by = Instant::now() + HANDSHAKE_TIMEOUT;
+    let deadline = window.deadline.min(sas_by);
     let b = Binding {
         initiator: peer.stable_node_id(),
         responder: my_id,
@@ -584,7 +611,7 @@ pub fn respond<C: Conn>(
             });
         }
     };
-    match confirm(ctx, conn, paired, peer, on_sas) {
+    match confirm(ctx, conn, paired, peer, sas_by, on_sas) {
         // Derrubada pela janela: não é o outro lado que sumiu.
         Err(_) if window.cancelled() => Err(Failure::Cancelled),
         r => r,
@@ -603,12 +630,13 @@ pub fn initiate<C: Conn>(
         initiator: my_id,
         responder: peer.stable_node_id(),
     };
+    let sas_by = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut io = Until {
         conn: &mut conn,
-        deadline: Instant::now() + HANDSHAKE_TIMEOUT,
+        deadline: sas_by,
     };
     let paired = noise::pair_initiate(ctx.key, &b, &mut io).map_err(Failure::Handshake)?;
-    confirm(ctx, conn, paired, peer, on_sas)
+    confirm(ctx, conn, paired, peer, sas_by, on_sas)
 }
 
 fn confirm<C: Conn>(
@@ -616,14 +644,20 @@ fn confirm<C: Conn>(
     conn: C,
     paired: Paired,
     peer: VerifiedPeer,
+    sas_by: Instant,
     on_sas: impl FnOnce(Sas, &Met, Control),
 ) -> Result<Device, Failure> {
-    // O `HELLO` tem o prazo dele; depois, sem prazo de leitura: o prazo
-    // passa a ser o da confirmação. No macOS o `setsockopt` dá EINVAL num
-    // socket cujo par já fechou; aí a leitura seguinte já volta EOF e vira
-    // falha de canal, então o erro é ignorado.
-    let _ = conn.set_read_timeout(Some(HELLO_TIMEOUT));
-    let reader = conn.try_clone().map_err(io_failure)?;
+    // O `HELLO` tem prazo absoluto (gate do T7b, S1): um par que solta um
+    // byte por vez não estica a tentativa, que seguraria `pairing_busy`.
+    // Nunca além do prazo do handshake (até o SAS). Depois, sem prazo de
+    // leitura: o prazo passa a ser o da confirmação.
+    let until = Arc::new(Mutex::new(Some(
+        sas_by.min(Instant::now() + ctx.hello_timeout),
+    )));
+    let reader = Deadline {
+        conn: conn.try_clone().map_err(io_failure)?,
+        until: until.clone(),
+    };
     let closer = conn.try_clone().map_err(io_failure)?;
     let remote = paired.remote;
     let wrote = Arc::new(Mutex::new(None));
@@ -652,6 +686,8 @@ fn confirm<C: Conn>(
             return Err(f);
         }
     };
+    *until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // EINVAL no macOS com o par já fechado: a leitura seguinte volta EOF.
     let _ = closer.set_read_timeout(None);
     // A fila nasce aqui: nada posto antes do SAS chega a ela.
     let (fwd, inbox) = mpsc::channel();

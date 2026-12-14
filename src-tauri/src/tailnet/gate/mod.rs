@@ -321,7 +321,12 @@ pub struct Gate {
     attached: Mutex<Vec<Attachment>>,
     next_conn: std::sync::atomic::AtomicU64,
     on_enter: Mutex<Option<OnEnter>>,
+    /// A escrita ao par de cada ponte viva, para o "Derrubar" dizer o motivo
+    /// antes de fechar ([`Gate::drop_device`]).
+    peers: Mutex<Vec<(u64, PublicKey, PeerWriter)>>,
 }
+
+type PeerWriter = Arc<Mutex<NoiseWrite<UnixStream>>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -358,6 +363,7 @@ impl Gate {
             attached: Mutex::new(Vec::new()),
             next_conn: Default::default(),
             on_enter: Mutex::new(None),
+            peers: Mutex::new(Vec::new()),
         };
         // As de antes que o daemon não tem mais saem. Sem daemon agora,
         // ficam: matar um id que já não existe não faz mal.
@@ -413,7 +419,25 @@ impl Gate {
     /// ele abriu seguem na tabela dele (contam no teto e morrem se ele for
     /// revogado). Ele segue pareado e pode voltar. Quem tira a chave e fecha
     /// as sessões é o [`Gate::revoke`].
+    ///
+    /// Antes de fechar, cada ponte dele recebe o motivo
+    /// ([`crate::daemon::client::DROPPED_BY_OWNER`], gate do T7b, C1): o
+    /// cliente de lá trata como fim e não religa sozinho (só no "Reconectar"
+    /// do dono de lá). A revogação não manda: o par não volta de jeito nenhum.
     pub fn drop_device(&self, key: &PublicKey) {
+        let writers: Vec<PeerWriter> = lock(&self.peers)
+            .iter()
+            .filter(|(_, k, _)| k == key)
+            .map(|(_, _, w)| w.clone())
+            .collect();
+        let notice = Frame::new(Reply::Error {
+            seq: 0,
+            message: crate::daemon::client::DROPPED_BY_OWNER.into(),
+        });
+        for w in writers {
+            // Par lento ou já fora: o fechamento abaixo segue igual.
+            let _ = write_frame(&mut *lock(&w), &notice);
+        }
         self.cfg.pairings.disconnect(key, Direction::In);
     }
 
@@ -713,6 +737,8 @@ impl Gate {
         let (rx, tx) = transport.split(rx_io, tx_io);
         let mut from_peer = NoiseRead::new(rx);
         let to_peer = Arc::new(Mutex::new(NoiseWrite(tx)));
+        lock(&self.peers).push((conn, device, to_peer.clone()));
+        let _unlisted = Unlist { gate: self, conn };
 
         let _ = stream.set_read_timeout(Some(lim.hello_timeout));
         let hello = match read_frame_within::<Request>(&mut from_peer, lim.max_header, lim.max_body)
@@ -794,8 +820,15 @@ impl Gate {
         {
             let sent = match filter::request(frame, &self.known, &pending) {
                 Verdict::Forward(f) => {
-                    if let Request::Detach { id, .. } = &f.header {
-                        self.detach(conn, Some(*id));
+                    match &f.header {
+                        Request::Detach { id, .. } => self.detach(conn, Some(*id)),
+                        // Digitar, redimensionar ou matar sem `Attach` também
+                        // é estar na sessão (gate do T7b, S2): aparece na
+                        // faixa, na pílula e no aviso, e sai no fim da ponte.
+                        Request::Write { id, .. }
+                        | Request::Resize { id, .. }
+                        | Request::Kill { id, .. } => self.attach(conn, device, *id),
+                        _ => {}
                     }
                     write_frame(&mut daemon_out, &f)
                 }
@@ -1077,6 +1110,19 @@ impl<R: Read> Read for NoiseRead<R> {
 }
 
 /// O outro lado do [`NoiseRead`]: cada escrita vira uma ou mais mensagens.
+/// Tira a ponte `conn` da lista do "Derrubar" quando ela acaba, por
+/// qualquer saída.
+struct Unlist<'a> {
+    gate: &'a Gate,
+    conn: u64,
+}
+
+impl Drop for Unlist<'_> {
+    fn drop(&mut self) {
+        lock(&self.gate.peers).retain(|(c, _, _)| *c != self.conn);
+    }
+}
+
 pub struct NoiseWrite<W>(pub Sender<W>);
 
 impl<W: Write> Write for NoiseWrite<W> {

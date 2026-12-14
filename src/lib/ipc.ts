@@ -51,7 +51,9 @@ export type FailureReason =
   | "host_key_rejected"
   | "host_unresolved"
   | "no_route"
-  | "unknown";
+  | "unknown"
+  /** Não é do `ssh`: o dono do aparelho do tailnet derrubou lá (gate do T7b). */
+  | "dropped_by_owner";
 
 /** `detail` é a última linha que o `ssh` deixou antes de morrer. */
 export interface CanoFailure {
@@ -1661,8 +1663,10 @@ export interface TailnetDevice {
 export interface TailnetHere {
   sessionId: string;
   device: string;
-  /** O nome do aparelho (o do dono lá, ou o do nó). */
+  /** O nome do aparelho (o do dono lá, o do nó, ou o StableNodeID); nunca a chave. */
   name: string | null;
+  /** A conta do aparelho. */
+  login: string | null;
   /** O nome da sessão no daemon, limpo e redigido no core. */
   label: string | null;
   opened: boolean;

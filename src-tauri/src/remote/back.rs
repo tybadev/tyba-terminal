@@ -96,6 +96,13 @@ impl Back {
         (back, decision)
     }
 
+    /// O dono de lá derrubou a conexão (gate do T7b, C1): fica em
+    /// `Dropped`, sem esperar nem sondar, até o "Reconectar" deste lado
+    /// ([`Self::retry`]).
+    pub fn held(now: Instant) -> (Self, Decision) {
+        Self::booted(false, now)
+    }
+
     pub fn state(&self) -> ConnectionState {
         self.state
     }
@@ -191,6 +198,19 @@ mod tests {
             Decision::Probe { token } => *token,
             other => panic!("esperava sonda, veio {other:?}"),
         }
+    }
+
+    #[test]
+    fn derrubada_pelo_dono_nao_religa_sozinha_e_volta_no_reconectar() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::held(t0);
+        assert_eq!(first, Decision::Nothing);
+        assert_eq!(back.state(), ConnectionState::Dropped);
+        // Nenhum timer vale: só o "Reconectar".
+        assert_eq!(back.timer_fired(0, t0), Decision::Nothing);
+        let token = probe_token(&back.retry(t0));
+        assert_eq!(back.probed(token, Verdict::Back, t0), Decision::Nothing);
+        assert_eq!(back.state(), ConnectionState::Live);
     }
 
     #[test]

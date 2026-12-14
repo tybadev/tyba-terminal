@@ -11,10 +11,21 @@ export function useTailnetHere(): TailnetHere[] {
   const [here, setHere] = useState<TailnetHere[]>([]);
   useEffect(() => {
     let alive = true;
-    const load = () =>
+    // Só a resposta do pedido mais novo vale: uma lenta que chega depois de
+    // uma mais nova traria a lista velha de volta.
+    let asked = 0;
+    let shown = 0;
+    const load = () => {
+      const seq = ++asked;
+      const take = (list: TailnetHere[]) => {
+        if (!alive || seq < shown) return;
+        shown = seq;
+        setHere(list);
+      };
       void tailnetHere()
-        .then((list) => alive && setHere(list))
-        .catch(() => alive && setHere([]));
+        .then(take)
+        .catch(() => take([]));
+    };
     load();
     const offs = [onTailnetHere(load), onTailnetState(load)];
     return () => {
