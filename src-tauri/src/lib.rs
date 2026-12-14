@@ -5179,9 +5179,19 @@ async fn open_files_panel(
             open_remote_panel(rf, id, alias, tmux).await?.info().root
         }
         None => {
+            // Abrir a tela segue a pasta de agora do pane: a raiz guardada que
+            // ficou para trás (`cd` depois da primeira abertura) é trocada,
+            // como no re-ancorar. Com a tela aberta a raiz não pula sozinha
+            // (o chip de re-ancorar segue valendo), e com aba de editor desta
+            // sessão também não: o caminho da aba passaria a ser outro arquivo.
+            let followed = follow_live_files_root(&state, id);
             let (root, _ctx) = state
                 .files
                 .ensure(&app, id, || resolve_files_root(&state, id))?;
+            if followed {
+                state.files.emit_tree_reset(&app, id);
+                state.files.emit_decorations(&app, id);
+            }
             root.to_string_lossy().into_owned()
         }
     };
@@ -5197,6 +5207,26 @@ async fn open_files_panel(
     close_orphaned_files_panel(&state, previous, Some(&new_view));
     emit_layout(&app, &state);
     Ok(root)
+}
+
+/// Larga a raiz guardada da tela de Arquivos se a sessão agora resolve outra
+/// e não há aba de editor dela; o `ensure` seguinte semeia a nova. `true` se
+/// largou. Sem raiz guardada, ou sem como ler a de agora, nada muda.
+fn follow_live_files_root(state: &AppState, id: SessionId) -> bool {
+    let Some((cached, _)) = state.files.info(id) else {
+        return false;
+    };
+    let live = resolve_files_root(state, id).ok().map(|(root, _)| root);
+    if !root_moved(&cached, live.as_deref(), state.layout.has_editor_tabs(id)) {
+        return false;
+    }
+    close_files_panel(state, id);
+    true
+}
+
+/// A regra do [`follow_live_files_root`], sem estado.
+fn root_moved(cached: &std::path::Path, live: Option<&std::path::Path>, has_tabs: bool) -> bool {
+    !has_tabs && live.is_some_and(|live| live != cached)
 }
 
 #[tauri::command]
@@ -19136,5 +19166,29 @@ mod command_threading_tests {
             "#[tauri::command]\nfn bad(state: State<'_, AppState>) {\n    repo::toplevel(&p);\n}\n\
                    #[tauri::command]\nasync fn good() {\n    repo::toplevel(&p);\n}\n";
         assert_eq!(offenders(src), vec!["bad: repo::toplevel(".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod files_follow_tests {
+    use super::root_moved;
+    use std::path::Path;
+
+    #[test]
+    fn opening_follows_the_pane_to_another_folder() {
+        let athos = Path::new("/w/athos");
+        let backoffice = Path::new("/w/backoffice");
+        assert!(root_moved(athos, Some(backoffice), false));
+    }
+
+    #[test]
+    fn same_folder_unknown_folder_or_open_tabs_keep_the_root() {
+        let athos = Path::new("/w/athos");
+        assert!(!root_moved(athos, Some(athos), false));
+        assert!(!root_moved(athos, None, false), "cwd ilegível não troca");
+        assert!(
+            !root_moved(athos, Some(Path::new("/w/backoffice")), true),
+            "aba de editor aberta segura a raiz"
+        );
     }
 }
