@@ -1440,9 +1440,11 @@ fn the_registry_is_read_only_and_served_only_when_the_app_allows() {
     assert!(!d.seen().iter().any(is_registry));
 
     r.serve_registry.store(true, Ordering::SeqCst);
-    p.send(Request::RegistryGet { seq: 2 });
+    // `seq` do par diferente do da leitura própria do portão (2): o daemon
+    // ver o 2, e nunca o 20, prova que a leitura não foi encaminhada.
+    p.send(Request::RegistryGet { seq: 20 });
     let f = p.recv_frame().expect("resposta");
-    let Reply::Registry { seq: 2, version } = f.header else {
+    let Reply::Registry { seq: 20, version } = f.header else {
         panic!("{:?}", f.header)
     };
     assert_eq!(version.generation, 3);
@@ -1512,7 +1514,8 @@ fn the_registry_is_read_only_and_served_only_when_the_app_allows() {
             message: filter::OUTSIDE.into()
         })
     );
-    // O daemon só viu a leitura (pela conexão do portão), nunca uma escrita.
+    // O daemon só viu a leitura própria do portão (seq 2, a do
+    // `read_registry`), nunca a do par (20) nem uma escrita.
     let seen: Vec<_> = d.seen().into_iter().filter(is_registry).collect();
     assert_eq!(seen, vec![Request::RegistryGet { seq: 2 }], "{seen:?}");
     drop(p);

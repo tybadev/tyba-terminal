@@ -137,7 +137,7 @@ pub fn clean_label(label: Option<String>) -> Option<String> {
 }
 
 /// Formatação e branco que não se vê (Unicode Cf, Zl, Zp e os preenchedores).
-fn invisible(c: char) -> bool {
+pub fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

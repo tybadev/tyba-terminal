@@ -1916,10 +1916,17 @@ fn table(header: &[&str], rows: &[(bool, Vec<String>)], marked: bool) -> String 
     text
 }
 
-/// A célula sem caracteres de controle (cada um vira `?`).
+/// A célula sem caracteres de controle nem formatação invisível (bidi,
+/// largura zero): cada um vira `?`.
 fn printable(cell: &str) -> String {
     cell.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || tyba_ptyd::protocol::invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 

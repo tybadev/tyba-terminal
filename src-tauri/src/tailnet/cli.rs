@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use tauri::AppHandle;
 
+use super::gate::registry::{peer_layout, visible_ptys};
 use super::service::{DeviceView, Service};
 use crate::cli::from_daemon::listing_from_registry;
 use crate::cli::{ControlResponse, HostEntry, Listing, EXIT_FAILURE, EXIT_TARGET, EXIT_USAGE};
@@ -75,7 +76,8 @@ pub fn resolve_device(devices: &[DeviceView], wanted: &str) -> Result<String, Co
 }
 
 /// A lista de sessões do daemon do outro lado, pelo `client` já conectado
-/// ao portão de lá. O layout que chega é conferido como entrada de fora.
+/// ao portão de lá. O layout que chega é conferido como entrada de fora e
+/// limpo como o portão limpa.
 pub fn remote_listing(client: &DaemonClient) -> Result<Listing, String> {
     let (_, layout) = client.registry_get()?;
     layout.validate().map_err(|e| {
@@ -88,6 +90,10 @@ pub fn remote_listing(client: &DaemonClient) -> Result<Listing, String> {
         return Err("the other device sent an invalid list: panes too deep".into());
     }
     let ptys = client.list()?;
+    // O mesmo recorte e a mesma limpeza do portão de lá
+    // ([`peer_layout`]): um par forjado (ou de outra versão) não põe
+    // controle, bidi nem invisível nos rótulos e títulos deste terminal.
+    let layout = peer_layout(layout, &visible_ptys(&ptys));
     Ok(listing_from_registry(&layout, &ptys))
 }
 
@@ -96,7 +102,13 @@ pub fn remote_listing(client: &DaemonClient) -> Result<Listing, String> {
 fn clean(text: &str) -> String {
     redact(text)
         .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || tyba_ptyd::protocol::invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -226,6 +238,101 @@ mod tests {
         let r = resolve_device(&devices, "tyba-a1b2c3").unwrap_err();
         assert_eq!(r.code, Some(EXIT_FAILURE));
         assert!(r.error.unwrap().contains("paired again"));
+    }
+
+    /// Um par forjado: atende como um daemon pelo portão, com um layout cujos
+    /// rótulos trazem bidi e invisíveis.
+    struct ForgedPeer(tyba_registry::Layout, uuid::Uuid);
+
+    impl crate::daemon::client::Dial for ForgedPeer {
+        fn dial(
+            &self,
+        ) -> Result<(std::os::unix::net::UnixStream, crate::daemon::client::Keep), String> {
+            use tyba_ptyd::protocol::{
+                read_frame, write_frame, Frame, PtyInfo, RegistryVersion, Reply, Request, Sweep,
+            };
+            let (ours, theirs) =
+                std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+            let (layout, pty) = (self.0.clone(), self.1);
+            std::thread::spawn(move || {
+                let mut out = theirs.try_clone().unwrap();
+                let mut input = std::io::BufReader::new(theirs);
+                while let Ok(Some(f)) = read_frame::<Request>(&mut input) {
+                    let frame = match f.header {
+                        Request::Hello { v } => Frame::new(Reply::HelloOk { v, pid: 1 }),
+                        Request::List { seq } => Frame::new(Reply::Ptys {
+                            seq,
+                            ptys: vec![PtyInfo {
+                                id: pty,
+                                pid: None,
+                                cols: 80,
+                                rows: 24,
+                                exited: None,
+                                meta: None,
+                                sweep: Sweep::Never,
+                                attached: false,
+                                label: None,
+                            }],
+                        }),
+                        Request::RegistryGet { seq } => Frame::with_body(
+                            Reply::Registry {
+                                seq,
+                                version: RegistryVersion {
+                                    instance: uuid::Uuid::nil(),
+                                    generation: 1,
+                                },
+                            },
+                            serde_json::to_vec(&layout).unwrap(),
+                        ),
+                        _ => continue,
+                    };
+                    if write_frame(&mut out, &frame).is_err() {
+                        return;
+                    }
+                }
+            });
+            Ok((ours, Arc::new(())))
+        }
+    }
+
+    /// Gate da S6a: o lado que lê limpa como o portão. Um par forjado manda
+    /// `"ok\u{202E}txt.exe"` e invisíveis no rótulo e no título; nada disso
+    /// chega à lista nem à tabela do `tyba session|tab ls -S`.
+    #[test]
+    fn a_forged_peer_cannot_put_bidi_or_invisibles_in_the_listing() {
+        use tyba_registry::{Layout, Session, Tab};
+        let pty = uuid::Uuid::new_v4();
+        let mut tab = Tab::from_pty(pty);
+        tab.title = Some("build\u{2066}x\u{2069}".into());
+        let mut zero_width = Tab::from_view("diff\u{200B}:x");
+        zero_width.title = Some("a\u{200B}b".into());
+        let mut session = Session::new("ok\u{202E}txt.exe", None, tab, Default::default());
+        session.tabs.push(zero_width);
+        let layout = Layout {
+            active_session: Some(session.id),
+            sessions: vec![session],
+        };
+        let client = DaemonClient::connect_via(
+            Connector::Bridge(Arc::new(ForgedPeer(layout, pty))),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let listing = remote_listing(&client).unwrap();
+        let json = serde_json::to_string(&listing).unwrap();
+        for bad in ['\u{202E}', '\u{2066}', '\u{2069}', '\u{200B}'] {
+            assert!(!json.contains(bad), "{bad:?} saiu: {json:?}");
+        }
+        assert_eq!(listing.workspaces[0].panes[0].id, pty.to_string());
+    }
+
+    /// As mensagens de erro vindas do par também saem sem bidi e invisíveis.
+    #[test]
+    fn error_text_from_the_peer_is_cleaned() {
+        let shown = clean("ok\u{202E}txt.exe \u{200B}\u{2066}\u{1b}[31m");
+        assert!(!shown
+            .chars()
+            .any(|c| c.is_control() || tyba_ptyd::protocol::invisible(c)));
+        assert!(shown.starts_with("ok?txt.exe"), "{shown:?}");
     }
 
     /// O nome vem do coordenador (texto de fora): sai redigido.

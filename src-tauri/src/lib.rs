@@ -15028,6 +15028,12 @@ fn run_boot(
     // ali um `None` — estado não gerenciado ainda — deixava o portão fechado
     // para sempre sem nenhum sinal. Como parâmetro, não há caminho em que a
     // thread chegue até aqui sem ter o que abrir.
+    //
+    // `completed` só aqui, no caminho normal, depois do `restore_on_boot`
+    // (o `secret::fill` dos runs do Orbit que voltaram): é o que o portão do
+    // tailnet exige para servir o registro (S6). O pânico abre o `ready`,
+    // nunca o `completed`.
+    boot.mark_completed();
     boot.mark_ready();
     // Falha registrada ANTES da thread — banco degradado, ver `open_store` — só
     // pode virar aviso aqui: o `.setup()` roda antes de o webview existir, e um

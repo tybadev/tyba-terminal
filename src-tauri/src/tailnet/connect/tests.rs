@@ -890,8 +890,18 @@ fn a_paired_device_lists_the_sessions_of_the_other_one() {
 
     let client =
         DaemonClient::connect_via(Connector::Tailnet(r.dial()), Duration::from_secs(5)).unwrap();
+    // O que sai do portão, antes de qualquer redação deste lado: o
+    // `registry_get` do cliente só lê o JSON. O literal já não está ali (o
+    // daemon do teste gravou e respondeu com ele cru).
+    let raw = client.registry_get().map(|(_, l)| l);
+    let stored = local.registry_get().map(|(_, l)| l);
     let listing = crate::tailnet::cli::remote_listing(&client);
     crate::session::redact::forget_literal(slot);
+    let stored = serde_json::to_string(&stored.unwrap()).unwrap();
+    assert!(stored.contains(literal), "o daemon do teste guarda cru");
+    let raw = serde_json::to_string(&raw.unwrap()).unwrap();
+    assert!(!raw.contains(literal), "saiu do portão sem redação: {raw}");
+    assert!(!raw.contains("secret-project"), "{raw}");
     let listing = listing.unwrap();
     assert_eq!(listing.workspaces.len(), 1);
     let ws = &listing.workspaces[0];
