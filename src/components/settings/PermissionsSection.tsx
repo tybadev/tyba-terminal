@@ -63,6 +63,7 @@ export function PermissionsSection() {
   // M4: a que acabou de virar "Concedido" e se o contorno ainda está aceso.
   const [fresh, setFresh] = useState<PermissionId | null>(null);
   const [lit, setLit] = useState(false);
+  const [reopening, setReopening] = useState(false);
   const prev = useRef<PermissionsReport | null>(null);
   const active = useWindowActive();
 
@@ -116,13 +117,16 @@ export function PermissionsSection() {
 
   // Reabrir mata e abre de novo na mesma pasta: só pelo botão, nunca sozinho.
   const reopen = () => {
+    if (reopening) return;
+    setReopening(true);
     void permissionsReopenStale()
       .then((r) => {
         load();
         if (r.skipped_agents > 0)
           pushToast({ tone: "info", title: t("permReopenSkipped", { count: r.skipped_agents }) });
       })
-      .catch((e) => toastError(t("permActionFailed"), e));
+      .catch((e) => toastError(t("permActionFailed"), e))
+      .finally(() => setReopening(false));
   };
 
   const status = (item: PermissionItem, isFresh: boolean) => {
@@ -215,7 +219,7 @@ export function PermissionsSection() {
             <div className="mt-0.5 mb-3 flex items-center gap-2.5 rounded-[10px] bg-[color-mix(in_srgb,var(--tyba-text)_4%,transparent)] px-3 py-2.5 text-[12.5px] text-tyba-text-muted">
               <Info size={15} className="shrink-0" />
               <span className="flex-1">{t("permStalePanes", { count: stale })}</span>
-              <SettingButton onClick={reopen}>
+              <SettingButton onClick={reopen} disabled={reopening}>
                 <ArrowClockwise size={13} />
                 {t("permReopenPanes", { count: stale })}
               </SettingButton>
