@@ -33,7 +33,23 @@ pub struct EventsFeed {
     pub hub: Arc<super::events::Hub>,
     /// `(geração do layout, layout, sessões)`, lidos agora.
     pub state: Arc<dyn Fn() -> (u64, LayoutState, Vec<Session>) + Send + Sync>,
+    /// `tyba events -S` (S6b): os eventos de um aparelho pareado. `None`:
+    /// recusado.
+    pub remote: Option<RemoteEvents>,
 }
+
+/// Os eventos de outro aparelho (`server`): manda cada quadro por `emit`
+/// (o primeiro é o `snapshot`; `false` = o cliente sumiu) enquanto `alive`.
+/// Falha antes do primeiro quadro: a resposta de erro.
+pub type RemoteEvents = Arc<
+    dyn Fn(
+            &str,
+            &mut dyn FnMut(super::events::Pending) -> bool,
+            &dyn Fn() -> bool,
+        ) -> Result<(), ControlResponse>
+        + Send
+        + Sync,
+>;
 
 /// Quanto o core espera um cliente de `events` ler um quadro; parado mais
 /// que isso, a conexão cai (a fila dele já é limitada).
@@ -190,9 +206,21 @@ fn serve(
     }
     let response = match serde_json::from_str::<ControlRequest>(line.trim_end()) {
         Ok(request) if request.v == super::PROTOCOL_VERSION && request.op == "events" => {
-            match events {
-                Some(feed) => return stream_events(stream, feed, shutdown),
-                None => {
+            // Com `-S`, nunca o hub daqui: os eventos do aparelho ou a recusa.
+            match (events, request.server.as_deref()) {
+                (
+                    Some(EventsFeed {
+                        remote: Some(remote),
+                        ..
+                    }),
+                    Some(server),
+                ) => return stream_remote_events(stream, remote, server, shutdown),
+                (_, Some(_)) => ControlResponse::error(
+                    super::EXIT_FAILURE,
+                    "this TYBA does not send events from other devices",
+                ),
+                (Some(feed), None) => return stream_events(stream, feed, shutdown),
+                (None, None) => {
                     ControlResponse::error(super::EXIT_FAILURE, "this TYBA does not send events")
                 }
             }
@@ -218,6 +246,46 @@ fn write_line(mut stream: &UnixStream, line: &str) -> std::io::Result<()> {
     payload.push(b'\n');
     stream.write_all(&payload)?;
     stream.flush()
+}
+
+/// `tyba events -S` (S6b): os quadros que o aparelho dá, numerados aqui
+/// como os locais (`seq` sem buraco, o `snapshot` é o 0). Para quando o
+/// cliente some, a escrita trava ou o app fecha (avisa com `closed`/
+/// `shutdown`).
+fn stream_remote_events(
+    stream: UnixStream,
+    remote: &RemoteEvents,
+    server: &str,
+    shutdown: &AtomicBool,
+) {
+    let _ = stream.set_write_timeout(Some(EVENTS_WRITE_TIMEOUT));
+    let mut next: Option<u64> = None;
+    let mut emit = |frame: super::events::Pending| {
+        let seq = next.map_or(0, |s| s + 1);
+        next = Some(seq);
+        write_line(&stream, &frame.line(seq)).is_ok()
+    };
+    let alive = || !shutdown.load(Ordering::SeqCst) && client_connected(&stream);
+    match remote(server, &mut emit, &alive) {
+        Err(response) => {
+            if let Ok(line) = serde_json::to_string(&response) {
+                let _ = write_line(&stream, &line);
+            }
+        }
+        Ok(()) => {
+            if shutdown.load(Ordering::SeqCst) {
+                if let Some(seq) = next {
+                    let _ = write_line(
+                        &stream,
+                        &format!(
+                            r#"{{"type":"closed","seq":{},"payload":{{"reason":"shutdown"}}}}"#,
+                            seq + 1
+                        ),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// `tyba events`: o snapshot e depois cada quadro da fila, numerados aqui

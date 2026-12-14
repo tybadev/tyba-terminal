@@ -65,8 +65,11 @@ in the JSON); every other command exits with 4.
 Another machine paired over the tailnet: `tyba hosts` lists the paired devices,
 and `tyba session ls -S <device>` (also `tab ls`, `pane ls`) lists its sessions,
 read-only (`"source": "host"` and `"host": {"id", "name"}`, the device that
-answered, in the JSON; panes have no label or agent, kind `unknown`). `-S`
-needs TYBA open on both.
+answered, in the JSON; panes have no label or agent, kind `unknown`).
+`tyba capture <pane> -S <device>`, `tyba wait <pane> -S <device>` and
+`tyba events -S <device>` read a pane or the changes over there the same way
+(read-only: `run` and `send` never cross the tailnet). `-S` needs TYBA open on
+both.
 
 ## Follow changes
 

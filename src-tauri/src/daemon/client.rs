@@ -594,6 +594,24 @@ pub(crate) fn foreign_label(label: Option<String>) -> Option<String> {
         .map(|label| crate::session::redact::redact(&label).into_owned())
 }
 
+/// O que [`DaemonClient::observe`] entrega a quem olha.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Seen<'a> {
+    /// O anel do PTY (a resposta do `Attach`).
+    Ring(&'a [u8]),
+    /// Saída nova.
+    Output(&'a [u8]),
+    /// O processo saiu (`None`: sem código).
+    Exit(Option<i32>),
+    /// Nada chegou em [`OBSERVE_TICK`]: quem olha confere os prazos dele.
+    Tick,
+}
+
+/// De quanto em quanto tempo o [`DaemonClient::observe`] parado avisa.
+const OBSERVE_TICK: Duration = Duration::from_millis(250);
+/// Quanto o [`DaemonClient::observe`] espera o `Ok` do `Detach`.
+const OBSERVE_DETACH: Duration = Duration::from_secs(2);
+
 /// A conexão de dados de um PTY: `attach` (o anel volta na resposta e entra
 /// na frente da fila) e, depois, a saída dele até o `Exit`. Cada pedaço
 /// espera vaga na fila do leitor; o `Exit` (ou a queda da conexão) solta a
@@ -1366,6 +1384,125 @@ impl DaemonClient {
             seen,
             lost,
         })
+    }
+
+    /// Olha a saída de `id` só para ler (S6b: `tyba capture|wait -S`):
+    /// `Attach` numa conexão própria, o anel e depois a saída nova, até
+    /// `see` devolver `false`, o processo sair ou a conexão cair. No fim,
+    /// `Detach` com `processed: 0`: nada conta como visto no daemon (a conta
+    /// do app que serve fica como estava). Nunca escreve, redimensiona nem
+    /// repassa estado de agente. O que chega é cru: quem olha redige.
+    pub(crate) fn observe(
+        &self,
+        id: Uuid,
+        see: &mut dyn FnMut(Seen<'_>) -> bool,
+    ) -> Result<(), String> {
+        let connector = &self.connector;
+        let (mut out, mut input, _, keep) = open(connector, None)?;
+        let failed = |e: std::io::Error| connector.told(e.to_string());
+        write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id })).map_err(failed)?;
+        input
+            .get_ref()
+            .set_read_timeout(Some(connector.deadlines().reply))
+            .map_err(failed)?;
+        let (ring, exited) = match read_frame::<Reply>(&mut input).map_err(failed)? {
+            Some(Frame {
+                header: Reply::Attached { exited, .. },
+                body,
+            }) => (body, exited),
+            Some(Frame {
+                header: Reply::Error { message, .. },
+                ..
+            }) => return Err(connector.told(message)),
+            other => return Err(connector.unexpected("attach sem resposta válida:", &other)),
+        };
+        // Já tinha saído: o daemon não liga ninguém (nada a desligar).
+        if let Some(code) = exited {
+            if see(Seen::Ring(&ring)) {
+                see(Seen::Exit(code));
+            }
+            return Ok(());
+        }
+        input.get_ref().set_read_timeout(None).map_err(failed)?;
+        // Fila com teto, como a das abas: quem olha devagar segura a leitura
+        // (e o daemon de lá), nunca a memória daqui.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Frame<Reply>>(OUTPUT_CHUNKS);
+        let reader = std::thread::Builder::new()
+            .name(format!("tyba-daemon-observe-{id}"))
+            .spawn(move || {
+                let _keep = keep;
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                    if tx.send(frame).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let mut result = Ok(());
+        if see(Seen::Ring(&ring)) {
+            loop {
+                match rx.recv_timeout(OBSERVE_TICK) {
+                    Ok(Frame {
+                        header: Reply::Output { .. },
+                        body,
+                    }) => {
+                        if !see(Seen::Output(&body)) {
+                            break;
+                        }
+                    }
+                    Ok(Frame {
+                        header: Reply::Exit { code, .. },
+                        ..
+                    }) => {
+                        see(Seen::Exit(code));
+                        // Saiu: o daemon já desligou todo mundo. A fila sai
+                        // antes do `join`: a leitura parada nela acaba.
+                        let _ = out.shutdown(std::net::Shutdown::Both);
+                        drop(rx);
+                        let _ = reader.join();
+                        return Ok(());
+                    }
+                    // `Agent` e o que mais vier: não é saída.
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if !see(Seen::Tick) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        result = Err("the connection dropped".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        if result.is_ok() {
+            let detach = Frame::new(Request::Detach {
+                seq: 2,
+                id,
+                processed: Some(0),
+            });
+            if write_frame(&mut out, &detach).is_ok() {
+                // O `Ok` do `Detach` vem depois de toda saída já na fila;
+                // espera por ele um pouco, para o `Detach` chegar antes de a
+                // conexão fechar (a queda contaria o que foi como visto).
+                let until = Instant::now() + connector.deadlines().reply.min(OBSERVE_DETACH);
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                    match rx.recv_timeout(left) {
+                        Ok(Frame {
+                            header: Reply::Ok { .. } | Reply::Exit { .. },
+                            ..
+                        })
+                        | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+        let _ = out.shutdown(std::net::Shutdown::Both);
+        drop(rx);
+        let _ = reader.join();
+        result
     }
 
     /// Mata o grupo inteiro pelo daemon (princípio 9). É o daemon que sabe se

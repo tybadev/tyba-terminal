@@ -1259,9 +1259,29 @@ fn scrollback_rows<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>) -> Vec<
     rows
 }
 
+/// O histórico que `bytes` (a saída crua de um PTY, como o anel do daemon)
+/// deixa num terminal de `rows`×`cols` com o mesmo scrollback das abas, em
+/// linhas físicas ([`ScreenRow`]). Texto CRU, como o
+/// [`PtyPool::scrollback_rows`]: é o `tyba capture -S` (S6b), que não tem a
+/// tela do pane de outro aparelho, só o anel dele.
+pub fn rows_of_output(bytes: &[u8], rows: u16, cols: u16) -> Vec<ScreenRow> {
+    let mut parser = crate::status::screen::new_parser(rows.max(1), cols.max(1), SCROLLBACK_LINES);
+    parser.process(bytes);
+    scrollback_rows(&mut parser)
+}
+
 #[cfg(test)]
 mod scrollback_tests {
     use super::{scrollback_rows, ScreenRow};
+
+    #[test]
+    fn the_output_of_another_device_becomes_rows_at_its_size() {
+        let rows = super::rows_of_output(b"abcdefghijKLMNOPQRST\r\nfim\r\n", 4, 10);
+        assert_eq!(texts(&rows), ["abcdefghij", "KLMNOPQRST", "fim"]);
+        assert!(rows[0].wrapped);
+        // Tamanho zero (PTY que não disse) não derruba o parser.
+        assert!(!super::rows_of_output(b"x", 0, 0).is_empty());
+    }
 
     fn texts(rows: &[ScreenRow]) -> Vec<&str> {
         rows.iter()

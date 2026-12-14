@@ -57,7 +57,8 @@ Agents
 Options
   -s, --session <S>     Look for <pane> in session S (`run`: open there)
   -t, --tab <T>         Look for <pane> in tab T (`run`: split it)
-  -S, --server <D>      `session|tab|pane ls` of paired device D (tailnet)
+  -S, --server <D>      Read paired device D over the tailnet (`ls`
+                        commands, `capture`, `wait`, `events`)
   --json                Machine-readable output (every command)
   -h, --help            Show help
 
@@ -212,13 +213,16 @@ Example
 const CAPTURE: &str = "\
 tyba capture — print a pane's screen, secrets redacted
 
-Usage: tyba capture [-s S] [-t T] <pane> [--lines N] [--trim] [--unwrap]
-                    [--json]
+Usage: tyba capture [-S D] [-s S] [-t T] <pane> [--lines N] [--trim]
+                    [--unwrap] [--json]
 
 Prints the pane's scrollback line by line, as on screen. Secrets (keys,
 tokens, passwords) are redacted inside the app: raw text never leaves it.
 
 Options
+  -S, --server D     A pane of paired device D, over the tailnet. Its
+                     recent output is redacted here, by this TYBA; JSON
+                     adds \"host\"
   -s, --session S    Look for <pane> in session S; a number is then the
                      pane's position inside S
   -t, --tab T        Look for <pane> in tab T; a number counts inside T
@@ -234,13 +238,16 @@ Examples
 const EVENTS: &str = "\
 tyba events — stream changes as they happen
 
-Usage: tyba events [--json]
+Usage: tyba events [-S D] [--json]
 
 Prints one line per change in the open TYBA (pane opened, closed or moved,
 agent state) as it happens, until the app closes. It never exits on its
 own: read it with a limit (`| head -n 1`) or in the background.
 
 Options
+  -S, --server D
+            The changes of paired device D, over the tailnet, checked
+            every 2 s (no agent state). Exits 1 if D stops answering
   --json    One JSON line per change, with `seq` (no gaps within the
             connection) and `revision` (grows with every change in the
             app). If the CLI falls behind, it rereads the state and goes
@@ -285,13 +292,15 @@ Examples
 const WAIT: &str = "\
 tyba wait — wait for the pane's command to finish
 
-Usage: tyba wait [-s S] [-t T] <pane> [--for DURATION] [--json]
+Usage: tyba wait [-S D] [-s S] [-t T] <pane> [--for DURATION] [--json]
 
 Waits for the command running in <pane> to finish and exits with its code.
 If the shell is already at the prompt, exits at once with the last
 command's code (0 if none ran). Needs a bash or zsh pane.
 
 Options
+  -S, --server D     A pane of paired device D, over the tailnet (its
+                     TYBA shell marks must be in its recent output)
   -s, --session S    Look for <pane> in session S (a number counts in S)
   -t, --tab T        Look for <pane> in tab T (a number counts in T)
   --for DURATION     Give up after DURATION: 500ms, 30s, 5m, 1h (a bare
