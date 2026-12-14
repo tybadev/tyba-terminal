@@ -8,6 +8,7 @@
 #[cfg(target_os = "macos")]
 mod macos;
 
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -60,8 +61,9 @@ pub struct PermissionsReport {
     pub items: Vec<PermissionStatus>,
     /// Assinatura ad-hoc ou nenhuma: a liberação do TCC some no próximo build.
     pub local_signature: bool,
-    /// Panes vivos abertos antes do último `Granted` de FullDiskAccess visto
-    /// nesta execução (o acesso não vale para eles). Vazio se nunca transitou.
+    /// Panes vivos abertos antes da última passagem de FullDiskAccess a
+    /// `Granted` (o acesso não vale para eles), vista nesta execução ou na
+    /// virada de uma execução para a outra ([`Grant`]). Vazio se nunca passou.
     pub stale_panes: Vec<SessionId>,
 }
 
@@ -151,58 +153,179 @@ pub fn local_from_flags(flags: Option<u32>) -> bool {
     flags.is_none_or(|f| f & SIGNATURE_ADHOC != 0)
 }
 
-/// O último estado visto do acesso total ao disco e o instante em que ele
-/// passou a `Granted` nesta execução.
+/// Quando o acesso total ao disco passou a `Granted`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Grant {
+    /// Nesta execução, neste instante.
+    At(Instant),
+    /// Antes desta execução (a última leitura gravada, de uma execução
+    /// anterior, era não-`Granted`): o processo novo já nasceu com o acesso,
+    /// então só os panes religados do daemon ficaram sem ele.
+    BeforeRun,
+}
+
+/// O último estado visto do acesso total ao disco (desta execução ou, na
+/// primeira leitura, o gravado em disco) e a última passagem a `Granted`.
 #[derive(Default)]
 pub struct FullDiskWatch {
-    last: Option<PermissionState>,
-    granted_at: Option<Instant>,
+    /// `Some(true)`: era `Granted`.
+    last: Option<bool>,
+    /// A primeira leitura desta execução ainda não aconteceu.
+    from_disk: bool,
+    /// Instante da leitura anotada por último: uma leitura que começou antes
+    /// dela chega atrasada e é ignorada.
+    last_at: Option<Instant>,
+    grant: Option<Grant>,
 }
 
 impl FullDiskWatch {
     pub const fn new() -> Self {
         Self {
             last: None,
-            granted_at: None,
+            from_disk: false,
+            last_at: None,
+            grant: None,
         }
     }
 
-    /// Anota a leitura. Só a passagem de um estado visto não-`Granted` para
-    /// `Granted` marca o instante; a primeira leitura não é passagem.
-    pub fn observe(&mut self, state: PermissionState, now: Instant) -> Option<Instant> {
-        if state == PermissionState::Granted
-            && self.last.is_some_and(|l| l != PermissionState::Granted)
-        {
-            self.granted_at = Some(now);
+    /// Começa do último estado gravado por uma execução anterior.
+    pub fn seeded(last_granted: Option<bool>) -> Self {
+        Self {
+            last: last_granted,
+            from_disk: last_granted.is_some(),
+            ..Self::new()
         }
-        self.last = Some(state);
-        self.granted_at
+    }
+
+    /// Anota a leitura que começou em `now`. Só a passagem de um estado visto
+    /// não-`Granted` para `Granted` marca; a primeira leitura de todas não é
+    /// passagem. Leitura mais velha que a última anotada não muda nada.
+    pub fn observe(&mut self, state: PermissionState, now: Instant) -> Option<Grant> {
+        if self.last_at.is_some_and(|t| now < t) {
+            return self.grant;
+        }
+        let granted = state == PermissionState::Granted;
+        if granted && self.last == Some(false) {
+            self.grant = Some(if self.from_disk {
+                Grant::BeforeRun
+            } else {
+                Grant::At(now)
+            });
+        }
+        self.last = Some(granted);
+        self.from_disk = false;
+        self.last_at = Some(now);
+        self.grant
+    }
+
+    /// O que gravar para a próxima execução.
+    fn last_granted(&self) -> Option<bool> {
+        self.last
     }
 }
 
-static FULL_DISK: Mutex<FullDiskWatch> = Mutex::new(FullDiskWatch::new());
+/// O watch desta execução; `None` até a primeira leitura (que carrega o
+/// gravado em disco).
+static FULL_DISK: Mutex<Option<FullDiskWatch>> = Mutex::new(None);
 
-/// Os panes cujo processo subiu antes de `granted_at` (`None` = antes desta
+/// O arquivo, na pasta de dados do app, com o último estado visto do acesso
+/// total ao disco: sobrevive ao "Encerrar e reabrir" que o macOS oferece.
+const FULL_DISK_FILE: &str = "permissions-full-disk";
+
+/// O último estado gravado. Sem arquivo, ilegível, symlink ou conteúdo
+/// estranho: `None` (como se fosse a primeira leitura de todas).
+fn load_last_granted(dir: &Path) -> Option<bool> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(dir.join(FULL_DISK_FILE)).ok()?;
+    let mut text = String::new();
+    file.take(64).read_to_string(&mut text).ok()?;
+    match text.trim() {
+        "granted" => Some(true),
+        "not_granted" => Some(false),
+        _ => None,
+    }
+}
+
+/// Grava o estado (atômico, `0600`; o `rename` troca um symlink no lugar em
+/// vez de segui-lo).
+fn save_last_granted(dir: &Path, granted: bool) {
+    let body = if granted {
+        "granted\n"
+    } else {
+        "not_granted\n"
+    };
+    if let Err(e) = crate::session::write_private(dir, FULL_DISK_FILE, body) {
+        eprintln!(
+            "tyba: estado do acesso total ao disco não gravou ({:?})",
+            e.kind()
+        );
+    }
+}
+
+/// Anota a leitura no watch desta execução, carregando e gravando o estado
+/// em `dir` (a pasta de dados; `None`: só memória).
+fn observe_full_disk(
+    slot: &mut Option<FullDiskWatch>,
+    dir: Option<&Path>,
+    state: PermissionState,
+    now: Instant,
+) -> Option<Grant> {
+    let first = slot.is_none();
+    let watch = slot.get_or_insert_with(|| FullDiskWatch::seeded(dir.and_then(load_last_granted)));
+    let before = watch.last_granted();
+    let grant = watch.observe(state, now);
+    let after = watch.last_granted();
+    if let (Some(dir), Some(granted)) = (dir, after) {
+        if first || before != after {
+            save_last_granted(dir, granted);
+        }
+    }
+    grant
+}
+
+/// Os panes cujo processo subiu antes da liberação (`None` = antes desta
 /// execução, religado do daemon).
 pub fn stale_panes(
-    granted_at: Option<Instant>,
+    grant: Option<Grant>,
     spawns: &[(SessionId, Option<Instant>)],
 ) -> Vec<SessionId> {
-    let Some(granted_at) = granted_at else {
+    let Some(grant) = grant else {
         return Vec::new();
     };
     spawns
         .iter()
-        .filter(|(_, started)| started.is_none_or(|t| t < granted_at))
+        .filter(|(_, started)| match (grant, started) {
+            (_, None) => true,
+            (Grant::At(at), Some(t)) => *t < at,
+            (Grant::BeforeRun, Some(_)) => false,
+        })
         .map(|(id, _)| *id)
         .collect()
 }
 
 /// Os panes que o acesso total ao disco liberado agora não alcança, sem
-/// ler o sistema de novo (o instante é o da última leitura).
+/// ler o sistema de novo (vale a última leitura).
 pub fn stale_now(spawns: &[(SessionId, Option<Instant>)]) -> Vec<SessionId> {
-    let watch = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
-    stale_panes(watch.granted_at, spawns)
+    let slot = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
+    stale_panes(slot.as_ref().and_then(|w| w.grant), spawns)
+}
+
+/// Um "Reabrir" de cada vez: o segundo clique espera o primeiro acabar e
+/// então recalcula a lista (que já não tem os reabertos), em vez de dois
+/// laços trocarem o mesmo pane e deixarem um shell vivo sem pane.
+pub static REOPENING: Mutex<()> = Mutex::new(());
+
+/// Confere de novo, logo antes de reabrir: a sessão existe
+/// (`Some(agente na frente)`), segue no layout e não tem agente na frente.
+pub fn may_reopen(foreground_agent: Option<bool>, in_layout: bool) -> bool {
+    foreground_agent == Some(false) && in_layout
 }
 
 /// O que "Reabrir os N panes" fez.
@@ -231,7 +354,8 @@ pub fn split_reopen(panes: impl IntoIterator<Item = (SessionId, bool)>) -> (Vec<
 fn report_from(
     states: Vec<(PermissionId, PermissionState)>,
     local_signature: bool,
-    watch: &mut FullDiskWatch,
+    slot: &mut Option<FullDiskWatch>,
+    dir: Option<&Path>,
     now: Instant,
     spawns: &[(SessionId, Option<Instant>)],
 ) -> PermissionsReport {
@@ -239,8 +363,8 @@ fn report_from(
         .iter()
         .find(|(id, _)| *id == PermissionId::FullDiskAccess)
         .map(|(_, s)| *s);
-    let granted_at = match fda {
-        Some(s) => watch.observe(s, now),
+    let grant = match fda {
+        Some(s) => observe_full_disk(slot, dir, s, now),
         None => None,
     };
     PermissionsReport {
@@ -249,13 +373,20 @@ fn report_from(
             .map(|(id, state)| PermissionStatus { id, state })
             .collect(),
         local_signature,
-        stale_panes: stale_panes(granted_at, spawns),
+        stale_panes: stale_panes(grant, spawns),
     }
 }
 
 /// O estado agora. Bloqueia (até ~2 s no centro de avisos): chamar fora da
-/// main thread.
-pub fn status(spawns: &[(SessionId, Option<Instant>)]) -> PermissionsReport {
+/// main thread. `data_dir`: onde fica o último estado do acesso total ao
+/// disco entre execuções.
+pub fn status(
+    spawns: &[(SessionId, Option<Instant>)],
+    data_dir: Option<&Path>,
+) -> PermissionsReport {
+    // Antes das leituras: duas chamadas ao mesmo tempo não anotam a mais
+    // velha por cima da mais nova (ver [`FullDiskWatch::observe`]).
+    let now = Instant::now();
     #[cfg(target_os = "macos")]
     let (states, local) = (
         ORDER.iter().map(|&id| (id, macos::read(id))).collect(),
@@ -263,8 +394,8 @@ pub fn status(spawns: &[(SessionId, Option<Instant>)]) -> PermissionsReport {
     );
     #[cfg(not(target_os = "macos"))]
     let (states, local) = (Vec::new(), false);
-    let mut watch = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
-    report_from(states, local, &mut watch, Instant::now(), spawns)
+    let mut slot = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
+    report_from(states, local, &mut slot, data_dir, now, spawns)
 }
 
 /// Abre o painel dos Ajustes desta permissão.
@@ -415,17 +546,118 @@ mod tests {
         let mut w = FullDiskWatch::new();
         assert_eq!(w.observe(PermissionState::Denied, t0), None);
         let t1 = t0 + Duration::from_secs(5);
-        assert_eq!(w.observe(PermissionState::Granted, t1), Some(t1));
+        assert_eq!(w.observe(PermissionState::Granted, t1), Some(Grant::At(t1)));
         // Seguir liberado não move o instante.
         assert_eq!(
             w.observe(PermissionState::Granted, t1 + Duration::from_secs(5)),
-            Some(t1)
+            Some(Grant::At(t1))
         );
         // Unknown → Granted também conta, e a última passagem vale.
         let t2 = t1 + Duration::from_secs(10);
         w.observe(PermissionState::Unknown, t2);
         let t3 = t2 + Duration::from_secs(1);
-        assert_eq!(w.observe(PermissionState::Granted, t3), Some(t3));
+        assert_eq!(w.observe(PermissionState::Granted, t3), Some(Grant::At(t3)));
+    }
+
+    /// Duas leituras ao mesmo tempo: a que começou antes e chega depois não
+    /// desfaz a mais nova (senão a próxima `Granted` marcaria de novo).
+    #[test]
+    fn a_late_older_reading_is_ignored() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let mut w = FullDiskWatch::seeded(Some(false));
+        w.observe(PermissionState::Denied, t0);
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(w.observe(PermissionState::Granted, t2), Some(Grant::At(t2)));
+        // A leitura de t1 (ainda Denied) chega atrasada.
+        assert_eq!(w.observe(PermissionState::Denied, t1), Some(Grant::At(t2)));
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(w.observe(PermissionState::Granted, t3), Some(Grant::At(t2)));
+    }
+
+    /// "Encerrar e reabrir" do macOS: a execução anterior gravou não-`Granted`
+    /// e a primeira leitura desta é `Granted` — só os religados do daemon
+    /// ficaram sem o acesso; os que esta execução abriu já nasceram com ele.
+    #[test]
+    fn the_grant_survives_a_relaunch_through_the_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let mut slot = None;
+        // Primeira de todas, sem arquivo: Denied é gravado.
+        assert_eq!(
+            observe_full_disk(&mut slot, Some(dir.path()), PermissionState::Denied, t0),
+            None
+        );
+        assert_eq!(load_last_granted(dir.path()), Some(false));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(FULL_DISK_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Execução nova (outro slot): Granted logo na primeira leitura.
+        let mut slot = None;
+        let t1 = t0 + Duration::from_secs(30);
+        let grant = observe_full_disk(&mut slot, Some(dir.path()), PermissionState::Granted, t1);
+        assert_eq!(grant, Some(Grant::BeforeRun));
+        assert_eq!(load_last_granted(dir.path()), Some(true));
+        let (reattached, booted) = (SessionId::new_v4(), SessionId::new_v4());
+        let spawns = [
+            (reattached, None),
+            (booted, Some(t0 + Duration::from_secs(29))),
+        ];
+        assert_eq!(stale_panes(grant, &spawns), vec![reattached]);
+
+        // Mais uma execução, já liberado: nada a marcar.
+        let mut slot = None;
+        assert_eq!(
+            observe_full_disk(&mut slot, Some(dir.path()), PermissionState::Granted, t1),
+            None
+        );
+    }
+
+    #[test]
+    fn first_reading_ever_granted_marks_nothing_and_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut slot = None;
+        let t0 = Instant::now();
+        assert_eq!(
+            observe_full_disk(&mut slot, Some(dir.path()), PermissionState::Granted, t0),
+            None
+        );
+        assert_eq!(load_last_granted(dir.path()), Some(true));
+    }
+
+    /// Arquivo estranho ou symlink no lugar conta como sem arquivo.
+    #[test]
+    fn odd_or_linked_state_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FULL_DISK_FILE), "talvez").unwrap();
+        assert_eq!(load_last_granted(dir.path()), None);
+        #[cfg(unix)]
+        {
+            let other = dir.path().join("other");
+            std::fs::write(&other, "not_granted\n").unwrap();
+            std::fs::remove_file(dir.path().join(FULL_DISK_FILE)).unwrap();
+            std::os::unix::fs::symlink(&other, dir.path().join(FULL_DISK_FILE)).unwrap();
+            assert_eq!(load_last_granted(dir.path()), None);
+            // Gravar troca o link por um arquivo, sem escrever no alvo.
+            save_last_granted(dir.path(), true);
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), "not_granted\n");
+            assert_eq!(load_last_granted(dir.path()), Some(true));
+        }
+    }
+
+    #[test]
+    fn reopen_rechecks_each_pane() {
+        assert!(may_reopen(Some(false), true));
+        assert!(!may_reopen(None, true), "a sessão sumiu");
+        assert!(!may_reopen(Some(false), false), "saiu do layout");
+        assert!(!may_reopen(Some(true), true), "agente na frente");
     }
 
     #[test]
@@ -440,7 +672,10 @@ mod tests {
             (after, Some(grant + Duration::from_secs(1))),
             (reattached, None),
         ];
-        assert_eq!(stale_panes(Some(grant), &spawns), vec![before, reattached]);
+        assert_eq!(
+            stale_panes(Some(Grant::At(grant)), &spawns),
+            vec![before, reattached]
+        );
         assert!(stale_panes(None, &spawns).is_empty());
     }
 
@@ -465,7 +700,10 @@ mod tests {
         let old = SessionId::new_v4();
         let agent = SessionId::new_v4();
         assert_eq!(
-            stale_panes(Some(grant), &[(old, Some(t0)), (agent, Some(t0))]),
+            stale_panes(
+                Some(Grant::At(grant)),
+                &[(old, Some(t0)), (agent, Some(t0))]
+            ),
             vec![old, agent]
         );
         let fresh = SessionId::new_v4();
@@ -473,7 +711,7 @@ mod tests {
             (agent, Some(t0)),
             (fresh, Some(grant + Duration::from_secs(1))),
         ];
-        assert_eq!(stale_panes(Some(grant), &after), vec![agent]);
+        assert_eq!(stale_panes(Some(Grant::At(grant)), &after), vec![agent]);
     }
 
     #[test]
@@ -494,8 +732,15 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut w = FullDiskWatch::new();
-        let r = report_from(states(PermissionState::Denied), true, &mut w, t0, &spawns);
+        let mut w = None;
+        let r = report_from(
+            states(PermissionState::Denied),
+            true,
+            &mut w,
+            None,
+            t0,
+            &spawns,
+        );
         assert_eq!(
             r.items.iter().map(|i| i.id).collect::<Vec<_>>(),
             ORDER.to_vec()
@@ -506,6 +751,7 @@ mod tests {
             states(PermissionState::Granted),
             true,
             &mut w,
+            None,
             t0 + Duration::from_secs(1),
             &spawns,
         );
@@ -514,8 +760,8 @@ mod tests {
 
     #[test]
     fn empty_report_outside_macos() {
-        let mut w = FullDiskWatch::new();
-        let r = report_from(Vec::new(), false, &mut w, Instant::now(), &[]);
+        let mut w = None;
+        let r = report_from(Vec::new(), false, &mut w, None, Instant::now(), &[]);
         assert_eq!(
             r,
             PermissionsReport {
@@ -525,7 +771,7 @@ mod tests {
             }
         );
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(status(&[]), r);
+        assert_eq!(status(&[], None), r);
     }
 
     #[test]
