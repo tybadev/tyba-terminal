@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import {
+  ArrowClockwise,
   ArrowUpRight,
   Bell,
   HardDrive,
@@ -16,6 +17,7 @@ import {
 import { Button } from "@/components/ui/button";
 import {
   permissionsOpen,
+  permissionsReopenStale,
   permissionsRequest,
   permissionsStatus,
   type PermissionId,
@@ -29,7 +31,7 @@ import {
   primaryPending,
   type PermissionItem,
 } from "../../lib/macPermissions";
-import { toastError } from "../../lib/toast";
+import { pushToast, toastError } from "../../lib/toast";
 import { useWindowActive } from "../../lib/useWindowActive";
 import { SettingButton, SettingGroup, SettingLine, SettingNote, SettingStatus } from "./rows";
 
@@ -110,6 +112,17 @@ export function PermissionsSection() {
     } else {
       void permissionsOpen(item.id).catch((e) => toastError(t("permActionFailed"), e));
     }
+  };
+
+  // Reabrir mata e abre de novo na mesma pasta: só pelo botão, nunca sozinho.
+  const reopen = () => {
+    void permissionsReopenStale()
+      .then((r) => {
+        load();
+        if (r.skipped_agents > 0)
+          pushToast({ tone: "info", title: t("permReopenSkipped", { count: r.skipped_agents }) });
+      })
+      .catch((e) => toastError(t("permActionFailed"), e));
   };
 
   const status = (item: PermissionItem, isFresh: boolean) => {
@@ -202,6 +215,10 @@ export function PermissionsSection() {
             <div className="mt-0.5 mb-3 flex items-center gap-2.5 rounded-[10px] bg-[color-mix(in_srgb,var(--tyba-text)_4%,transparent)] px-3 py-2.5 text-[12.5px] text-tyba-text-muted">
               <Info size={15} className="shrink-0" />
               <span className="flex-1">{t("permStalePanes", { count: stale })}</span>
+              <SettingButton onClick={reopen}>
+                <ArrowClockwise size={13} />
+                {t("permReopenPanes", { count: stale })}
+              </SettingButton>
             </div>
           )}
         </div>

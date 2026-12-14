@@ -1270,6 +1270,13 @@ export const permissionsOpen = (id: PermissionId) => invoke<void>("permissions_o
 /** Mostra o pedido do próprio macOS (só microfone e notificações). */
 export const permissionsRequest = (id: PermissionId) =>
   invoke<PermissionState>("permissions_request", { id });
+/** Reabre os panes que abriram antes do acesso total ao disco; pane com
+ * agente rodando fica de fora e é contado. */
+export interface ReopenReport {
+  reopened: number;
+  skipped_agents: number;
+}
+export const permissionsReopenStale = () => invoke<ReopenReport>("permissions_reopen_stale");
 
 /** Um `.tyba/config.toml` aprovado (Segurança → "Ver aprovados"). */
 export interface ApprovedRepoConfig {
