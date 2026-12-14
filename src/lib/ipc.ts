@@ -1245,6 +1245,32 @@ export type NotifyPermission = "granted" | "denied" | "not_determined";
 export const notificationPermission = () =>
   invoke<NotifyPermission | null>("notification_permission");
 
+/** Configurações › Permissões do Mac: as permissões que a seção lista. */
+export type PermissionId =
+  | "full_disk_access"
+  | "notifications"
+  | "app_data"
+  | "screen_capture"
+  | "microphone"
+  | "local_network"
+  | "developer_tools";
+/** `unknown`: o macOS não tem API de leitura para ela ("O macOS não informa"). */
+export type PermissionState = "granted" | "denied" | "not_asked" | "unknown";
+export interface PermissionsReport {
+  items: { id: PermissionId; state: PermissionState }[];
+  /** Build com assinatura local: a liberação de Dados de outros apps some no próximo. */
+  local_signature: boolean;
+  /** Panes abertos antes do acesso total ao disco, que ainda rodam sem. */
+  stale_panes: SessionId[];
+}
+/** O estado de cada permissão, lido do sistema agora (macOS). */
+export const permissionsStatus = () => invoke<PermissionsReport>("permissions_status");
+/** Abre o painel certo dos Ajustes do Sistema para a permissão. */
+export const permissionsOpen = (id: PermissionId) => invoke<void>("permissions_open", { id });
+/** Mostra o pedido do próprio macOS (só microfone e notificações). */
+export const permissionsRequest = (id: PermissionId) =>
+  invoke<PermissionState>("permissions_request", { id });
+
 /** Um `.tyba/config.toml` aprovado (Segurança → "Ver aprovados"). */
 export interface ApprovedRepoConfig {
   repo_root: string;
