@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowsOutSimple, CaretDown, CaretRight } from "@phosphor-icons/react";
 
@@ -17,6 +17,7 @@ import {
 import { formatDuration } from "@/lib/blockLayout";
 import { usageSummary } from "@/lib/agentUsage";
 import { decideApproval } from "@/lib/notifications";
+import { RobotIcon } from "./AgentsSidebar";
 import { withSubagentsReason } from "@/lib/sessionStatus";
 import {
   LIGHT_CLASS,
@@ -51,60 +52,6 @@ const LIGHT_LABEL: Record<AgentLight, string> = {
   failed: "agentsInterrupted",
   blocked: "subagentsStatusBlocked",
 };
-
-/**
- * O robô do agente (decisão do dono, 2026-11-15: o mesmo do quadro, fora do
- * Phosphor), com o piscar de olho. As cores saem dos tokens: antena e boca no
- * violeta, corpo na tinta dele, olhos na cor do texto. Piscar só sem
- * "reduzir movimento".
- */
-export function RobotIcon({ size = 15, className }: { size?: number; className?: string }) {
-  const { t } = useTranslation();
-  const eyes = useRef<(SVGRectElement | null)[]>([]);
-  useEffect(() => {
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    const running = eyes.current.map((el) =>
-      el?.animate?.(
-        [
-          { transform: "scaleY(1)", offset: 0 },
-          { transform: "scaleY(1)", offset: 0.92 },
-          { transform: "scaleY(0.1)", offset: 0.95 },
-          { transform: "scaleY(1)", offset: 1 },
-        ],
-        { duration: 3400, iterations: Infinity },
-      ),
-    );
-    return () => running.forEach((a) => a?.cancel());
-  }, []);
-  // Lilás dos quadros no claro (`--tyba-robot-*`); nos outros temas, o
-  // violeta e a tinta do tema, como antes.
-  const accent = { fill: "var(--tyba-robot-accent, var(--tyba-violet))" };
-  const eye = { fill: "var(--tyba-robot-eye, var(--tyba-text))", transformBox: "fill-box", transformOrigin: "center" } as const;
-  return (
-    <svg
-      viewBox="4 -8 76 92"
-      width={size}
-      height={size}
-      role="img"
-      aria-label={t("agentsTitle")}
-      className={`shrink-0 ${className ?? ""}`}
-    >
-      <rect x="39" y="0" width="6" height="14" rx="3" style={accent} />
-      <circle cx="42" cy="2" r="8" style={accent} />
-      <rect
-        x="6"
-        y="14"
-        width="72"
-        height="58"
-        rx="20"
-        style={{ fill: "var(--tyba-robot-body, color-mix(in srgb, var(--tyba-violet) 22%, var(--tyba-paper-solid)))" }}
-      />
-      <rect ref={(el) => void (eyes.current[0] = el)} x="23" y="35" width="12" height="16" rx="6" style={eye} />
-      <rect ref={(el) => void (eyes.current[1] = el)} x="49" y="35" width="12" height="16" rx="6" style={eye} />
-      <rect x="22" y="74" width="40" height="8" rx="4" style={{ fill: "var(--tyba-robot-mouth, var(--tyba-violet))" }} />
-    </svg>
-  );
-}
 
 /** Estado "em andamento" do agente principal: no quadro, azul. */
 const IN_PROGRESS = new Set(["sessionInProgress", "sessionSubagentsWorking"]);

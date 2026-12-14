@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tyba_registry::{Layout, Registry, RegistryError};
 use uuid::Uuid;
@@ -15,6 +15,9 @@ pub mod screens;
 mod sqlite;
 mod target;
 mod view;
+mod windows;
+
+pub use windows::{in_window, InWindow};
 
 pub use tyba_registry::SplitKind;
 
@@ -654,6 +657,30 @@ fn drop_stale_diff_views(layout: &mut Layout) {
     }
 }
 
+fn session_ids(layout: &Layout) -> Vec<WorkspaceId> {
+    layout.sessions.iter().map(|s| s.id).collect()
+}
+
+/// `f` (uma mutação) com a regra das janelas (S3, gate da S3a): a ativação
+/// que o registro faz de efeito colateral nunca muda a sessão de outra
+/// janela. Ver [`windows::Windows::settle`].
+fn settle_windows<R>(
+    windows: &mut windows::Windows,
+    layout: &mut Layout,
+    f: impl FnOnce(&mut Layout) -> Result<R, LayoutError>,
+) -> Result<R, LayoutError> {
+    windows.sync(&session_ids(layout));
+    let before = layout.active_session;
+    let out = f(layout)?;
+    layout.active_session = windows.settle(
+        windows::origin().as_deref(),
+        before,
+        layout.active_session,
+        &session_ids(layout),
+    );
+    Ok(out)
+}
+
 /// A releitura do registro nunca muda o foco desta janela (gate da
 /// S2b-2a): workspace, aba e pane ativos de `old` ficam em `next` enquanto
 /// existem. Se o pane focado sumiu (outro cliente o fechou), a aba fica sem
@@ -668,6 +695,10 @@ fn keep_focus(next: &mut Layout, old: &Layout) {
         |next: &Layout, id: Option<WorkspaceId>| id.is_some_and(|id| next.session(id).is_some());
     if exists(next, old.active_session) {
         next.active_session = old.active_session;
+    } else if let Some(gone) = old.active_session {
+        // A sessão da janela da vez sumiu: a vizinha, a mesma regra das
+        // outras janelas (gate da S3a).
+        next.active_session = windows::neighbor(&session_ids(old), gone, &session_ids(next));
     } else if !exists(next, next.active_session) {
         next.active_session = next.sessions.first().map(|s| s.id);
     }
@@ -780,6 +811,38 @@ pub struct LayoutManager {
     /// caiu, voltou com outro layout, a tela venceu uma disputa).
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     notice: RwLock<Option<Notice>>,
+    /// A sessão ativa de cada janela (S3). Tomado antes do lock do registro
+    /// (nunca o contrário) e nunca durante uma gravação.
+    windows: Mutex<windows::Windows>,
+    /// A gravação no daemon em segundo plano (S3b,
+    /// [`Self::write_in_background`]): ligada, o comando de layout volta (e
+    /// emite) sem esperar a resposta do daemon.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    background: Background,
+    /// Quem recebe a conexão nova quando o daemon cai e volta (S3b: o
+    /// `PtyPool`, para os PTYs seguintes nascerem no daemon novo).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    reconnected: RwLock<Option<Reconnected>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type Reconnected = Box<dyn Fn(&Arc<crate::daemon::client::DaemonClient>) + Send + Sync>;
+
+/// Os pedidos de gravação à thread de segundo plano (S3b): `asked` conta os
+/// pedidos, `done` até qual deles a thread já gravou.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct Background {
+    writes: Mutex<Writes>,
+    wake: parking_lot::Condvar,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct Writes {
+    on: bool,
+    asked: u64,
+    done: u64,
 }
 
 /// O evento com o aviso ao dono sobre o layout salvo no daemon (S2b-2b):
@@ -828,6 +891,11 @@ impl LayoutManager {
             extras: RwLock::new(Extras::default()),
             known: RwLock::new(None),
             notice: RwLock::new(None),
+            windows: Mutex::new(windows::Windows::default()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            background: Background::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            reconnected: RwLock::new(None),
         }
     }
 
@@ -891,6 +959,93 @@ impl LayoutManager {
     pub fn reconnect_daemon_registry_with(&self, reconnect: target::Reconnect) {
         if let Some(daemon) = self.target.daemon() {
             daemon.set_reconnect(reconnect);
+        }
+    }
+
+    /// Quem recebe a conexão nova com o daemon que voltou (S3b; no app, o
+    /// `PtyPool`): chamado na volta do daemon, quando o registro troca de
+    /// cliente.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn on_daemon_reconnected(
+        &self,
+        reconnected: impl Fn(&Arc<crate::daemon::client::DaemonClient>) + Send + Sync + 'static,
+    ) {
+        *self.reconnected.write() = Some(Box::new(reconnected));
+    }
+
+    /// S3b: daqui em diante a gravação no registro do daemon sai numa
+    /// thread própria, e o comando de layout volta (e emite o layout) sem
+    /// esperar a resposta do daemon. A ordem e as regras são as do
+    /// [`Self::flush`] (uma gravação por vez, a fila, o rebase, os avisos):
+    /// cada pedido acorda a thread, que grava a fila inteira de uma vez.
+    /// `changed`: a gravação mudou a tela (a `Change` recusada desfeita, a
+    /// mudança de fora trazida no rebase) — quem chama emite o layout.
+    /// Acaba quando o `LayoutManager` some.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn write_in_background(self: &Arc<Self>, changed: impl Fn() + Send + 'static) {
+        let me = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("tyba-layout-registry-write".into())
+            .spawn(move || loop {
+                let Some(me) = me.upgrade() else {
+                    return;
+                };
+                let asked = {
+                    let mut writes = me.background.writes.lock();
+                    if writes.asked == writes.done {
+                        // Acorda de tempos em tempos para sair quando o
+                        // `LayoutManager` some.
+                        me.background
+                            .wake
+                            .wait_for(&mut writes, std::time::Duration::from_secs(1));
+                    }
+                    writes.asked
+                };
+                if asked != me.background.writes.lock().done {
+                    let before = me.registry.snapshot().0;
+                    me.flush_logged();
+                    if me.registry.snapshot().0 != before {
+                        changed();
+                    }
+                    let mut writes = me.background.writes.lock();
+                    writes.done = asked;
+                    me.background.wake.notify_all();
+                }
+            });
+        // Sem a thread, a gravação segue síncrona (como antes da S3b): nunca
+        // uma fila que ninguém grava (gate da S3b).
+        match spawned {
+            Ok(_) => self.background.writes.lock().on = true,
+            Err(e) => eprintln!(
+                "[tyba] gravação do layout em segundo plano não abriu ({e}); segue síncrona"
+            ),
+        }
+    }
+
+    /// Grava agora o que ainda está à espera, esperando a gravação em curso
+    /// (o ⌘Q: a thread de segundo plano não sobrevive ao processo).
+    pub fn flush_now(&self) {
+        // Daemon já fora (inclusive a gravação em curso, que esperamos aqui,
+        // acabou de achá-lo fora): nada a ganhar, e cada tentativa esperaria
+        // o prazo inteiro do cliente com o ⌘Q parado (gate da S3b).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(daemon) = self.target.daemon() {
+            let _writer = daemon.writer();
+            if daemon.is_down() {
+                return;
+            }
+        }
+        self.flush_logged();
+    }
+
+    /// Espera a thread de segundo plano gravar todos os pedidos feitos até
+    /// aqui (os testes).
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn wait_written(&self) {
+        let mut writes = self.background.writes.lock();
+        let asked = writes.asked;
+        while writes.done < asked {
+            self.background.wake.wait(&mut writes);
         }
     }
 
@@ -1219,6 +1374,12 @@ impl LayoutManager {
             Ok(got) => got,
             Err(WriteError::Down(_)) => {
                 daemon.reconnect()?;
+                // O daemon que serve agora também é o dos PTYs seguintes
+                // (S3b): sem isto o `PtyPool` seguia com o cliente do que
+                // caiu, e a aba nova nascia no app.
+                if let Some(reconnected) = self.reconnected.read().as_ref() {
+                    reconnected(&daemon.client());
+                }
                 daemon.reread().map_err(|e| e.to_string())?
             }
             Err(e) => return Err(e.to_string()),
@@ -1513,14 +1674,34 @@ impl LayoutManager {
         hint: impl FnOnce(&Layout) -> Option<tyba_registry::Change>,
         f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
     ) -> Result<R, LayoutError> {
+        self.mutate_in_windows(
+            hint,
+            |layout, extras, windows| settle_windows(windows, layout, |l| f(l, extras)),
+            |_| true,
+        )
+    }
+
+    /// A mutação com o lock das janelas (S3) na mão, tomado antes do lock do
+    /// layout e solto antes da gravação no daemon: `f` acerta as janelas e o
+    /// layout juntos. Grava só se `changed(&saída)`.
+    fn mutate_in_windows<R>(
+        &self,
+        hint: impl FnOnce(&Layout) -> Option<tyba_registry::Change>,
+        f: impl FnOnce(&mut Layout, &mut Extras, &mut windows::Windows) -> Result<R, LayoutError>,
+        changed: impl FnOnce(&R) -> bool,
+    ) -> Result<R, LayoutError> {
         let (out, saved) = {
+            let mut windows = self.windows.lock();
             let mut extras = self.extras.write();
-            let out = self.mutate_locked(&mut extras, f)?;
+            let out = self.mutate_locked(&mut extras, |l, x| f(l, x, &mut windows))?;
+            if !changed(&out) {
+                return Ok(out);
+            }
             extras.record(self.read(hint));
             let saved = self.save_locked(&mut extras);
             (out, saved)
         };
-        self.flush_logged();
+        self.flush_soon();
         saved?;
         Ok(out)
     }
@@ -1565,19 +1746,11 @@ impl LayoutManager {
         f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
         changed: impl FnOnce(&R) -> bool,
     ) -> Result<R, LayoutError> {
-        let (out, saved) = {
-            let mut extras = self.extras.write();
-            let out = self.mutate_locked(&mut extras, f)?;
-            if !changed(&out) {
-                return Ok(out);
-            }
-            extras.record(None);
-            let saved = self.save_locked(&mut extras);
-            (out, saved)
-        };
-        self.flush_logged();
-        saved?;
-        Ok(out)
+        self.mutate_in_windows(
+            |_| None,
+            |layout, extras, windows| settle_windows(windows, layout, |l| f(l, extras)),
+            changed,
+        )
     }
 
     /// O arrasto do divisor: sem `commit`, a memória muda e não grava — e
@@ -1599,7 +1772,7 @@ impl LayoutManager {
             let saved = self.save_locked(&mut extras);
             (out, saved)
         };
-        self.flush_logged();
+        self.flush_soon();
         saved?;
         Ok(out)
     }
@@ -1619,6 +1792,22 @@ impl LayoutManager {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn flush(&self) -> Result<(), LayoutError> {
         Ok(())
+    }
+
+    /// A gravação no daemon depois de uma mutação: com a thread de segundo
+    /// plano ligada (S3b), só o pedido — a mutação volta sem esperar o
+    /// daemon; sem ela, a gravação aqui mesmo.
+    fn flush_soon(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut writes = self.background.writes.lock();
+            if writes.on {
+                writes.asked += 1;
+                self.background.wake.notify_all();
+                return;
+            }
+        }
+        self.flush_logged();
     }
 
     /// A gravação no daemon depois de uma mutação: o erro não volta a quem
@@ -1927,6 +2116,83 @@ impl LayoutManager {
             extras.screens.insert(id, screens);
             Ok(id)
         })
+    }
+
+    /// A janela `label` ganhou foco: vira a da vez (S3) e o layout passa a
+    /// ter a sessão ativa dela. Devolve se o layout mudou (emitir). Lê a
+    /// sessão ativa e aplica a troca sob o mesmo lock das janelas: dois focos
+    /// seguidos nunca se cruzam (gate da S3a).
+    pub fn window_focused(&self, label: &str) -> Result<bool, LayoutError> {
+        self.mutate_in_windows(
+            |layout| {
+                layout
+                    .active_session
+                    .map(|session| tyba_registry::Change::ActivateSession { session })
+            },
+            |layout, _, windows| {
+                windows.sync(&session_ids(layout));
+                match windows.focus(label, layout.active_session) {
+                    Some(id) => {
+                        layout.activate_session(id)?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            },
+            |changed| *changed,
+        )
+    }
+
+    /// O dono escolheu a sessão `id` na janela `label` (a lateral): só essa
+    /// janela muda de sessão, e ela vira a da vez (S3).
+    pub fn activate_workspace_in(&self, label: &str, id: WorkspaceId) -> Result<(), LayoutError> {
+        self.mutate_in_windows(
+            |_| Some(tyba_registry::Change::ActivateSession { session: id }),
+            |layout, _, windows| {
+                windows.sync(&session_ids(layout));
+                let before = layout.active_session;
+                layout.activate_session(id)?;
+                windows.focus(label, before);
+                Ok(())
+            },
+            |_| true,
+        )
+    }
+
+    /// A janela `label` fechou (S3). Um foco dela que chegue depois é
+    /// ignorado.
+    pub fn window_closed(&self, label: &str) {
+        self.windows.lock().closed(label);
+    }
+
+    /// O layout como cada janela de `labels` o vê: o de todas, com a sessão
+    /// ativa de cada uma (S3). O estado é lido sob o lock das janelas: a
+    /// lista de sessões com que elas se acertam é sempre a de agora, nunca
+    /// um retrato anterior (gate da S3a).
+    pub fn states_for_windows(
+        &self,
+        labels: impl IntoIterator<Item = String>,
+    ) -> Vec<(String, LayoutState)> {
+        let mut windows = self.windows.lock();
+        let state = self.state();
+        windows.sync(&state.workspaces.iter().map(|w| w.id).collect::<Vec<_>>());
+        labels
+            .into_iter()
+            .map(|label| {
+                let mut view = state.clone();
+                view.active_workspace = windows.active_of(&label, state.active_workspace);
+                (label, view)
+            })
+            .collect()
+    }
+
+    /// O layout como a janela `label` o vê (S3).
+    pub fn state_for_window(&self, label: &str) -> LayoutState {
+        let mut windows = self.windows.lock();
+        let mut state = self.state();
+        windows.sync(&state.workspaces.iter().map(|w| w.id).collect::<Vec<_>>());
+        state.active_workspace = windows.active_of(label, state.active_workspace);
+        state
     }
 
     pub fn activate_workspace(&self, id: WorkspaceId) -> Result<(), LayoutError> {
@@ -2873,6 +3139,11 @@ mod tests {
             extras: RwLock::new(Extras::default()),
             known: RwLock::new(None),
             notice: RwLock::new(None),
+            windows: Mutex::new(windows::Windows::default()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            background: Background::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            reconnected: RwLock::new(None),
         };
         let s0 = sid();
         assert!(matches!(
@@ -2891,6 +3162,219 @@ mod tests {
 
     fn sid() -> SessionId {
         Uuid::new_v4()
+    }
+
+    /// S3: duas janelas, cada uma com a sua sessão ativa. A lateral (a lista
+    /// de sessões) é a mesma nas duas; o layout guarda a da janela da vez.
+    #[test]
+    fn each_window_shows_its_own_active_session() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        let b = mgr.create_workspace("b", None, sid()).unwrap();
+        assert!(!mgr.window_focused("main").unwrap());
+        mgr.activate_workspace_in("main", a).unwrap();
+        // ⌘⇧N: a janela nova começa na sessão de quem a abriu…
+        assert_eq!(mgr.state_for_window("nova").active_workspace, Some(a));
+        assert!(!mgr.window_focused("nova").unwrap());
+        // …e escolhe outra só para ela.
+        mgr.activate_workspace_in("nova", b).unwrap();
+        assert_eq!(mgr.state_for_window("nova").active_workspace, Some(b));
+        assert_eq!(mgr.state_for_window("main").active_workspace, Some(a));
+        assert_eq!(mgr.state_for_window("main").workspaces.len(), 2);
+        // A volta do foco devolve ao layout a sessão da janela.
+        assert!(mgr.window_focused("main").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(a));
+        assert_eq!(mgr.state_for_window("nova").active_workspace, Some(b));
+        // A sessão criada na janela da vez é dela, não da outra.
+        let c = mgr.create_workspace("c", None, sid()).unwrap();
+        assert_eq!(mgr.state_for_window("main").active_workspace, Some(c));
+        assert_eq!(mgr.state_for_window("nova").active_workspace, Some(b));
+    }
+
+    /// S3: a sessão ativa de uma janela fechada em outra janela: a primeira
+    /// passa à vizinha; a da vez não muda.
+    #[test]
+    fn closing_the_active_session_of_another_window_moves_it_to_the_neighbor() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        let b = mgr.create_workspace("b", None, sid()).unwrap();
+        let c = mgr.create_workspace("c", None, sid()).unwrap();
+        mgr.activate_workspace_in("um", b).unwrap();
+        mgr.activate_workspace_in("dois", a).unwrap();
+        mgr.close_workspace(b).unwrap();
+        assert_eq!(mgr.state_for_window("um").active_workspace, Some(c));
+        assert_eq!(mgr.state_for_window("dois").active_workspace, Some(a));
+        // E a volta à janela "um" ativa a vizinha no layout.
+        assert!(mgr.window_focused("um").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(c));
+    }
+
+    /// S3: a janela da vez fecha a própria sessão ativa: a regra de sempre
+    /// (a vizinha), e a outra janela fica onde estava.
+    #[test]
+    fn closing_the_own_active_session_keeps_the_other_window() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        let b = mgr.create_workspace("b", None, sid()).unwrap();
+        let c = mgr.create_workspace("c", None, sid()).unwrap();
+        mgr.activate_workspace_in("um", a).unwrap();
+        mgr.activate_workspace_in("dois", b).unwrap();
+        mgr.close_workspace(b).unwrap();
+        // A da vez vai à vizinha (a seguinte); a outra fica onde estava.
+        assert_eq!(mgr.state_for_window("dois").active_workspace, Some(c));
+        assert_eq!(mgr.state_for_window("um").active_workspace, Some(a));
+    }
+
+    /// Duas janelas: "a" (a da vez) em `sa`, "b" em `sb`. Devolve as
+    /// sessões e o PTY do pane de cada uma.
+    fn two_windows(mgr: &LayoutManager) -> (WorkspaceId, WorkspaceId, SessionId, SessionId) {
+        let (pa, pb) = (sid(), sid());
+        let sa = mgr.create_workspace("a", None, pa).unwrap();
+        let sb = mgr.create_workspace("b", None, pb).unwrap();
+        mgr.activate_workspace_in("b", sb).unwrap();
+        mgr.activate_workspace_in("a", sa).unwrap();
+        (sa, sb, pa, pb)
+    }
+
+    fn shown(mgr: &LayoutManager, label: &str) -> Option<WorkspaceId> {
+        mgr.state_for_window(label).active_workspace
+    }
+
+    /// Gate da S3a (F1): a CLI/agente (sem janela) divide, foca ou abre aba
+    /// na sessão que outra janela mostra: cada janela continua na sua.
+    #[test]
+    fn a_command_from_outside_never_takes_the_current_window() {
+        let mgr = manager();
+        let (sa, sb, _, pb) = two_windows(&mgr);
+        let pane = mgr.pane_of_session(pb).unwrap();
+        mgr.split_pane(pane, SplitKind::V, sid()).unwrap();
+        assert_eq!((shown(&mgr, "a"), shown(&mgr, "b")), (Some(sa), Some(sb)));
+        mgr.focus_pane(pane).unwrap();
+        assert_eq!((shown(&mgr, "a"), shown(&mgr, "b")), (Some(sa), Some(sb)));
+        mgr.create_tab(sid(), Some(sb)).unwrap();
+        assert_eq!((shown(&mgr, "a"), shown(&mgr, "b")), (Some(sa), Some(sb)));
+        // E o foco de volta à "b" mostra o que a CLI fez lá.
+        assert!(mgr.window_focused("b").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(sb));
+    }
+
+    /// Gate da S3a (F1): o clique no terminal da janela "b" antes de o foco
+    /// chegar (o mesmo para soltar arquivo e abrir aba): "b" vira a da vez,
+    /// mostra a sua, e "a" fica na dela.
+    #[test]
+    fn a_command_from_another_window_changes_only_that_window() {
+        let mgr = manager();
+        let (sa, sb, _, pb) = two_windows(&mgr);
+        let pane = mgr.pane_of_session(pb).unwrap();
+        {
+            let _b = in_window("b");
+            mgr.focus_pane(pane).unwrap();
+        }
+        assert_eq!(mgr.state().active_workspace, Some(sb));
+        assert_eq!((shown(&mgr, "a"), shown(&mgr, "b")), (Some(sa), Some(sb)));
+        // O foco que chega depois não troca nada.
+        assert!(!mgr.window_focused("b").unwrap());
+        {
+            let _a = in_window("a");
+            mgr.split_pane(
+                mgr.pane_of_session(sid_of(&mgr, sa)).unwrap(),
+                SplitKind::H,
+                sid(),
+            )
+            .unwrap();
+        }
+        assert_eq!(mgr.state().active_workspace, Some(sa));
+        assert_eq!((shown(&mgr, "a"), shown(&mgr, "b")), (Some(sa), Some(sb)));
+        // Fora do escopo, a mutação volta a ser "de fora".
+        assert_eq!(windows::origin(), None);
+    }
+
+    /// O PTY do primeiro pane da sessão `ws`.
+    fn sid_of(mgr: &LayoutManager, ws: WorkspaceId) -> SessionId {
+        mgr.read(|l| l.session(ws).unwrap().ptys()[0])
+    }
+
+    /// Gate da S3a (F1): com uma janela só, a CLI que age em outra sessão
+    /// leva a janela para lá, como antes da S3. E sem janela que mostre a
+    /// sessão, a janela da vez também vai.
+    #[test]
+    fn with_one_window_a_command_from_outside_moves_it_as_before() {
+        let mgr = manager();
+        let (pa, pb) = (sid(), sid());
+        let sa = mgr.create_workspace("a", None, pa).unwrap();
+        let sb = mgr.create_workspace("b", None, pb).unwrap();
+        mgr.activate_workspace_in("a", sa).unwrap();
+        let pane = mgr.pane_of_session(pb).unwrap();
+        mgr.split_pane(pane, SplitKind::V, sid()).unwrap();
+        assert_eq!(shown(&mgr, "a"), Some(sb));
+        mgr.focus_pane(mgr.pane_of_session(pa).unwrap()).unwrap();
+        assert_eq!(shown(&mgr, "a"), Some(sa));
+        // Duas janelas, sessão que nenhuma mostra: a da vez vai.
+        let sc = mgr.create_workspace("c", None, sid()).unwrap();
+        mgr.activate_workspace_in("a", sa).unwrap();
+        mgr.activate_workspace_in("b", sb).unwrap();
+        mgr.create_tab(sid(), Some(sc)).unwrap();
+        assert_eq!((shown(&mgr, "a"), shown(&mgr, "b")), (Some(sa), Some(sc)));
+    }
+
+    /// Gate da S3a: trocas de foco rápidas, de threads diferentes, nunca se
+    /// cruzam: cada janela termina na sua.
+    #[test]
+    fn rapid_focus_switches_keep_each_window_on_its_session() {
+        let mgr = Arc::new(manager());
+        let (sa, sb, _, _) = two_windows(&mgr);
+        // A→B→A em série.
+        assert!(mgr.window_focused("b").unwrap());
+        assert!(mgr.window_focused("a").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(sa));
+        let threads: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|first| {
+                let mgr = Arc::clone(&mgr);
+                std::thread::spawn(move || {
+                    let other = if first == "a" { "b" } else { "a" };
+                    for _ in 0..500 {
+                        mgr.window_focused(first).unwrap();
+                        mgr.window_focused(other).unwrap();
+                        // Quem é a da vez varia; a sessão de cada janela, não.
+                        assert_eq!(shown(&mgr, "a"), Some(sa));
+                        assert_eq!(shown(&mgr, "b"), Some(sb));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!((shown(&mgr, "a"), shown(&mgr, "b")), (Some(sa), Some(sb)));
+    }
+
+    /// Gate da S3a: o foco atrasado de uma janela que já fechou não a
+    /// recoloca no mapa nem tira a da vez.
+    #[test]
+    fn a_late_focus_of_a_closed_window_is_ignored() {
+        let mgr = manager();
+        let (sa, _, _, _) = two_windows(&mgr);
+        mgr.window_closed("b");
+        assert!(!mgr.window_focused("b").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(sa));
+        assert!(!mgr.window_focused("a").unwrap());
+    }
+
+    /// S3: a janela que fecha é esquecida; a que ganha foco depois devolve a
+    /// sessão dela ao layout.
+    #[test]
+    fn a_closed_window_hands_over_to_the_next_focused() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        let b = mgr.create_workspace("b", None, sid()).unwrap();
+        mgr.activate_workspace_in("um", a).unwrap();
+        mgr.activate_workspace_in("dois", b).unwrap();
+        mgr.window_closed("dois");
+        assert!(mgr.window_focused("um").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(a));
+        // Um label reaproveitado nasce sem sessão própria.
+        assert_eq!(mgr.state_for_window("dois").active_workspace, Some(a));
     }
 
     /// Uma árvore em escada com `depth` níveis (a raiz é 1).

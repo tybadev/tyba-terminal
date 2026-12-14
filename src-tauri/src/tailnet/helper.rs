@@ -62,24 +62,12 @@ pub fn bundled_path() -> Option<PathBuf> {
 /// Confere o binário antes de executar. Os motivos são os do `Failed`.
 pub fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<(), &'static str> {
     use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
 
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(_) => return Err("missing"),
-    };
+    if std::fs::symlink_metadata(path).is_err() {
+        return Err("missing");
+    }
     let expected = expected.ok_or("no_hash")?;
-    // SAFETY: geteuid não tem pré-condição nem falha.
-    let me = unsafe { libc::geteuid() };
-    let safe = |uid: u32, mode: u32| (uid == me || uid == 0) && mode & 0o022 == 0;
-    if !meta.file_type().is_file() || !safe(meta.uid(), meta.mode()) {
-        return Err("binary_perms");
-    }
-    let parent = path.parent().ok_or("binary_perms")?;
-    let pmeta = std::fs::symlink_metadata(parent).map_err(|_| "binary_perms")?;
-    if !pmeta.is_dir() || !safe(pmeta.uid(), pmeta.mode()) {
-        return Err("binary_perms");
-    }
+    check_owner(path)?;
     let file = std::fs::File::open(path).map_err(|_| "missing")?;
     let mut hasher = Sha256::new();
     let mut reader = file.take(MAX_BINARY + 1);
@@ -99,6 +87,27 @@ pub fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<(), &'static st
     let got: [u8; 32] = hasher.finalize().into();
     if got != expected {
         return Err("integrity");
+    }
+    Ok(())
+}
+
+/// As conferências do binário sem o hash: arquivo comum (sem seguir
+/// symlink), dono eu ou root e sem escrita de grupo/outros, no arquivo e na
+/// pasta. O `tyba-ptyd` local usa o mesmo até o T8 pôr o hash.
+pub fn check_owner(path: &Path) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "missing")?;
+    // SAFETY: geteuid não tem pré-condição nem falha.
+    let me = unsafe { libc::geteuid() };
+    let safe = |uid: u32, mode: u32| (uid == me || uid == 0) && mode & 0o022 == 0;
+    if !meta.file_type().is_file() || !safe(meta.uid(), meta.mode()) {
+        return Err("binary_perms");
+    }
+    let parent = path.parent().ok_or("binary_perms")?;
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|_| "binary_perms")?;
+    if !pmeta.is_dir() || !safe(pmeta.uid(), pmeta.mode()) {
+        return Err("binary_perms");
     }
     Ok(())
 }

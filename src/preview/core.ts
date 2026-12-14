@@ -186,6 +186,22 @@ const themeState = () => ({
 
 // O quadro mostra o Docker no header (o dono liga o ícone nas Configurações).
 export const PREFS: Record<string, string> = { "pref.code.show_containers": "on" };
+
+/** Quadro PermissoesMac M1: o estado lido do sistema. O cenário da M4 troca
+ *  o disco para concedido antes da segunda leitura. */
+export const PERMISSIONS = {
+  items: [
+    { id: "full_disk_access", state: "denied" },
+    { id: "notifications", state: "granted" },
+    { id: "app_data", state: "unknown" },
+    { id: "screen_capture", state: "denied" },
+    { id: "microphone", state: "not_asked" },
+    { id: "local_network", state: "unknown" },
+    { id: "developer_tools", state: "unknown" },
+  ],
+  local_signature: true,
+  stale_panes: [] as string[],
+};
 const LSP_READY = { state: "ready", server: "typescript", diagnostics: 0, truncated: false };
 
 const REMOTE_DAEMON_STATES: Record<string, RemoteHostDaemon> = {};
@@ -404,6 +420,9 @@ const handlers: Record<string, Handler> = {
   scan_shell_history_sources: () => [],
   // Quadro SettingsSpecimen: "Permitidos." e "Dois aprovados."
   notification_permission: () => "granted",
+  permissions_status: () => structuredClone(PERMISSIONS),
+  permissions_open: () => null,
+  permissions_request: () => "granted",
   list_approved_configs: () => [
     { repo_root: "~/projetos/api", decided_at: "2026-11-02T14:00:00Z", current: true },
     { repo_root: "~/projetos/site", decided_at: "2026-10-20T09:30:00Z", current: true },

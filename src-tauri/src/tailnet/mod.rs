@@ -14,6 +14,8 @@
 //! existe (e o Windows ficou fora do primeiro corte, decisão de 2026-12-10).
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod commands;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod connect;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod gate;
@@ -22,6 +24,8 @@ pub mod noise;
 #[cfg(unix)]
 pub mod pairing;
 pub mod proto;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod service;
 pub mod state;
 
 #[cfg(unix)]
@@ -36,7 +40,7 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub use state::{login_url, NodeState, PeerInfo, SelfInfo};
+pub use state::{login_url, NodeState, PeerInfo, SelfInfo, Serving};
 
 /// A porta do portão no nó do tailnet. Só existe dentro do tailnet: o nó
 /// roda no netstack do `tsnet`, e nada escuta no host.
@@ -83,6 +87,7 @@ pub struct Node {
 
 struct Shared {
     state: Mutex<NodeState>,
+    serving: Mutex<Serving>,
     on_change: OnChange,
     stopping: std::sync::atomic::AtomicBool,
     wake: std::sync::Condvar,
@@ -95,6 +100,11 @@ struct Shared {
 
 impl Shared {
     fn set(&self, next: NodeState) {
+        // Fora de `Running` o portão não atende: quem lê o `serving` no
+        // `on_change` (ou depois) não vê o `Listening` de antes da queda.
+        if !matches!(next, NodeState::Running { .. }) {
+            *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = Serving::No;
+        }
         let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if *cur != next {
             *cur = next.clone();
@@ -178,6 +188,7 @@ impl Node {
     fn new(on_change: OnChange) -> Node {
         let shared = Arc::new(Shared {
             state: Mutex::new(NodeState::Off),
+            serving: Mutex::new(Serving::No),
             on_change,
             stopping: Default::default(),
             wake: Default::default(),
@@ -223,6 +234,15 @@ impl Node {
     pub fn state(&self) -> NodeState {
         self.shared
             .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Se o portão escuta. Lido antes de o `on_change` anunciar `Running`.
+    pub fn serving(&self) -> Serving {
+        self.shared
+            .serving
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -297,6 +317,11 @@ impl Node {
             // caiu no unwind e o `Drop` dele parou o auxiliar.
             let _ = w.join();
         }
+        *self
+            .shared
+            .serving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Serving::No;
         self.shared.set(NodeState::Off);
     }
 }
@@ -605,6 +630,9 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
     let mut tracker = state::Tracker::default();
     let mut status_fails = 0u32;
     let mut listening = false;
+    // O resultado do `listen` desta subida, que volta a valer a cada
+    // `Running` (o `set` põe `No` fora dele).
+    let mut served = Serving::No;
     loop {
         if shared.stopping() {
             session.stop();
@@ -647,12 +675,20 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
             return failed(session, reason);
         }
         // Escuta antes de anunciar `Running`: quem vê `Running` (o portão,
-        // pelo `on_change`) já recebe conexões.
+        // pelo `on_change`) já recebe conexões. Falha no `listen` não derruba
+        // o nó (decisão do T6b): ele segue `Running`, só discando, e o
+        // `serving` diz por quê. Não tenta de novo nesta subida do auxiliar.
         if !listening && session.serving() && matches!(step.state, NodeState::Running { .. }) {
-            if let Err(e) = session.listen(GATE_PORT) {
-                return failed(session, &format!("listen:{e}"));
-            }
             listening = true;
+            served = match session.listen(GATE_PORT) {
+                Ok(()) => Serving::Listening,
+                Err(e) => Serving::Failed {
+                    reason: format!("listen:{e}"),
+                },
+            };
+        }
+        if matches!(step.state, NodeState::Running { .. }) {
+            *shared.serving.lock().unwrap_or_else(|e| e.into_inner()) = served.clone();
         }
         shared.set(step.state);
         if step.request_login {

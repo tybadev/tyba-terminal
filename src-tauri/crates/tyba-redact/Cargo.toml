@@ -1,0 +1,12 @@
+[package]
+name = "tyba-redact"
+version = "2.0.0"
+description = "TYBA — redação de segredos por padrões, sem interface."
+authors = ["TYBA contributors"]
+license = "Apache-2.0"
+edition = "2021"
+
+# Vai para o daemon (`tyba-ptyd`, também musl estático no remoto): só o
+# `regex`, Rust puro.
+[dependencies]
+regex = "1"

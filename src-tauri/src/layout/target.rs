@@ -1191,6 +1191,56 @@ mod tests {
         assert_eq!(after.generation, version.generation + 1);
     }
 
+    /// S3: outro cliente fecha, pelo registro, a sessão que uma janela que
+    /// não é a da vez mostrava: a releitura a passa à vizinha, e a janela da
+    /// vez fica onde estava.
+    #[test]
+    fn a_session_closed_by_another_client_moves_the_window_to_the_neighbor() {
+        let daemon = Daemon::start(true);
+        let (_store, mut valid, mgr) = booted(&daemon);
+        let first = mgr.state().workspaces[0].id;
+        let (b, c) = (Uuid::new_v4(), Uuid::new_v4());
+        let second = mgr.create_workspace("b", None, b).unwrap();
+        let third = mgr.create_workspace("c", None, c).unwrap();
+        valid.extend([b, c]);
+        mgr.activate_workspace_in("um", second).unwrap();
+        mgr.activate_workspace_in("dois", first).unwrap();
+
+        let version = change_from_outside(&daemon, |layout| {
+            layout.sessions.retain(|s| s.id != second);
+        });
+        assert!(mgr
+            .refresh_from_daemon_registry(Some(version), &valid)
+            .unwrap());
+        assert_eq!(mgr.state_for_window("um").active_workspace, Some(third));
+        assert_eq!(mgr.state_for_window("dois").active_workspace, Some(first));
+    }
+
+    /// Gate da S3a: outro cliente fecha a sessão que a janela da vez
+    /// mostrava: ela vai à vizinha (a seguinte), a mesma regra das outras
+    /// janelas — nem a primeira, nem a ativa do outro cliente.
+    #[test]
+    fn a_session_closed_by_another_client_moves_the_current_window_to_the_neighbor() {
+        let daemon = Daemon::start(true);
+        let (_store, mut valid, mgr) = booted(&daemon);
+        let first = mgr.state().workspaces[0].id;
+        let (b, c) = (Uuid::new_v4(), Uuid::new_v4());
+        let second = mgr.create_workspace("b", None, b).unwrap();
+        let third = mgr.create_workspace("c", None, c).unwrap();
+        valid.extend([b, c]);
+        mgr.activate_workspace_in("um", second).unwrap();
+
+        let version = change_from_outside(&daemon, |layout| {
+            layout.sessions.retain(|s| s.id != second);
+            layout.active_session = Some(first);
+        });
+        assert!(mgr
+            .refresh_from_daemon_registry(Some(version), &valid)
+            .unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(third));
+        assert_eq!(mgr.state_for_window("um").active_workspace, Some(third));
+    }
+
     /// Os `Get` que a releitura de `mgr` fez.
     fn rereads(mgr: &LayoutManager) -> u64 {
         mgr.target
@@ -1684,6 +1734,86 @@ mod tests {
             daemon.client().registry_get().unwrap().1.sessions[0].label,
             "devagar"
         );
+    }
+
+    /// S3b: com a gravação em segundo plano, o comando de layout volta sem
+    /// esperar o daemon lento — e a mudança chega a ele depois.
+    #[test]
+    fn a_slow_daemon_never_holds_the_command() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        mgr.write_in_background(|| {});
+        *mgr.target.daemon().unwrap().slow.lock() = Duration::from_millis(1500);
+        let ws = mgr.state().workspaces[0].id;
+        let started = std::time::Instant::now();
+        mgr.rename_workspace(ws, "sem esperar").unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(mgr.state().workspaces[0].name, "sem esperar");
+        mgr.wait_written();
+        assert_eq!(
+            daemon.client().registry_get().unwrap().1.sessions[0].label,
+            "sem esperar"
+        );
+    }
+
+    /// S3b: mutações que chegam com uma gravação em curso (daemon lento)
+    /// — a ordem vale (a última chega ao registro) e nenhuma se perde.
+    #[test]
+    fn background_writes_keep_the_order() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        mgr.write_in_background(|| {});
+        *mgr.target.daemon().unwrap().slow.lock() = Duration::from_millis(300);
+        let ws = mgr.state().workspaces[0].id;
+        mgr.rename_workspace(ws, "n0").unwrap();
+        eventually("a gravação de n0 está em curso", || {
+            mgr.extras.read().in_flight > 0
+        });
+        for i in 1..20 {
+            mgr.rename_workspace(ws, &format!("n{i}")).unwrap();
+        }
+        mgr.create_tab(Uuid::new_v4(), Some(ws)).unwrap();
+        mgr.wait_written();
+        assert!(mgr.extras.read().pending.is_empty());
+        let (_, got) = daemon.client().registry_get().unwrap();
+        assert_eq!(got.sessions[0].label, "n19");
+        assert_eq!(got.sessions[0].tabs.len(), 2);
+    }
+
+    /// S3b: o ⌘Q com o daemon fora não espera o prazo do cliente.
+    #[test]
+    fn flush_now_with_the_daemon_down_returns_at_once() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        daemon.die(&mgr);
+        let ws = mgr.state().workspaces[0].id;
+        mgr.rename_workspace(ws, "fora").unwrap();
+        let started = std::time::Instant::now();
+        mgr.flush_now();
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    /// S3b: na volta do daemon, quem pediu (o `PtyPool`) recebe a conexão
+    /// nova — os PTYs seguintes nascem no daemon que serve agora.
+    #[test]
+    fn a_daemon_that_comes_back_hands_over_the_new_client() {
+        let mut daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        mgr.reconnect_daemon_registry_with(daemon.reconnect());
+        let got: Arc<parking_lot::Mutex<Vec<Arc<DaemonClient>>>> = Arc::default();
+        let into = Arc::clone(&got);
+        mgr.on_daemon_reconnected(move |client| into.lock().push(Arc::clone(client)));
+        let old = mgr.target.daemon().unwrap().client();
+        daemon.die(&mgr);
+        assert!(mgr.recover_daemon_registry().is_err());
+        assert!(got.lock().is_empty());
+
+        daemon.come_back();
+        mgr.recover_daemon_registry().unwrap();
+        let got = got.lock();
+        assert_eq!(got.len(), 1);
+        assert!(!Arc::ptr_eq(&got[0], &old));
+        assert!(Arc::ptr_eq(&got[0], &mgr.target.daemon().unwrap().client()));
     }
 
     /// S2b-2b: o daemon cai e volta (um processo novo, noutro socket) sem o

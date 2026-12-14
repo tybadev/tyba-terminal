@@ -12,8 +12,9 @@ use crate::storage::{Storage, StorageError};
 use crate::tree::MAX_PANE_DEPTH;
 use crate::RegistryError;
 
-/// A redação de segredos (princípio 10). Na S1 o app passa a dele
-/// (`session::redact`); na S4 ela vira crate comum.
+/// A redação de segredos (princípio 10), de quem abre o registro: o daemon
+/// passa a do app (`session::redact`) com os padrões do `tyba-redact` por
+/// cima, sempre (`tyba-ptyd::registry_host`).
 pub type Redact = Box<dyn Fn(&str) -> String + Send + Sync>;
 
 pub struct Registry {

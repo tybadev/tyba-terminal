@@ -574,6 +574,15 @@ impl Pairings {
         saved
     }
 
+    /// Derruba as conexões vivas daquele aparelho numa direção, sem mexer
+    /// no pareamento ("Derrubar" da T7, pelo portão).
+    pub fn disconnect(&self, key: &PublicKey, direction: Direction) {
+        let conns = take_live(&mut self.shared.inner(), |c| {
+            c.key == *key && c.direction == direction
+        });
+        close_all(conns);
+    }
+
     /// Quantas conexões vivas daquele aparelho **neste portão** (`In`: o
     /// "quem está aqui" da T7). As que este aparelho abriu para ele não
     /// contam.

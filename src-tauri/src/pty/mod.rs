@@ -1992,14 +1992,19 @@ impl PtyPool {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let pair = client
-            .spawn_remote(
+        // Pelo tailnet (T6b) o spawn é montado do outro lado (o portão): vão
+        // só o id, o tamanho e o nome.
+        let pair = if client.is_tailnet() {
+            client.spawn_tailnet(session_id, size, spawn.label)
+        } else {
+            client.spawn_remote(
                 session_id,
                 spawn,
                 size,
                 crate::daemon::protocol::Sweep::Never,
             )
-            .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
+        }
+        .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
         // O link fica de pé até o kill abaixo: largado antes (o `spawn_inner`
         // que falha solta o `keep` dele), o cliente já estaria fechado e o
         // processo ficaria lá sem dono (gate do 3b-3).

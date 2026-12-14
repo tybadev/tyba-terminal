@@ -23,6 +23,7 @@ pub mod lsp;
 pub mod menu;
 pub mod notifications;
 pub mod orbit;
+pub mod permissions;
 pub mod profile;
 pub mod pty;
 pub mod quit;
@@ -818,8 +819,74 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     release_docker_screen_sessions(state, &snapshot);
     // O `tyba events` fica sabendo junto com a tela.
     cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
-    let _ = app.emit(layout::EVENT_CHANGED, snapshot);
+    emit_layout_to_windows(app, &state.layout);
     let _ = state.repo_reconcile.send(());
+}
+
+/// O layout a cada janela, com a sessão ativa **dela** (S3): `emit_to` a
+/// janela, e o front ouve só o da própria janela. O estado é lido agora, sob
+/// o lock das janelas (nunca um retrato anterior: gate da S3a).
+fn emit_layout_to_windows(app: &AppHandle, layout: &layout::LayoutManager) {
+    let labels = app.webview_windows().into_keys();
+    for (label, view) in layout.states_for_windows(labels) {
+        let _ = app.emit_to(
+            tauri::EventTarget::webview_window(label),
+            layout::EVENT_CHANGED,
+            view,
+        );
+    }
+}
+
+/// O que acontece com uma janela e mexe na sessão ativa dela (S3).
+enum WindowSignal {
+    Focused(String),
+    Destroyed(String),
+}
+
+/// Foco e fechamento de janela vão a uma fila só, tratada em ordem por uma
+/// thread (gate da S3a): dois focos seguidos nunca se cruzam, e o
+/// fechamento nunca passa à frente de um foco da mesma janela. Fora da main
+/// thread: com o registro no daemon, a troca de sessão ativa espera a
+/// gravação.
+fn follow_window(app: &AppHandle, signal: WindowSignal) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<WindowSignal>> =
+        std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("tyba-window-focus".into())
+            .spawn(move || {
+                for signal in rx {
+                    on_window_signal(&app, signal);
+                }
+            })
+            .expect("failed to spawn window focus thread");
+        tx
+    });
+    let _ = queue.send(signal);
+}
+
+fn on_window_signal(app: &AppHandle, signal: WindowSignal) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    match signal {
+        WindowSignal::Focused(label) => match state.layout.window_focused(&label) {
+            Ok(true) => emit_layout(app, &state),
+            // Sem troca, a janela que ganhou foco recebe o layout dela do
+            // mesmo jeito (gate da S3a).
+            Ok(false) => {
+                let _ = app.emit_to(
+                    tauri::EventTarget::webview_window(label.as_str()),
+                    layout::EVENT_CHANGED,
+                    state.layout.state_for_window(&label),
+                );
+            }
+            Err(e) => eprintln!("[tyba] sessão ativa da janela: {e}"),
+        },
+        WindowSignal::Destroyed(label) => state.layout.window_closed(&label),
+    }
 }
 
 fn dispose_shells(state: &State<'_, AppState>, ids: &[SessionId]) {
@@ -3112,6 +3179,37 @@ async fn remote_session_create(
 ) -> Result<Session, crate::error::AppError> {
     remote_daemon_blocking(move || {
         let state = app.state::<AppState>();
+        if crate::remote::link::is_tailnet_id(&host_id) {
+            // T6b: um aparelho pareado. O spawn é montado do outro lado
+            // (o portão): daqui vão só o id, o tamanho e o nome.
+            let (link, name) = tailnet::commands::link(&app, &host_id)?;
+            link.room_for_session().map_err(|e| e.to_app_error())?;
+            let spawn = crate::daemon::client::RemoteSpawn {
+                argv: Vec::new(),
+                env: Vec::new(),
+                cwd: None,
+                label: None,
+            };
+            let exit_app = app.clone();
+            return state
+                .sessions
+                .create_remote_session(
+                    app.clone(),
+                    &state.pty_pool,
+                    uuid::Uuid::new_v4(),
+                    host_id,
+                    &name,
+                    link,
+                    spawn,
+                    cols,
+                    rows,
+                    move |id| session_exited(&exit_app, id),
+                )
+                .map_err(|e| {
+                    crate::error::AppError::new("remote.daemon_failed")
+                        .with("detail", e.to_string())
+                });
+        }
         let alias = remote_host_alias(&state, &host_id)?;
         let links = app
             .try_state::<crate::remote::link::Links>()
@@ -3185,12 +3283,7 @@ async fn remote_session_open(
 ) -> Result<RemoteOpened, crate::error::AppError> {
     remote_daemon_blocking(move || {
         let state = app.state::<AppState>();
-        let alias = remote_host_alias(&state, &host_id)?;
-        let links = app
-            .try_state::<crate::remote::link::Links>()
-            .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
-        let link = crate::remote::flow::connect_link(&app, &state.store, &links, &host_id, &alias)
-            .map_err(|e| e.to_app_error())?;
+        let (link, alias) = host_link(&app, &state, &host_id)?;
         link.room_for_session().map_err(|e| e.to_app_error())?;
         let list = link.client().list().map_err(|e| {
             crate::error::AppError::new("remote.daemon_failed")
@@ -3383,6 +3476,26 @@ async fn remote_session_create(
     let _ = (host_id, cols, rows);
     Err(crate::error::AppError::new("remote.unsupported_platform")
         .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
+}
+
+/// O link de pé (ou novo) com o host `host_id` e o nome dele: o Host SSH
+/// cadastrado (alias) ou o aparelho pareado do tailnet (T6b, `tailnet:…`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn host_link(
+    app: &AppHandle,
+    state: &AppState,
+    host_id: &str,
+) -> Result<(Arc<crate::remote::link::Link>, String), crate::error::AppError> {
+    if crate::remote::link::is_tailnet_id(host_id) {
+        return tailnet::commands::link(app, host_id);
+    }
+    let alias = remote_host_alias(state, host_id)?;
+    let links = app
+        .try_state::<crate::remote::link::Links>()
+        .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
+    let link = crate::remote::flow::connect_link(app, &state.store, &links, host_id, &alias)
+        .map_err(|e| e.to_app_error())?;
+    Ok((link, alias))
 }
 
 /// O alias do Host cadastrado, ou `ssh.host_not_found`.
@@ -3624,6 +3737,54 @@ fn conduct_back(
     }
 }
 
+/// A volta sem link: host apagado é `Gone` (o `delete_host` já esqueceu o
+/// link e o daemon dele); erro de leitura do banco é passageiro (gate do 5c).
+/// No tailnet (T6b), o aparelho revogado aqui é o "apagado"; nó fora do ar
+/// e `needs_repair` (o nó de um dos lados mudou; parear de novo traz de
+/// volta) são passageiros: a aba não fecha.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn link_error_verdict(e: &crate::error::AppError) -> crate::remote::back::Verdict {
+    use crate::remote::back::Verdict;
+    let tailnet_gone = e.code == "tailnet.failed"
+        && e.params
+            .get("reason")
+            .is_some_and(|r| r == "not_paired" || r == "bad_device");
+    if e.code == "ssh.host_not_found" || tailnet_gone {
+        Verdict::Gone
+    } else {
+        Verdict::Unreachable
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod link_error_verdict_tests {
+    use super::*;
+    use crate::remote::back::Verdict;
+
+    #[test]
+    fn needs_repair_is_unreachable_and_revoked_is_gone() {
+        let tailnet = |r: &str| tailnet::commands::app_error(r.into());
+        assert_eq!(
+            link_error_verdict(&tailnet("needs_repair")),
+            Verdict::Unreachable
+        );
+        assert_eq!(
+            link_error_verdict(&tailnet("not_running")),
+            Verdict::Unreachable
+        );
+        assert_eq!(link_error_verdict(&tailnet("not_paired")), Verdict::Gone);
+        assert_eq!(link_error_verdict(&tailnet("bad_device")), Verdict::Gone);
+        assert_eq!(
+            link_error_verdict(&crate::error::AppError::new("ssh.host_not_found")),
+            Verdict::Gone
+        );
+        assert_eq!(
+            link_error_verdict(&crate::error::AppError::new("tailnet.disabled")),
+            Verdict::Unreachable
+        );
+    }
+}
+
 /// A sonda da volta: o link de agora, o mesmo daemon da queda e o id na
 /// lista dele → o `attach` no mesmo id, com replay (o daemon já contou como
 /// visto o que estava em voo na queda). Outro daemon, ou o id fora da
@@ -3647,19 +3808,9 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
     let SessionKind::Remote { host_id } = &session.kind else {
         return Verdict::Gone;
     };
-    // Host apagado: o `delete_host` já esqueceu o link e o daemon dele.
-    // Erro de leitura do banco é passageiro (gate do 5c).
-    let alias = match remote_host_alias(&state, host_id) {
-        Ok(alias) => alias,
-        Err(e) if e.code == "ssh.host_not_found" => return Verdict::Gone,
-        Err(_) => return Verdict::Unreachable,
-    };
-    let Some(links) = app.try_state::<crate::remote::link::Links>() else {
-        return Verdict::Unreachable;
-    };
-    let Ok(link) = crate::remote::flow::connect_link(app, &state.store, &links, host_id, &alias)
-    else {
-        return Verdict::Unreachable;
+    let link = match host_link(app, &state, host_id) {
+        Ok((link, _)) => link,
+        Err(e) => return link_error_verdict(&e),
     };
     if daemon.is_some_and(|daemon| link.client().daemon_id() != daemon) {
         return Verdict::Gone;
@@ -3723,6 +3874,15 @@ fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
         .name("tyba-remote-close".into())
         .spawn(move || {
             let state = app.state::<AppState>();
+            // Aparelho do tailnet (T6b): só pelo link (não há "Remover").
+            if crate::remote::link::is_tailnet_id(&host_id) {
+                if let Ok((link, _)) = tailnet::commands::link(&app, &host_id) {
+                    if kills_through_link(Some(link.client().daemon_id()), daemon) {
+                        let _ = link.client().kill(id);
+                    }
+                }
+                return;
+            }
             let (Ok(alias), Some(links)) = (
                 remote_host_alias(&state, &host_id),
                 app.try_state::<crate::remote::link::Links>(),
@@ -4616,8 +4776,12 @@ async fn session_git_status(
 }
 
 #[tauri::command]
-async fn open_diff_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
+async fn open_diff_tab(app: AppHandle, window: tauri::Window, id: SessionId) -> Result<(), String> {
+    let label = window.label().to_string();
     off_main(app, move |app, state| {
+        // A mudança de sessão ativa vale para esta janela (S3b): o label
+        // atravessa a thread; o guarda só existe nela, sem `await`.
+        let _in_window = layout::in_window(&label);
         session_repo_context(&state, id)?;
         let previous = session_side_view(&state, id);
         state
@@ -4634,8 +4798,16 @@ async fn open_diff_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
 /// Painel Git da sessão no slot lateral único. Só existe para sessão com repo:
 /// sem repo não há branch nem alteração para mostrar.
 #[tauri::command]
-async fn open_git_panel(app: AppHandle, id: SessionId) -> Result<(), String> {
+async fn open_git_panel(
+    app: AppHandle,
+    window: tauri::Window,
+    id: SessionId,
+) -> Result<(), String> {
+    let label = window.label().to_string();
     off_main(app, move |app, state| {
+        // A mudança de sessão ativa vale para esta janela (S3b): o label
+        // atravessa a thread; o guarda só existe nela, sem `await`.
+        let _in_window = layout::in_window(&label);
         session_repo_context(&state, id)?;
         let previous = session_side_view(&state, id);
         state
@@ -4653,9 +4825,12 @@ async fn open_git_panel(app: AppHandle, id: SessionId) -> Result<(), String> {
 #[tauri::command]
 fn open_docker_panel(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     if state.sessions.get(id).is_none() {
         return Err(format!("sessão não encontrada: {id}"));
     }
@@ -4673,9 +4848,12 @@ fn open_docker_panel(
 #[tauri::command]
 fn open_history_panel(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     if state.sessions.get(id).is_none() {
         return Err(format!("sessão não encontrada: {id}"));
     }
@@ -4979,6 +5157,7 @@ fn release_content_view(state: &AppState, view: &str) {
 #[tauri::command]
 async fn open_files_panel(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<String, String> {
@@ -4994,6 +5173,9 @@ async fn open_files_panel(
             root.to_string_lossy().into_owned()
         }
     };
+    // A mudança de sessão ativa vale para esta janela (S3b): depois do
+    // último `await` (o guarda não é `Send`).
+    let _in_window = layout::in_window(window.label());
     let new_view = layout::files_view(id);
     let previous = session_side_view(&state, id);
     state
@@ -6657,6 +6839,7 @@ enum ConnectHostResult {
 #[tauri::command]
 async fn connect_host(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     host_id: String,
     replace: Option<SessionId>,
@@ -6679,6 +6862,8 @@ async fn connect_host(
                 return Ok(ConnectHostResult::AlreadyConnecting);
             };
             if let Some(pane) = state.layout.pane_of_session(id) {
+                // A mudança de sessão ativa vale para esta janela (S3b).
+                let _in_window = layout::in_window(window.label());
                 if state.layout.focus_pane(pane).is_ok() {
                     emit_layout(&app, &state);
                 }
@@ -6710,6 +6895,10 @@ async fn connect_host(
             .map(|g| g.name),
         None => None,
     };
+
+    // A mudança de sessão ativa vale para esta janela (S3b): depois do
+    // último `await` (o guarda não é `Send`).
+    let _in_window = layout::in_window(window.label());
 
     // "Abrir como sessão TYBA" no aviso do `ssh` digitado: a sessão nova
     // assume o pane do shell e o shell é encerrado (quadros 1A′–1D).
@@ -6769,12 +6958,17 @@ async fn connect_host(
 #[tauri::command]
 async fn connect_host_group(
     app: AppHandle,
+    window: tauri::Window,
     host_ids: Vec<String>,
     name: String,
     color: Option<String>,
     group: Option<String>,
 ) -> Result<Vec<Session>, String> {
+    let label = window.label().to_string();
     off_main(app, move |app, state| {
+        // A mudança de sessão ativa vale para esta janela (S3b): o label
+        // atravessa a thread; o guarda só existe nela, sem `await`.
+        let _in_window = layout::in_window(&label);
         let hosts = state.store.load_hosts().map_err(|e| e.to_string())?;
         let picked: Vec<_> = host_ids
             .iter()
@@ -7174,8 +7368,13 @@ fn dispose_session_now(app: &AppHandle, state: &AppState, id: SessionId) {
 }
 
 #[tauri::command]
-async fn layout_state(state: State<'_, AppState>) -> Result<Loaded<layout::LayoutState>, String> {
-    Ok(Loaded::read(&state, || state.layout.state()))
+async fn layout_state(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<Loaded<layout::LayoutState>, String> {
+    Ok(Loaded::read(&state, || {
+        state.layout.state_for_window(window.label())
+    }))
 }
 
 #[derive(serde::Serialize)]
@@ -7225,7 +7424,10 @@ struct BootSnapshot {
 /// app com fonte, toolbar, atalhos e modo de arranque no padrão, em silêncio.
 /// Quem repergunta é o [`boot_gate`], e é lá que o retorno cedo mora.
 #[tauri::command]
-async fn boot_snapshot(state: State<'_, AppState>) -> Result<BootSnapshot, String> {
+async fn boot_snapshot(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<BootSnapshot, String> {
     // Lido primeiro de propósito — ver [`Loaded::read`].
     let ready = state.boot.is_ready();
     Ok(BootSnapshot {
@@ -7243,7 +7445,7 @@ async fn boot_snapshot(state: State<'_, AppState>) -> Result<BootSnapshot, Strin
             prefs
         },
         sessions: state.sessions.list(),
-        layout: state.layout.state(),
+        layout: state.layout.state_for_window(window.label()),
     })
 }
 
@@ -7328,10 +7530,13 @@ fn boot_gate_snapshot(
 /// na main thread do macOS — a mesma que desenha o webview —, e um tick a cada
 /// 150ms ali entra na fila da pintura mesmo custando quase nada.
 #[tauri::command]
-async fn boot_gate(state: State<'_, AppState>) -> Result<BootGateSnapshot, String> {
+async fn boot_gate(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<BootGateSnapshot, String> {
     Ok(boot_gate_snapshot(&state.boot, || BootLoaded {
         sessions: state.sessions.list(),
-        layout: state.layout.state(),
+        layout: state.layout.state_for_window(window.label()),
     }))
 }
 
@@ -7617,6 +7822,7 @@ fn decide_launch_reuse(boot_ready: bool, found: Option<layout::WorkspaceId>) -> 
 #[tauri::command]
 async fn apply_launch_config(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: launch_config::LaunchConfigId,
     clean: Option<bool>,
@@ -7650,11 +7856,12 @@ async fn apply_launch_config(
 
     match decide_launch_reuse(ready, found) {
         LaunchReuse::Reuse(ws) => {
+            // Só esta janela vai à sessão reusada (S3b).
             state
                 .layout
-                .activate_workspace(ws)
+                .activate_workspace_in(window.label(), ws)
                 .map_err(|e| e.to_string())?;
-            let _ = app.emit(layout::EVENT_CHANGED, state.layout.state());
+            emit_layout_to_windows(&app, &state.layout);
             return Ok(AppliedLaunchConfig {
                 workspace_id: ws,
                 reused: true,
@@ -7761,12 +7968,15 @@ async fn apply_launch_config(
     let workspace = layout::rows_to_workspaces(&layout_rows, &valid)
         .pop()
         .ok_or("não foi possível montar o layout da configuração")?;
+    // A mudança de sessão ativa vale para esta janela (S3b): depois do
+    // último `await` (o guarda não é `Send`).
+    let _in_window = layout::in_window(window.label());
     let workspace_id = state
         .layout
         .insert_workspace(workspace)
         .map_err(|e| e.to_string())?;
 
-    let _ = app.emit(layout::EVENT_CHANGED, state.layout.state());
+    emit_layout_to_windows(&app, &state.layout);
     for prefill in prefills {
         let _ = app.emit(launch_config::EVENT_PREFILL, prefill);
     }
@@ -7781,6 +7991,7 @@ async fn apply_launch_config(
 #[tauri::command]
 fn create_workspace(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     name: String,
     repo_root: Option<String>,
@@ -7789,6 +8000,8 @@ fn create_workspace(
     // separadas faz a sidebar piscar entre os estados intermediários.
     #[allow(unused_variables)] tag: Option<WorkspaceTag>,
 ) -> Result<layout::WorkspaceId, String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let repo_root = repo_root.map(|r| {
         let expanded = session::expand_home(std::path::Path::new(&r));
         // Sem o prefixo verbatim (`\\?\`) que o canonicalize adiciona no Windows:
@@ -7849,12 +8062,14 @@ fn close_workspace(
 #[tauri::command]
 fn activate_workspace(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: layout::WorkspaceId,
 ) -> Result<(), String> {
+    // Só a janela onde o dono clicou muda de sessão (S3).
     state
         .layout
-        .activate_workspace(id)
+        .activate_workspace_in(window.label(), id)
         .map_err(|e| e.to_string())?;
     emit_layout(&app, &state);
     Ok(())
@@ -7863,10 +8078,13 @@ fn activate_workspace(
 #[tauri::command]
 fn create_tab(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     session_id: SessionId,
     workspace_id: Option<layout::WorkspaceId>,
 ) -> Result<layout::TabId, String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let id = state
         .layout
         .create_tab(session_id, workspace_id)
@@ -8282,7 +8500,14 @@ async fn prompt_queue_clear(app: AppHandle, id: SessionId) {
 /// Fatia 5: o "Ir" do card de pedido — workspace, aba e pane da sessão. Só
 /// por clique; o foco da janela nunca troca de pane sozinho.
 #[tauri::command]
-fn focus_session(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> Result<(), String> {
+fn focus_session(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     if state.layout.focus_session(id).map_err(|e| e.to_string())? {
         emit_layout(&app, &state);
     }
@@ -8292,9 +8517,12 @@ fn focus_session(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
 #[tauri::command]
 fn activate_tab(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: layout::TabId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state.layout.activate_tab(id).map_err(|e| e.to_string())?;
     emit_layout(&app, &state);
     Ok(())
@@ -8315,9 +8543,12 @@ fn move_tab(
 #[tauri::command]
 fn open_session_in_tab(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     session_id: SessionId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state
         .layout
         .open_session(session_id)
@@ -8329,11 +8560,14 @@ fn open_session_in_tab(
 #[tauri::command]
 fn split_pane(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
     kind: layout::SplitKind,
     session_id: SessionId,
 ) -> Result<layout::PaneId, String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let id = state
         .layout
         .split_pane(pane_id, kind, session_id)
@@ -8370,9 +8604,12 @@ fn close_pane_now(
 #[tauri::command]
 fn focus_pane(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state
         .layout
         .focus_pane(pane_id)
@@ -8441,12 +8678,15 @@ fn swap_pane_with_neighbor(
 #[tauri::command]
 fn move_pane(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
     anchor_id: layout::PaneId,
     side: layout::arrange::Direction,
     share: Option<f64>,
 ) -> Result<(), crate::error::AppError> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state
         .layout
         .move_pane(pane_id, anchor_id, side, share)
@@ -9502,6 +9742,7 @@ fn back_tab(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> 
 #[tauri::command]
 async fn container_open_tab(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     kind: String,
     container_id: String,
@@ -9513,6 +9754,18 @@ async fn container_open_tab(
     docker_blocking(move || docker.ensure_known(&id, probe_host.as_deref()))
         .await?
         .map_err(|e| e.to_string())?;
+    // A mudança de sessão ativa vale para esta janela (S3b): depois do
+    // último `await` (o guarda não é `Send`). O clique pode chegar antes do
+    // foco da janela: ela vira a da vez aqui, e todos os ramos abaixo agem na
+    // sessão que ela mostra (gate da S3b).
+    let _in_window = layout::in_window(window.label());
+    if state
+        .layout
+        .window_focused(window.label())
+        .map_err(|e| e.to_string())?
+    {
+        emit_layout(&app, &state);
+    }
     match (kind.as_str(), host.as_deref()) {
         ("shell", _) => open_container_tab(
             &app,
@@ -9801,6 +10054,79 @@ async fn notification_permission() -> Option<notifications::permission::NotifyPe
         .flatten()
 }
 
+/// "Permissões do Mac": o estado de cada uma, o aviso de assinatura local e
+/// os panes abertos antes do acesso total ao disco. Vazio fora do macOS.
+#[tauri::command]
+async fn permissions_status(app: AppHandle) -> Result<permissions::PermissionsReport, String> {
+    off_main(app, |app, state| {
+        let dir = std::env::var_os("TYBA_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| app.path().app_data_dir().ok());
+        permissions::status(&state.sessions.live_local_spawns(), dir.as_deref())
+    })
+    .await
+}
+
+/// Abre o painel dos Ajustes da permissão (URL fixa por id).
+#[tauri::command]
+async fn permissions_open(id: permissions::PermissionId) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || permissions::open(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// O pedido nativo do macOS (só microfone e notificações). Espera a resposta
+/// do dono e devolve o estado depois dela.
+#[tauri::command]
+async fn permissions_request(
+    id: permissions::PermissionId,
+) -> Result<permissions::PermissionState, String> {
+    tauri::async_runtime::spawn_blocking(move || permissions::request(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// "Reabrir os N panes" (Permissões do Mac): cada pane aberto antes do
+/// acesso total ao disco é morto (o grupo inteiro, pelo `dispose` de sempre) e
+/// vira um shell novo na mesma pasta e no mesmo lugar do layout. O pane com
+/// agente na frente fica e é contado. Um de cada vez
+/// ([`permissions::REOPENING`]): o segundo clique espera e recalcula.
+#[tauri::command]
+async fn permissions_reopen_stale(app: AppHandle) -> Result<permissions::ReopenReport, String> {
+    off_main(app, |app, state| {
+        let _one = permissions::REOPENING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stale = permissions::stale_now(&state.sessions.live_local_spawns());
+        let panes = stale.into_iter().filter_map(|id| {
+            let s = state.sessions.get(id)?;
+            Some((id, s.has_foreground_agent()))
+        });
+        let (reopen, skipped_agents) = permissions::split_reopen(panes);
+        let mut reopened = 0;
+        for id in reopen {
+            // De novo, logo antes: pode ter fechado, saído do layout ou
+            // aberto um agente desde a lista.
+            let agent = state.sessions.get(id).map(|s| s.has_foreground_agent());
+            let in_layout = state.layout.pane_of_session(id).is_some();
+            if !permissions::may_reopen(agent, in_layout) {
+                continue;
+            }
+            // A pasta real do processo (kernel), nunca o OSC 7: um programa
+            // no pane (ssh, `tail -f`) forja esse.
+            let cwd = state.pty_pool.leader_pid(id).and_then(repo::process_cwd);
+            if reopen_tab_shell_in(app, id, cwd) {
+                reopened += 1;
+            }
+        }
+        permissions::ReopenReport {
+            reopened,
+            skipped_agents,
+        }
+    })
+    .await
+}
+
 /// Um `.tyba/config.toml` aprovado, para "Ver aprovados" (Segurança).
 /// `current`: o arquivo de hoje é o mesmo que foi aprovado (mudou, vale de
 /// novo só depois de outra aprovação).
@@ -9872,7 +10198,14 @@ fn open_notification_settings_blocking() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_view_tab(app: AppHandle, state: State<'_, AppState>, view: String) -> Result<(), String> {
+fn open_view_tab(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    view: String,
+) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     if view != layout::VIEW_SETTINGS
         && view != layout::VIEW_WORKSPACE
         && view != layout::VIEW_CONNECTIONS
@@ -9923,9 +10256,12 @@ fn docker_compose_runs(
 #[tauri::command]
 fn docker_open_project(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     project: String,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let info = state
         .docker
         .project_info(&project)
@@ -10419,7 +10755,13 @@ fn dismiss_shell_resume_offer(app: AppHandle, state: State<'_, AppState>, id: Se
 
 /// Abre ou fecha a fila de agentes no workspace ativo.
 #[tauri::command]
-fn toggle_agent_queue(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn toggle_agent_queue(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state
         .layout
         .toggle_agent_queue()
@@ -10431,9 +10773,12 @@ fn toggle_agent_queue(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 #[tauri::command]
 fn open_agents_panel(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let previous = session_side_view(&state, id);
     state
         .layout
@@ -14588,6 +14933,17 @@ fn run_boot(
         layout.on_registry_notice(move |message| {
             let _ = to.emit(layout::EVENT_REGISTRY_NOTICE, message.to_string());
         });
+        // S3b: a volta do daemon também troca o daemon dos PTYs seguintes.
+        let pool = Arc::clone(&pty_pool);
+        layout.on_daemon_reconnected(move |client| pool.set_daemon(Arc::clone(client)));
+        // S3b: o clique não espera o daemon — a gravação sai em segundo
+        // plano, e o que ela muda na tela (recusa desfeita, rebase) emite.
+        let to = app.clone();
+        layout.write_in_background(move || {
+            if let Some(state) = to.try_state::<AppState>() {
+                emit_layout(&to, &state);
+            }
+        });
         let known = Arc::clone(&sessions);
         let to = app.clone();
         layout.watch_daemon_registry(
@@ -14682,7 +15038,7 @@ fn run_boot(
     if let Some(failure) = boot.failure() {
         let _ = app.emit(boot::EVENT_FAILED, failure);
     }
-    let _ = app.emit(layout::EVENT_CHANGED, layout.state());
+    emit_layout_to_windows(&app, &layout);
     let _ = app.emit(boot::EVENT_READY, ());
     let _ = reconcile.send(());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -15076,6 +15432,39 @@ const PREVIOUS_CHANGED_EVENT: &str = "daemon://previous-changed";
 /// pane (como o boot faria). Aba de agente fica como as mortas de sempre
 /// (o "Retomar conversa" dela já não abre um segundo). Devolve se reabriu.
 fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
+    reopen_tab_shell_in(app, old, None)
+}
+
+/// A primeira pasta que existe: a dada e depois a da sessão.
+fn first_dir(
+    candidates: impl IntoIterator<Item = Option<std::path::PathBuf>>,
+) -> Option<std::path::PathBuf> {
+    candidates.into_iter().flatten().find(|p| p.is_dir())
+}
+
+/// Troca o pane para a sessão nova; sem troca, a nova sai (`dispose_fresh`)
+/// e a velha fica onde estava. Devolve se trocou.
+fn swap_or_discard<E: std::fmt::Display>(
+    replace: impl FnOnce() -> Result<(), E>,
+    dispose_old: impl FnOnce(),
+    dispose_fresh: impl FnOnce(),
+) -> bool {
+    match replace() {
+        Ok(()) => {
+            dispose_old();
+            true
+        }
+        Err(e) => {
+            eprintln!("tyba: a aba não trocou de sessão ({e})");
+            dispose_fresh();
+            false
+        }
+    }
+}
+
+/// [`reopen_tab_shell`] numa pasta dada (a do processo do pane); sem ela,
+/// ou se não existe mais, a da sessão.
+fn reopen_tab_shell_in(app: &AppHandle, old: SessionId, cwd: Option<std::path::PathBuf>) -> bool {
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(old) else {
         return false;
@@ -15087,7 +15476,7 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
     let opts = CreateSessionOpts {
         kind: SessionKind::Shell,
         title: Some(session.title.clone()),
-        cwd: session.cwd.clone().filter(|cwd| cwd.is_dir()),
+        cwd: first_dir([cwd, session.cwd.clone()]),
         cols: 100,
         rows: 30,
         worktree_task: None,
@@ -15107,13 +15496,15 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
             session_exited(&handle, id)
         }) {
         Ok(fresh) => {
-            if let Err(e) = state.layout.replace_session(old, fresh.id) {
-                eprintln!("tyba: a aba {old} não trocou de sessão ({e})");
-            }
-            // O handle morto (se houver) sai do pool junto com a sessão.
-            state.sessions.dispose(&state.pty_pool, old);
+            let swapped = swap_or_discard(
+                || state.layout.replace_session(old, fresh.id).map(|_| ()),
+                // O handle morto (se houver) sai do pool junto com a sessão.
+                || state.sessions.dispose(&state.pty_pool, old),
+                // Sem pane, o shell novo ficaria vivo e órfão.
+                || state.sessions.dispose(&state.pty_pool, fresh.id),
+            );
             emit_layout(app, &state);
-            true
+            swapped
         }
         Err(e) => {
             eprintln!("tyba: shell novo na aba {old} não abriu: {e}");
@@ -15405,9 +15796,21 @@ pub fn run() {
                     }
                 }
             }
+            if matches!(event, tauri::WindowEvent::Focused(true))
+                && window.try_state::<AppState>().is_some()
+            {
+                follow_window(
+                    window.app_handle(),
+                    WindowSignal::Focused(window.label().to_string()),
+                );
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 if let Some(state) = window.try_state::<AppState>() {
                     state.pty_pool.drop_window_attachers(window.label());
+                    follow_window(
+                        window.app_handle(),
+                        WindowSignal::Destroyed(window.label().to_string()),
+                    );
                 }
             }
         })
@@ -15644,6 +16047,16 @@ pub fn run() {
                     }));
                 }
                 Err(e) => eprintln!("[tyba] links remotos desligados: {e}"),
+            }
+            // O tailnet (T6b): com a flag ligada, o nó sobe numa thread;
+            // desligada, nada toca em disco nem em processo.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let flag = app
+                    .state::<AppState>()
+                    .config
+                    .get(config::schema::KEY_EXPERIMENTAL_TAILNET);
+                tailnet::commands::install(app.handle(), tailnet::enabled(flag.as_deref()));
             }
             app.manage(EndingAll::default());
             app.manage(orbit::service::ServiceLogs::default());
@@ -16131,6 +16544,30 @@ pub fn run() {
             open_agents_panel,
             toggle_agent_queue,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_status,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_start,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_stop,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_devices,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_revoke,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_drop_device,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_here,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_pair_open,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_pair_dial,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_pair_confirm,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_pair_cancel,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_device_sessions,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             claude_plugin_status,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             install_claude_plugin,
@@ -16357,6 +16794,10 @@ pub fn run() {
             test_notification,
             set_notification_deny_label,
             notification_permission,
+            permissions_status,
+            permissions_open,
+            permissions_request,
+            permissions_reopen_stale,
             list_approved_configs,
             splash::splash_done,
         ])
@@ -16385,6 +16826,9 @@ pub fn run() {
                     .try_state::<orbit::run::SharedRuns>()
                     .is_some_and(|runs| runs.close_for_quit());
                 if let Some(state) = app_handle.try_state::<AppState>() {
+                    // S3b: a gravação do layout em segundo plano não
+                    // sobrevive ao processo — o que está à espera vai agora.
+                    state.layout.flush_now();
                     // D4: o que mora no daemon só desliga — o processo segue
                     // lá e o próximo boot o religa (as do Orbit também, ao
                     // nó delas: D5).
@@ -17001,6 +17445,43 @@ mod tests {
         assert_eq!(inherited_shell_cwd(None, None), None);
     }
 
+    /// Reabrir (Permissões do Mac): a pasta do processo, se existe; senão a
+    /// da sessão, se existe; senão nenhuma ($HOME). Cada uma conferida sozinha.
+    #[test]
+    fn reopen_cwd_falls_back_one_existing_dir_at_a_time() {
+        let live = tempfile::tempdir().unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        let gone = live.path().join("gone");
+        let p = |d: &std::path::Path| Some(d.to_path_buf());
+        assert_eq!(first_dir([p(live.path()), p(saved.path())]), p(live.path()));
+        assert_eq!(first_dir([p(&gone), p(saved.path())]), p(saved.path()));
+        assert_eq!(first_dir([None, p(saved.path())]), p(saved.path()));
+        assert_eq!(first_dir([p(&gone), None]), None);
+        assert_eq!(first_dir([None, p(&gone)]), None);
+    }
+
+    /// Sem troca no layout, a sessão nova sai e a velha fica.
+    #[test]
+    fn failed_swap_discards_the_fresh_session_not_the_old() {
+        let disposed = std::cell::RefCell::new(Vec::new());
+        let ok = swap_or_discard(
+            || Err::<(), _>("sem pane"),
+            || disposed.borrow_mut().push("old"),
+            || disposed.borrow_mut().push("fresh"),
+        );
+        assert!(!ok);
+        assert_eq!(*disposed.borrow(), vec!["fresh"]);
+
+        disposed.borrow_mut().clear();
+        let ok = swap_or_discard(
+            || Ok::<(), &str>(()),
+            || disposed.borrow_mut().push("old"),
+            || disposed.borrow_mut().push("fresh"),
+        );
+        assert!(ok);
+        assert_eq!(*disposed.borrow(), vec!["old"]);
+    }
+
     fn host_form(alias: &str) -> crate::ssh::HostInput {
         crate::ssh::HostInput {
             integration_enabled: true,
@@ -17426,6 +17907,7 @@ mod tests {
     #[allow(dead_code)]
     fn comandos_que_esperam_o_boot_seguem_assincronos(
         app: AppHandle,
+        window: tauri::Window,
         state: State<'_, AppState>,
         opts: CreateSessionOpts,
         id: launch_config::LaunchConfigId,
@@ -17441,6 +17923,7 @@ mod tests {
         assert_future::<Result<Session, String>>(create_session(app.clone(), state.clone(), opts));
         assert_future::<Result<AppliedLaunchConfig, String>>(apply_launch_config(
             app,
+            window,
             state.clone(),
             id,
             None,
@@ -18369,6 +18852,13 @@ mod command_threading_tests {
         let src = include_str!("lib.rs");
         // Se o leitor parar de achar os commands, a guarda passaria calada.
         assert!(sync_commands(src).len() > 50, "leitor de commands quebrou");
+        // Os do tailnet (T6b) moram fora do lib.rs e são todos async: o
+        // serviço lê o nó e abre o núcleo (Keychain, disco).
+        let tailnet = sync_commands(include_str!("tailnet/commands.rs"));
+        assert!(
+            tailnet.is_empty(),
+            "command síncrono no tailnet: {tailnet:?}"
+        );
         let found = offenders(src);
         assert!(
             found.is_empty(),
