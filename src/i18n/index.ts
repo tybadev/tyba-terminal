@@ -1105,6 +1105,7 @@ const resources = {
       lspCopy: "copiar comando",
       lspCopied: "copiado",
       lspGotoExternalTitle: "Definição fora da raiz do painel",
+      terminalPathOutsideTitle: "Arquivo fora da pasta da sessão: aberto no editor externo",
       lspGotoExternalOpen: "abrir no editor externo",
       lspExperimental: "experimental",
       lspExperimentalHint:
@@ -4795,6 +4796,7 @@ const resources = {
       lspCopy: "copy command",
       lspCopied: "copied",
       lspGotoExternalTitle: "Definition outside the panel root",
+      terminalPathOutsideTitle: "File outside the session folder: opened in the external editor",
       lspGotoExternalOpen: "open in external editor",
       lspExperimental: "experimental",
       lspExperimentalHint: "{{server}} is experimental and off in this version",

@@ -4098,6 +4098,9 @@ export const lspSignature = (
 export const lspOpenExternal = (path: string, editor?: string) =>
   invoke<void>("lsp_open_external", { path, editor: editor ?? null });
 
+export const terminalOpenPathExternal = (id: SessionId, path: string, editor?: string) =>
+  invoke<void>("terminal_open_path_external", { id, path, editor: editor ?? null });
+
 export const lspManagedRegistry = () =>
   invoke<LspManagedCard[]>("lsp_managed_registry", {});
 
