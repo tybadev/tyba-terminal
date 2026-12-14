@@ -32,6 +32,16 @@
 //! Cancelar durante o handshake (antes do SAS) é fechar a conexão: no lado
 //! que atende, [`Window::close`]; no que disca, quem chama derruba a conexão
 //! (um `try_clone` dela, guardado antes).
+//!
+//! **Fim da confirmação:** quem acaba fecha só a escrita (o outro lado lê o
+//! que foi mandado e depois EOF) e segue lendo até o EOF do outro lado, por
+//! no máximo [`LINGER`], antes de fechar tudo. Sem isso, o lado que cancela
+//! fechava a conexão inteira logo depois do `CANCEL`, e um `CONFIRM` do outro
+//! lado ainda a caminho quebrava na escrita (`EPIPE`, ou o `RST` do TCP, que
+//! ainda descarta o `CANCEL` não lido): a tela de lá mostrava falha de canal
+//! em vez de "o outro lado cancelou" (bug `tailnet-pairing-cancel-instavel`).
+//! E o lado cujo `CONFIRM` não sai olha antes o que já chegou: o `CANCEL` do
+//! outro lado vem antes do EOF, e o EOF quebra as duas metades do Noise.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -50,6 +60,8 @@ pub const WINDOW: Duration = Duration::from_secs(120);
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 /// Prazo do handshake inteiro (msg 1 até o SAS), contado do começo.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Quanto o fim da confirmação espera o EOF do outro lado.
+pub const LINGER: Duration = Duration::from_secs(2);
 
 const CONFIRM: u8 = 1;
 const CANCEL: u8 = 2;
@@ -319,6 +331,8 @@ impl Control {
 pub trait Conn: Read + Write + Send + Sized + 'static {
     fn try_clone(&self) -> io::Result<Self>;
     fn shutdown(&self);
+    /// Só a escrita: o outro lado lê o que já foi e depois EOF.
+    fn shutdown_write(&self);
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()>;
 }
 
@@ -328,6 +342,9 @@ impl Conn for UnixStream {
     }
     fn shutdown(&self) {
         let _ = UnixStream::shutdown(self, Shutdown::Both);
+    }
+    fn shutdown_write(&self) {
+        let _ = UnixStream::shutdown(self, Shutdown::Write);
     }
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         UnixStream::set_read_timeout(self, d)
@@ -340,6 +357,9 @@ impl Conn for TcpStream {
     }
     fn shutdown(&self) {
         let _ = TcpStream::shutdown(self, Shutdown::Both);
+    }
+    fn shutdown_write(&self) {
+        let _ = TcpStream::shutdown(self, Shutdown::Write);
     }
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         TcpStream::set_read_timeout(self, d)
@@ -449,11 +469,13 @@ fn confirm<C: Conn>(
 
     let deadline = Instant::now() + ctx.confirm_timeout;
     let mut state = Confirmation::default();
+    let mut pump_ended = false;
     let result = loop {
         let input = match deadline.checked_duration_since(Instant::now()) {
             Some(left) if !left.is_zero() => inbox.recv_timeout(left).unwrap_or(Input::Timeout),
             _ => Input::Timeout,
         };
+        pump_ended |= matches!(input, Input::Remote(Err(_)));
         let step = state.step(input);
         if let Some(b) = step.send {
             // `CANCEL` que não sai não muda a falha; `CONFIRM` que não sai
@@ -461,7 +483,17 @@ fn confirm<C: Conn>(
             // outro lado não o recebeu, então este não grava.
             if let Err(e) = tx.send(&[b]) {
                 if !matches!(step.end, Some(Err(_))) {
-                    break Err(Failure::Channel(e));
+                    // O outro lado pode já ter dito por quê: o `CANCEL` dele
+                    // entra na fila antes do EOF que quebrou o canal (o
+                    // Noise quebra as duas metades no fim da leitura).
+                    let mut said = None;
+                    for queued in inbox.try_iter() {
+                        pump_ended |= matches!(queued, Input::Remote(Err(_)));
+                        if matches!(&queued, Input::Remote(Ok(m)) if m == &[CANCEL]) {
+                            said = Some(Failure::RemoteCancelled);
+                        }
+                    }
+                    break Err(said.unwrap_or(Failure::Channel(e)));
                 }
             }
         }
@@ -469,6 +501,18 @@ fn confirm<C: Conn>(
             break end;
         }
     };
+    // Ver "Fim da confirmação" no topo: fecha a escrita e espera o EOF do
+    // outro lado (o que chegar nesse meio é ignorado; o resultado já saiu).
+    closer.shutdown_write();
+    let linger = Instant::now() + LINGER;
+    if !pump_ended {
+        while let Some(left) = linger.checked_duration_since(Instant::now()) {
+            match inbox.recv_timeout(left) {
+                Ok(Input::Remote(Err(_))) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
     closer.shutdown();
     let _ = pump.join();
     result?;

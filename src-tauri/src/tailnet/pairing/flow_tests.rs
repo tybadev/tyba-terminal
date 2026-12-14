@@ -108,6 +108,8 @@ impl Side {
 #[derive(Clone, Copy)]
 enum Plan {
     Confirm,
+    /// Confirma depois de o outro lado já ter cancelado e fechado.
+    ConfirmLate,
     Cancel,
     Nothing,
 }
@@ -115,6 +117,10 @@ enum Plan {
 fn act(c: &Control, p: Plan) {
     match p {
         Plan::Confirm => c.confirm(),
+        Plan::ConfirmLate => {
+            thread::sleep(Duration::from_millis(300));
+            c.confirm()
+        }
         Plan::Cancel => c.cancel(),
         Plan::Nothing => {}
     }
@@ -199,6 +205,24 @@ fn cancel_on_either_side_saves_nothing() {
         &b,
         &Window::open(),
         (Plan::Confirm, Plan::Cancel),
+        (5000, 5000),
+    );
+    assert_eq!(rb.unwrap_err(), Failure::Cancelled);
+    assert_eq!(ra.unwrap_err(), Failure::RemoteCancelled);
+    assert!(a.store.list().is_empty() && b.store.list().is_empty());
+}
+
+/// A corrida do CI (bug `tailnet-pairing-cancel-instavel`): A confirma
+/// quando B já cancelou e fechou. A tem de ver o cancelamento de B (que está
+/// no buffer dele), não a escrita do `CONFIRM` quebrando.
+#[test]
+fn confirm_after_the_other_side_cancelled_shows_remote_cancelled() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let ((ra, _), (rb, _)) = run(
+        &a,
+        &b,
+        &Window::open(),
+        (Plan::ConfirmLate, Plan::Cancel),
         (5000, 5000),
     );
     assert_eq!(rb.unwrap_err(), Failure::Cancelled);
@@ -459,6 +483,9 @@ impl Conn for FailWrite {
     }
     fn shutdown(&self) {
         Conn::shutdown(&self.inner)
+    }
+    fn shutdown_write(&self) {
+        Conn::shutdown_write(&self.inner)
     }
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(d)
