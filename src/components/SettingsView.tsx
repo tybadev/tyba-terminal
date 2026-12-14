@@ -16,6 +16,7 @@ import {
   Gear,
   Globe,
   Keyboard,
+  Lock,
   MagnifyingGlass,
   PenNib,
   Play,
@@ -58,6 +59,7 @@ import {
 import { ClaudePluginSetting } from "./ClaudePluginSetting";
 import { SshSection } from "./settings/SshSection";
 import { ProfilesSection, type ProfileActions } from "./settings/ProfilesSection";
+import { PermissionsSection } from "./settings/PermissionsSection";
 import { AppIconPicker } from "./AppIconPicker";
 import { LANGUAGES, setLanguage, type LanguageCode } from "../i18n";
 import {
@@ -162,6 +164,7 @@ type Section =
   | "terminal"
   | "agents"
   | "profiles"
+  | "permissions"
   | "notifications"
   | "integrations"
   | "security"
@@ -178,6 +181,10 @@ const SECTIONS: { id: Section; label: string; sub: string; icon: React.ReactNode
   { id: "terminal", label: "settingsTerminal", sub: "cfgSubTerminal", icon: <Code size={16} /> },
   { id: "agents", label: "settingsAgents", sub: "cfgSubAgents", icon: <User size={16} /> },
   { id: "profiles", label: "settingsProfiles", sub: "cfgSubProfiles", icon: <Users size={16} /> },
+  // Quadro PermissoesMac (M1): depois de Perfis, só no macOS.
+  ...(IS_MAC
+    ? [{ id: "permissions" as const, label: "settingsPermissions", sub: "cfgSubPermissions", icon: <Lock size={16} /> }]
+    : []),
   { id: "notifications", label: "settingsNotifications", sub: "cfgSubNotifications", icon: <Bell size={16} /> },
   { id: "integrations", label: "settingsIntegrations", sub: "cfgSubIntegrations", icon: <Plug size={16} /> },
   { id: "security", label: "settingsSecurity", sub: "cfgSubSecurity", icon: <ShieldCheck size={16} /> },
@@ -337,6 +344,17 @@ const searchKeys = (): Record<Section, string[]> => ({
     "cfgGroupLaunch",
   ],
   profiles: ["cfgGroupProfiles", "profileNew", "profileDefault", "profileGitAccess"],
+  permissions: [
+    "permGroupRecommended",
+    "permGroupWhenNeeded",
+    "perm_full_disk_access",
+    "perm_notifications",
+    "perm_app_data",
+    "perm_screen_capture",
+    "perm_microphone",
+    "perm_local_network",
+    "perm_developer_tools",
+  ],
   notifications: [...NOTIFY_KINDS.map((k) => NOTIFY_LABELS[k.id] ?? k.label), "cfgSoundWhen", "cfgSoundWhich", "cfgMacos"],
   integrations: ["cfgClaudeCode", "cfgDocker", "cfgGroupSsh", "sshTypedDetect", "sshTypedWhen", "cfgEditor", "cfgFileLinks"],
   security: [...SECURITY_RULES, "cfgRuleFree", "cfgRepoConfig", "cfgGitJail"],
@@ -1501,6 +1519,7 @@ export function SettingsView({
           )}
 
           {!searching && section === "profiles" && <ProfilesSection actions={profileActions} />}
+          {!searching && section === "permissions" && <PermissionsSection />}
 
           {!searching && section === "notifications" && <NotifyPrefs />}
 

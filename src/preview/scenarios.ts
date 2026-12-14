@@ -8,7 +8,7 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { NotificationEntry, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
-import { PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
+import { PERMISSIONS, PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
@@ -577,6 +577,18 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   "settings-integrations": () => settingsPage("Integrações"),
   "settings-security": () => settingsPage("Segurança"),
   "settings-about": () => settingsPage("Sobre"),
+  // Quadro PermissoesMac: M1 e M4 (a volta dos Ajustes com o disco concedido).
+  "settings-permissions": () => settingsPage("Permissões do Mac"),
+  "settings-permissions-granted": async () => {
+    await settingsPage("Permissões do Mac");
+    await waitFor(() => byText("span", /^Acesso total ao disco$/));
+    PERMISSIONS.items[0].state = "granted";
+    PERMISSIONS.stale_panes = [ID.dev, ID.prod, ID.staging];
+    // A ida e a volta dos Ajustes: em tarefas separadas, senão o React junta.
+    window.dispatchEvent(new Event("blur"));
+    await sleep(100);
+    window.dispatchEvent(new Event("focus"));
+  },
   // Quadro Orbit: a sessão ao vivo com o painel Variáveis aberto.
   orbit: async () => {
     await menu("toggleOrbit");
