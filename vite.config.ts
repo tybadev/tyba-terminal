@@ -8,12 +8,14 @@ export default defineConfig({
   resolve: {
     alias: { "@": resolve(__dirname, "src") },
   },
-  // Duas páginas: o app e o splash do arranque (janela própria, sem JS).
+  // Três páginas: o app, o splash do arranque (janela própria, sem JS) e a
+  // janelinha das permissões do Mac, encostada nos Ajustes do Sistema.
   build: {
     rollupOptions: {
       input: {
         main: resolve(__dirname, "index.html"),
         splash: resolve(__dirname, "splash.html"),
+        "permission-helper": resolve(__dirname, "permission-helper.html"),
       },
     },
   },

@@ -274,10 +274,7 @@ fn watched_repo_roots(state: &AppState) -> std::collections::HashSet<std::path::
         if !matches!(session.status, SessionStatus::Running) {
             continue;
         }
-        let Some(pid) = state.pty_pool.leader_pid(session.id) else {
-            continue;
-        };
-        let Some(cwd) = repo::process_cwd(pid) else {
+        let Some(cwd) = session_foreground_cwd(state, session.id) else {
             continue;
         };
         if let Some(root) = repo::toplevel(&cwd) {
@@ -544,7 +541,7 @@ fn poll_agent_probers(app: &AppHandle) {
         ) {
             continue;
         }
-        if let Some(dir) = repo::process_cwd(agent.pid).or_else(|| repo::process_cwd(*leader)) {
+        if let Some(dir) = foreground_cwd(Some(agent.pid), Some(*leader)) {
             state.pty_pool.offer_process_cwd(app, *session_id, &dir);
         }
     }
@@ -2728,10 +2725,10 @@ async fn create_session(
         }
         SessionKind::Shell => {
             let mut opts = opts;
-            let source_pid = opts
+            let source_cwd = opts
                 .inherit_cwd_from
-                .and_then(|src| state.pty_pool.leader_pid(src));
-            opts.cwd = inherited_shell_cwd(opts.cwd.take(), source_pid);
+                .and_then(|src| session_foreground_cwd(&state, src));
+            opts.cwd = inherited_shell_cwd(opts.cwd.take(), source_cwd);
             state
                 .sessions
                 .create_shell_session(app.clone(), &state.pty_pool, opts, move |id| {
@@ -7085,22 +7082,48 @@ fn broadcast_submit(
     Ok(verdict)
 }
 
-/// Cwd de um split: o diretório atual do processo da sessão de origem, lido
-/// do kernel — nunca do OSC 7, que o próprio processo forja e só serve de
-/// exibição. Sem origem viva, ou sem leitura, fica o `requested` de sempre.
+/// A pasta real de uma sessão, lida do kernel — nunca do OSC 7, que o
+/// próprio processo forja e só serve de exibição: a do agente, que num
+/// subshell `(cd ../web && claude)` não é a do shell; sem agente, ou sem
+/// leitura dele, a do líder.
+fn foreground_cwd(agent_pid: Option<u32>, leader_pid: Option<u32>) -> Option<std::path::PathBuf> {
+    agent_pid
+        .and_then(repo::process_cwd)
+        .or_else(|| leader_pid.and_then(repo::process_cwd))
+}
+
+/// [`foreground_cwd`] da sessão `id`, com a régua do pane: o agente só conta
+/// na frente do terminal e rodando — suspenso ou em segundo plano, a pasta é a
+/// do shell, que pode ter feito `cd` depois. Serve o chip de branch, o split
+/// "na mesma pasta" (sem leitura, fica o cwd pedido) e `session_cwd_of`.
+fn session_foreground_cwd(state: &AppState, id: SessionId) -> Option<std::path::PathBuf> {
+    let agent = front_agent(
+        state.agent_prober.detected(id).map(|agent| agent.pid),
+        |pid| agent_group_in_front(state, id, pid),
+    );
+    foreground_cwd(agent, state.pty_pool.leader_pid(id))
+}
+
+/// O agente só conta se `in_front` diz que o grupo dele está na frente do
+/// terminal e ele não está suspenso.
+fn front_agent(agent_pid: Option<u32>, in_front: impl FnOnce(u32) -> Option<bool>) -> Option<u32> {
+    agent_pid.filter(|pid| pty::offers_process_cwd(in_front(*pid), repo::process_stopped(*pid)))
+}
+
+/// Cwd de um split: a pasta real da sessão de origem; sem origem viva, ou
+/// sem leitura, fica o `requested` de sempre.
 fn inherited_shell_cwd(
     requested: Option<std::path::PathBuf>,
-    source_pid: Option<u32>,
+    source_cwd: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    source_pid.and_then(repo::process_cwd).or(requested)
+    source_cwd.or(requested)
 }
 
 fn session_cwd_of(state: &AppState, id: SessionId) -> Result<std::path::PathBuf, String> {
-    let pid = state
-        .pty_pool
-        .leader_pid(id)
-        .ok_or_else(|| format!("sessão sem processo vivo: {id}"))?;
-    repo::process_cwd(pid).ok_or_else(|| "cwd da sessão indisponível".to_string())
+    if state.pty_pool.leader_pid(id).is_none() {
+        return Err(format!("sessão sem processo vivo: {id}"));
+    }
+    session_foreground_cwd(state, id).ok_or_else(|| "cwd da sessão indisponível".to_string())
 }
 
 #[tauri::command]
@@ -7282,12 +7305,17 @@ fn session_bracketed_paste(state: State<'_, AppState>, id: SessionId) -> bool {
     state.pty_pool.bracketed_paste(id).unwrap_or(false)
 }
 
+/// Fora da main thread: `session_cwd_of` pode perguntar ao daemon qual grupo
+/// está na frente do terminal (até 1 s com ele travado).
 #[tauri::command]
-fn session_rel_path(state: State<'_, AppState>, id: SessionId, path: String) -> String {
-    match session_cwd_of(&state, id) {
+async fn session_rel_path(app: AppHandle, id: SessionId, path: String) -> String {
+    let fallback = path.clone();
+    off_main(app, move |_app, state| match session_cwd_of(&state, id) {
         Ok(cwd) => rich_input::rel_path(std::path::Path::new(&path), &cwd),
         Err(_) => path,
-    }
+    })
+    .await
+    .unwrap_or(fallback)
 }
 
 #[tauri::command]
@@ -10079,20 +10107,73 @@ async fn notification_permission() -> Option<notifications::permission::NotifyPe
 #[tauri::command]
 async fn permissions_status(app: AppHandle) -> Result<permissions::PermissionsReport, String> {
     off_main(app, |app, state| {
-        let dir = std::env::var_os("TYBA_DATA_DIR")
-            .map(std::path::PathBuf::from)
-            .or_else(|| app.path().app_data_dir().ok());
-        permissions::status(&state.sessions.live_local_spawns(), dir.as_deref())
+        permissions::status(
+            &state.sessions.live_local_spawns(),
+            permissions_data_dir(app).as_deref(),
+        )
     })
     .await
 }
 
-/// Abre o painel dos Ajustes da permissão (URL fixa por id).
+/// Abre o painel dos Ajustes da permissão (URL fixa por id) e, nas que se
+/// ligam arrastando o app para a lista, a janelinha encostada nele
+/// ([`permissions::helper`]).
 #[tauri::command]
-async fn permissions_open(id: permissions::PermissionId) -> Result<(), String> {
+async fn permissions_open(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: permissions::PermissionId,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || permissions::open(id))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    let reader = app.clone();
+    permissions::helper::open(&app, id, window.label(), move |id| {
+        let state = reader.state::<AppState>();
+        let report = permissions::status_of(
+            id,
+            &state.sessions.live_local_spawns(),
+            permissions_data_dir(&reader).as_deref(),
+        );
+        let read = report
+            .items
+            .first()
+            .map_or(permissions::PermissionState::Unknown, |i| i.state);
+        (read, report.stale_panes.len() as u32)
+    });
+    Ok(())
+}
+
+/// Onde fica o último estado do acesso total ao disco entre execuções.
+fn permissions_data_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    std::env::var_os("TYBA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| app.path().app_data_dir().ok())
+}
+
+/// A janelinha das permissões: o que ela mostra agora.
+#[tauri::command]
+fn permission_helper_view() -> Option<permissions::helper::HelperView> {
+    permissions::helper::view()
+}
+
+/// A janelinha das permissões: "Cancelar", "Ficar aqui", "Voltar ao TYBA".
+#[tauri::command]
+fn permission_helper_act(app: AppHandle, action: permissions::helper::HelperAction) {
+    permissions::helper::act(&app, action);
+}
+
+/// A janelinha das permissões mediu o cartão.
+#[tauri::command]
+fn permission_helper_fit(app: AppHandle, width: f64, height: f64) {
+    permissions::helper::fit(&app, width, height);
+}
+
+/// A janelinha das permissões: o ícone começou a ser arrastado. Síncrono de
+/// propósito: roda na main thread, com o evento do mouse ainda corrente.
+#[tauri::command]
+fn permission_helper_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    permissions::helper::drag(&window)
 }
 
 /// O pedido nativo do macOS (só microfone e notificações). Espera a resposta
@@ -15815,7 +15896,7 @@ pub fn run() {
         // app estar pronto, por baixo do splash.
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_denylist(&[splash::SPLASH_LABEL])
+                .with_denylist(&[splash::SPLASH_LABEL, permissions::helper::LABEL])
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all()
                         - tauri_plugin_window_state::StateFlags::VISIBLE,
@@ -15838,7 +15919,9 @@ pub fn run() {
                     }
                 }
             }
+            // A janelinha das permissões não é janela de layout.
             if matches!(event, tauri::WindowEvent::Focused(true))
+                && window.label() != permissions::helper::LABEL
                 && window.try_state::<AppState>().is_some()
             {
                 follow_window(
@@ -16848,6 +16931,10 @@ pub fn run() {
             permissions_open,
             permissions_request,
             permissions_reopen_stale,
+            permission_helper_view,
+            permission_helper_act,
+            permission_helper_fit,
+            permission_helper_drag,
             permissions_invite,
             list_approved_configs,
             splash::splash_done,
@@ -17493,42 +17580,116 @@ mod tests {
         history::LIVE.close(&id);
     }
 
+    /// Subshell `(cd ../web && claude)`: o agente roda noutra pasta que o
+    /// shell. A pasta da sessão é a do agente; agente morto, a do shell;
+    /// nenhum dos dois, nenhuma.
+    #[cfg(unix)]
     #[test]
-    fn split_inherits_the_kernel_cwd_of_the_source_process() {
+    fn foreground_cwd_prefers_the_agent_over_the_shell() {
         use std::process::{Command, Stdio};
 
-        let dir = std::env::temp_dir().join(format!("tyba-split-cwd-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let want = std::fs::canonicalize(&dir).unwrap();
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg("read _ || sleep 5")
-            .current_dir(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("spawn");
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        let base = std::env::temp_dir().join(format!("tyba-fg-cwd-{}", uuid::Uuid::new_v4()));
+        let (shell_dir, agent_dir) = (base.join("api"), base.join("web"));
+        std::fs::create_dir_all(&shell_dir).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let spawn_in = |dir: &std::path::Path| {
+            Command::new("sh")
+                .arg("-c")
+                .arg("read _ || sleep 5")
+                .current_dir(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("spawn")
+        };
+        let mut shell = spawn_in(&shell_dir);
+        let mut agent = spawn_in(&agent_dir);
+        let canon = |p: Option<std::path::PathBuf>| p.map(|p| std::fs::canonicalize(p).unwrap());
 
-        let fallback = Some(std::path::PathBuf::from("/repo/root"));
-        let got = inherited_shell_cwd(fallback.clone(), Some(child.id()));
+        let with_agent = canon(foreground_cwd(Some(agent.id()), Some(shell.id())));
+        let _ = agent.kill();
+        let _ = agent.wait();
+        let agent_gone = canon(foreground_cwd(Some(agent.id()), Some(shell.id())));
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let none = foreground_cwd(Some(agent.id()), Some(shell.id()));
 
-        let _ = child.kill();
-        let _ = child.wait();
-        // Origem morta: o pid não tem mais cwd, fica o pedido original.
-        let dead = inherited_shell_cwd(fallback.clone(), Some(child.id()));
-        let got = got.map(|p| std::fs::canonicalize(p).unwrap());
-        std::fs::remove_dir_all(&dir).ok();
-
-        assert_eq!(got, Some(want));
-        assert_eq!(dead, fallback);
+        assert_eq!(with_agent, Some(std::fs::canonicalize(&agent_dir).unwrap()));
+        assert_eq!(agent_gone, Some(std::fs::canonicalize(&shell_dir).unwrap()));
+        assert_eq!(none, None);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
     fn split_without_live_source_keeps_the_requested_cwd() {
-        let fallback = Some(std::path::PathBuf::from("/repo/root"));
-        assert_eq!(inherited_shell_cwd(fallback.clone(), None), fallback);
+        let requested = Some(std::path::PathBuf::from("/repo/root"));
+        let source = Some(std::path::PathBuf::from("/repo/web"));
+        assert_eq!(inherited_shell_cwd(requested.clone(), None), requested);
         assert_eq!(inherited_shell_cwd(None, None), None);
+        assert_eq!(inherited_shell_cwd(requested, source.clone()), source);
+    }
+
+    /// A régua do pane em `session_foreground_cwd`: o agente na frente e
+    /// rodando dá a pasta dele; suspenso, em segundo plano ou sem como
+    /// conferir, a do shell.
+    #[cfg(unix)]
+    #[test]
+    fn session_cwd_follows_the_agent_only_in_front_and_running() {
+        use std::process::{Command, Stdio};
+
+        let base = std::env::temp_dir().join(format!("tyba-front-{}", uuid::Uuid::new_v4()));
+        let (shell_dir, agent_dir) = (base.join("api"), base.join("web"));
+        std::fs::create_dir_all(&shell_dir).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let spawn_in = |dir: &std::path::Path| {
+            Command::new("sh")
+                .arg("-c")
+                .arg("read _ || sleep 5")
+                .current_dir(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("spawn")
+        };
+        let mut shell = spawn_in(&shell_dir);
+        let mut agent = spawn_in(&agent_dir);
+        let (s, a) = (shell.id(), agent.id());
+        let cwd = |in_front: Option<bool>| {
+            foreground_cwd(front_agent(Some(a), |_| in_front), Some(s))
+                .map(|p| std::fs::canonicalize(p).unwrap())
+        };
+        let wait_stopped = |want: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while repo::process_stopped(a) != Some(want) {
+                assert!(std::time::Instant::now() < deadline, "estado do agente");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        let in_front = cwd(Some(true));
+        let background = cwd(Some(false));
+        let unknown = cwd(None);
+        unsafe { libc::kill(a as libc::pid_t, libc::SIGSTOP) };
+        wait_stopped(true);
+        let suspended = cwd(Some(true));
+        unsafe { libc::kill(a as libc::pid_t, libc::SIGCONT) };
+        wait_stopped(false);
+        let resumed = cwd(Some(true));
+
+        for child in [&mut agent, &mut shell] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let (web, api) = (
+            Some(std::fs::canonicalize(&agent_dir).unwrap()),
+            Some(std::fs::canonicalize(&shell_dir).unwrap()),
+        );
+        std::fs::remove_dir_all(&base).ok();
+        assert_eq!(in_front, web, "na frente e rodando");
+        assert_eq!(background, api, "em segundo plano");
+        assert_eq!(unknown, api, "sem como conferir");
+        assert_eq!(suspended, api, "suspenso");
+        assert_eq!(resumed, web, "retomado");
     }
 
     /// Reabrir (Permissões do Mac): a pasta do processo, se existe; senão a
