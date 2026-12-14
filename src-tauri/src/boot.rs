@@ -108,6 +108,12 @@ pub struct BootGate {
     /// para quem observa.
     failure: Mutex<Option<Failure>>,
     changed: Condvar,
+    /// A thread de boot chegou ao fim pelo caminho normal (depois do
+    /// `restore_on_boot` do Orbit). Diferente do `ready`, que também abre no
+    /// pânico (`mark_failed`, `guard_boot`): quem precisa do que o boot
+    /// carregou — os literais do Orbit na redação, para o registro sair pelo
+    /// tailnet (S6) — pergunta [`BootGate::completed`].
+    completed: AtomicBool,
 }
 
 impl Default for BootGate {
@@ -122,7 +128,18 @@ impl BootGate {
             ready: AtomicBool::new(false),
             failure: Mutex::new(None),
             changed: Condvar::new(),
+            completed: AtomicBool::new(false),
         }
+    }
+
+    /// O boot terminou pelo caminho normal. Nunca no pânico.
+    pub fn mark_completed(&self) {
+        self.completed.store(true, Ordering::Release);
+    }
+
+    /// Ver o campo `completed`.
+    pub fn completed(&self) -> bool {
+        self.completed.load(Ordering::Acquire)
     }
 
     pub fn is_ready(&self) -> bool {
@@ -384,6 +401,22 @@ mod tests {
 
     /// O `guard_boot` chama `mark_ready` no caminho de unwind. A mensagem já
     /// gravada não pode sumir por causa disso.
+    /// S6: o boot que morre abre o `ready`, mas nunca o `completed` (o
+    /// portão do tailnet não serve o registro sem os literais do Orbit).
+    #[test]
+    fn a_failed_boot_is_ready_but_never_completed() {
+        let gate = BootGate::new();
+        assert!(!gate.completed());
+        gate.mark_failed("pânico");
+        gate.mark_ready();
+        assert!(gate.is_ready());
+        assert!(!gate.completed());
+        let ok = BootGate::new();
+        ok.mark_completed();
+        ok.mark_ready();
+        assert!(ok.completed());
+    }
+
     #[test]
     fn mark_ready_after_a_failure_does_not_erase_it() {
         let gate = BootGate::new();

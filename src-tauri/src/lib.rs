@@ -15161,6 +15161,12 @@ fn run_boot(
     // ali um `None` — estado não gerenciado ainda — deixava o portão fechado
     // para sempre sem nenhum sinal. Como parâmetro, não há caminho em que a
     // thread chegue até aqui sem ter o que abrir.
+    //
+    // `completed` só aqui, no caminho normal, depois do `restore_on_boot`
+    // (o `secret::fill` dos runs do Orbit que voltaram): é o que o portão do
+    // tailnet exige para servir o registro (S6). O pânico abre o `ready`,
+    // nunca o `completed`.
+    boot.mark_completed();
     boot.mark_ready();
     // Falha registrada ANTES da thread — banco degradado, ver `open_store` — só
     // pode virar aviso aqui: o `.setup()` roda antes de o webview existir, e um
@@ -16272,6 +16278,16 @@ pub fn run() {
                 let control_app = app.handle().clone();
                 let control_handler: cli::server::ControlHandler =
                     Arc::new(move |request, connected| {
+                        // S6: a lista de um aparelho pareado (`-S`) e os
+                        // aparelhos (`tyba hosts`), pelo tailnet. Antes de
+                        // tudo: um pedido com `-S` nunca age aqui (só o
+                        // `ls` vale, e só lê o outro lado).
+                        if let Some(server) = request.server.as_deref() {
+                            return tailnet::cli::listing(&control_app, &request.op, server);
+                        }
+                        if request.op == "hosts" {
+                            return tailnet::cli::hosts(&control_app);
+                        }
                         // Com `idempotency_key`, repetir devolve a resposta
                         // anterior em vez de digitar de novo.
                         if request.op == "run" {

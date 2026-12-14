@@ -80,6 +80,10 @@ pub fn install(app: &AppHandle, enabled: bool) {
         account: Box::new(account),
         hooks: Arc::new(crate::session::ensure_git_hooks),
         agent: Arc::new(local_agent),
+        registry: {
+            let app = app.clone();
+            Arc::new(move || registry_ready(&app))
+        },
         window: super::pairing::flow::WINDOW,
     };
     let handle = app.clone();
@@ -102,6 +106,23 @@ pub fn install(app: &AppHandle, enabled: bool) {
                 }
             });
     }
+}
+
+/// O portão serve a leitura do registro (S6) só depois do boot completo (os
+/// literais do Orbit das sessões que voltaram já estão na redação) e com o
+/// layout deste app gravando no registro do daemon (com a flag
+/// `sessions_in_daemon` desligada, ou degradado para o SQLite, o registro do
+/// daemon é uma cópia velha). Sem o estado do app ainda, não serve.
+fn registry_ready(app: &AppHandle) -> bool {
+    app.try_state::<crate::AppState>()
+        .is_some_and(|s| registry_servable(&s.boot, s.layout.in_daemon_registry()))
+}
+
+/// A regra do [`registry_ready`]: o boot **completo** (não só "pronto", que
+/// também abre quando a thread de boot morre antes do `restore_on_boot`) e
+/// o layout no registro do daemon. Fail-closed.
+fn registry_servable(boot: &crate::boot::BootGate, in_daemon_registry: bool) -> bool {
+    boot.completed() && in_daemon_registry
 }
 
 fn redact(s: &str) -> String {
@@ -241,6 +262,23 @@ pub async fn tailnet_device_sessions(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// S6: o boot que morre entre religar o registro e o `restore_on_boot`
+    /// do Orbit abre o `ready`, mas o portão não serve o registro; nem o
+    /// boot completo com o layout fora do daemon.
+    #[test]
+    fn a_failed_boot_never_serves_the_registry() {
+        let boot = crate::boot::BootGate::new();
+        assert!(!registry_servable(&boot, true), "boot em curso");
+        boot.mark_failed("pânico antes do restore_on_boot");
+        assert!(boot.is_ready());
+        assert!(!registry_servable(&boot, true), "boot que falhou");
+        let ok = crate::boot::BootGate::new();
+        ok.mark_completed();
+        ok.mark_ready();
+        assert!(registry_servable(&ok, true));
+        assert!(!registry_servable(&ok, false), "layout fora do daemon");
+    }
 
     fn mode(p: &std::path::Path, m: u32) {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
