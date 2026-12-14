@@ -933,21 +933,23 @@ while True:
     /// processo: quem escreve é um `sh` filho. Com `std::fs::write`, um
     /// fork de outro teste em paralelo herdava o fd de escrita até o exec
     /// dele, e o exec do script falhava com `ETXTBSY` ("Text file busy").
+    ///
+    /// O corpo vai como argumento, não por pipe: no macOS a `std` cria o pipe
+    /// e só depois marca `CLOEXEC`, e um fork de outro teste nesse meio
+    /// levava a ponta de escrita para um processo de fundo (o `relay.py` do
+    /// [`FakeHost`]) — o `cat` nunca via EOF e o `wait` travava.
     pub(in crate::remote) fn write_script(path: &Path, body: impl AsRef<str>) {
-        use std::io::Write;
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
             .arg(path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
+            .arg(body.as_ref())
+            .status()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(body.as_ref().as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success(), "script {}", path.display());
+        assert!(status.success(), "script {}", path.display());
     }
 
     /// Pasta privada curta: o `sun_path` não cabe no `TMPDIR` do macOS.

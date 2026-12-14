@@ -6272,6 +6272,32 @@ mod ephemeral_tests {
         assert_eq!(leader_state(std::process::id()), Leader::Gone, "o app");
     }
 
+    /// O flake do `exit_no_no_terminal_mata_os_jobs_do_shell`: o shell saiu
+    /// antes do `spawn` ler o SID dele. Zumbi não colhido segue dando o SID
+    /// (no macOS o `getsid` dele falha), senão o `exit` não varre nada.
+    #[cfg(unix)]
+    #[test]
+    fn lider_que_ja_saiu_ainda_da_o_sid() {
+        use super::session_kill::{leader_state, session_of_leader, Leader};
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("openpty");
+        let mut child = pair
+            .slave
+            .spawn_command(CommandBuilder::new("/usr/bin/true"))
+            .expect("spawn");
+        let pid = child.process_id().expect("pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while leader_state(pid) != Leader::ExitedUnreaped {
+            assert!(std::time::Instant::now() < deadline, "o líder não saiu");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sid = session_of_leader(pid);
+        let _ = child.wait();
+
+        assert_eq!(sid, Some(pid));
+    }
+
     #[cfg(unix)]
     #[test]
     fn nunca_varre_a_sessao_do_proprio_app() {
