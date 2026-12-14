@@ -2676,7 +2676,10 @@ export interface TestReport {
   passed: number;
   failed: number;
   duration?: string | null;
-  /** Com falha primeiro; arquivo ou módulo, o que o executor der. */
+  /** Quantos arquivos ou módulos rodaram; 0 quando não se sabe. */
+  groups_total: number;
+  /** Com falha primeiro; arquivo ou módulo, o que o executor der. O de
+   * nome vazio junta as falhas sem arquivo conhecido. */
   groups: TestGroup[];
 }
 

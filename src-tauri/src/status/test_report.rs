@@ -10,6 +10,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::Serialize;
 
+use crate::session::redact::redact;
+
 /// Regex estática, compilada na primeira vez.
 macro_rules! re {
     ($name:ident, $pat:expr) => {
@@ -24,6 +26,8 @@ pub const MAX_GROUPS: usize = 50;
 pub const MAX_FAILURES: usize = 20;
 /// Teto da primeira linha do erro, em caracteres.
 pub const MAX_ERROR_CHARS: usize = 200;
+/// Teto do nome de um grupo ou de uma falha, em caracteres.
+pub const MAX_NAME_CHARS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestReport {
@@ -35,8 +39,12 @@ pub struct TestReport {
     /// O tempo como o executor escreveu (`0.40s`, `1.9s`), se escreveu.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<String>,
+    /// Quantos arquivos ou módulos rodaram: o que o executor declara (bun,
+    /// vitest, jest) ou os grupos vistos antes do corte; 0 quando não se sabe.
+    pub groups_total: u32,
     /// Arquivos (bun, vitest, jest, pytest) ou módulos (cargo, go). Os que
-    /// têm falha vêm primeiro; dentro de cada parte, a ordem da saída.
+    /// têm falha vêm primeiro; dentro de cada parte, a ordem da saída. Um
+    /// grupo de nome vazio junta as falhas sem arquivo conhecido.
     pub groups: Vec<TestGroup>,
 }
 
@@ -65,12 +73,13 @@ pub struct TestFailure {
 /// `None` quando a saída não é de um executor conhecido.
 pub fn parse(lines: &[String]) -> Option<TestReport> {
     re!(ANSI, r"\x1b\[[0-9;?]*[A-Za-z]");
+    // Tirar o ANSI pode juntar um segredo que o redator não viu inteiro
+    // (`\x1b[31msk-…`): a linha limpa passa de novo pela redação.
     let clean: Vec<String> = lines
         .iter()
         .map(|l| {
-            ANSI.replace_all(l, "")
-                .trim_end_matches(['\r', '\n'])
-                .to_string()
+            let plain = ANSI.replace_all(l, "");
+            redact(plain.trim_end_matches(['\r', '\n'])).into_owned()
         })
         .collect();
     // Cada executor exige a própria assinatura; a ordem só desempata o
@@ -116,7 +125,7 @@ impl Groups {
             return i;
         }
         self.list.push(GroupAcc {
-            name: name.to_string(),
+            name: cut(name, MAX_NAME_CHARS),
             ..Default::default()
         });
         let i = self.list.len() - 1;
@@ -131,7 +140,7 @@ impl Groups {
             Some(&fi) => fi,
             None => {
                 g.failures.push(TestFailure {
-                    name: name.to_string(),
+                    name: cut(name, MAX_NAME_CHARS),
                     error: None,
                 });
                 let fi = g.failures.len() - 1;
@@ -168,6 +177,8 @@ impl Groups {
         }
     }
 
+    /// `declared`: quantos arquivos o executor diz que rodaram; sem isso,
+    /// os grupos vistos (sem o de nome vazio), antes do corte.
     fn finish(
         self,
         runner: &str,
@@ -175,13 +186,22 @@ impl Groups {
         passed: u32,
         failed: u32,
         duration: Option<String>,
+        declared: Option<u32>,
     ) -> Option<TestReport> {
         if total == 0 {
             return None;
         }
+        let groups_total = declared.unwrap_or_else(|| {
+            let seen = self.list.iter().filter(|g| !g.name.is_empty()).count();
+            seen.try_into().unwrap_or(u32::MAX)
+        });
         let mut bad = Vec::new();
         let mut good = Vec::new();
         for g in self.list {
+            // O grupo sem nome só existe para guardar falha.
+            if g.name.is_empty() && g.failures.is_empty() {
+                continue;
+            }
             let failed = g
                 .failed
                 .max(g.failures.len().try_into().unwrap_or(u32::MAX));
@@ -208,6 +228,7 @@ impl Groups {
             passed,
             failed,
             duration,
+            groups_total,
             groups: bad,
         })
     }
@@ -216,15 +237,17 @@ impl Groups {
 /// A linha do erro aparada e cortada em `MAX_ERROR_CHARS` caracteres.
 fn cut_error(s: &str) -> Option<String> {
     let s = s.trim();
-    if s.is_empty() {
-        return None;
+    (!s.is_empty()).then(|| cut(s, MAX_ERROR_CHARS))
+}
+
+/// `s` com no máximo `max` caracteres; o corte termina em `…`.
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
     }
-    if s.chars().count() <= MAX_ERROR_CHARS {
-        return Some(s.to_string());
-    }
-    let mut out: String = s.chars().take(MAX_ERROR_CHARS - 1).collect();
+    let mut out: String = s.chars().take(max - 1).collect();
     out.push('…');
-    Some(out)
+    out
 }
 
 fn num(s: &str) -> u32 {
@@ -337,7 +360,7 @@ fn parse_cargo(lines: &[String]) -> Option<TestReport> {
             .map(|s| format!("{s:.2}s")),
     };
     let total = passed.saturating_add(failed).saturating_add(ignored);
-    g.finish("cargo", total, passed, failed, duration)
+    g.finish("cargo", total, passed, failed, duration, None)
 }
 
 /// Grupo e nome curto de um teste do cargo.
@@ -451,12 +474,19 @@ fn parse_go(lines: &[String]) -> Option<TestReport> {
     }
     if verbose {
         let total = tests.0.saturating_add(tests.1).saturating_add(tests.2);
-        g.finish("go", total, tests.0, tests.1, None)
+        g.finish("go", total, tests.0, tests.1, None, None)
     } else {
         for gr in &mut g.list {
             gr.counted = false;
         }
-        g.finish("go", pkgs.0.saturating_add(pkgs.1), pkgs.0, pkgs.1, None)
+        g.finish(
+            "go",
+            pkgs.0.saturating_add(pkgs.1),
+            pkgs.0,
+            pkgs.1,
+            None,
+            None,
+        )
     }
 }
 
@@ -586,7 +616,7 @@ fn parse_pytest(lines: &[String]) -> Option<TestReport> {
         }
     }
     let (passed, failed, total, duration) = result?;
-    g.finish("pytest", total, passed, failed, Some(duration))
+    g.finish("pytest", total, passed, failed, Some(duration), None)
 }
 
 // ---------------------------------------------------------------------------
@@ -628,18 +658,20 @@ fn parse_vitest(lines: &[String]) -> Option<TestReport> {
     re!(DURATION, r"^\s*Duration\s+(\S+)");
     re!(TESTS_ITEM, r"^(\d+) tests?$");
 
-    let mut files_seen = false;
+    let mut files: Option<u32> = None;
     let mut tests: Option<(u32, u32, u32)> = None;
     let mut duration = None;
     let mut current_file: Option<usize> = None;
-    let mut fallback: Vec<(usize, String)> = Vec::new();
+    let mut fallback: Vec<(Option<usize>, String)> = Vec::new();
     let mut pending: Vec<(usize, usize)> = Vec::new();
     let mut any_fail_header = false;
     let mut g = Groups::default();
 
     for line in lines {
         if let Some(c) = FILES_SUM.captures(line) {
-            files_seen |= counts(&c[1], " | ").is_some();
+            if counts(&c[1], " | ").is_some() {
+                files = Some(num(&c[2]));
+            }
         } else if let Some(c) = TESTS_SUM.captures(line) {
             if let Some((p, f)) = counts(&c[1], " | ") {
                 tests = Some((num(&c[2]), p, f));
@@ -686,22 +718,20 @@ fn parse_vitest(lines: &[String]) -> Option<TestReport> {
                 g.set_error(gi, fi, line);
             }
         } else if let Some(c) = TEST_X.captures(line) {
-            if let Some(gi) = current_file {
-                fallback.push((gi, c[1].to_string()));
-            }
+            fallback.push((current_file, c[1].to_string()));
         }
     }
     let (total, passed, failed) = tests?;
-    if !files_seen {
-        return None;
-    }
+    let files = files?;
     if !any_fail_header {
         // Sem o bloco de falhas, os `×` da lista dão ao menos o nome.
+        // Sem o arquivo (saída cortada), a falha vai para o grupo sem nome.
         for (gi, name) in fallback {
+            let gi = gi.unwrap_or_else(|| g.get(""));
             g.fail(gi, &name, None);
         }
     }
-    g.finish("vitest", total, passed, failed, duration)
+    g.finish("vitest", total, passed, failed, duration, Some(files))
 }
 
 // ---------------------------------------------------------------------------
@@ -719,10 +749,11 @@ fn parse_jest(lines: &[String]) -> Option<TestReport> {
     );
     re!(BULLET, r"^\s*● (.+)$");
     re!(SUITES_SUM, r"^Test Suites:\s+(.+)$");
+    re!(SUITES_TOTAL, r"(\d+) total$");
     re!(TESTS_SUM, r"^Tests:\s+(.+), (\d+) total$");
     re!(TIME, r"^Time:\s+(.+)$");
 
-    let mut suites_seen = false;
+    let mut suites: Option<u32> = None;
     let mut tests: Option<(u32, u32, u32)> = None;
     let mut duration = None;
     let mut current_file: Option<usize> = None;
@@ -738,7 +769,9 @@ fn parse_jest(lines: &[String]) -> Option<TestReport> {
             }
         }
         if let Some(c) = SUITES_SUM.captures(line) {
-            suites_seen |= counts(&c[1], ", ").is_some();
+            if counts(&c[1], ", ").is_some() {
+                suites = Some(SUITES_TOTAL.captures(&c[1]).map_or(0, |t| num(&t[1])));
+            }
         } else if let Some(c) = TESTS_SUM.captures(line) {
             if let Some((p, f)) = counts(&c[1], ", ") {
                 tests = Some((num(&c[2]), p, f));
@@ -752,9 +785,8 @@ fn parse_jest(lines: &[String]) -> Option<TestReport> {
             if name.starts_with("Console") {
                 continue;
             }
-            if let Some(gi) = current_file {
-                awaiting = g.fail(gi, name, None).map(|fi| (gi, fi));
-            }
+            let gi = current_file.unwrap_or_else(|| g.get(""));
+            awaiting = g.fail(gi, name, None).map(|fi| (gi, fi));
         } else if let Some(c) = CASE.captures(line) {
             if let Some(gi) = current_file {
                 let o = match &c[1] {
@@ -767,10 +799,8 @@ fn parse_jest(lines: &[String]) -> Option<TestReport> {
         }
     }
     let (total, passed, failed) = tests?;
-    if !suites_seen {
-        return None;
-    }
-    g.finish("jest", total, passed, failed, duration)
+    let suites = suites?;
+    g.finish("jest", total, passed, failed, duration, Some(suites))
 }
 
 // ---------------------------------------------------------------------------
@@ -778,10 +808,16 @@ fn parse_jest(lines: &[String]) -> Option<TestReport> {
 //
 // Grupo = arquivo (linha `caminho/a.test.ts:`). Assinatura: `Ran N tests
 // across M files.`. O erro do bun vem ANTES do `(fail)`: a última linha
-// `error: …` desde o teste anterior.
+// `error: …` desde o teste anterior. No modo agente (`CLAUDECODE=1`) o bun
+// só escreve os arquivos com falha e as linhas `(fail)`: sem nenhum
+// `(pass)` na saída, não há passaram/total por arquivo. Falha sem arquivo
+// (saída cortada por `tail`) vai para o grupo sem nome.
 
 fn parse_bun(lines: &[String]) -> Option<TestReport> {
-    re!(RAN, r"^Ran (\d+) tests? across \d+ files?\.(?: \[(.+)\])?$");
+    re!(
+        RAN,
+        r"^Ran (\d+) tests? across (\d+) files?\.(?: \[(.+)\])?$"
+    );
     re!(PASS_N, r"^\s*(\d+) pass$");
     re!(FAIL_N, r"^\s*(\d+) fail$");
     re!(HEADER, r"^(\S+\.[cm]?[jt]sx?):$");
@@ -792,46 +828,71 @@ fn parse_bun(lines: &[String]) -> Option<TestReport> {
     re!(ERROR, r"^(?:error|\w*Error): ");
     re!(TAIL, r"^\d+ tests? (?:failed|skipped|todo):$");
 
-    let mut ran: Option<(u32, Option<String>)> = None;
+    let mut ran: Option<(u32, u32, Option<String>)> = None;
     let (mut passed, mut failed) = (None, None);
     let mut current_file: Option<usize> = None;
+    let mut in_tail = false;
+    let mut any_pass = false;
     let mut last_error: Option<String> = None;
     let mut g = Groups::default();
 
     for line in lines {
         if let Some(c) = RAN.captures(line) {
-            ran = Some((num(&c[1]), c.get(2).map(|m| m.as_str().to_string())));
+            ran = Some((
+                num(&c[1]),
+                num(&c[2]),
+                c.get(3).map(|m| m.as_str().to_string()),
+            ));
         } else if let Some(c) = PASS_N.captures(line) {
             passed = Some(num(&c[1]));
         } else if let Some(c) = FAIL_N.captures(line) {
             failed = Some(num(&c[1]));
         } else if let Some(c) = HEADER.captures(line) {
             current_file = Some(g.get(&c[1]));
+            in_tail = false;
             last_error = None;
         } else if TAIL.is_match(line) {
-            // O bun repete as falhas no fim; já foram contadas.
             current_file = None;
+            in_tail = true;
         } else if let Some(c) = CASE.captures(line) {
             let error = last_error.take();
-            let Some(gi) = current_file else {
+            let fail = matches!(&c[1], "(fail)" | "✗");
+            if in_tail {
+                // O bun repete as falhas no fim: só entra a que a saída
+                // cortada não mostrou antes.
+                if fail && !g.list.iter().any(|gr| gr.seen.contains_key(&c[2])) {
+                    let gi = g.get("");
+                    g.fail(gi, &c[2], None);
+                }
                 continue;
-            };
-            match &c[1] {
-                "(pass)" | "✓" => g.count(gi, Outcome::Pass),
-                "(fail)" | "✗" => {
+            }
+            match (&c[1], current_file) {
+                ("(pass)" | "✓", Some(gi)) => {
+                    any_pass = true;
+                    g.count(gi, Outcome::Pass);
+                }
+                ("(pass)" | "✓", None) => any_pass = true,
+                _ if fail => {
+                    let gi = current_file.unwrap_or_else(|| g.get(""));
                     g.count(gi, Outcome::Fail);
                     g.fail(gi, &c[2], error.as_deref());
                 }
-                _ => g.count(gi, Outcome::Other),
+                (_, Some(gi)) => g.count(gi, Outcome::Other),
+                (_, None) => {}
             }
         } else if ERROR.is_match(line) {
             last_error = Some(line.clone());
         }
     }
-    let (total, duration) = ran?;
+    let (total, files, duration) = ran?;
+    for gr in &mut g.list {
+        if !any_pass || gr.name.is_empty() {
+            gr.counted = false;
+        }
+    }
     let passed = passed.unwrap_or(0);
     let failed = failed.unwrap_or(0);
-    g.finish("bun", total, passed, failed, duration)
+    g.finish("bun", total, passed, failed, duration, Some(files))
 }
 
 #[cfg(test)]
@@ -1294,6 +1355,142 @@ Ran 3 tests across 2 files. [20.00ms]
         assert_eq!(r.groups[1].name, "src/a.test.ts");
     }
 
+    // Modo agente (`CLAUDECODE=1`): sem `(pass)` nem cabeçalho de arquivo verde.
+    const BUN_AGENT_GREEN: &str = "\
+bun test v1.4.0 (0000000a)
+
+ 12 pass
+ 0 fail
+ 30 expect() calls
+Ran 12 tests across 4 files. [80.00ms]
+";
+
+    const BUN_AGENT_FAIL: &str = "\
+bun test v1.4.0 (0000000a)
+
+src/lib/math.test.ts:
+1 | import { expect, test } from \"bun:test\";
+2 | test(\"divides\", () => { expect(1 / 1).toBe(2); });
+                                          ^
+error: expect(received).toBe(expected)
+
+Expected: 2
+Received: 1
+
+      at <anonymous> (/home/dev/demo/src/lib/math.test.ts:2:43)
+(fail) divides [0.20ms]
+
+ 11 pass
+ 1 fail
+ 30 expect() calls
+Ran 12 tests across 4 files. [85.00ms]
+";
+
+    /// O mesmo com `| tail -6`: o cabeçalho do arquivo ficou de fora.
+    const BUN_AGENT_TAIL: &str = "\
+(fail) divides [0.20ms]
+
+ 11 pass
+ 1 fail
+ 30 expect() calls
+Ran 12 tests across 4 files. [85.00ms]
+";
+
+    #[test]
+    fn bun_agent_mode() {
+        let r = report(BUN_AGENT_GREEN);
+        assert_eq!(
+            (r.total, r.passed, r.failed, r.groups_total),
+            (12, 12, 0, 4)
+        );
+        assert!(r.groups.is_empty());
+
+        let r = report(BUN_AGENT_FAIL);
+        assert_eq!(
+            (r.total, r.passed, r.failed, r.groups_total),
+            (12, 11, 1, 4)
+        );
+        assert_eq!(r.groups.len(), 1);
+        let g = &r.groups[0];
+        assert_eq!(g.name, "src/lib/math.test.ts");
+        // Sem `(pass)` na saída não se sabe quantos passaram no arquivo.
+        assert_eq!((g.passed, g.total, g.failed), (None, None, 1));
+        assert_eq!(g.failures[0].name, "divides");
+        assert_eq!(
+            g.failures[0].error.as_deref(),
+            Some("error: expect(received).toBe(expected)")
+        );
+
+        let r = report(BUN_AGENT_TAIL);
+        assert_eq!((r.failed, r.groups_total), (1, 4));
+        assert_eq!(r.groups.len(), 1);
+        let g = &r.groups[0];
+        assert_eq!(g.name, "");
+        assert_eq!((g.passed, g.total, g.failed), (None, None, 1));
+        assert_eq!(g.failures[0].name, "divides");
+    }
+
+    /// A repetição das falhas no fim entra só quando a saída cortada não a
+    /// mostrou antes.
+    #[test]
+    fn bun_tail_repeat_is_not_counted_twice() {
+        let r = report(BUN_FAIL);
+        assert!(r.groups.iter().all(|g| !g.name.is_empty()));
+        let cut = "1 tests failed:\n(fail) math > divides [0.30ms]\n\n 2 pass\n 1 fail\nRan 3 tests across 2 files. [20.00ms]";
+        let r = report(cut);
+        assert_eq!(r.groups.len(), 1);
+        assert_eq!(r.groups[0].name, "");
+        assert_eq!(r.groups[0].failures[0].name, "math > divides");
+    }
+
+    #[test]
+    fn groups_total_is_what_the_runner_declares() {
+        assert_eq!(report(BUN_GREEN).groups_total, 2);
+        assert_eq!(
+            report(VITEST_GREEN).groups_total,
+            report(VITEST_GREEN).groups.len() as u32
+        );
+        assert_eq!(
+            report(JEST_FAIL).groups_total,
+            report(JEST_FAIL).groups.len() as u32
+        );
+        assert_eq!(
+            report(CARGO_GREEN).groups_total,
+            report(CARGO_GREEN).groups.len() as u32
+        );
+    }
+
+    #[test]
+    fn jest_failure_without_a_file_is_kept() {
+        let s = "  ● math › divides\n\n    expect(received).toBe(expected)\n\nTest Suites: 1 failed, 2 passed, 3 total\nTests:       1 failed, 5 passed, 6 total\nTime:        1.2 s";
+        let r = report(s);
+        assert_eq!(r.groups_total, 3);
+        assert_eq!(r.groups.len(), 1);
+        assert_eq!(r.groups[0].name, "");
+        assert_eq!(r.groups[0].failures[0].name, "math › divides");
+    }
+
+    /// Tirar o ANSI não pode juntar um segredo que a redação deixou passar.
+    #[test]
+    fn secret_joined_by_ansi_removal_is_redacted() {
+        let s = "src/a.test.ts:\nError: bad key \x1b[31msk-SYNTHETICabcdefghijklmnop1234\x1b[39m\n(fail) reads the key [0.10ms]\n\n 0 pass\n 1 fail\nRan 1 test across 1 file. [1.00ms]";
+        let r = report(s);
+        let e = r.groups[0].failures[0].error.as_deref().unwrap_or_default();
+        assert!(e.starts_with("Error: bad key"), "{e}");
+        assert!(!e.contains("sk-SYNTH"), "{e}");
+    }
+
+    #[test]
+    fn long_names_are_capped() {
+        let long = "x".repeat(500);
+        let s = format!("running 1 test\ntest {long}::{long} ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s");
+        let r = report(&s);
+        let g = &r.groups[0];
+        assert_eq!(g.name.chars().count(), MAX_NAME_CHARS);
+        assert!(g.name.ends_with('…'));
+        assert_eq!(g.failures[0].name.chars().count(), MAX_NAME_CHARS);
+    }
+
     #[test]
     fn not_tests_are_none() {
         let ls = "total 16\ndrwxr-xr-x  4 dev staff  128 Dec 13 10:00 .\n-rw-r--r--  1 dev staff   42 Dec 13 10:00 test_result.txt";
@@ -1334,6 +1531,7 @@ Ran 3 tests across 2 files. [20.00ms]
         let r = report(&s);
         assert_eq!(r.groups.len(), MAX_GROUPS);
         assert_eq!(r.groups[0].name, "m0");
+        assert_eq!(r.groups_total, 51);
 
         let long = "é".repeat(500);
         let mut s = String::from("running 25 tests\n");

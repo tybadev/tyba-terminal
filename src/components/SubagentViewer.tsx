@@ -212,17 +212,25 @@ function TestList({ report }: { report: TestReport }) {
           <span className="text-tyba-red">✗ {report.failed}</span>
         )}
         <span className="ml-auto text-tyba-text-faint">
-          {t(`subagentTests${unit}`, { count: report.groups.length })}
-          {report.duration ? ` · ${report.duration}` : ""}
+          {[
+            report.groups_total > 0 &&
+              t(`subagentTests${unit}`, { count: report.groups_total }),
+            report.duration,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         </span>
       </div>
       {failing.map((g) => (
         <div key={g.name}>
-          <div className="flex items-center gap-2 pt-[3px] text-tyba-red">
-            <span className="w-3 text-center">✗</span>
-            <span className="min-w-0 flex-1 truncate">{g.name}</span>
-            <span className="text-tyba-text-faint">{count(g)}</span>
-          </div>
+          {/* Falha sem arquivo conhecido (saída cortada): sem cabeçalho. */}
+          {g.name && (
+            <div className="flex items-center gap-2 pt-[3px] text-tyba-red">
+              <span className="w-3 text-center">✗</span>
+              <span className="min-w-0 flex-1 truncate">{g.name}</span>
+              <span className="text-tyba-text-faint">{count(g)}</span>
+            </div>
+          )}
           {g.failures.map((f, i) => (
             <div key={i} className="py-0.5 pl-5 text-tyba-red">
               ✗ {f.name}
@@ -310,7 +318,7 @@ function StepBody({
   let hidden = 0;
   let isDiff = false;
   let isTest = false;
-  const tests = !diff && result && !open ? (result.tests ?? null) : null;
+  const tests = !diff && result ? (result.tests ?? null) : null;
   if (diff) {
     isDiff = true;
     head = `+${diff.added} −${diff.removed}`;
@@ -321,10 +329,16 @@ function StepBody({
     if (!live) return null;
     head = use?.runs_tests ? t("subagentTestsLater") : t("subagentRunning");
   } else if (tests) {
-    // A lista resume; a saída inteira segue no "+ N linhas da saída".
+    // A lista resume; a saída inteira segue no "+ N linhas da saída", sem
+    // a linha que já está no topo.
     const all = result.output_lines ?? [];
-    head = [...all].reverse().find((l) => l.trim()) ?? null;
-    hidden = Math.max(result.output_total ?? all.length, all.length);
+    let at = all.length - 1;
+    while (at >= 0 && !all[at].trim()) at--;
+    head = at >= 0 ? all[at] : null;
+    lines = open ? all.filter((_, i) => i !== at) : [];
+    hidden =
+      Math.max(result.output_total ?? all.length, all.length) -
+      (at >= 0 ? 1 : 0);
   } else if (name === "Read" && !result.is_error) {
     head = t("subagentReadLines", { count: result.output_total ?? 0 });
   } else {

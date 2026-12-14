@@ -196,6 +196,7 @@ describe("testRows", () => {
     total: groups.length * 3,
     passed: 0,
     failed: 0,
+    groups_total: groups.length,
     groups,
   });
 
@@ -211,6 +212,12 @@ describe("testRows", () => {
     expect(r.failing.map((x) => x.name)).toEqual(["x"]);
     expect(r.greenShown.map((x) => x.name)).toEqual(["a"]);
     expect(r.greenHidden).toBe(2);
+  });
+
+  test("falha sem arquivo (grupo sem nome) fica entre as falhas", () => {
+    const r = testRows(report([g("", 1), g("a", 0)]), false);
+    expect(r.failing.map((x) => x.name)).toEqual([""]);
+    expect(r.greenShown.map((x) => x.name)).toEqual(["a"]);
   });
 
   test("aberto mostra todos", () => {
