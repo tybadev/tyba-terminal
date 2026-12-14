@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "permission-helper",
-  "description": "A janelinha encostada nos Ajustes do Sistema (Permissões do Mac): só ouve o próprio estado e o tema",
+  "description": "A janelinha encostada nos Ajustes do Sistema (Permissões do Mac): acrescenta só os eventos (o próprio estado e o tema). Os comandos do app não têm manifesto de ACL, então ela chama qualquer um, como as tyba-*",
   "windows": ["permission-helper"],
   "permissions": ["core:event:default"]
 }

@@ -2423,6 +2423,16 @@ html {
   82% { transform: translate(var(--tyba-ghost-dx), 60px) scale(0.45); opacity: 0; }
   100% { opacity: 0; }
 }
+/* A barra da M2b enche junto com a contagem até voltar ao TYBA. */
+.tyba-perm-return {
+  width: 100%;
+  animation: tyba-perm-return linear both;
+}
+@keyframes tyba-perm-return {
+  from { width: var(--tyba-return-from); }
+  to { width: 100%; }
+}
 @media (prefers-reduced-motion: reduce) {
   .tyba-perm-ghost { animation: none; display: none; }
+  .tyba-perm-return { animation: none; width: var(--tyba-return-from); }
 }

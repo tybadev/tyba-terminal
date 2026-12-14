@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import type { PermissionHelperView } from "./ipc";
-import { helperFooter, movedEnough, returnProgress } from "./permissionHelper";
+import { helperFooter, movedEnough, returnBar } from "./permissionHelper";
 
 const view = (over: Partial<PermissionHelperView> = {}): PermissionHelperView => ({
   id: "full_disk_access",
@@ -28,17 +28,18 @@ describe("helperFooter", () => {
   });
 });
 
-describe("returnProgress", () => {
-  it("avança um terço por leitura até encher", () => {
-    expect(returnProgress(3)).toBeCloseTo(1 / 3);
-    expect(returnProgress(2)).toBeCloseTo(2 / 3);
-    expect(returnProgress(1)).toBe(1);
+describe("returnBar", () => {
+  it("começa onde a contagem está e enche só no fim dela", () => {
+    expect(returnBar(3)).toEqual({ from: 0, seconds: 3 });
+    expect(returnBar(2).from).toBeCloseTo(1 / 3);
+    expect(returnBar(2).seconds).toBe(2);
+    expect(returnBar(1).from).toBeCloseTo(2 / 3);
+    expect(returnBar(1).seconds).toBe(1);
   });
 
-  it("fica vazia sem contagem e nunca passa dos limites", () => {
-    expect(returnProgress(null)).toBe(0);
-    expect(returnProgress(0)).toBe(1);
-    expect(returnProgress(9)).toBe(0);
+  it("nunca sai dos limites", () => {
+    expect(returnBar(0)).toEqual({ from: 1, seconds: 0 });
+    expect(returnBar(9)).toEqual({ from: 0, seconds: 3 });
   });
 });
 

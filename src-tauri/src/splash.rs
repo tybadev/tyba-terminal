@@ -86,7 +86,8 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, boot_json: &str) {
 }
 
 /// Esconde fechar, minimizar e zoom (os botões nativos da barra sobreposta).
-/// Roda na thread principal: [`open`] é chamado no `.setup()`.
+/// Só na thread principal: [`open`] é chamado no `.setup()`, e a janelinha
+/// das permissões (`permissions::helper`) chama por `run_on_main_thread`.
 #[cfg(target_os = "macos")]
 pub(crate) fn hide_window_buttons<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     use objc2::msg_send;

@@ -27,10 +27,15 @@ export function helperFooter(view: PermissionHelperView): HelperFooter {
   return view.readable ? "waiting" : "manual";
 }
 
-/** Quanto da barra da M2b já andou (0 a 1): cada leitura avança um terço. */
-export function returnProgress(returnIn: number | null): number {
-  if (returnIn === null) return 0;
-  return Math.min(1, Math.max(0, (RETURN_SECS - returnIn + 1) / RETURN_SECS));
+/**
+ * A barra da M2b anda junto com a contagem real: do ponto em que a página
+ * a vê pela primeira vez até encher no instante em que o core fecha a
+ * janelinha. Com "3 s" na tela começa vazia; com "1 s", em dois terços. Nunca
+ * está cheia enquanto ainda falta um segundo.
+ */
+export function returnBar(returnIn: number): { from: number; seconds: number } {
+  const left = Math.min(RETURN_SECS, Math.max(0, returnIn));
+  return { from: (RETURN_SECS - left) / RETURN_SECS, seconds: left };
 }
 
 /** O mouse andou o bastante, com o botão apertado, para começar o arraste. */

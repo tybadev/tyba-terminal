@@ -22,8 +22,10 @@ use tauri::{Emitter, Manager};
 
 use super::{PermissionId, PermissionState};
 
-/// Label da janela. Fora do `tyba-*` das capabilities: ela tem a sua, só com
-/// eventos (`capabilities/permission-helper.json`).
+/// Label da janela. Fora do `tyba-*` das capabilities: a sua
+/// (`capabilities/permission-helper.json`) só acrescenta os eventos. Os
+/// comandos do app não têm manifesto de ACL, então ela chama qualquer um,
+/// como as `tyba-*`; os da janelinha conferem o label onde importa (arraste).
 pub const LABEL: &str = "permission-helper";
 /// O estado novo da janelinha, só para ela.
 pub const EVENT_VIEW: &str = "permission-helper://view";
@@ -195,6 +197,9 @@ pub fn clamp_size(w: f64, h: f64) -> (f64, f64) {
     (fit(w, MAX_W), fit(h, MAX_H))
 }
 
+/// O tamanho até a página medir o cartão.
+const DEFAULT_SIZE: (f64, f64) = (300.0, 260.0);
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Current {
     /// Muda a cada [`open`]: o laço de uma janelinha substituída sai.
@@ -212,6 +217,65 @@ fn current() -> std::sync::MutexGuard<'static, Option<Current>> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Um "Abrir Ajustes" de `id` vindo da janela `origin`: com janelinha, ela
+/// passa a ser desta permissão (geração nova, mesmo tamanho); sem, a que
+/// estava aberta sai, para não ficar encostada no painel errado. `true`:
+/// começar a releitura.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn begin(slot: &mut Option<Current>, id: PermissionId, origin: &str, generation: u64) -> bool {
+    if !has_helper(id) {
+        *slot = None;
+        return false;
+    }
+    let size = slot.as_ref().map_or(DEFAULT_SIZE, |c| c.size);
+    *slot = Some(Current {
+        generation,
+        view: HelperView::new(id),
+        origin: origin.to_string(),
+        size,
+    });
+    true
+}
+
+/// O que fazer com a janela nesta volta do laço.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Show {
+    /// Os Ajustes ainda não apareceram: esperar.
+    Wait,
+    Build,
+    /// Encostar de novo e mandar a vista.
+    Move,
+    /// Fechada por fora (menu "Fechar janela"): conta como "Cancelar".
+    Closed,
+}
+
+/// `seen`: esta geração já viu a janela viva. Os Ajustes levam um instante
+/// para abrir: a janelinha espera até dois segundos por eles antes de ir
+/// para a borda da tela.
+pub fn show_step(seen: bool, exists: bool, settings_found: bool, ticks: u32) -> Show {
+    match (seen, exists) {
+        (_, true) => Show::Move,
+        (true, false) => Show::Closed,
+        (false, false) if settings_found || ticks >= 2 => Show::Build,
+        _ => Show::Wait,
+    }
+}
+
+/// A janela do TYBA que volta para a frente: a que abriu, senão a `main`,
+/// senão a primeira `tyba-*` viva.
+pub fn back_target<'a>(origin: &str, alive: &'a [String]) -> Option<&'a str> {
+    let find = |label: &str| alive.iter().find(|l| *l == label).map(String::as_str);
+    find(origin)
+        .filter(|l| *l != LABEL)
+        .or_else(|| find("main"))
+        .or_else(|| {
+            alive
+                .iter()
+                .find(|l| l.starts_with("tyba-"))
+                .map(String::as_str)
+        })
+}
+
 /// O que a página mostra agora (`None`: nenhuma janelinha aberta).
 pub fn view() -> Option<HelperView> {
     current().as_ref().map(|c| c.view.clone())
@@ -224,19 +288,18 @@ pub fn open<F>(app: &AppHandle, id: PermissionId, origin: &str, read: F)
 where
     F: Fn(PermissionId) -> (PermissionState, u32) + Send + 'static,
 {
-    if !has_helper(id) || origin == LABEL {
+    if origin == LABEL {
         return;
     }
     #[cfg(target_os = "macos")]
     {
         let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-        let size = current().as_ref().map_or((300.0, 260.0), |c| c.size);
-        *current() = Some(Current {
-            generation,
-            view: HelperView::new(id),
-            origin: origin.to_string(),
-            size,
-        });
+        if !begin(&mut current(), id, origin, generation) {
+            if let Some(window) = app.get_webview_window(LABEL) {
+                let _ = window.close();
+            }
+            return;
+        }
         let app = app.clone();
         let spawned = std::thread::Builder::new()
             .name("tyba-permission-helper".into())
@@ -247,7 +310,7 @@ where
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, read, &GENERATION);
+        let _ = (app, id, read, &GENERATION);
     }
 }
 
@@ -258,6 +321,7 @@ where
     F: Fn(PermissionId) -> (PermissionState, u32),
 {
     let mut ticks = 0u32;
+    let mut seen = false;
     loop {
         let Some(id) = current()
             .as_ref()
@@ -281,11 +345,14 @@ where
             finish(app, generation, true);
             return;
         }
-        // Os Ajustes levam um instante para abrir: a janelinha espera até
-        // dois segundos por eles antes de ir para a borda da tela.
         let frame = super::helper_macos::settings_window_frame();
         let window = app.get_webview_window(LABEL);
-        if window.is_some() || frame.is_some() || ticks >= 2 {
+        let show = show_step(seen, window.is_some(), frame.is_some(), ticks);
+        if show == Show::Closed {
+            finish(app, generation, false);
+            return;
+        }
+        if show != Show::Wait {
             let screen = super::helper_macos::screen_of(frame);
             let (x, y, side) = place(frame, screen, size.0, size.1);
             let shown = match window {
@@ -293,6 +360,7 @@ where
                 // Perdeu para outro `open` que criou a mesma janela: vale.
                 None => build(app, x, y, size) || app.get_webview_window(LABEL).is_some(),
             };
+            seen |= shown;
             if !shown {
                 finish(app, generation, false);
                 return;
@@ -333,14 +401,18 @@ fn build(app: &AppHandle, x: f64, y: f64, size: (f64, f64)) -> bool {
     .minimizable(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    // Os Ajustes seguem como janela principal: a janelinha só aparece.
+    // Os Ajustes seguem como janela principal: a janelinha só aparece, e o
+    // primeiro clique nela (arraste ou botão) já vale.
     .focused(false)
+    .accept_first_mouse(true)
     .title_bar_style(tauri::TitleBarStyle::Overlay)
     .hidden_title(true)
     .build();
     match built {
         Ok(window) => {
-            crate::splash::hide_window_buttons(&window);
+            // AppKit só na main thread; este laço roda numa thread própria.
+            let target = window.clone();
+            let _ = window.run_on_main_thread(move || crate::splash::hide_window_buttons(&target));
             true
         }
         Err(e) => {
@@ -351,7 +423,7 @@ fn build(app: &AppHandle, x: f64, y: f64, size: (f64, f64)) -> bool {
 }
 
 /// Fecha a janelinha (se ainda é a da `generation`) e, com `back`, traz a
-/// janela do TYBA que a abriu.
+/// janela do TYBA que a abriu (ou outra viva, ver [`back_target`]).
 #[cfg(target_os = "macos")]
 fn finish(app: &AppHandle, generation: u64, back: bool) {
     let Some(cur) = ({
@@ -368,10 +440,12 @@ fn finish(app: &AppHandle, generation: u64, back: bool) {
         let _ = window.close();
     }
     if back {
-        if let Some(origin) = app.get_webview_window(&cur.origin) {
-            let _ = origin.unminimize();
-            let _ = origin.show();
-            let _ = origin.set_focus();
+        let alive: Vec<String> = app.webview_windows().into_keys().collect();
+        let target = back_target(&cur.origin, &alive).and_then(|l| app.get_webview_window(l));
+        if let Some(target) = target {
+            let _ = target.unminimize();
+            let _ = target.show();
+            let _ = target.set_focus();
         }
     }
 }
@@ -445,6 +519,56 @@ mod tests {
         w: 1440.0,
         h: 900.0,
     };
+
+    fn labels(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn opening_a_permission_without_helper_closes_the_current_one() {
+        let mut slot = None;
+        assert!(begin(&mut slot, PermissionId::FullDiskAccess, "main", 1));
+        slot.as_mut().unwrap().size = (360.0, 300.0);
+        // Outra com janelinha: reaproveita, geração nova, mesmo tamanho.
+        assert!(begin(&mut slot, PermissionId::ScreenCapture, "tyba-a", 2));
+        let cur = slot.as_ref().unwrap();
+        assert_eq!(
+            (cur.generation, cur.view.id, cur.size),
+            (2, PermissionId::ScreenCapture, (360.0, 300.0))
+        );
+        assert_eq!(cur.origin, "tyba-a");
+        // Sem janelinha: a aberta sai.
+        assert!(!begin(&mut slot, PermissionId::AppData, "main", 3));
+        assert!(slot.is_none());
+        assert!(!begin(&mut slot, PermissionId::Microphone, "main", 4));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn closed_from_outside_counts_as_cancel_and_is_not_rebuilt() {
+        assert_eq!(show_step(false, false, false, 0), Show::Wait);
+        assert_eq!(show_step(false, false, false, 1), Show::Wait);
+        assert_eq!(show_step(false, false, true, 0), Show::Build);
+        assert_eq!(show_step(false, false, false, 2), Show::Build);
+        assert_eq!(show_step(true, true, true, 5), Show::Move);
+        // Reaproveitada de outra geração: já existe, só encosta.
+        assert_eq!(show_step(false, true, false, 0), Show::Move);
+        // Já vista e sumiu: fechada por fora, nunca recriada.
+        assert_eq!(show_step(true, false, true, 5), Show::Closed);
+        assert_eq!(show_step(true, false, false, 9), Show::Closed);
+    }
+
+    #[test]
+    fn back_goes_to_the_origin_or_another_live_tyba_window() {
+        let all = labels(&["main", "tyba-b", "tyba-a", LABEL]);
+        assert_eq!(back_target("tyba-a", &all), Some("tyba-a"));
+        assert_eq!(back_target("tyba-gone", &all), Some("main"));
+        let no_main = labels(&[LABEL, "tyba-b"]);
+        assert_eq!(back_target("tyba-gone", &no_main), Some("tyba-b"));
+        assert_eq!(back_target("tyba-gone", &labels(&[LABEL])), None);
+        // Nunca a própria janelinha.
+        assert_eq!(back_target(LABEL, &labels(&[LABEL])), None);
+    }
 
     #[test]
     fn only_list_panes_get_the_helper() {

@@ -20,7 +20,7 @@ import {
   permissionHelperView,
   type PermissionHelperView,
 } from "./lib/ipc";
-import { helperFooter, movedEnough, returnProgress } from "./lib/permissionHelper";
+import { helperFooter, movedEnough, returnBar } from "./lib/permissionHelper";
 
 /** Os botões pequenos do quadro (`.mbtn.sm`: 28px, 12px, raio 8). */
 const SM = "h-7 min-w-0 rounded-[8px] px-2.5 text-[12px] has-[>svg]:px-2.5";
@@ -36,6 +36,8 @@ function PermissionHelper() {
   const [view, setView] = useState<PermissionHelperView | null>(null);
   const card = useRef<HTMLDivElement>(null);
   const press = useRef<{ x: number; y: number } | null>(null);
+  const dragging = useRef(false);
+  const [dragFailed, setDragFailed] = useState(false);
 
   useEffect(() => {
     void permissionHelperView().then((v) => v && setView(v));
@@ -75,12 +77,7 @@ function PermissionHelper() {
           </div>
         )}
         {footer === "counting" && (
-          <div className="mt-3 mb-2.5 h-[3px] overflow-hidden rounded-[3px] bg-[color-mix(in_srgb,var(--tyba-text)_10%,transparent)]">
-            <i
-              className="block h-full rounded-[3px] bg-[var(--tyba-green)] transition-[width] duration-1000 ease-linear motion-reduce:transition-none"
-              style={{ width: `${returnProgress(view.return_in) * 100}%` }}
-            />
-          </div>
+          <ReturnBar returnIn={view.return_in ?? 0} />
         )}
         <div className={`flex items-center gap-2 text-[11.5px] whitespace-nowrap text-tyba-text-faint ${footer === "counting" ? "" : "mt-3"}`}>
           {footer === "counting" && <span>{t("permHelperReturnIn", { count: view.return_in ?? 0 })}</span>}
@@ -103,15 +100,26 @@ function PermissionHelper() {
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button === 0) press.current = { x: e.clientX, y: e.clientY };
   };
+  // O core só aceita com um clique em andamento; se recusar (arraste rápido
+  // demais), o gesto tenta de novo no próximo movimento e a falha aparece.
   const onPointerMove = (e: React.PointerEvent) => {
     const start = press.current;
     if (!start || (e.buttons & 1) === 0) {
       press.current = null;
       return;
     }
-    if (!movedEnough(start, { x: e.clientX, y: e.clientY })) return;
-    press.current = null;
-    void permissionHelperDrag().catch(() => {});
+    if (dragging.current || !movedEnough(start, { x: e.clientX, y: e.clientY })) return;
+    dragging.current = true;
+    void permissionHelperDrag()
+      .then(() => {
+        press.current = null;
+        setDragFailed(false);
+      })
+      .catch((err) => {
+        console.warn("[tyba] arraste do app recusado:", err);
+        setDragFailed(true);
+      })
+      .finally(() => (dragging.current = false));
   };
 
   return (
@@ -145,6 +153,7 @@ function PermissionHelper() {
         <li>{t("permHelperStep2")}</li>
         <li>{t("permHelperStep3")}</li>
       </ol>
+      {dragFailed && <div className="mt-2 text-[12px] leading-[1.45] text-tyba-amber">{t("permHelperDragFailed")}</div>}
       <div className="mt-3 flex items-center gap-2 text-[12px] text-tyba-text-faint">
         {footer === "waiting" && (
           <>
@@ -162,6 +171,26 @@ function PermissionHelper() {
           </Button>
         )}
       </div>
+    </div>
+  );
+}
+
+/** A barra da M2b: anda do ponto da contagem até encher quando o core fecha
+ *  a janelinha. Os números saem na montagem; a contagem que chega depois
+ *  não reinicia a animação. */
+function ReturnBar({ returnIn }: { returnIn: number }) {
+  const [bar] = useState(() => returnBar(returnIn));
+  return (
+    <div className="mt-3 mb-2.5 h-[3px] overflow-hidden rounded-[3px] bg-[color-mix(in_srgb,var(--tyba-text)_10%,transparent)]">
+      <i
+        className="tyba-perm-return block h-full rounded-[3px] bg-[var(--tyba-green)]"
+        style={
+          {
+            "--tyba-return-from": `${bar.from * 100}%`,
+            animationDuration: `${bar.seconds}s`,
+          } as React.CSSProperties
+        }
+      />
     </div>
   );
 }
