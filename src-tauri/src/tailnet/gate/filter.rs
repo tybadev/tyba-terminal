@@ -22,8 +22,11 @@
 //!   Com um só pedido por `seq` no daemon, o `Spawned` de um `seq` é o do
 //!   `Spawn` pendente nele (o `Spawned` não traz o id; o `seq` único em voo
 //!   é o que amarra a resposta ao id).
-//! - `Hello` fora do começo e `AgentEvent` fecham a conexão; os pedidos do
-//!   registro (v9) são recusados. Corpo só no `Write`.
+//! - `Hello` fora do começo e `AgentEvent` fecham a conexão. Do registro
+//!   (v9), só a leitura (S6): o `RegistryGet` não vai ao daemon por esta
+//!   conexão; o portão responde com a visão do par ([`super::registry`]).
+//!   Mudança (`RegistryChange`, `RegistryReplace`) e aviso
+//!   (`RegistryWatch`) são recusados aqui. Corpo só no `Write`.
 //! - Nas respostas: `pid` mascarado no `HelloOk` (pelo portão), `None` no
 //!   `Spawned` e no `State` (o grupo do primeiro plano é um pid); mensagens
 //!   de erro redigidas; `Agent` e as respostas do registro nunca saem; corpo
@@ -113,6 +116,11 @@ impl Pending {
         }
     }
 
+    /// O `seq` está em voo.
+    fn busy(&self, seq: u64) -> bool {
+        self.lock().contains_key(&seq)
+    }
+
     /// Tira o `Spawn` em voo no `seq` (o portão não o mandou ao daemon).
     pub fn cancel_spawn(&self, seq: u64) -> Option<Uuid> {
         match self.resolve(seq, |k| matches!(k, InFlight::Spawn(_))) {
@@ -152,6 +160,9 @@ pub enum Verdict {
     Refuse(Frame<Reply>),
     /// O portão monta o spawn.
     Open(NewSession),
+    /// O portão responde a leitura do registro ([`super::registry`]), por
+    /// uma conexão própria com o daemon.
+    Registry(u64),
     /// Fora do protocolo: a conexão fecha.
     Close,
 }
@@ -170,6 +181,8 @@ pub const UNKNOWN_ID: &str = crate::daemon::client::GATE_UNKNOWN_ID;
 pub const SPAWN_FROM_PEER: &str = "o par não monta o spawn";
 pub const OUTSIDE: &str = "pedido fora do protocolo do tailnet";
 pub const IN_FLIGHT: &str = "seq ainda em voo";
+/// O par só lê o registro deste aparelho.
+pub const READ_ONLY: &str = "o registro pelo tailnet é só leitura";
 
 /// Decide um pedido do par. O que vai ao daemon (e o `Open`) fica em voo
 /// em `pending` antes de sair daqui.
@@ -193,8 +206,14 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
     };
     match header {
         Request::Hello { v: _ } | Request::AgentEvent { v: _, event: _ } => Verdict::Close,
-        Request::RegistryGet { seq }
-        | Request::RegistryChange {
+        Request::RegistryGet { seq } => {
+            if pending.busy(seq) {
+                refuse(seq, IN_FLIGHT)
+            } else {
+                Verdict::Registry(seq)
+            }
+        }
+        Request::RegistryChange {
             seq,
             change: _,
             expect: _,
@@ -203,8 +222,8 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
             seq,
             expect: _,
             migrate: _,
-        }
-        | Request::RegistryWatch { seq } => refuse(seq, OUTSIDE),
+        } => refuse(seq, READ_ONLY),
+        Request::RegistryWatch { seq } => refuse(seq, OUTSIDE),
         Request::List { seq } => {
             if pending.begin(seq, InFlight::List) {
                 Verdict::Forward(Frame::new(Request::List { seq }))
@@ -667,18 +686,94 @@ mod tests {
         assert!(in_flight(&v, 1 << 40));
     }
 
-    /// A mudança com `expect` (S2b-2b) também não passa pelo portão (a
-    /// inscrição `RegistryWatch` já é coberta em `gate/tests.rs`).
+    fn version() -> tyba_ptyd::protocol::RegistryVersion {
+        tyba_ptyd::protocol::RegistryVersion {
+            instance: Uuid::nil(),
+            generation: 1,
+        }
+    }
+
+    fn refused_with(v: &Verdict, seq: u64, why: &str) -> bool {
+        matches!(v, Verdict::Refuse(Frame { header: Reply::Error { seq: s, message }, .. })
+            if *s == seq && message == why)
+    }
+
+    /// S6: do registro, o par só lê. A mudança (com e sem `expect`), a troca
+    /// inteira (com e sem a migração, com e sem corpo) e o aviso são
+    /// recusados aqui e nunca viram `Forward`; a leitura vira `Registry` (o
+    /// portão responde) e também nunca vai ao daemon por esta conexão.
     #[test]
-    fn registry_change_never_reaches_the_daemon() {
+    fn the_registry_is_read_only_through_the_gate() {
         let known = Known::default();
         let pending = Pending::default();
-        let request = Request::RegistryChange {
-            seq: 2,
-            change: tyba_registry::Change::BackTab,
-            expect: None,
-        };
-        assert!(matches!(req(request, &known, &pending), Verdict::Refuse(_)));
+        for expect in [None, Some(version())] {
+            let request = Request::RegistryChange {
+                seq: 2,
+                change: tyba_registry::Change::BackTab,
+                expect,
+            };
+            assert!(refused_with(&req(request, &known, &pending), 2, READ_ONLY));
+        }
+        for migrate in [false, true] {
+            let replace = Request::RegistryReplace {
+                seq: 3,
+                expect: None,
+                migrate,
+            };
+            assert!(refused_with(
+                &req(replace.clone(), &known, &pending),
+                3,
+                READ_ONLY
+            ));
+            // Com o layout no corpo: recusado antes de olhar o pedido.
+            let v = request(Frame::with_body(replace, b"{}".to_vec()), &known, &pending);
+            assert!(refused_with(&v, 3, OUTSIDE), "{v:?}");
+        }
+        assert!(refused_with(
+            &req(Request::RegistryWatch { seq: 4 }, &known, &pending),
+            4,
+            OUTSIDE
+        ));
+        assert!(matches!(
+            req(Request::RegistryGet { seq: 5 }, &known, &pending),
+            Verdict::Registry(5)
+        ));
+        // A leitura com corpo não é leitura.
+        let v = request(
+            Frame::with_body(Request::RegistryGet { seq: 6 }, b"x".to_vec()),
+            &known,
+            &pending,
+        );
+        assert!(refused_with(&v, 6, OUTSIDE), "{v:?}");
+        // Num `seq` em voo, a leitura espera a vez como os outros pedidos.
+        assert!(matches!(
+            req(Request::List { seq: 7 }, &known, &pending),
+            Verdict::Forward(_)
+        ));
+        assert!(in_flight(
+            &req(Request::RegistryGet { seq: 7 }, &known, &pending),
+            7
+        ));
+    }
+
+    /// As respostas do registro que o daemon mande por esta conexão nunca
+    /// saem para o par (a leitura do par sai pelo portão, já filtrada).
+    #[test]
+    fn registry_replies_from_the_daemon_never_reach_the_peer() {
+        let known = Known::default();
+        let pending = Pending::default();
+        let version = version();
+        for r in [
+            Reply::Registry { seq: 1, version },
+            Reply::RegistryChanged {
+                seq: 1,
+                version,
+                outcome: tyba_registry::Outcome::Done,
+            },
+            Reply::RegistryUpdated { version },
+        ] {
+            assert_eq!(rep(r, &known, &pending).0, None);
+        }
     }
 
     /// Campo a campo: o que não está na allowlist não sai (o `pid` e o `meta`
