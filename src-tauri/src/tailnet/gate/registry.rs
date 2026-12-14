@@ -32,7 +32,7 @@ use tyba_ptyd::protocol::{
 use tyba_registry::{Layout, Session, Tab};
 use uuid::Uuid;
 
-use tyba_ptyd::protocol::{composes, invisible};
+use tyba_redact::{composes, invisible};
 use tyba_registry::layout::MAX_LABEL_BYTES;
 
 use super::Gate;

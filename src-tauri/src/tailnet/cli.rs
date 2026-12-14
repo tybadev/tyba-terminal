@@ -146,9 +146,7 @@ fn clean(text: &str) -> String {
     redact(text)
         .chars()
         .map(|c| {
-            if c.is_control()
-                || (tyba_ptyd::protocol::invisible(c) && !tyba_ptyd::protocol::composes(c))
-            {
+            if c.is_control() || (tyba_redact::invisible(c) && !tyba_redact::composes(c)) {
                 '?'
             } else {
                 c
@@ -410,7 +408,7 @@ mod tests {
         let shown = clean("ok\u{202E}txt.exe \u{200B}\u{2066}\u{1b}[31m");
         assert!(!shown
             .chars()
-            .any(|c| c.is_control() || tyba_ptyd::protocol::invisible(c)));
+            .any(|c| c.is_control() || tyba_redact::invisible(c)));
         assert!(shown.starts_with("ok?txt.exe"), "{shown:?}");
         // Emoji composto passa inteiro.
         assert_eq!(clean("👩\u{200D}💻 ⚙\u{FE0F}"), "👩\u{200D}💻 ⚙\u{FE0F}");

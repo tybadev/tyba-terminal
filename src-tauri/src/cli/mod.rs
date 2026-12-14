@@ -1952,9 +1952,7 @@ fn table(header: &[&str], rows: &[(bool, Vec<String>)], marked: bool) -> String 
 fn printable(cell: &str) -> String {
     cell.chars()
         .map(|c| {
-            if c.is_control()
-                || (tyba_ptyd::protocol::invisible(c) && !tyba_ptyd::protocol::composes(c))
-            {
+            if c.is_control() || (tyba_redact::invisible(c) && !tyba_redact::composes(c)) {
                 '?'
             } else {
                 c
