@@ -80,6 +80,10 @@ pub fn install(app: &AppHandle, enabled: bool) {
         account: Box::new(account),
         hooks: Arc::new(crate::session::ensure_git_hooks),
         agent: Arc::new(local_agent),
+        registry: {
+            let app = app.clone();
+            Arc::new(move || registry_ready(&app))
+        },
         window: super::pairing::flow::WINDOW,
     };
     let handle = app.clone();
@@ -102,6 +106,16 @@ pub fn install(app: &AppHandle, enabled: bool) {
                 }
             });
     }
+}
+
+/// O portão serve a leitura do registro (S6) só depois do boot (os
+/// literais do Orbit das sessões que voltaram já estão na redação) e com o
+/// layout deste app gravando no registro do daemon (com a flag
+/// `sessions_in_daemon` desligada, ou degradado para o SQLite, o registro do
+/// daemon é uma cópia velha). Sem o estado do app ainda, não serve.
+fn registry_ready(app: &AppHandle) -> bool {
+    app.try_state::<crate::AppState>()
+        .is_some_and(|s| s.boot.is_ready() && s.layout.in_daemon_registry())
 }
 
 fn redact(s: &str) -> String {

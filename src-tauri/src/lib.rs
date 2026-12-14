@@ -16137,6 +16137,16 @@ pub fn run() {
                 let control_app = app.handle().clone();
                 let control_handler: cli::server::ControlHandler =
                     Arc::new(move |request, connected| {
+                        // S6: a lista de um aparelho pareado (`-S`) e os
+                        // aparelhos (`tyba hosts`), pelo tailnet. Antes de
+                        // tudo: um pedido com `-S` nunca age aqui (só o
+                        // `ls` vale, e só lê o outro lado).
+                        if let Some(server) = request.server.as_deref() {
+                            return tailnet::cli::listing(&control_app, &request.op, server);
+                        }
+                        if request.op == "hosts" {
+                            return tailnet::cli::hosts(&control_app);
+                        }
                         // Com `idempotency_key`, repetir devolve a resposta
                         // anterior em vez de digitar de novo.
                         if request.op == "run" {

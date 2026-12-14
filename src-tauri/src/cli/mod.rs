@@ -45,8 +45,8 @@ pub const EXIT_INTERRUPTED: i32 = 130;
 pub const PROTOCOL_VERSION: u32 = 1;
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const SUBCOMMANDS: &[&str] = &[
-    "ls", "session", "tab", "pane", "capture", "run", "events", "send", "skill", "focus", "close",
-    "resize", "zoom", "swap", "move", "whoami", "wait", "help", "--help", "-h",
+    "ls", "session", "tab", "pane", "hosts", "capture", "run", "events", "send", "skill", "focus",
+    "close", "resize", "zoom", "swap", "move", "whoami", "wait", "help", "--help", "-h",
 ];
 /// Os comandos que recebem `<pane>` e, com ele, `-s/--session` e `-t/--tab`.
 const PANE_OPS: &[&str] = &[
@@ -118,6 +118,25 @@ pub struct ControlRequest {
     /// `-t/--tab`: a aba onde procurar o pane (e que o `run` divide).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    /// `-S/--server` (S6): o aparelho pareado do tailnet cuja lista o
+    /// `session|tab|pane ls` mostra, como o dono digitou. Só no `ls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+}
+
+/// Um aparelho pareado do tailnet (`tyba hosts`, S6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostEntry {
+    /// `tailnet:<chave>`: o que o `-S` aceita, como o nome.
+    pub id: String,
+    /// O nome no tailnet (`tyba-<6 hex>`), redigido.
+    pub name: Option<String>,
+    /// O nó de um dos lados mudou: parear de novo antes de usar.
+    pub needs_repair: bool,
+    /// Conexões que ele tem abertas neste TYBA agora.
+    pub connected_here: usize,
+    /// Segundos desde 1970 (UTC) do último uso, se houve.
+    pub last_used_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1201,6 +1220,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
     let takes_tab = PANE_OPS.contains(&op.as_str()) || op == "run" || list == Some(ListView::Panes);
     let mut session: Option<String> = None;
     let mut tab: Option<String> = None;
+    let mut server: Option<String> = None;
     let mut json = false;
     let mut lines = None;
     let mut wait = false;
@@ -1227,6 +1247,17 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             "-t" | "--tab" if takes_tab => {
                 tab = Some(rest.next().ok_or("--tab takes a tab")?.clone());
                 continue;
+            }
+            "-S" | "--server" if list.is_some() => {
+                server = Some(rest.next().ok_or("--server takes a paired device")?.clone());
+                continue;
+            }
+            other if list.is_some() && other.starts_with("--server=") => {
+                server = Some(other["--server=".len()..].to_string());
+                continue;
+            }
+            other if other == "-S" || other == "--server" || other.starts_with("--server=") => {
+                return Err("-S/--server works only with `tyba session|tab|pane ls`".into());
             }
             other if takes_session && other.starts_with("--session=") => {
                 session = Some(other["--session=".len()..].to_string());
@@ -1319,6 +1350,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         lines,
         session: session.clone(),
         tab: tab.clone(),
+        server: server.clone(),
         ..Default::default()
     };
     if let Some(view) = list {
@@ -1350,6 +1382,13 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             list: None,
         }),
         ("ls", _) => Err("`tyba ls` takes no pane and no --lines".into()),
+        ("hosts", []) if lines.is_none() => Ok(Invocation {
+            request: request("hosts", None),
+            json,
+            split: false,
+            list: None,
+        }),
+        ("hosts", _) => Err("`tyba hosts` takes no argument".into()),
         ("capture", [target]) => Ok(Invocation {
             request: ControlRequest {
                 trim,
@@ -1639,10 +1678,13 @@ pub fn run_styled(
     let response = match exchange(socket, &invocation.request) {
         Ok(r) => r,
         Err((code, message)) => {
-            // App fechado: os `ls` de sessão, aba e pane leem o daemon.
-            if let (EXIT_NOT_RUNNING, Some(view), Some(daemon)) = (code, invocation.list, daemon) {
+            // App fechado: os `ls` de sessão, aba e pane leem o daemon. O
+            // `-S` não: o aparelho pareado só se alcança pelo app.
+            if let (EXIT_NOT_RUNNING, Some(view), Some(daemon), None) =
+                (code, invocation.list, daemon, &invocation.request.server)
+            {
                 if let Some(listing) = daemon_listing(daemon) {
-                    return print_list(view, &invocation, listing, true, out, err);
+                    return print_list(view, &invocation, listing, Source::Daemon, out, err);
                 }
             }
             let _ = writeln!(err, "tyba: {message}");
@@ -1663,7 +1705,13 @@ pub fn run_styled(
     let result = response.result.unwrap_or(serde_json::Value::Null);
     if let Some(view) = invocation.list {
         return match serde_json::from_value::<Listing>(result) {
-            Ok(listing) => print_list(view, &invocation, listing, false, out, err),
+            Ok(listing) => {
+                let source = match &invocation.request.server {
+                    Some(host) => Source::Host(host.clone()),
+                    None => Source::App,
+                };
+                print_list(view, &invocation, listing, source, out, err)
+            }
             Err(e) => {
                 let _ = writeln!(err, "tyba: unexpected response from TYBA: {e}");
                 EXIT_FAILURE
@@ -1690,6 +1738,8 @@ pub fn run_styled(
         })
     } else if invocation.request.op == "whoami" {
         serde_json::from_value::<WhoamiResult>(result).map(|w| render_whoami(&w))
+    } else if invocation.request.op == "hosts" {
+        serde_json::from_value::<Vec<HostEntry>>(result).map(|h| render_hosts(&h))
     } else if invocation.request.op == "wait" {
         // Como o `wait` do shell: o código diz tudo.
         Ok(String::new())
@@ -1992,18 +2042,31 @@ fn daemon_listing(_socket: &Path) -> Option<Listing> {
     None
 }
 
-/// `tyba session|tab|pane ls`: recorta o `ls` que veio do app ou, com ele
-/// fechado (`from_daemon`), do registro do daemon. O `-s`/`-t` é resolvido
-/// aqui, com o mesmo contrato do app. Do daemon, o `--json` leva
-/// `"source": "daemon"` e a tabela, um aviso em stderr.
+/// De onde veio a lista de `tyba session|tab|pane ls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    /// O app aberto.
+    App,
+    /// O registro do daemon, com o app fechado.
+    Daemon,
+    /// Um aparelho pareado pelo tailnet (`-S`), como o dono o digitou.
+    Host(String),
+}
+
+/// `tyba session|tab|pane ls`: recorta o `ls` que veio do app, do registro
+/// do daemon (app fechado) ou de um aparelho pareado (`-S`). O `-s`/`-t` é
+/// resolvido aqui, com o mesmo contrato do app. Do daemon, o `--json` leva
+/// `"source": "daemon"` e a tabela, um aviso em stderr; do aparelho,
+/// `"source": "host"` e `"host"`.
 fn print_list(
     view: ListView,
     invocation: &Invocation,
     listing: Listing,
-    from_daemon: bool,
+    source: Source,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> i32 {
+    let from_daemon = source == Source::Daemon;
     let scope = match resolve_scope(&listing, &invocation.request) {
         Ok(scope) => scope,
         Err(response) => {
@@ -2017,8 +2080,13 @@ fn print_list(
             ListView::Tabs => serde_json::json!({ "tabs": tab_rows(&listing, scope) }),
             ListView::Panes => serde_json::json!({ "panes": pane_rows(&listing, scope) }),
         };
-        if from_daemon {
-            json["source"] = "daemon".into();
+        match &source {
+            Source::App => {}
+            Source::Daemon => json["source"] = "daemon".into(),
+            Source::Host(host) => {
+                json["source"] = "host".into();
+                json["host"] = host.as_str().into();
+            }
         }
         json.to_string() + "\n"
     } else {
@@ -2115,6 +2183,34 @@ fn render_panes(rows: &[PaneRow]) -> String {
     text.lines()
         .map(|l| format!("{}\n", l.trim_end()))
         .collect()
+}
+
+/// `tyba hosts`: um aparelho pareado por linha.
+fn render_hosts(hosts: &[HostEntry]) -> String {
+    if hosts.is_empty() {
+        return "no paired devices\n".into();
+    }
+    let rows: Vec<(bool, Vec<String>)> = hosts
+        .iter()
+        .map(|h| {
+            let status = if h.needs_repair {
+                "pair again".to_string()
+            } else if h.connected_here > 0 {
+                format!("connected here ({})", h.connected_here)
+            } else {
+                "paired".to_string()
+            };
+            (
+                false,
+                vec![
+                    h.name.clone().unwrap_or_else(|| "-".into()),
+                    h.id.clone(),
+                    status,
+                ],
+            )
+        })
+        .collect();
+    table(&["NAME", "ID", "STATUS"], &rows, false)
 }
 
 fn render_whoami(w: &WhoamiResult) -> String {

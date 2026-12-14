@@ -1,7 +1,7 @@
 //! Fixtures sintéticas: títulos, nomes e ids escritos à mão.
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::server::{ControlHandler, ControlServer};
 use super::*;
@@ -2713,4 +2713,100 @@ fn table_never_prints_control_characters() {
         "{text:?}"
     );
     assert!(text.contains("api?]52;c;ZXZpbA==?"), "{text:?}");
+}
+
+// ======================= -S e `tyba hosts` (S6) ===============================
+
+/// Um app falso que guarda cada pedido e responde com a lista da fixture
+/// (ou, no `hosts`, com dois aparelhos inventados).
+fn serve_recording(dir: &Path) -> (ControlServer, PathBuf, Arc<Mutex<Vec<ControlRequest>>>) {
+    let socket = dir.join("ctl").join("control.sock");
+    let seen: Arc<Mutex<Vec<ControlRequest>>> = Arc::default();
+    let log = seen.clone();
+    let (layout, sessions) = fixture();
+    let handler: ControlHandler = Arc::new(move |req, _| {
+        log.lock().unwrap().push(req.clone());
+        if req.op == "hosts" {
+            let hosts = vec![
+                HostEntry {
+                    id: "tailnet:aaaa".into(),
+                    name: Some("tyba-a1b2c3".into()),
+                    needs_repair: false,
+                    connected_here: 2,
+                    last_used_at: Some(1),
+                },
+                HostEntry {
+                    id: "tailnet:bbbb".into(),
+                    name: Some("evil\u{1b}]52;c;AAAA\u{7}".into()),
+                    needs_repair: true,
+                    connected_here: 0,
+                    last_used_at: None,
+                },
+            ];
+            return ControlResponse::ok(serde_json::to_value(hosts).unwrap());
+        }
+        ControlResponse::ok(serde_json::to_value(build_listing(&layout, &sessions)).unwrap())
+    });
+    (ControlServer::bind(&socket, handler).unwrap(), socket, seen)
+}
+
+/// `-S` só vale nos `session|tab|pane ls` e vai no pedido; nos outros
+/// comandos é erro de uso antes de conectar.
+#[test]
+fn the_server_flag_is_only_for_the_list_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket, seen) = serve_recording(dir.path());
+
+    let (code, out, err) = run_capture(&["session", "ls", "-S", "tyba-a1b2c3", "--json"], &socket);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let json: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(json["source"], "host");
+    assert_eq!(json["host"], "tyba-a1b2c3");
+    let (code, _, err) = run_capture(
+        &["pane", "ls", "--server=tailnet:aaaa", "-s", "api"],
+        &socket,
+    );
+    assert_eq!(code, EXIT_OK, "{err}");
+    let seen_now = seen.lock().unwrap().clone();
+    assert_eq!(seen_now.len(), 2);
+    assert_eq!(seen_now[0].op, "ls");
+    assert_eq!(seen_now[0].server.as_deref(), Some("tyba-a1b2c3"));
+    assert_eq!(seen_now[1].server.as_deref(), Some("tailnet:aaaa"));
+    assert_eq!(seen_now[1].session.as_deref(), Some("api"));
+
+    for bad in [
+        &["ls", "-S", "x"][..],
+        &["capture", "1", "-S", "x"],
+        &["run", "-S", "x", "--", "echo"],
+        &["send", "1", "--server=x", "hi"],
+        &["hosts", "-S", "x"],
+        &["session", "ls", "-S"],
+    ] {
+        let (code, _, err) = run_capture(bad, &socket);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2, "nenhum pedido a mais saiu");
+}
+
+/// `tyba hosts`: a tabela e o JSON; o nome vem de fora e não chega cru ao
+/// terminal.
+#[test]
+fn hosts_lists_the_paired_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket, seen) = serve_recording(dir.path());
+    let (code, out, err) = run_capture(&["hosts"], &socket);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("NAME"), "{out}");
+    assert!(lines[1].contains("tyba-a1b2c3") && lines[1].contains("connected here (2)"));
+    assert!(lines[2].contains("pair again"), "{out}");
+    assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+    assert_eq!(seen.lock().unwrap()[0].op, "hosts");
+    assert_eq!(seen.lock().unwrap()[0].server, None);
+
+    let (code, out, _) = run_capture(&["hosts", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    let hosts: Vec<HostEntry> = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(run_capture(&["hosts", "extra"], &socket).0, EXIT_USAGE);
 }

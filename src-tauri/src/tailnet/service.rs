@@ -213,6 +213,9 @@ pub struct Deps {
     pub account: Box<dyn Fn() -> Option<crate::remote::spawn::RemotePasswd> + Send + Sync>,
     pub hooks: gate::HooksDir,
     pub agent: gate::AgentDir,
+    /// Se o portão serve a leitura do registro de sessões agora
+    /// ([`gate::registry`]).
+    pub registry: gate::registry::RegistryServe,
     /// Quanto a janela de pareamento fica aberta ([`flow::WINDOW`]).
     pub window: Duration,
 }
@@ -319,6 +322,7 @@ impl Service {
                 limits: gate::Limits::default(),
                 pid_salt: gate::salt::pid_salt(true, &self.base)?,
                 base: self.base.clone(),
+                registry: self.deps.registry.clone(),
             },
         )?;
         let weak = Arc::downgrade(self);

@@ -514,6 +514,15 @@ mod daemon_tests {
         // Nenhum outro comando cai no daemon.
         let (code, _, err) = cli(&["ls"], &daemon.socket, app_dir.path());
         assert_eq!(code, EXIT_NOT_RUNNING, "{err}");
+        // Nem o `-S` (S6): o aparelho pareado só se alcança pelo app; a
+        // lista deste daemon nunca sai no lugar da dele.
+        let (code, out, err) = cli(
+            &["session", "ls", "-S", "tyba-a1b2c3"],
+            &daemon.socket,
+            app_dir.path(),
+        );
+        assert_eq!(code, EXIT_NOT_RUNNING, "{err}");
+        assert!(out.is_empty(), "{out}");
         let _ = client.kill(alive);
     }
 

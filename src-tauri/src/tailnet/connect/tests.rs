@@ -135,10 +135,20 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Daemon {
+        Self::start_with(false)
+    }
+
+    /// `registry`: o daemon guarda o registro de sessões (S6), sem a redação
+    /// do app (o piso de padrões só).
+    fn start_with(registry: bool) -> Daemon {
         let dir = tmp();
         let socket = dir.path().join("d.sock");
         let published = publish(&socket).unwrap();
-        let server = Server::new(Arc::new(Host::new()));
+        let setup = registry.then(|| tyba_ptyd::registry_host::RegistrySetup {
+            dir: dir.path().join("registry"),
+            redact: Arc::new(|s: &str| s.to_string()),
+        });
+        let server = Server::with_registry(Arc::new(Host::new()), setup);
         let serving = server.clone();
         std::thread::spawn(move || serving.serve(&published.listener));
         Daemon {
@@ -203,7 +213,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let daemon = Daemon::start();
+        Self::with(Daemon::start())
+    }
+
+    fn with(daemon: Daemon) -> Rig {
         let (server_base, client_base, home) = (tmp(), tmp(), tmp());
         let server_key = Arc::new(DeviceKey::generate().unwrap());
         let client_key = Arc::new(DeviceKey::generate().unwrap());
@@ -289,6 +302,7 @@ impl Rig {
                 limits: gate::Limits::default(),
                 pid_salt,
                 base: base.to_path_buf(),
+                registry: Arc::new(|| true),
             },
         )
         .unwrap();
@@ -821,4 +835,80 @@ fn tailnet_host_ids_have_their_own_namespace() {
     assert!(r.links.connect_tailnet(SERVER_NODE, r.dial()).is_err());
     assert_eq!(r.node.dials.load(Ordering::SeqCst), dials, "nem disca");
     assert!(Arc::ptr_eq(&r.links.live(HOST_ID).unwrap(), &link));
+}
+
+// --- o registro pelo tailnet (S6) --------------------------------------------
+
+/// `tyba session ls -S`: o cliente lê, pelo portão de lá, a lista de sessões
+/// do registro do outro aparelho. Só a grade (o PTY do Orbit e a aba dele
+/// saem), o rótulo redigido com a redação do app que serve (o literal do
+/// Orbit carregado ali; o daemon do teste não redige nada além do piso) e
+/// nada da pasta. A leitura não muda o registro de lá.
+#[test]
+fn a_paired_device_lists_the_sessions_of_the_other_one() {
+    use crate::daemon::client::{Connector, RegistryBase};
+    use portable_pty::CommandBuilder;
+    use tyba_ptyd::protocol::Sweep;
+    use tyba_registry::{Layout, Session, Tab};
+
+    let r = Rig::with(Daemon::start_with(true));
+    let local = DaemonClient::connect(&r.daemon.socket).unwrap();
+    let sleeper = || {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "sleep 30"]);
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin");
+        cmd
+    };
+    let (grid, orbit) = (Uuid::new_v4(), Uuid::new_v4());
+    local
+        .spawn(grid, &sleeper(), size(24, 80), Sweep::Never, None)
+        .unwrap();
+    local
+        .spawn(orbit, &sleeper(), size(24, 80), Sweep::OnKill, None)
+        .unwrap();
+    let slot = "s6-connect-literal";
+    let literal = "s6-synthetic-orbit-value-Wm3";
+    let mut tab = Tab::from_pty(grid);
+    tab.title = Some("build".into());
+    let mut session = Session::new(
+        &format!("api {literal}"),
+        Some("/home/dev/secret-project".into()),
+        tab,
+        Default::default(),
+    );
+    session.tabs.push(Tab::from_pty(orbit));
+    let layout = Layout {
+        active_session: Some(session.id),
+        sessions: vec![session],
+    };
+    // Gravado antes do literal existir nesta execução (a ordem do boot).
+    let written = local
+        .registry_replace(&layout, RegistryBase::Migrate)
+        .unwrap();
+    crate::session::redact::set_literal(slot, literal);
+
+    let client =
+        DaemonClient::connect_via(Connector::Tailnet(r.dial()), Duration::from_secs(5)).unwrap();
+    let listing = crate::tailnet::cli::remote_listing(&client);
+    crate::session::redact::forget_literal(slot);
+    let listing = listing.unwrap();
+    assert_eq!(listing.workspaces.len(), 1);
+    let ws = &listing.workspaces[0];
+    assert!(!ws.label.contains(literal), "{}", ws.label);
+    assert!(ws.label.starts_with("api "), "{}", ws.label);
+    assert_eq!(ws.tabs.len(), 1, "a aba do Orbit saiu");
+    assert_eq!(ws.tabs[0].label, "build");
+    assert_eq!(ws.panes.len(), 1);
+    assert_eq!(ws.panes[0].id, grid.to_string());
+    let json = serde_json::to_string(&listing).unwrap();
+    assert!(!json.contains("secret-project"), "{json}");
+    assert!(!json.contains(&orbit.to_string()), "{json}");
+    drop(client);
+
+    // Só leitura: o registro de lá segue na mesma versão.
+    let (now, _) = local.registry_get().unwrap();
+    assert_eq!(now, written);
+    let _ = local.kill(grid);
+    let _ = local.kill(orbit);
 }

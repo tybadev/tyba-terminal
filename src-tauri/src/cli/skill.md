@@ -62,6 +62,10 @@ With TYBA closed, `session ls`, `tab ls` and `pane ls` still answer from the
 session daemon (no pane labels or agents, kind `unknown`, `"source": "daemon"`
 in the JSON); every other command exits with 4.
 
+Another machine paired over the tailnet: `tyba hosts` lists the paired devices,
+and `tyba session ls -S <device>` (also `tab ls`, `pane ls`) lists its sessions,
+read-only (`"source": "host"` in the JSON). `-S` needs TYBA open on both.
+
 ## Follow changes
 
 ```bash
