@@ -15,7 +15,7 @@ export function SettingGroup({
   note,
   children,
 }: {
-  title: string;
+  title: React.ReactNode;
   note?: React.ReactNode;
   children?: React.ReactNode;
 }) {

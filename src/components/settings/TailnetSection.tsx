@@ -1,0 +1,666 @@
+import { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import {
+  ArrowClockwise,
+  ArrowUpRight,
+  Check,
+  Clock,
+  Copy,
+  Devices,
+  FileX,
+  Info,
+  Key,
+  Laptop,
+  LinkBreak,
+  PencilSimple,
+  Plus,
+  Prohibit,
+  ShieldCheck,
+  SignOut,
+  WarningCircle,
+  X,
+} from "@phosphor-icons/react";
+
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import { PLATE, PLATE_ACRYLIC, PLATE_LINE } from "@/components/plate";
+import {
+  onTailnetDevices,
+  onTailnetHere,
+  onTailnetState,
+  tailnetDevices,
+  tailnetHere,
+  tailnetLabel,
+  tailnetLogout,
+  tailnetResetPairings,
+  tailnetRevoke,
+  tailnetSetLabel,
+  tailnetStart,
+  tailnetStatus,
+  tailnetStop,
+  type TailnetDevice,
+  type TailnetHere,
+  type TailnetStatus,
+} from "../../lib/ipc";
+import { openExternalUrl, writeClipboardText } from "../../lib/clipboard";
+import { translateError } from "../../lib/errors";
+import {
+  MAX_DEVICES,
+  connectedDevices,
+  daysUntil,
+  deviceState,
+  failureReason,
+  nodeFailureKey,
+  pairingsBroken,
+  splitLoginUrl,
+  switchOn,
+  tailnetCard,
+} from "../../lib/tailnet";
+import { SettingButton, SettingGroup, SettingLine, SettingStatus } from "./rows";
+import { TailnetPairDialog } from "./TailnetPair";
+
+const COORDINATOR = "login.tailscale.com";
+
+/** O selo "Experimental" ao lado do título (quadro `.chip.exp`). */
+function ExperimentalChip() {
+  const { t } = useTranslation();
+  return (
+    <span className="ml-2 inline-flex h-5 items-center rounded-[5px] px-2 align-[2px] text-[11px] font-medium text-tyba-amber shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-amber-fill)_45%,transparent)]">
+      {t("tailnetExperimental")}
+    </span>
+  );
+}
+
+/** Nota com ícone (quadro `.snote`). */
+function Note({ icon: Icon, children }: { icon: React.ElementType; children: React.ReactNode }) {
+  return (
+    <div className="flex items-start gap-2 py-2.5 text-[12.5px] leading-[18px] text-tyba-text-faint">
+      <Icon size={14} className="mt-px shrink-0" />
+      <span>{children}</span>
+    </div>
+  );
+}
+
+/** Caixa de erro com contorno inteiro (quadro `.errline`), nunca barra de um lado. */
+function ErrLine({
+  tone,
+  icon: Icon,
+  title,
+  children,
+  acts,
+}: {
+  tone: "red" | "amber";
+  icon: React.ElementType;
+  title: string;
+  children: React.ReactNode;
+  acts?: React.ReactNode;
+}) {
+  const box =
+    tone === "red"
+      ? "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-red-fill)_55%,transparent)] bg-[color-mix(in_srgb,var(--tyba-red-fill)_6%,transparent)]"
+      : "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-amber-fill)_55%,transparent)] bg-[color-mix(in_srgb,var(--tyba-amber-fill)_7%,transparent)]";
+  return (
+    <div
+      role="alert"
+      className={`grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5 gap-y-1 rounded-[10px] px-3.5 py-3 text-[12.5px] leading-[18px] text-tyba-text-muted ${box}`}
+    >
+      <span className={`flex ${tone === "red" ? "text-tyba-red" : "text-tyba-amber"}`}>
+        <Icon size={16} />
+      </span>
+      <div>
+        <div className="font-semibold text-tyba-text">{title}</div>
+        {children}
+      </div>
+      {acts && <div className="col-start-2 mt-1.5 flex flex-wrap items-center gap-2">{acts}</div>}
+    </div>
+  );
+}
+
+/** Diálogo de confirmação no desenho do quadro (`.dlg` + `ul.what`). */
+function ConfirmDialog({
+  icon: Icon,
+  title,
+  body,
+  items,
+  confirm,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  icon: React.ElementType;
+  title: string;
+  body: React.ReactNode;
+  items: { icon: React.ElementType; text: React.ReactNode }[];
+  confirm: string;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <Dialog open onOpenChange={(open) => !open && onCancel()}>
+      <DialogContent
+        role="alertdialog"
+        showCloseButton={false}
+        className={`grid w-[480px] max-w-[480px] gap-2.5 rounded-[14px] px-[22px] pt-[22px] pb-[18px] ${PLATE} ${PLATE_LINE} ${PLATE_ACRYLIC}`}
+      >
+        <DialogTitle className="m-0 flex items-center gap-2.5 text-[16px] leading-[22px] font-bold">
+          <span className="grid size-[30px] shrink-0 place-items-center rounded-[9px] bg-[color-mix(in_srgb,var(--tyba-red-fill)_14%,transparent)] text-tyba-red">
+            <Icon size={16} />
+          </span>
+          {title}
+        </DialogTitle>
+        <DialogDescription asChild>
+          <div className="grid gap-2.5 text-[13px] leading-5 text-tyba-text-muted">
+            <p className="m-0">{body}</p>
+            <ul className="m-0 grid list-none gap-1.5 p-0 text-[12.5px] leading-[18px]">
+              {items.map(({ icon: I, text }, i) => (
+                <li key={i} className="flex items-start gap-2">
+                  <I size={14} className="mt-0.5 shrink-0 text-tyba-text-faint" />
+                  <span>{text}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </DialogDescription>
+        <div className="mt-2 flex justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" autoFocus onClick={onCancel}>
+            {t("cancel")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            className="border-transparent bg-tyba-red text-white shadow-none hover:bg-tyba-red/90"
+            onClick={onConfirm}
+            disabled={busy}
+          >
+            {confirm}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function when(ts: number | null, t: (k: string) => string): string {
+  if (ts === null) return t("tailnetNeverUsed");
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  if (now.getTime() - d.getTime() < 60_000) return t("tailnetUsedNow");
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+/**
+ * Tailscale embutido nas Integrações (quadros T1 e T2). Some sem a flag
+ * `[experimental] tailnet`. Todo estado vem do core (`tailnet://*`); a tela
+ * só emite intenções.
+ */
+export function TailnetSection() {
+  const { t } = useTranslation();
+  const [status, setStatus] = useState<TailnetStatus | null>(null);
+  const [devices, setDevices] = useState<TailnetDevice[]>([]);
+  const [listError, setListError] = useState<string | null>(null);
+  const [here, setHere] = useState<TailnetHere[]>([]);
+  const [label, setLabel] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [dialog, setDialog] = useState<"logout" | "pair" | { revoke: TailnetDevice } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const card = tailnetCard(status);
+  const hidden = card.kind === "hidden";
+
+  const loadDevices = useCallback(() => {
+    tailnetDevices()
+      .then((d) => {
+        setDevices(d);
+        setListError(null);
+      })
+      .catch((err) => setListError(failureReason(err)));
+    tailnetHere()
+      .then(setHere)
+      .catch(() => setHere([]));
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    tailnetStatus()
+      .then((s) => alive && setStatus(s))
+      .catch(() => alive && setStatus(null));
+    const offs = [
+      onTailnetState((s) => setStatus(s)),
+      onTailnetDevices(loadDevices),
+      onTailnetHere(() => void tailnetHere().then(setHere).catch(() => {})),
+    ];
+    return () => {
+      alive = false;
+      for (const off of offs) void off.then((f) => f());
+    };
+  }, [loadDevices]);
+
+  useEffect(() => {
+    if (hidden || card.kind === "off") return;
+    loadDevices();
+    void tailnetLabel()
+      .then(setLabel)
+      .catch(() => {});
+  }, [hidden, card.kind, loadDevices]);
+
+  if (hidden || !status) return null;
+
+  const node = status.hostname ?? "";
+  const selfName = label ?? node;
+  const run = (p: Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    void p
+      .catch((err) => setError(failureReason(err) ?? translateError(err, t)))
+      .finally(() => setBusy(false));
+  };
+  const onSwitch = (on: boolean) => run(on ? tailnetStart() : tailnetStop());
+  const saveLabel = () => {
+    if (renaming === null) return;
+    void tailnetSetLabel(renaming)
+      .then((l) => {
+        setLabel(l);
+        setRenaming(null);
+      })
+      .catch((err) => setError(failureReason(err) ?? translateError(err, t)));
+  };
+
+  const connected = connectedDevices(devices);
+  const me = status.node.state === "running" ? status.node.me : null;
+  const days = daysUntil(me?.keyExpiry ?? null);
+  const broken = pairingsBroken(listError);
+
+  const statusChip = (() => {
+    switch (card.kind) {
+      case "starting":
+        return <SettingStatus tone="amber" hollow>{t("tailnetStarting")}</SettingStatus>;
+      case "login":
+        return <SettingStatus tone="amber" hollow>{t("tailnetWaitingLogin")}</SettingStatus>;
+      case "approval":
+        return <SettingStatus tone="amber" hollow>{t("tailnetWaitingApproval")}</SettingStatus>;
+      case "expired":
+        return <SettingStatus tone="amber">{t("tailnetLoginExpired")}</SettingStatus>;
+      case "on":
+        return <SettingStatus tone="green">{t("tailnetConnected")}</SettingStatus>;
+      case "failed":
+        return <SettingStatus tone="red">{t("tailnetFailed")}</SettingStatus>;
+      default:
+        return null;
+    }
+  })();
+
+  const loginBox = (url: string | null) => {
+    if (!url) {
+      return <span className="text-[12.5px] text-tyba-text-muted">{t("tailnetLoginPreparing")}</span>;
+    }
+    const { host, rest } = splitLoginUrl(url);
+    return (
+      <div className="grid gap-3">
+        <span className="text-[12.5px] text-tyba-text-muted">{t("tailnetLoginOpen")}</span>
+        <div className="rounded-[9px] bg-[color-mix(in_srgb,var(--tyba-text)_5%,transparent)] px-3 py-2.5 font-mono text-[12px] leading-[18px] break-all text-tyba-text-muted">
+          <b className="font-bold text-tyba-text">{host}</b>
+          {rest}
+        </div>
+        <Note icon={Key}>{t("tailnetLoginSecret")}</Note>
+        <div className="flex items-center gap-2">
+          <Button type="button" size="sm" onClick={() => void openExternalUrl(url)}>
+            <ArrowUpRight size={14} />
+            {t("tailnetLoginBrowser")}
+          </Button>
+          <SettingButton
+            icon={copied ? <Check size={14} /> : <Copy size={14} />}
+            onClick={() =>
+              void writeClipboardText(url).then(() => {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1500);
+              })
+            }
+          >
+            {copied ? t("tailnetCopied") : t("tailnetCopy")}
+          </SettingButton>
+          <span className="flex-1" />
+          <SettingButton tone="ghost" onClick={() => onSwitch(false)} disabled={busy}>
+            {t("cancel")}
+          </SettingButton>
+        </div>
+      </div>
+    );
+  };
+
+  const below = (() => {
+    switch (card.kind) {
+      case "login":
+        return loginBox(card.url);
+      case "expired":
+        return (
+          <ErrLine
+            tone="amber"
+            icon={Clock}
+            title={t("tailnetExpiredTitle", { node })}
+            acts={
+              card.url ? (
+                <Button type="button" size="sm" onClick={() => void openExternalUrl(card.url!)}>
+                  <SignOut size={14} className="-scale-x-100" />
+                  {t("tailnetLoginAgain")}
+                </Button>
+              ) : undefined
+            }
+          >
+            {t("tailnetExpiredBody")}
+          </ErrLine>
+        );
+      case "failed":
+        return (
+          <ErrLine
+            tone="red"
+            icon={WarningCircle}
+            title={t(`${nodeFailureKey(card.reason)}Title`)}
+            acts={
+              <>
+                <span className="font-mono text-[11px] text-tyba-text-faint">{card.reason}</span>
+                <span className="flex-1" />
+                <SettingButton icon={<ArrowClockwise size={14} />} onClick={() => onSwitch(true)} disabled={busy}>
+                  {t("tailnetRetry")}
+                </SettingButton>
+              </>
+            }
+          >
+            {t(`${nodeFailureKey(card.reason)}Body`)}
+          </ErrLine>
+        );
+      case "on":
+        return (
+          <div className="grid gap-3">
+            <dl className="m-0 grid grid-cols-[150px_minmax(0,1fr)] items-center gap-x-3.5 gap-y-1.5 text-[12.5px] leading-[18px]">
+              <dt className="text-tyba-text-faint">{t("tailnetThisDevice")}</dt>
+              <dd className="m-0 flex min-w-0 items-center gap-2 text-tyba-text-muted">
+                {renaming === null ? (
+                  <>
+                    <span className="font-semibold text-tyba-text">{selfName}</span>
+                    <SettingButton tone="ghost" icon={<PencilSimple size={13} />} onClick={() => setRenaming(selfName)}>
+                      {t("tailnetRename")}
+                    </SettingButton>
+                  </>
+                ) : (
+                  <>
+                    <Input
+                      autoFocus
+                      value={renaming}
+                      maxLength={40}
+                      onChange={(e) => setRenaming(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") saveLabel();
+                        if (e.key === "Escape") setRenaming(null);
+                      }}
+                      aria-label={t("tailnetThisDevice")}
+                      className="h-7 w-[200px]"
+                    />
+                    <SettingButton onClick={saveLabel}>{t("tailnetSave")}</SettingButton>
+                    <SettingButton tone="ghost" onClick={() => setRenaming(null)}>
+                      {t("cancel")}
+                    </SettingButton>
+                  </>
+                )}
+              </dd>
+              <dt className="text-tyba-text-faint">{t("tailnetNode")}</dt>
+              <dd className="m-0 truncate font-mono text-tyba-text-muted">{node}</dd>
+              <dt className="text-tyba-text-faint">{t("tailnetAccount")}</dt>
+              <dd className="m-0 truncate font-mono text-tyba-text-muted">{me?.login ?? "—"}</dd>
+              <dt className="text-tyba-text-faint">{t("tailnetCoordinator")}</dt>
+              <dd className="m-0 truncate font-mono text-tyba-text-muted">{COORDINATOR}</dd>
+              <dt className="text-tyba-text-faint">{t("tailnetExpires")}</dt>
+              <dd className="m-0 text-tyba-text-muted">
+                {days === null ? t("tailnetExpiresNever") : t("tailnetExpiresIn", { count: days })}
+              </dd>
+              <dt className="text-tyba-text-faint">{t("tailnetListening")}</dt>
+              <dd className="m-0 truncate text-tyba-text-muted">
+                {status.serving === "listening" ? t("tailnetListeningOne") : t("tailnetListeningNo")}
+                {" · "}
+                {connected > 0 ? (
+                  <span className="font-semibold text-tyba-blue">{t("tailnetConnectedNow", { count: connected })}</span>
+                ) : (
+                  t("tailnetNoneConnected")
+                )}
+              </dd>
+            </dl>
+            <div className="flex items-center gap-2">
+              <span className="flex-1" />
+              <SettingButton tone="danger" icon={<SignOut size={14} />} onClick={() => setDialog("logout")}>
+                {t("tailnetLogout")}
+              </SettingButton>
+            </div>
+          </div>
+        );
+      default:
+        return undefined;
+    }
+  })();
+
+  const sessionsOf = (id: string) => here.filter((h) => h.device === id).length;
+  const hereSessions = here.length;
+
+  return (
+    <>
+      <SettingGroup title={<>{t("tailnetTitle")}<ExperimentalChip /></>}>
+        <SettingLine
+          label={t("tailnetJoin")}
+          hint={t("tailnetJoinHint")}
+          below={below}
+        >
+          {statusChip}
+          <Switch
+            checked={switchOn(card)}
+            disabled={busy}
+            aria-label={t("tailnetJoin")}
+            onCheckedChange={onSwitch}
+          />
+        </SettingLine>
+        {card.kind === "off" && (
+          <>
+            <SettingLine label={t("tailnetCoordinator")} hint={t("tailnetCoordinatorHint")}>
+              <span className="font-mono text-[12.5px] text-tyba-text-muted">{COORDINATOR}</span>
+            </SettingLine>
+            <Note icon={ShieldCheck}>{t("tailnetOffNote")}</Note>
+          </>
+        )}
+        {error && (
+          <div className="py-2 font-mono text-[11px] text-tyba-red" role="alert">
+            {error}
+          </div>
+        )}
+      </SettingGroup>
+
+      {(card.kind === "on" || broken) && (
+        <SettingGroup
+          title={t("tailnetDevices")}
+          note={
+            broken ? undefined : (
+              <SettingButton
+                icon={<Plus size={14} />}
+                disabled={devices.length >= MAX_DEVICES}
+                title={devices.length >= MAX_DEVICES ? t("tailnetDevicesFull") : undefined}
+                onClick={() => setDialog("pair")}
+              >
+                {t("tailnetPairDevice")}
+              </SettingButton>
+            )
+          }
+        >
+          {broken ? (
+            <div className="mt-2">
+              <ErrLine
+                tone="red"
+                icon={FileX}
+                title={t("tailnetListBrokenTitle")}
+                acts={
+                  <div className="grid gap-2.5">
+                    <span className="font-mono text-[11px] text-tyba-text-faint">
+                      {listError} · tailnet/pairing/devices.json
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <SettingButton
+                        tone="danger"
+                        icon={<ArrowClockwise size={14} />}
+                        disabled={busy}
+                        onClick={() => run(tailnetResetPairings().then(loadDevices))}
+                      >
+                        {t("tailnetListReset")}
+                      </SettingButton>
+                      <span className="min-w-[200px] flex-1 text-[12px] text-tyba-text-faint">
+                        {t("tailnetListResetNote")}
+                      </span>
+                    </div>
+                  </div>
+                }
+              >
+                {t("tailnetListBrokenBody")}
+              </ErrLine>
+            </div>
+          ) : (
+            <>
+              {devices.length === 0 ? (
+                <Note icon={Devices}>{t("tailnetDevicesEmpty")}</Note>
+              ) : (
+                <table className="w-full border-collapse text-[12.5px]">
+                  <thead>
+                    <tr>
+                      {[t("tailnetColDevice"), t("tailnetColAccount"), t("tailnetColLastUse"), t("tailnetColState"), ""].map(
+                        (h, i) => (
+                          <th
+                            key={i}
+                            className={`border-b border-[var(--tyba-line)] pb-1.5 text-left text-[11.5px] font-medium text-tyba-text-faint ${i === 0 ? "w-[180px]" : i === 2 ? "w-[110px]" : ""}`}
+                          >
+                            {h}
+                          </th>
+                        ),
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {devices.map((d) => {
+                      const st = deviceState(d);
+                      const sessions = sessionsOf(d.id);
+                      const name = d.name ?? d.stableNodeId;
+                      return (
+                        <tr key={d.id} className="[&>td]:border-b [&>td]:border-[var(--tyba-border-soft)] [&:last-child>td]:border-b-0">
+                          <td className="py-[9px]">
+                            <span className="inline-flex items-center gap-[9px] font-semibold text-tyba-text">
+                              <span
+                                className={`grid size-[26px] place-items-center rounded-[8px] ${st === "connected" ? "bg-[color-mix(in_srgb,var(--tyba-primary)_14%,transparent)] text-[var(--tyba-primary)]" : "bg-[color-mix(in_srgb,var(--tyba-text)_6%,transparent)] text-tyba-text-muted"}`}
+                              >
+                                <Laptop size={15} />
+                              </span>
+                              {name}
+                            </span>
+                          </td>
+                          <td className="py-[9px] font-mono text-[12px] whitespace-nowrap text-tyba-text-muted">{d.login}</td>
+                          <td className="py-[9px] whitespace-nowrap text-tyba-text-muted">{when(d.lastUsedAt, t)}</td>
+                          <td className="py-[9px] whitespace-nowrap">
+                            {st === "connected" ? (
+                              <span className="inline-flex items-center gap-[7px] text-[12.5px] font-semibold text-tyba-blue">
+                                <i className="block size-2 rounded-full bg-current" aria-hidden />
+                                {t("tailnetStateConnected", { count: sessions })}
+                              </span>
+                            ) : st === "paired" ? (
+                              <SettingStatus tone="green">{t("tailnetStatePaired")}</SettingStatus>
+                            ) : (
+                              <SettingStatus tone="amber" hollow>
+                                {t("tailnetStateRepair")}
+                              </SettingStatus>
+                            )}
+                          </td>
+                          <td className="py-[9px] text-right whitespace-nowrap">
+                            <span className="inline-flex gap-2">
+                              {st === "repair" ? (
+                                <>
+                                  <SettingButton onClick={() => setDialog("pair")}>{t("tailnetPairAgain")}</SettingButton>
+                                  <SettingButton tone="ghost" onClick={() => setDialog({ revoke: d })}>
+                                    {t("tailnetRemove")}
+                                  </SettingButton>
+                                </>
+                              ) : (
+                                <SettingButton tone="danger" onClick={() => setDialog({ revoke: d })}>
+                                  {t("tailnetRevoke")}
+                                </SettingButton>
+                              )}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+              <Note icon={Info}>{t("tailnetRevokeNote")}</Note>
+            </>
+          )}
+        </SettingGroup>
+      )}
+
+      {dialog === "pair" && (
+        <TailnetPairDialog side="respond" selfName={selfName} node={node} onClose={() => setDialog(null)} />
+      )}
+
+      {dialog === "logout" && (
+        <ConfirmDialog
+          icon={SignOut}
+          title={t("tailnetLogoutTitle")}
+          body={t("tailnetLogoutBody", { name: selfName, node })}
+          busy={busy}
+          confirm={t("tailnetLogout")}
+          onCancel={() => setDialog(null)}
+          onConfirm={() => {
+            run(tailnetLogout());
+            setDialog(null);
+          }}
+          items={[
+            ...(connected > 0
+              ? [{ icon: LinkBreak, text: t("tailnetLogoutDrops", { count: connected }) }]
+              : []),
+            ...(hereSessions > 0 ? [{ icon: X, text: t("tailnetLogoutSessions", { count: hereSessions }) }] : []),
+            ...(devices.length > 0
+              ? [{ icon: Devices, text: t("tailnetLogoutRepair", { count: devices.length }) }]
+              : []),
+            { icon: ArrowUpRight, text: t("tailnetLogoutConsole") },
+          ]}
+        />
+      )}
+
+      {dialog !== null && typeof dialog === "object" && (
+        <ConfirmDialog
+          icon={Prohibit}
+          title={t("tailnetRevokeTitle", { name: dialog.revoke.name ?? dialog.revoke.stableNodeId })}
+          body={t("tailnetRevokeBody")}
+          busy={busy}
+          confirm={
+            sessionsOf(dialog.revoke.id) > 0
+              ? t("tailnetRevokeConfirmSessions", { count: sessionsOf(dialog.revoke.id) })
+              : t("tailnetRevoke")
+          }
+          onCancel={() => setDialog(null)}
+          onConfirm={() => {
+            const id = dialog.revoke.id;
+            setDialog(null);
+            run(tailnetRevoke(id).then(loadDevices));
+          }}
+          items={[
+            ...(dialog.revoke.connectedHere > 0 ? [{ icon: LinkBreak, text: t("tailnetRevokeDrops") }] : []),
+            ...(sessionsOf(dialog.revoke.id) > 0
+              ? [{ icon: X, text: t("tailnetRevokeSessions", { count: sessionsOf(dialog.revoke.id) }) }]
+              : []),
+            { icon: Check, text: t("tailnetRevokeKeeps") },
+            { icon: ArrowUpRight, text: t("tailnetRevokeConsole") },
+          ]}
+        />
+      )}
+    </>
+  );
+}

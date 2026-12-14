@@ -1568,7 +1568,7 @@ export const remoteSessionDetach = (id: SessionId) =>
 export const remoteElsewhereSessions = () =>
   invoke<SessionId[]>("remote_elsewhere_sessions");
 
-// --- Tailscale embutido (T6b: só core; a tela é o T7) ----------------------
+// --- Tailscale embutido (T6b core; T7 a tela) ------------------------------
 // Tudo atrás de `[experimental] tailnet`: com a flag desligada, `tailnetStatus`
 // responde `enabled: false` e o resto falha com `tailnet.disabled`. Outros
 // erros: `tailnet.failed` com `params.reason` (código). Só macOS e Linux.
@@ -1602,6 +1602,8 @@ export type TailnetStatus = TailnetServing & {
   node: TailnetNodeState;
   /** O nome deste aparelho no tailnet (o que o outro digita para parear). */
   hostname: string | null;
+  /** Em `needsLogin`: já esteve no tailnet com este nó ("login expirado"). */
+  relogin: boolean;
 };
 /** Espelho de `tailnet::service::DeviceView`. */
 export interface TailnetDevice {
@@ -1672,6 +1674,15 @@ export const tailnetPairCancel = (attempt: number) =>
 /** As sessões do daemon do aparelho pareado (a lista para "Abrir"). */
 export const tailnetDeviceSessions = (device: string) =>
   invoke<RemoteSession[]>("tailnet_device_sessions", { device });
+/** "Sair do tailnet" (T7): logout, todos viram "parear de novo", o interruptor desliga. */
+export const tailnetLogout = () => invoke<TailnetStatus>("tailnet_logout");
+/** "Recomeçar lista" (T7), só depois de um `pairings_*`. */
+export const tailnetResetPairings = () => invoke<void>("tailnet_reset_pairings");
+/** O nome deste aparelho na tela; `null` = o do nó. */
+export const tailnetLabel = () => invoke<string | null>("tailnet_label");
+/** "Renomear": vazio apaga. Erro `tailnet.failed{reason: bad_label}`. */
+export const tailnetSetLabel = (label: string) =>
+  invoke<string | null>("tailnet_set_label", { label });
 
 /** Espelho de `remote::state` (tela do R1): consentimento e última conferência por Host. */
 export type RemoteConsent =
