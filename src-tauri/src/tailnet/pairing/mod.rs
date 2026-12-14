@@ -334,6 +334,14 @@ fn close_all(conns: Vec<LiveConn>) {
     }
 }
 
+/// Se o `pairings_*` diz que o **conteúdo** da lista é ruim (JSON
+/// estragado, versão desconhecida): só aí "Recomeçar lista" vale. Erro de
+/// I/O ou de dono/permissão (`pairings_file`) pode ser passageiro (EMFILE,
+/// EIO) e não põe a lista de lado.
+pub fn content_error(code: &str) -> bool {
+    matches!(code, "pairings_corrupt" | "pairings_version")
+}
+
 impl Pairings {
     /// Abre (cria a pasta, se faltar) e lê a lista. Flag desligada →
     /// `disabled`, sem tocar em disco.

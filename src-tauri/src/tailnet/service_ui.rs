@@ -11,34 +11,42 @@ use super::{lock, parse_device_id, Event, Pairings, Service};
 impl Service {
     /// A flag `[experimental] tailnet` mudou no `config.toml`. Desligar
     /// para o nó (as conexões do tailnet caem com o auxiliar), cancela o
-    /// pareamento e fecha o núcleo: daí em diante tudo recusa com
-    /// `disabled`, como no boot com a flag desligada. Ligar só volta a
-    /// aceitar ações; o nó sobe pelo interruptor da tela.
+    /// pareamento e larga o núcleo: daí em diante tudo recusa com
+    /// `disabled`, como no boot com a flag desligada. Tudo sob `cycle`, com
+    /// a flag gravada antes: um `start` que esperava o Keychain reconfere
+    /// depois de pegar `cycle` e não sobe nada. Nunca abre o núcleo. Ligar só
+    /// volta a aceitar ações; o nó sobe pelo interruptor.
     pub fn set_enabled(self: &Arc<Self>, on: bool) {
-        if on {
-            if !self.enabled.swap(true, Ordering::SeqCst) {
-                self.emit_state();
-            }
-            return;
-        }
-        if !self.enabled.load(Ordering::SeqCst) {
-            return;
-        }
-        // Com o núcleo de pé, o `stop` cancela a tentativa de pareamento e
-        // para o nó (sem núcleo não há nó: ele só sobe depois do núcleo).
-        let _ = self.stop();
-        self.enabled.store(false, Ordering::SeqCst);
-        {
-            // Um `start` que correu entre o `stop` e a flag: para também.
+        let changed = {
             let _cycle = lock(&self.cycle);
-            *lock(&self.dialer) = None;
-            let node = lock(&self.node).take();
-            if let Some(n) = node {
-                n.stop();
+            let was = self.enabled.swap(on, Ordering::SeqCst);
+            if !on {
+                self.halt();
+                *lock(&self.core) = None;
             }
-            *lock(&self.core) = None;
+            was != on
+        };
+        if changed || !on {
+            self.emit_state();
         }
-        self.emit_state();
+    }
+
+    /// Aplica a flag **atual** (lida agora por `current`, não a do momento
+    /// em que a mudança foi vista) e, ligada, sobe o nó se o interruptor
+    /// pede. Uma por vez: mudanças em sequência que chegam fora de ordem
+    /// terminam no valor que vale no fim.
+    pub fn apply_flag(
+        self: &Arc<Self>,
+        current: &dyn Fn() -> bool,
+        switch_on: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let _flag = lock(&self.flag);
+        let on = current();
+        self.set_enabled(on);
+        if on && switch_on() {
+            self.start()?;
+        }
+        Ok(())
     }
 
     /// "Sair do tailnet": a tentativa de pareamento acaba, o nó pede o
@@ -54,6 +62,9 @@ impl Service {
         if let Some(id) = current {
             let _ = self.pair_cancel(id);
         }
+        // Primeiro o portão: todos em "parear de novo" e nenhuma conexão
+        // entra nos segundos em que o coordenador responde o logout.
+        let local = core.gate.logout();
         let remote = {
             let _cycle = lock(&self.cycle);
             *lock(&self.dialer) = None;
@@ -63,7 +74,6 @@ impl Service {
                 None => Err("not_running".to_string()),
             }
         };
-        let local = core.gate.logout();
         let wiped = super::super::statedir::wipe(&self.base);
         self.emit_state();
         self.emit(Event::Devices);
@@ -77,7 +87,8 @@ impl Service {
     }
 
     /// "Recomeçar lista" (T2c): só depois de a lista de aparelhos ser
-    /// recusada (`pairings_*`). Põe o arquivo de lado
+    /// recusada pelo conteúdo ([`crate::tailnet::pairing::content_error`]; I/O
+    /// passageiro não conta). Põe o arquivo de lado
     /// ([`Pairings::reset`]) e abre o núcleo com a lista vazia: todos
     /// pareiam de novo. Com a lista boa (ou o núcleo já de pé), não mexe em
     /// nada.
@@ -93,12 +104,13 @@ impl Service {
             match Pairings::open(true, &self.base) {
                 // A lista abre: nada a recomeçar (o núcleo abre na próxima ação).
                 Ok(_) => return Ok(()),
-                Err(e) if e.starts_with("pairings_") => {}
+                Err(e) if crate::tailnet::pairing::content_error(&e) => {}
                 Err(e) => return Err(e),
             }
             let pairings = Pairings::reset(true, &self.base)?;
             let core = Arc::new(self.open_core(Some(pairings))?);
             *lock(&self.core) = Some(core);
+            *lock(&self.list_error) = None;
         }
         self.emit(Event::Devices);
         self.emit_state();

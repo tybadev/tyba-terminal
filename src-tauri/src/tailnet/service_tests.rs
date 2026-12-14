@@ -7,7 +7,7 @@
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -123,6 +123,13 @@ struct Dev {
     _base: tempfile::TempDir,
     /// Conexões abertas com o daemon local pelo portão.
     daemon_hits: Arc<AtomicUsize>,
+    /// Quantas vezes a chave foi pedida (o Keychain).
+    key_loads: Arc<AtomicUsize>,
+    /// Com um receptor posto, cada pedido de chave espera um `()` nele (o
+    /// Keychain que demora).
+    key_hold: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    /// Quantos nós subiram.
+    node_starts: Arc<AtomicUsize>,
 }
 
 /// Um aparelho com a flag ligada e o nó falso `node`.
@@ -155,8 +162,13 @@ where
     let mut secret = [0u8; 32];
     secret[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     secret[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let key_loads: Arc<AtomicUsize> = Arc::default();
+    let key_hold: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>> = Arc::default();
+    let node_starts: Arc<AtomicUsize> = Arc::default();
+    let (loads, hold, starts) = (key_loads.clone(), key_hold.clone(), node_starts.clone());
     let deps = Deps {
         start_node: Box::new(move |opts: Options, on_change| {
+            starts.fetch_add(1, Ordering::SeqCst);
             let (pid, _) = std::sync::mpsc::channel();
             let incoming = opts.incoming.clone();
             let base = opts.base.clone();
@@ -167,7 +179,13 @@ where
                 FAST,
             )
         }),
-        key: Box::new(move || Ok(DeviceKey::from_secret(&secret))),
+        key: Box::new(move || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            if let Some(rx) = hold.lock().unwrap().as_ref() {
+                let _ = rx.recv_timeout(WAIT);
+            }
+            Ok(DeviceKey::from_secret(&secret))
+        }),
         daemon: Arc::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
             match &socket {
@@ -233,6 +251,9 @@ where
         here_seen,
         _base: base,
         daemon_hits: hits,
+        key_loads,
+        key_hold,
+        node_starts,
     }
 }
 
@@ -345,7 +366,6 @@ fn flag_off_touches_nothing_and_every_command_refuses() {
     let id = device_id(&DeviceKey::generate().unwrap().public());
     let disabled = Err::<(), String>("disabled".into());
     assert_eq!(svc.start(), disabled);
-    assert_eq!(svc.stop(), disabled);
     assert_eq!(svc.devices().map(|_| ()), disabled);
     assert_eq!(svc.revoke(&id).map(|_| ()), disabled);
     assert_eq!(svc.drop_device(&id), disabled);
@@ -356,6 +376,14 @@ fn flag_off_touches_nothing_and_every_command_refuses() {
     assert_eq!(svc.pair_cancel(1), disabled);
     assert_eq!(svc.dial_for(&id).map(|_| ()), disabled);
     assert!(events.lock().unwrap().is_empty());
+    // Parar vale com a flag desligada (um nó vivo sempre para; gate do
+    // T7a): sem nó, só avisa o estado, sem abrir nada.
+    assert_eq!(svc.stop(), Ok(()));
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|e| matches!(e, Event::State(Status { enabled: false, .. }))));
     assert_eq!(
         std::fs::read_dir(base.path()).unwrap().count(),
         0,
@@ -596,10 +624,12 @@ fn two_devices_pair_through_the_service() {
         Phase::Sas {
             code: ca,
             peer_name: na,
+            peer_login: la,
         },
         Phase::Sas {
             code: cb,
             peer_name: nb,
+            peer_login: lb,
         },
     ) = (sa.phase, sb.phase)
     else {
@@ -611,6 +641,8 @@ fn two_devices_pair_through_the_service() {
         (Some("tyba-bbb"), Some("tyba-aaa"))
     );
     assert_eq!((sa.side, sb.side), (Side::Respond, Side::Initiate));
+    // A conta do par vai junto com o nome (escolha 4/T3c).
+    assert_eq!((la.as_deref(), lb.as_deref()), (Some(OWNER), Some(OWNER)));
     a.svc.pair_confirm(wa).unwrap();
     b.svc.pair_confirm(wb).unwrap();
     let pa = wait_phase(&a.events, |p| matches!(p, Phase::Paired { .. }));
@@ -933,12 +965,20 @@ fn the_flag_off_at_runtime_stops_the_node_and_refuses_everything() {
 fn logout_leaves_the_tailnet_wipes_the_node_and_needs_new_pairing() {
     let asked = Arc::new(AtomicUsize::new(0));
     let seen = asked.clone();
+    // A lista no momento em que o coordenador recebe o logout: o portão já
+    // tem de ter soltado o nó (gate do T7a, C).
+    let watched: Arc<Mutex<Option<Pairings>>> = Arc::default();
+    let bound_at_logout: Arc<Mutex<Option<Option<String>>>> = Arc::default();
+    let (w, b) = (watched.clone(), bound_at_logout.clone());
     let a = side_with(None, Duration::from_secs(10), move || {
         let seen = seen.clone();
+        let (w, b) = (w.clone(), b.clone());
         let mut base = script("nA", None);
         move |req: &Value| {
             if req["op"] == "logout" {
                 seen.fetch_add(1, Ordering::SeqCst);
+                let p = w.lock().unwrap().clone();
+                *b.lock().unwrap() = p.map(|p| p.bound_node());
                 return ok(json!({}));
             }
             base(req)
@@ -946,6 +986,7 @@ fn logout_leaves_the_tailnet_wipes_the_node_and_needs_new_pairing() {
     });
     running(&a);
     let (pairings, _, _) = a.svc.parts();
+    *watched.lock().unwrap() = Some(pairings.clone());
     let peer = check_peer(&self_info("nA"), &whois("nPEER", "tyba-ppp")).unwrap();
     let peer_key = DeviceKey::generate().unwrap().public();
     pairings.pair(&peer_key, &peer).unwrap();
@@ -955,6 +996,11 @@ fn logout_leaves_the_tailnet_wipes_the_node_and_needs_new_pairing() {
 
     a.svc.logout().unwrap();
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *bound_at_logout.lock().unwrap(),
+        Some(None),
+        "o portão recusa antes de o coordenador saber"
+    );
     let st = a.svc.status();
     assert_eq!(st.node, NodeState::Off);
     assert!(!st.relogin);
@@ -989,8 +1035,18 @@ fn reset_pairings_only_replaces_a_refused_list() {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(a.svc.devices().unwrap_err(), "pairings_corrupt");
     assert_eq!(a.svc.start().unwrap_err(), "pairings_corrupt");
+    // O erro chega à tela como estado (T2c), com o nó parado.
+    assert_eq!(
+        a.svc.status().pairings_error.as_deref(),
+        Some("pairings_corrupt")
+    );
+    assert!(a.events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        Event::State(Status { pairings_error: Some(c), .. }) if c == "pairings_corrupt"
+    )));
 
     a.svc.reset_pairings().unwrap();
+    assert_eq!(a.svc.status().pairings_error, None);
     assert!(a.svc.devices().unwrap().is_empty());
     let aside = std::fs::read_dir(base.join("tailnet/pairing"))
         .unwrap()
@@ -1041,4 +1097,199 @@ fn device_name_answers_only_for_paired_devices() {
     let other = DeviceKey::generate().unwrap().public();
     assert_eq!(a.svc.device_name(&device_id(&other)), None);
     assert_eq!(a.svc.device_name("host-1"), None);
+}
+
+// --- gate do T7a ---------------------------------------------------------------
+
+/// A: o `start` espera o Keychain; a flag desliga nesse meio. Quando a chave
+/// chega, nada sobe e nada fica aberto.
+#[test]
+fn a_start_waiting_for_the_keychain_does_not_survive_the_flag_off() {
+    let a = side("nA", None, None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    *a.key_hold.lock().unwrap() = Some(rx);
+    let svc = a.svc.clone();
+    let starting = std::thread::spawn(move || svc.start());
+    wait("o start no Keychain", || {
+        a.key_loads.load(Ordering::SeqCst) == 1
+    });
+    a.svc.set_enabled(false);
+    tx.send(()).unwrap();
+    assert_eq!(starting.join().unwrap(), Err("disabled".into()));
+    assert_eq!(a.node_starts.load(Ordering::SeqCst), 0, "nó nenhum");
+    let st = a.svc.status();
+    assert_eq!(
+        (st.enabled, st.node, st.hostname),
+        (false, NodeState::Off, None)
+    );
+}
+
+/// A: mudanças da flag em sequência que rodam fora de ordem (a de "off"
+/// antes da de "on", e várias ao mesmo tempo) acabam no valor atual da
+/// config, nunca no capturado.
+#[test]
+fn flag_changes_out_of_order_end_on_the_current_value() {
+    let a = side("nA", None, None);
+    running(&a);
+    let config = Arc::new(AtomicBool::new(true));
+    // on → off: a thread do "off" roda primeiro, a do "on" depois.
+    config.store(false, Ordering::SeqCst);
+    let current = || config.load(Ordering::SeqCst);
+    let switch = || true;
+    a.svc.apply_flag(&current, &switch).unwrap();
+    a.svc.apply_flag(&current, &switch).unwrap();
+    assert!(!a.svc.status().enabled);
+    assert_eq!(a.svc.status().node, NodeState::Off);
+
+    // Várias ao mesmo tempo, com a config já de volta a "on".
+    config.store(true, Ordering::SeqCst);
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let runs: Vec<_> = (0..4)
+        .map(|_| {
+            let (svc, config, barrier) = (a.svc.clone(), config.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                let current = || config.load(Ordering::SeqCst);
+                svc.apply_flag(&current, &|| true)
+            })
+        })
+        .collect();
+    for r in runs {
+        r.join().unwrap().unwrap();
+    }
+    assert!(a.svc.status().enabled);
+    wait("Running", || {
+        matches!(a.svc.status().node, NodeState::Running { .. })
+    });
+    assert_eq!(
+        a.node_starts.load(Ordering::SeqCst),
+        2,
+        "um nó só por ligada"
+    );
+}
+
+/// B: desligar e parar sem núcleo aberto só mudam o estado: nem Keychain,
+/// nem pasta. E `stop` vale com a flag desligada.
+#[test]
+fn turning_off_never_opens_the_core() {
+    let a = side("nA", None, None);
+    a.svc.stop().unwrap();
+    a.svc.set_enabled(false);
+    a.svc.stop().unwrap();
+    assert_eq!(a.key_loads.load(Ordering::SeqCst), 0);
+    assert!(!a._base.path().join("tailnet").exists());
+    assert!(!a.svc.status().enabled);
+}
+
+/// D: `pairings_file` (I/O, dono, permissão) pode ser passageiro: o
+/// "Recomeçar lista" não põe a lista de lado.
+#[test]
+fn reset_pairings_leaves_an_io_error_alone() {
+    let a = side("nA", None, None);
+    let base = a._base.path().to_path_buf();
+    drop(Pairings::open(true, &base).unwrap());
+    let file = base.join("tailnet/pairing/devices.json");
+    std::fs::write(&file, b"{}").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(a.svc.devices().unwrap_err(), "pairings_file");
+    assert_eq!(a.svc.reset_pairings().unwrap_err(), "pairings_file");
+    assert!(file.exists(), "nada posto de lado");
+    assert_eq!(
+        a.svc.status().pairings_error.as_deref(),
+        Some("pairings_file")
+    );
+}
+
+/// F: uma conexão de aparelho que entra e cai avisa a tela (a contagem
+/// "conectado agora" não fica velha).
+#[test]
+fn a_device_connection_coming_and_going_refreshes_the_count() {
+    let daemon = Daemon::start();
+    let s = side("nSERVER", None, Some(&daemon));
+    running(&s);
+    let client_key = Arc::new(DeviceKey::generate().unwrap());
+    let (pairings, _, _) = s.svc.parts();
+    pairings
+        .pair(
+            &client_key.public(),
+            &check_peer(&self_info("nSERVER"), &whois("nCLIENT", "tyba-cli001")).unwrap(),
+        )
+        .unwrap();
+    let client_id = device_id(&client_key.public());
+    let cbase = tmp();
+    let (dial, _node) = client_of(&s, client_key, cbase.path());
+    let (links, _fw) = links();
+    let devices_events = || {
+        s.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, Event::Devices))
+            .count()
+    };
+    let before = devices_events();
+    let _link = links
+        .connect_tailnet("tailnet:srv", Arc::new(dial))
+        .unwrap();
+    wait("conectado", || {
+        s.svc.devices().unwrap()[0].connected_here == 1
+    });
+    wait("aviso da entrada", || devices_events() > before);
+    let after_admit = devices_events();
+    s.svc.drop_device(&client_id).unwrap();
+    wait("caiu", || s.svc.devices().unwrap()[0].connected_here == 0);
+    wait("aviso da queda", || devices_events() > after_admit);
+}
+
+/// G: com a janela aberta e parada, um nó de outra conta barrado no
+/// portão acaba a tentativa com o motivo e fecha a janela.
+#[test]
+fn another_account_at_the_gate_ends_an_idle_window_with_the_reason() {
+    let a = side("nA", None, None);
+    running(&a);
+    let (_, gate_a, _) = a.svc.parts();
+    let id = a.svc.pair_open().unwrap();
+    let mut other = whois("nX", "tyba-xxx");
+    other.login = Some("someone-else@example.com".into());
+    other.user_id = 7;
+    let (_ours, theirs) = UnixStream::pair().unwrap();
+    assert!(gate_a.incoming(other, OwnedFd::from(theirs)).is_err());
+    let end = wait_phase(&a.events, |p| matches!(p, Phase::Failed { .. }));
+    assert_eq!(
+        (end.attempt, end.phase),
+        (
+            id,
+            Phase::Failed {
+                code: "refused:other_user".into()
+            }
+        )
+    );
+    // A janela fechou: outra pode abrir.
+    let again = a.svc.pair_open().unwrap();
+    a.svc.pair_cancel(again).unwrap();
+}
+
+/// H: quem confirma depois vê que o outro lado já confirmou; quem confirmou
+/// primeiro não recebe esse aviso.
+#[test]
+fn the_side_that_has_not_confirmed_sees_the_peer_did() {
+    let a = side("nA", None, None);
+    let b = side("nB", None, None);
+    running(&a);
+    running(&b);
+    let (_, gate_a, _) = a.svc.parts();
+    b.svc.set_dialer(pair_dialer(gate_a));
+    let wa = a.svc.pair_open().unwrap();
+    let wb = b.svc.pair_dial("tyba-aaa").unwrap();
+    wait_phase(&a.events, |p| matches!(p, Phase::Sas { .. }));
+    wait_phase(&b.events, |p| matches!(p, Phase::Sas { .. }));
+    a.svc.pair_confirm(wa).unwrap();
+    let seen = wait_phase(&b.events, |p| matches!(p, Phase::PeerConfirmed));
+    assert_eq!((seen.attempt, seen.side), (wb, Side::Initiate));
+    b.svc.pair_confirm(wb).unwrap();
+    wait_phase(&a.events, |p| matches!(p, Phase::Paired { .. }));
+    wait_phase(&b.events, |p| matches!(p, Phase::Paired { .. }));
+    assert!(!pairing(&a.events)
+        .iter()
+        .any(|p| matches!(p.phase, Phase::PeerConfirmed)));
 }

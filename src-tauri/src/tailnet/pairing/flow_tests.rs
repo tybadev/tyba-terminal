@@ -101,6 +101,7 @@ impl Side {
             peer: &self.peer,
             store: &self.store,
             confirm_timeout: timeout,
+            on_peer_confirm: None,
         }
     }
 }

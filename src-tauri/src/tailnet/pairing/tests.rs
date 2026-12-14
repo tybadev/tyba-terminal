@@ -689,3 +689,12 @@ fn logout_unbinds_the_node_and_the_next_node_still_needs_repair() {
     assert!(s.list()[0].needs_repair);
     assert!(!s.authorize(&key(1), &verified("nPEER")));
 }
+
+/// Só erro de conteúdo autoriza "Recomeçar lista" (gate do T7a, D).
+#[test]
+fn only_a_content_error_can_reset_the_list() {
+    assert!(content_error("pairings_corrupt"));
+    assert!(content_error("pairings_version"));
+    assert!(!content_error("pairings_file"));
+    assert!(!content_error("pairings_full"));
+}

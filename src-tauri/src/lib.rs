@@ -8344,8 +8344,7 @@ fn emit_config_changes(
     // A flag do tailnet em runtime (T7): desligar para o nó na hora.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if changes.tailnet {
-        let flag = config.get(config::schema::KEY_EXPERIMENTAL_TAILNET);
-        tailnet::commands::flag_changed(app, tailnet::enabled(flag.as_deref()));
+        tailnet::commands::flag_changed(app, config.clone());
     }
     if changes.theme {
         let slots = themes.slot_warnings();

@@ -94,6 +94,9 @@ pub struct Status {
     /// Em `needsLogin`, este aparelho já esteve no tailnet com este nó (a
     /// tela diz "login expirado" em vez de "entrar"; T7).
     pub relogin: bool,
+    /// A lista de aparelhos não abriu (`pairings_*`, T2c): o nó não sobe e a
+    /// tela mostra o código com "Recomeçar lista" (gate do T7a, E).
+    pub pairings_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -116,7 +119,11 @@ pub enum Phase {
     Sas {
         code: String,
         peer_name: Option<String>,
+        /// A conta do par, vinda do WhoIs (escolha 4/T3c: "nome · conta").
+        peer_login: Option<String>,
     },
+    /// O outro lado já confirmou o código; este ainda não (escolha 31).
+    PeerConfirmed,
     /// Pareado dos dois lados. Fim.
     Paired { device: DeviceView },
     /// A tentativa acabou sem gravar. Fim.
@@ -259,6 +266,10 @@ pub struct Service {
     dialer: Mutex<Option<Arc<dyn Dialer>>>,
     pairing: Mutex<Option<Attempt>>,
     next_attempt: AtomicU64,
+    /// Serializa as mudanças da flag ([`Service::apply_flag`]).
+    flag: Mutex<()>,
+    /// O último `pairings_*` da abertura do núcleo (some quando abre).
+    list_error: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -284,6 +295,8 @@ impl Service {
             dialer: Mutex::new(None),
             pairing: Mutex::new(None),
             next_attempt: AtomicU64::new(1),
+            flag: Mutex::new(()),
+            list_error: Mutex::new(None),
         })
     }
 
@@ -302,8 +315,24 @@ impl Service {
         if let Some(c) = lock(&self.core).clone() {
             return Ok(c);
         }
-        let c = Arc::new(self.open_core(None)?);
-        *lock(&self.core) = Some(c.clone());
+        let c = match self.open_core(None) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                if e.starts_with("pairings_") && e != "pairings_full" {
+                    *lock(&self.list_error) = Some(e.clone());
+                }
+                return Err(e);
+            }
+        };
+        *lock(&self.list_error) = None;
+        // A flag pode ter desligado enquanto o Keychain respondia: conferir e
+        // guardar sob a mesma trava que o `set_enabled(false)` usa para
+        // largar o núcleo (ele grava a flag antes de largar).
+        let mut slot = lock(&self.core);
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Err("disabled".into());
+        }
+        *slot = Some(c.clone());
         Ok(c)
     }
 
@@ -336,6 +365,13 @@ impl Service {
                 s.emit(Event::Here);
             }
         })));
+        // Conexão de aparelho entrou ou caiu: a contagem da tela muda.
+        let weak = Arc::downgrade(self);
+        gate.on_conns(Some(Arc::new(move || {
+            if let Some(s) = weak.upgrade() {
+                s.emit(Event::Devices);
+            }
+        })));
         Ok(Core {
             hostname: hostname_for(&key.public()),
             key,
@@ -363,6 +399,7 @@ impl Service {
             node: state,
             serving: node.as_ref().map_or(Serving::No, |n| n.serving()),
             hostname: core.as_ref().map(|c| c.hostname.clone()),
+            pairings_error: lock(&self.list_error).clone(),
         }
     }
 
@@ -372,8 +409,24 @@ impl Service {
 
     /// Sobe o nó (no boot, com a flag ligada, e pelo "ligar" da tela).
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
-        let core = self.core()?;
+        let core = match self.core() {
+            Ok(c) => c,
+            Err(e) => {
+                // A lista que não abre vira estado (T2c), também no boot.
+                if e.starts_with("pairings_") {
+                    self.emit_state();
+                }
+                return Err(e);
+            }
+        };
         let _cycle = lock(&self.cycle);
+        // O Keychain pode ter demorado: a flag desligou (e o núcleo saiu)
+        // entre o `core()` e a trava. Nada sobe.
+        let current = lock(&self.core).clone();
+        if !self.enabled.load(Ordering::SeqCst) || !current.is_some_and(|c| Arc::ptr_eq(&c, &core))
+        {
+            return Err("disabled".into());
+        }
         if let Some(n) = self.running_node() {
             if !matches!(n.state(), NodeState::Failed { .. }) {
                 return Ok(());
@@ -415,13 +468,20 @@ impl Service {
     }
 
     /// Para o nó: a tentativa de pareamento acaba e o auxiliar sai (as
-    /// conexões do tailnet caem com ele).
+    /// conexões do tailnet caem com ele). Vale com a flag desligada (um nó
+    /// vivo sempre para) e nunca abre o núcleo: parar sem núcleo é só
+    /// avisar o estado.
     pub fn stop(self: &Arc<Self>) -> Result<(), String> {
-        self.core()?;
         let _cycle = lock(&self.cycle);
+        self.halt();
+        Ok(())
+    }
+
+    /// O miolo do `stop`, com `cycle` já tomada.
+    fn halt(self: &Arc<Self>) {
         let current = lock(&self.pairing).as_ref().map(|a| a.id);
         if let Some(id) = current {
-            let _ = self.pair_cancel(id);
+            let _ = self.cancel_attempt(id);
         }
         *lock(&self.dialer) = None;
         let node = lock(&self.node).take();
@@ -429,7 +489,6 @@ impl Service {
             n.stop();
         }
         self.emit_state();
-        Ok(())
     }
 
     #[cfg(test)]
@@ -568,20 +627,26 @@ impl Service {
             }
         };
         let Some(a) = ended else { return };
+        // O núcleo guardado, nunca abrir um: o fim pode vir do desligar.
+        let core = lock(&self.core).clone();
         if let Some(w) = &a.window {
-            if let Ok(core) = self.core() {
+            if let Some(core) = &core {
                 core.gate.set_pairing(None);
+                core.gate.set_pair_refused(None);
             }
             w.close();
         }
-        let phase = match (result, self.core()) {
-            (Ok(d), Ok(core)) => {
+        let phase = match (result, core) {
+            (Ok(d), Some(core)) => {
                 self.emit(Event::Devices);
                 Phase::Paired {
                     device: view(&d, &core.pairings),
                 }
             }
-            (Err(code), _) | (Ok(_), Err(code)) => Phase::Failed { code },
+            (Ok(_), None) => Phase::Failed {
+                code: "disabled".into(),
+            },
+            (Err(code), _) => Phase::Failed { code },
         };
         self.pairing_event(id, a.side, phase);
     }
@@ -607,6 +672,14 @@ impl Service {
         core.gate.set_pairing(Some(Arc::new(move |peer, stream| {
             if let Some(s) = weak.upgrade() {
                 s.respond(id, peer, stream);
+            }
+        })));
+        // Outra conta, tag ou compartilhado, barrado no portão antes de
+        // chegar à janela (gate do T7a, G).
+        let weak = Arc::downgrade(self);
+        core.gate.set_pair_refused(Some(Arc::new(move |why| {
+            if let Some(s) = weak.upgrade() {
+                s.refused_at_gate(id, why);
             }
         })));
         self.pairing_event(
@@ -635,6 +708,23 @@ impl Service {
         Ok(id)
     }
 
+    /// O portão barrou um par (WhoIs) com a janela `id` aberta. Janela
+    /// parada: a tentativa acaba com o motivo e a janela fecha (toda falha
+    /// aparece). Com uma conexão já no fluxo, ela segue e a tela vê a recusa
+    /// a mais: um nó de outra conta não derruba um pareamento legítimo.
+    fn refused_at_gate(self: &Arc<Self>, id: u64, why: super::pairing::Refusal) {
+        let code = format!("refused:{}", why.code());
+        let busy = match lock(&self.pairing).as_ref() {
+            Some(a) if a.id == id => a.inflight > 0 || a.control.is_some(),
+            _ => return,
+        };
+        if busy {
+            self.pairing_event(id, Side::Respond, Phase::Refused { code });
+        } else {
+            self.end(id, Err(code));
+        }
+    }
+
     /// Uma conexão de pareamento que o portão entregou.
     fn respond(self: &Arc<Self>, id: u64, peer: PeerInfo, stream: UnixStream) {
         let window = {
@@ -654,15 +744,17 @@ impl Service {
             Ok(me) => me,
             Err(e) => return self.end(id, Err(e)),
         };
+        let peer_confirmed = || self.pairing_event(id, Side::Respond, Phase::PeerConfirmed);
         let ctx = Ctx {
             key: &core.key,
             me: &me,
             peer: &peer,
             store: &core.pairings,
             confirm_timeout: flow::CONFIRM_TIMEOUT,
+            on_peer_confirm: Some(&peer_confirmed),
         };
         let r = flow::respond(&window, &ctx, stream, |sas, vp, control| {
-            self.sas(id, Side::Respond, sas, vp.name(), control)
+            self.sas(id, Side::Respond, sas, vp, control)
         });
         // Só a conexão que tomou a janela (a msg 1 dela entrou) acaba a
         // tentativa. Uma a mais na mesma janela, o WhoIs que o fluxo recusa
@@ -696,7 +788,7 @@ impl Service {
         id: u64,
         side: Side,
         sas: super::noise::Sas,
-        name: Option<&str>,
+        peer: &super::pairing::VerifiedPeer,
         control: Control,
     ) {
         if let Some(a) = lock(&self.pairing).as_mut().filter(|a| a.id == id) {
@@ -707,7 +799,8 @@ impl Service {
             side,
             Phase::Sas {
                 code: sas.to_string(),
-                peer_name: name.map(str::to_string),
+                peer_name: peer.name().map(str::to_string),
+                peer_login: Some(peer.login().to_string()),
             },
         );
     }
@@ -764,15 +857,17 @@ impl Service {
         }
         std::io::Write::write_all(&mut stream, &[PAIR_PREFACE])
             .map_err(|e| format!("channel:io:{}", e.kind()))?;
+        let peer_confirmed = || self.pairing_event(id, Side::Initiate, Phase::PeerConfirmed);
         let ctx = Ctx {
             key: &core.key,
             me: &me,
             peer: &peer,
             store: &core.pairings,
             confirm_timeout: flow::CONFIRM_TIMEOUT,
+            on_peer_confirm: Some(&peer_confirmed),
         };
         flow::initiate(&ctx, stream, |sas, vp, control| {
-            self.sas(id, Side::Initiate, sas, vp.name(), control)
+            self.sas(id, Side::Initiate, sas, vp, control)
         })
         .map_err(|f| f.code())
     }
@@ -789,6 +884,12 @@ impl Service {
     /// Cancela a tentativa `id`, em qualquer fase. O fim chega pelo evento.
     pub fn pair_cancel(self: &Arc<Self>, id: u64) -> Result<(), String> {
         self.core()?;
+        self.cancel_attempt(id)
+    }
+
+    /// O miolo do `pair_cancel`, sem abrir o núcleo (o `stop` e o desligar
+    /// da flag cancelam também).
+    fn cancel_attempt(self: &Arc<Self>, id: u64) -> Result<(), String> {
         let idle_window = {
             let mut slot = lock(&self.pairing);
             let a = slot.as_mut().filter(|a| a.id == id).ok_or("no_attempt")?;

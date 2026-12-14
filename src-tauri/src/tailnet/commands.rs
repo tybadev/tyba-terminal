@@ -66,8 +66,10 @@ fn local_agent() -> Result<LocalAgent, String> {
 /// O interruptor "Entrar no tailnet" (T7), guardado entre execuções:
 /// `on`/`off` nas configurações do banco. Ausente = desligado.
 pub const KEY_UP: &str = "tailnet.up";
-/// O nome deste aparelho na tela ("Este aparelho", T7). Só local: o nó
-/// segue `tyba-<hex>` (escolha 4 do quadro).
+/// O nome deste aparelho na tela ("Este aparelho", T7). O nó segue
+/// `tyba-<hex>`; a escolha 4 do quadro pede também que o outro lado veja
+/// este nome no pareamento, o que muda o protocolo e ficou para o T7b: por
+/// ora o nome é só local.
 pub const KEY_LABEL: &str = "tailnet.label";
 const LABEL_MAX: usize = 40;
 
@@ -110,19 +112,25 @@ fn recall(app: &AppHandle, key: &str) -> Option<String> {
 }
 
 /// A flag mudou no `config.toml` (o `emit_config_changes` do `lib.rs`).
-/// Desligar para o nó e recusa tudo; ligar sobe o nó se o interruptor
-/// estava ligado.
-pub fn flag_changed(app: &AppHandle, flag: bool) {
+/// Cada mudança solta uma thread, mas elas passam uma por vez
+/// ([`Service::apply_flag`]) e cada uma lê a flag **atual** da config: duas
+/// mudanças seguidas que rodam fora de ordem acabam no valor do fim.
+pub fn flag_changed(app: &AppHandle, config: crate::config::SharedConfig) {
     let Ok(s) = service(app) else { return };
-    let up = boot_up(flag, recall(app, KEY_UP).as_deref());
+    let keep = app.clone();
     let _ = std::thread::Builder::new()
         .name("tailnet-flag".into())
         .spawn(move || {
-            s.set_enabled(flag);
-            if up {
-                if let Err(e) = s.start() {
-                    eprintln!("[tyba] tailnet: o nó não subiu ({})", redact(&e));
-                }
+            let current = || {
+                super::enabled(
+                    config
+                        .get(crate::config::schema::KEY_EXPERIMENTAL_TAILNET)
+                        .as_deref(),
+                )
+            };
+            let switch = || recall(&keep, KEY_UP).as_deref() == Some("on");
+            if let Err(e) = s.apply_flag(&current, &switch) {
+                eprintln!("[tyba] tailnet: o nó não subiu ({})", redact(&e));
             }
         });
 }
