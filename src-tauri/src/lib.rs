@@ -274,10 +274,7 @@ fn watched_repo_roots(state: &AppState) -> std::collections::HashSet<std::path::
         if !matches!(session.status, SessionStatus::Running) {
             continue;
         }
-        let Some(pid) = state.pty_pool.leader_pid(session.id) else {
-            continue;
-        };
-        let Some(cwd) = repo::process_cwd(pid) else {
+        let Some(cwd) = session_foreground_cwd(state, session.id) else {
             continue;
         };
         if let Some(root) = repo::toplevel(&cwd) {
@@ -544,7 +541,7 @@ fn poll_agent_probers(app: &AppHandle) {
         ) {
             continue;
         }
-        if let Some(dir) = repo::process_cwd(agent.pid).or_else(|| repo::process_cwd(*leader)) {
+        if let Some(dir) = foreground_cwd(Some(agent.pid), Some(*leader)) {
             state.pty_pool.offer_process_cwd(app, *session_id, &dir);
         }
     }
@@ -2728,10 +2725,10 @@ async fn create_session(
         }
         SessionKind::Shell => {
             let mut opts = opts;
-            let source_pid = opts
+            let source_cwd = opts
                 .inherit_cwd_from
-                .and_then(|src| state.pty_pool.leader_pid(src));
-            opts.cwd = inherited_shell_cwd(opts.cwd.take(), source_pid);
+                .and_then(|src| session_foreground_cwd(&state, src));
+            opts.cwd = source_cwd.or(opts.cwd.take());
             state
                 .sessions
                 .create_shell_session(app.clone(), &state.pty_pool, opts, move |id| {
@@ -7037,22 +7034,39 @@ fn broadcast_submit(
     Ok(verdict)
 }
 
-/// Cwd de um split: o diretório atual do processo da sessão de origem, lido
-/// do kernel — nunca do OSC 7, que o próprio processo forja e só serve de
-/// exibição. Sem origem viva, ou sem leitura, fica o `requested` de sempre.
-fn inherited_shell_cwd(
-    requested: Option<std::path::PathBuf>,
-    source_pid: Option<u32>,
-) -> Option<std::path::PathBuf> {
-    source_pid.and_then(repo::process_cwd).or(requested)
+/// A pasta real de uma sessão, lida do kernel — nunca do OSC 7, que o
+/// próprio processo forja e só serve de exibição: a do agente, que num
+/// subshell `(cd ../web && claude)` não é a do shell; sem agente, ou sem
+/// leitura dele, a do líder.
+fn foreground_cwd(agent_pid: Option<u32>, leader_pid: Option<u32>) -> Option<std::path::PathBuf> {
+    agent_pid
+        .and_then(repo::process_cwd)
+        .or_else(|| leader_pid.and_then(repo::process_cwd))
+}
+
+/// [`foreground_cwd`] da sessão `id`, com a régua do pane: o agente só conta
+/// na frente do terminal e rodando — suspenso ou em segundo plano, a pasta é a
+/// do shell, que pode ter feito `cd` depois. Serve o chip de branch, o split
+/// "na mesma pasta" (sem leitura, fica o cwd pedido) e `session_cwd_of`.
+fn session_foreground_cwd(state: &AppState, id: SessionId) -> Option<std::path::PathBuf> {
+    let agent = state
+        .agent_prober
+        .detected(id)
+        .map(|agent| agent.pid)
+        .filter(|pid| {
+            pty::offers_process_cwd(
+                agent_group_in_front(state, id, *pid),
+                repo::process_stopped(*pid),
+            )
+        });
+    foreground_cwd(agent, state.pty_pool.leader_pid(id))
 }
 
 fn session_cwd_of(state: &AppState, id: SessionId) -> Result<std::path::PathBuf, String> {
-    let pid = state
-        .pty_pool
-        .leader_pid(id)
-        .ok_or_else(|| format!("sessão sem processo vivo: {id}"))?;
-    repo::process_cwd(pid).ok_or_else(|| "cwd da sessão indisponível".to_string())
+    if state.pty_pool.leader_pid(id).is_none() {
+        return Err(format!("sessão sem processo vivo: {id}"));
+    }
+    session_foreground_cwd(state, id).ok_or_else(|| "cwd da sessão indisponível".to_string())
 }
 
 #[tauri::command]
@@ -17351,42 +17365,44 @@ mod tests {
         history::LIVE.close(&id);
     }
 
+    /// Subshell `(cd ../web && claude)`: o agente roda noutra pasta que o
+    /// shell. A pasta da sessão é a do agente; agente morto, a do shell;
+    /// nenhum dos dois, nenhuma.
+    #[cfg(unix)]
     #[test]
-    fn split_inherits_the_kernel_cwd_of_the_source_process() {
+    fn foreground_cwd_prefers_the_agent_over_the_shell() {
         use std::process::{Command, Stdio};
 
-        let dir = std::env::temp_dir().join(format!("tyba-split-cwd-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let want = std::fs::canonicalize(&dir).unwrap();
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg("read _ || sleep 5")
-            .current_dir(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("spawn");
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        let base = std::env::temp_dir().join(format!("tyba-fg-cwd-{}", uuid::Uuid::new_v4()));
+        let (shell_dir, agent_dir) = (base.join("api"), base.join("web"));
+        std::fs::create_dir_all(&shell_dir).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let spawn_in = |dir: &std::path::Path| {
+            Command::new("sh")
+                .arg("-c")
+                .arg("read _ || sleep 5")
+                .current_dir(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("spawn")
+        };
+        let mut shell = spawn_in(&shell_dir);
+        let mut agent = spawn_in(&agent_dir);
+        let canon = |p: Option<std::path::PathBuf>| p.map(|p| std::fs::canonicalize(p).unwrap());
 
-        let fallback = Some(std::path::PathBuf::from("/repo/root"));
-        let got = inherited_shell_cwd(fallback.clone(), Some(child.id()));
+        let with_agent = canon(foreground_cwd(Some(agent.id()), Some(shell.id())));
+        let _ = agent.kill();
+        let _ = agent.wait();
+        let agent_gone = canon(foreground_cwd(Some(agent.id()), Some(shell.id())));
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let none = foreground_cwd(Some(agent.id()), Some(shell.id()));
 
-        let _ = child.kill();
-        let _ = child.wait();
-        // Origem morta: o pid não tem mais cwd, fica o pedido original.
-        let dead = inherited_shell_cwd(fallback.clone(), Some(child.id()));
-        let got = got.map(|p| std::fs::canonicalize(p).unwrap());
-        std::fs::remove_dir_all(&dir).ok();
-
-        assert_eq!(got, Some(want));
-        assert_eq!(dead, fallback);
-    }
-
-    #[test]
-    fn split_without_live_source_keeps_the_requested_cwd() {
-        let fallback = Some(std::path::PathBuf::from("/repo/root"));
-        assert_eq!(inherited_shell_cwd(fallback.clone(), None), fallback);
-        assert_eq!(inherited_shell_cwd(None, None), None);
+        assert_eq!(with_agent, Some(std::fs::canonicalize(&agent_dir).unwrap()));
+        assert_eq!(agent_gone, Some(std::fs::canonicalize(&shell_dir).unwrap()));
+        assert_eq!(none, None);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// Reabrir (Permissões do Mac): a pasta do processo, se existe; senão a
