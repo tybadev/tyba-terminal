@@ -1278,6 +1278,34 @@ export interface ReopenReport {
 }
 export const permissionsReopenStale = () => invoke<ReopenReport>("permissions_reopen_stale");
 
+/** A janelinha encostada nos Ajustes (quadro PermissoesMac, M2a e M2b): o
+ * estado vem pronto do core, a cada segundo. */
+export interface PermissionHelperView {
+  id: PermissionId;
+  /** O macOS informa o estado; senão o botão é "Já liguei". */
+  readable: boolean;
+  /** O macOS confirmou (M2b). */
+  granted: boolean;
+  /** Segundos até voltar ao TYBA sozinho; `null`: não volta. */
+  return_in: number | null;
+  /** Panes abertos que ainda rodam sem (só o disco). */
+  stale_panes: number;
+  /** De que lado estão os Ajustes: para lá desliza o ícone. */
+  settings_side: "left" | "right";
+}
+export type PermissionHelperAction = "cancel" | "stay" | "return";
+export const permissionHelperView = () => invoke<PermissionHelperView | null>("permission_helper_view");
+export const onPermissionHelperView = (
+  handler: (view: PermissionHelperView) => void,
+): Promise<UnlistenFn> =>
+  listen<PermissionHelperView>("permission-helper://view", (e) => handler(e.payload));
+export const permissionHelperAct = (action: PermissionHelperAction) =>
+  invoke<void>("permission_helper_act", { action });
+export const permissionHelperFit = (width: number, height: number) =>
+  invoke<void>("permission_helper_fit", { width, height });
+/** Começa o arraste nativo do TYBA.app; chamar com o botão do mouse apertado. */
+export const permissionHelperDrag = () => invoke<void>("permission_helper_drag");
+
 /** Um `.tyba/config.toml` aprovado (Segurança → "Ver aprovados"). */
 export interface ApprovedRepoConfig {
   repo_root: string;

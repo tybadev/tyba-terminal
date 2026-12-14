@@ -10026,20 +10026,73 @@ async fn notification_permission() -> Option<notifications::permission::NotifyPe
 #[tauri::command]
 async fn permissions_status(app: AppHandle) -> Result<permissions::PermissionsReport, String> {
     off_main(app, |app, state| {
-        let dir = std::env::var_os("TYBA_DATA_DIR")
-            .map(std::path::PathBuf::from)
-            .or_else(|| app.path().app_data_dir().ok());
-        permissions::status(&state.sessions.live_local_spawns(), dir.as_deref())
+        permissions::status(
+            &state.sessions.live_local_spawns(),
+            permissions_data_dir(app).as_deref(),
+        )
     })
     .await
 }
 
-/// Abre o painel dos Ajustes da permissão (URL fixa por id).
+/// Abre o painel dos Ajustes da permissão (URL fixa por id) e, nas que se
+/// ligam arrastando o app para a lista, a janelinha encostada nele
+/// ([`permissions::helper`]).
 #[tauri::command]
-async fn permissions_open(id: permissions::PermissionId) -> Result<(), String> {
+async fn permissions_open(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: permissions::PermissionId,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || permissions::open(id))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    let reader = app.clone();
+    permissions::helper::open(&app, id, window.label(), move |id| {
+        let state = reader.state::<AppState>();
+        let report = permissions::status_of(
+            id,
+            &state.sessions.live_local_spawns(),
+            permissions_data_dir(&reader).as_deref(),
+        );
+        let read = report
+            .items
+            .first()
+            .map_or(permissions::PermissionState::Unknown, |i| i.state);
+        (read, report.stale_panes.len() as u32)
+    });
+    Ok(())
+}
+
+/// Onde fica o último estado do acesso total ao disco entre execuções.
+fn permissions_data_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    std::env::var_os("TYBA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| app.path().app_data_dir().ok())
+}
+
+/// A janelinha das permissões: o que ela mostra agora.
+#[tauri::command]
+fn permission_helper_view() -> Option<permissions::helper::HelperView> {
+    permissions::helper::view()
+}
+
+/// A janelinha das permissões: "Cancelar", "Ficar aqui", "Voltar ao TYBA".
+#[tauri::command]
+fn permission_helper_act(app: AppHandle, action: permissions::helper::HelperAction) {
+    permissions::helper::act(&app, action);
+}
+
+/// A janelinha das permissões mediu o cartão.
+#[tauri::command]
+fn permission_helper_fit(app: AppHandle, width: f64, height: f64) {
+    permissions::helper::fit(&app, width, height);
+}
+
+/// A janelinha das permissões: o ícone começou a ser arrastado. Síncrono de
+/// propósito: roda na main thread, com o evento do mouse ainda corrente.
+#[tauri::command]
+fn permission_helper_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    permissions::helper::drag(&window)
 }
 
 /// O pedido nativo do macOS (só microfone e notificações). Espera a resposta
@@ -15740,7 +15793,7 @@ pub fn run() {
         // app estar pronto, por baixo do splash.
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_denylist(&[splash::SPLASH_LABEL])
+                .with_denylist(&[splash::SPLASH_LABEL, permissions::helper::LABEL])
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all()
                         - tauri_plugin_window_state::StateFlags::VISIBLE,
@@ -15763,7 +15816,9 @@ pub fn run() {
                     }
                 }
             }
+            // A janelinha das permissões não é janela de layout.
             if matches!(event, tauri::WindowEvent::Focused(true))
+                && window.label() != permissions::helper::LABEL
                 && window.try_state::<AppState>().is_some()
             {
                 follow_window(
@@ -16764,6 +16819,10 @@ pub fn run() {
             permissions_open,
             permissions_request,
             permissions_reopen_stale,
+            permission_helper_view,
+            permission_helper_act,
+            permission_helper_fit,
+            permission_helper_drag,
             list_approved_configs,
             splash::splash_done,
         ])
