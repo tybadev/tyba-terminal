@@ -15893,6 +15893,47 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
     quit::prompt(kept, killed, on_host)
 }
 
+/// Padrões do WebKitGTK que o app liga no Linux antes de abrir a janela: só os
+/// que a pessoa não definiu. O renderer DMABUF aborta o processo da página
+/// com `EGL_BAD_PARAMETER` em várias combinações de Wayland e driver (a
+/// janela fica preta); sem ele o WebKit desenha pelo caminho antigo, um
+/// pouco mais lento e estável. Quem quiser o DMABUF de volta exporta
+/// `WEBKIT_DISABLE_DMABUF_RENDERER=0`.
+const LINUX_WEBKIT_DEFAULTS: &[(&str, &str)] = &[("WEBKIT_DISABLE_DMABUF_RENDERER", "1")];
+
+fn missing_webkit_defaults(is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    LINUX_WEBKIT_DEFAULTS
+        .iter()
+        .copied()
+        .filter(|(key, _)| !is_set(key))
+        .collect()
+}
+
+/// Chamada do `main`, antes de qualquer thread: o WebKit lê o env ao criar o
+/// processo da página.
+pub fn apply_linux_webkit_defaults() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    for (key, value) in missing_webkit_defaults(|k| std::env::var_os(k).is_some()) {
+        std::env::set_var(key, value);
+    }
+}
+
+#[cfg(test)]
+mod linux_webkit_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn the_dmabuf_renderer_goes_off_unless_the_person_chose() {
+        assert_eq!(
+            missing_webkit_defaults(|_| false),
+            vec![("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+        );
+        assert!(missing_webkit_defaults(|k| k == "WEBKIT_DISABLE_DMABUF_RENDERER").is_empty());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
