@@ -18,6 +18,7 @@ import {
   GitDiff,
   GithubLogo,
   HardDrives,
+  Laptop,
   MagnifyingGlass,
   Monitor,
   Plug,
@@ -174,6 +175,9 @@ import {
   remoteGuardBar,
   type RemoteGuardBar,
 } from "./lib/remoteTab";
+import { clockTime, liveTailnetSessions, presentDevices, presentIn } from "./lib/tailnet";
+import { useTailnetHere } from "./lib/useTailnetHere";
+import { TailnetHerePill } from "./components/TailnetHerePill";
 import { RemoteDaemonNote } from "./components/RemoteDaemonNote";
 import { SshSwapToast } from "./components/SshSwap";
 import { DockerIcon } from "./components/icons/DockerIcon";
@@ -322,6 +326,7 @@ import {
   remoteAgentWithoutJail,
   remoteSessionCreate,
   remoteSessionOpen,
+  tailnetDropDevice,
   remoteSessionDetach,
   remoteElsewhereSessions,
   getPref,
@@ -4341,6 +4346,21 @@ export default function App() {
     return ids;
   }, [sessions, connectRequests]);
   const liveHostSessions = useMemo(() => liveSessionsByHost(sessions), [sessions]);
+  const liveDeviceSessions = useMemo(() => liveTailnetSessions(sessions), [sessions]);
+  // T4g, o lado que serve: quem do tailnet está em que sessão daqui agora.
+  const tailnetHereList = useTailnetHere();
+  const tailnetPresent = useMemo(() => presentDevices(tailnetHereList), [tailnetHereList]);
+  const tailnetVisited = useMemo(
+    () => new Set(tailnetHereList.filter((h) => h.here).map((h) => h.sessionId)),
+    [tailnetHereList],
+  );
+  const dropTailnetDevice = useCallback(
+    (device: string) =>
+      void tailnetDropDevice(device).catch((e) =>
+        toastError(t("connectionsActionFailed"), translateError(e, t)),
+      ),
+    [t],
+  );
 
   // A troca no mesmo pane (quadros 1C/1D de SshTrocaNoPane): a marca no topo
   // do pane integrado e, na troca automática, o toast no pé dele. O que trocou
@@ -7014,6 +7034,11 @@ export default function App() {
     const portsChip = chipText(ports);
     // Perfis (P4): a etiqueta do perfil na linha de estado.
     const wsProfile = isConfig || isWtView ? null : firstProfile(workspaceSessions, sessionById);
+    // T4g: o aparelho do tailnet numa sessão daqui, como etiqueta azul.
+    const wsVisitor =
+      isConfig || isWtView
+        ? null
+        : (tailnetHereList.find((h) => h.here && workspaceSessions.has(h.sessionId)) ?? null);
     const dot = workspaceDotOf(w);
     // O ponto do ícone (quadro: `sdot`): pedir alguém vence; depois o estado
     // do agente; um comando rodando numa sessão sem agente.
@@ -7096,9 +7121,15 @@ export default function App() {
                       : "~"}
                 </span>
               )}
-              {!isConfig && !isWtView && (agentLine || runningCmd || branch || showDetails || wsProfile) && (
+              {!isConfig && !isWtView && (agentLine || runningCmd || branch || showDetails || wsProfile || wsVisitor) && (
                 <span className="flex w-full min-w-0 items-center gap-1.5 font-mono text-[10.5px] font-medium leading-4">
                   {wsProfile && <ProfileChip name={wsProfile.name} color={wsProfile.color} small />}
+                  {wsVisitor && (
+                    <span className="inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded-[5px] bg-tyba-blue/12 px-1.5 text-tyba-blue">
+                      <Laptop size={11} className="shrink-0" />
+                      <span className="min-w-0 truncate">{wsVisitor.name ?? wsVisitor.device}</span>
+                    </span>
+                  )}
                   {agentStatus && agentLine ? (
                     <span
                       className={`flex min-w-0 items-center gap-1.5 ${agentStatus.visual.textClass}`}
@@ -7605,6 +7636,19 @@ export default function App() {
             }
             remoteHost={bare ? null : daemonHostAlias}
             remoteElsewhere={remoteElsewhere.has(s.id)}
+            tailnetPresence={(() => {
+              if (bare) return null;
+              const first = presentIn(tailnetHereList, s.id)[0];
+              if (!first) return null;
+              const name = first.name ?? first.device;
+              return {
+                message:
+                  first.since !== null
+                    ? t("tailnetPresenceSince", { name, time: clockTime(first.since) })
+                    : t("tailnetPresence", { name }),
+                onDrop: () => dropTailnetDevice(first.device),
+              };
+            })()}
             remoteEnded={
               daemonHostId
                 ? {
@@ -8276,6 +8320,8 @@ export default function App() {
               <>
                 <span aria-hidden>/</span>
                 <TabBar
+                  visited={tailnetVisited}
+                  trailing={<TailnetHerePill present={tailnetPresent} onDrop={dropTailnetDevice} />}
                   hostColors={hostColors}
                   onDetach={(id) => void detachRemote(id)}
                   tabs={activeWorkspace.tabs}
@@ -9029,6 +9075,9 @@ export default function App() {
                         }
                         liveSessions={liveHostSessions}
                         onOpenSession={focusSessionOrNode}
+                        liveDevices={liveDeviceSessions}
+                        hereIds={hereSessionIds}
+                        onOpenRemote={(hostId, id) => void openRemoteSession(hostId, id)}
                       />
                     </div>
                   )}

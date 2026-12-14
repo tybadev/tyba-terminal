@@ -5,6 +5,7 @@ import {
   CaretDown,
   CaretRight,
   CircleNotch,
+  Desktop,
   Devices,
   DotsThree,
   FolderPlus,
@@ -61,11 +62,17 @@ import {
   type HostGroup,
   type HostGroupInput,
   type SessionId,
+  onTailnetDevices,
   onTailnetState,
+  tailnetDevices,
+  tailnetRevoke,
   tailnetStatus,
+  type TailnetDevice,
   type TailnetStatus,
 } from "@/lib/ipc";
 import { TailnetPairDialog } from "@/components/settings/TailnetPair";
+import { TailnetOpenDialog } from "@/components/TailnetOpenDialog";
+import { deviceAction, deviceName } from "@/lib/tailnet";
 import {
   ColorPicker,
   FormField,
@@ -86,6 +93,12 @@ interface Props {
   liveSessions?: ReadonlyMap<string, SessionId[]>;
   /** "Abrir" de um Host conectado: vai para a sessão dele. */
   onOpenSession?: (id: SessionId) => void;
+  /** Abas daqui abertas em cada aparelho do tailnet (T4a): "N sessões". */
+  liveDevices?: ReadonlyMap<string, SessionId[]>;
+  /** Ids das sessões deste app, para "Abrir" não oferecer o que já tem aba. */
+  hereIds?: ReadonlySet<string>;
+  /** Abre (ou cria, `id` nulo) uma sessão no daemon de um aparelho (T4b). */
+  onOpenRemote?: (hostId: string, id: string | null) => void;
 }
 
 interface HostGroupFormValues {
@@ -254,6 +267,25 @@ function GroupDialog({
   );
 }
 
+/** Os aparelhos pareados, com o nó de pé (T4a); vazio fora. */
+function useTailnetDevices(running: boolean): TailnetDevice[] {
+  const [devices, setDevices] = useState<TailnetDevice[]>([]);
+  useEffect(() => {
+    if (!running) {
+      setDevices([]);
+      return;
+    }
+    const load = () =>
+      void tailnetDevices()
+        .then(setDevices)
+        .catch(() => setDevices([]));
+    load();
+    const off = onTailnetDevices(load);
+    return () => void off.then((f) => f());
+  }, [running]);
+  return devices;
+}
+
 /** O nó deste aparelho quando o tailnet está de pé; `null` sem a flag ou fora. */
 function useTailnetRunning(): string | null {
   const [node, setNode] = useState<string | null>(null);
@@ -275,6 +307,9 @@ export function ConnectionsView({
   onConnectGroup,
   liveSessions,
   onOpenSession,
+  liveDevices,
+  hereIds,
+  onOpenRemote,
 }: Props) {
   const { t, i18n } = useTranslation();
   const [hosts, setHosts] = useState<Host[] | null>(null);
@@ -284,7 +319,10 @@ export function ConnectionsView({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   // "Parear aparelho" (T3, quem pede): só com o nó do tailnet de pé.
   const tailnet = useTailnetRunning();
+  const devices = useTailnetDevices(tailnet !== null);
   const [pairing, setPairing] = useState(false);
+  const [opening, setOpening] = useState<TailnetDevice | null>(null);
+  const [confirmingRevoke, setConfirmingRevoke] = useState<string | null>(null);
   const [confirmingDeleteHost, setConfirmingDeleteHost] = useState<
     string | null
   >(null);
@@ -546,6 +584,153 @@ export function ConnectionsView({
     );
   };
 
+  // Quadro T4a: o mesmo cartão do host, com o aparelho pareado. Abrir (com
+  // abas daqui), Conectar (sem) e Parear (o nó mudou, escolha 14). O auxiliar
+  // não diz quem está fora do tailnet agora nem o caminho (direto/relay):
+  // o cartão mostra só o nó.
+  const renderDeviceCard = (d: TailnetDevice) => {
+    const live = liveDevices?.get(d.id) ?? [];
+    const action = deviceAction(d, live.length);
+    const isOn = action === "open";
+    const name = deviceName(d);
+    const primary = () => {
+      if (action === "pair") setPairing(true);
+      else setOpening(d);
+    };
+    return (
+      <div
+        key={d.id}
+        role="button"
+        tabIndex={0}
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          primary();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && e.target === e.currentTarget && !e.repeat) primary();
+        }}
+        className={`flex flex-col gap-3 rounded-[14px] p-3.5 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${
+          isOn
+            ? "bg-[var(--tyba-mk-raised,color-mix(in_srgb,var(--tyba-text)_9%,transparent))] [box-shadow:var(--tyba-mk-hover-shadow,var(--tyba-edge),inset_0_0_0_1px_var(--tyba-line))]"
+            : "bg-[var(--tyba-mk-ag-bg,var(--tyba-raised))] [box-shadow:inset_0_0_0_1px_var(--tyba-line),var(--tyba-mk-shadow-glass,var(--tyba-edge))]"
+        }`}
+      >
+        <div className="flex items-start gap-3">
+          <span
+            className={`grid size-[34px] shrink-0 place-items-center rounded-[10px] ${
+              isOn
+                ? "bg-[var(--tyba-brand-soft,color-mix(in_srgb,var(--tyba-primary)_14%,transparent))] text-[var(--tyba-primary)]"
+                : "bg-[var(--tyba-mk-neutral-soft,color-mix(in_srgb,var(--tyba-text)_5%,transparent))] text-tyba-text-muted"
+            }`}
+          >
+            <Desktop size={17} />
+          </span>
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <div className="flex items-center gap-[7px]">
+              <span
+                className="size-[7px] shrink-0 rounded-full"
+                style={{
+                  background: d.needsRepair ? "var(--tyba-amber-fill)" : "var(--tyba-blue)",
+                }}
+              />
+              <span className="truncate text-[14px] font-semibold text-tyba-text">{name}</span>
+            </div>
+            <div className="truncate font-mono text-[12px] text-tyba-text-muted">{d.login}</div>
+            <div className="truncate font-mono text-[11px] text-tyba-text-faint">
+              {d.needsRepair ? t("tailnetCardNodeChanged") : (d.name ?? d.stableNodeId)}
+            </div>
+          </div>
+          <DropdownMenu
+            onOpenChange={(open) => {
+              if (!open && confirmingRevoke === d.id) setConfirmingRevoke(null);
+            }}
+          >
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" aria-label={t("connectionsMoreActions", { alias: name })}>
+                <DotsThree weight="bold" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                variant="destructive"
+                onSelect={(e) => {
+                  // O primeiro clique só arma; o menu fica aberto para confirmar.
+                  if (confirmingRevoke !== d.id) {
+                    e.preventDefault();
+                    setConfirmingRevoke(d.id);
+                    return;
+                  }
+                  setConfirmingRevoke(null);
+                  void tailnetRevoke(d.id).catch(failAction);
+                }}
+              >
+                <Trash />
+                {confirmingRevoke === d.id ? t("tailnetCardRevokeConfirm") : t("tailnetRevoke")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+        <div className="flex items-center gap-2 text-[12px] text-tyba-text-muted">
+          {isOn ? (
+            <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-semibold text-tyba-green">
+              <i className="block size-[7px] shrink-0 rounded-full bg-tyba-green" />
+              {t("connectionsLiveSessions", { count: live.length })}
+            </span>
+          ) : action === "pair" ? (
+            <span className="min-w-0 truncate font-semibold text-tyba-amber">{t("tailnetStateRepair")}</span>
+          ) : (
+            <span className="min-w-0 truncate">
+              {d.lastUsedAt
+                ? t("connectionsLastConnected", {
+                    when: formatLastConnected(d.lastUsedAt * 1000, i18n.language),
+                  })
+                : t("connectionsNeverConnected")}
+            </span>
+          )}
+          <Button variant="outline" size="sm" onClick={primary} className="ml-auto">
+            {action === "open" ? <ArrowRight /> : action === "connect" ? <Plug /> : <Devices />}
+            {action === "open"
+              ? t("connectionsOpen")
+              : action === "connect"
+                ? t("connectionsConnect")
+                : t("tailnetCardPair")}
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
+  const devicesSection =
+    tailnet && devices.length > 0 ? (
+      <section key="__tailnet__" className="group/section flex flex-col">
+        <div className="flex h-7 items-center gap-2">
+          <button
+            type="button"
+            aria-expanded={!(collapsed.__tailnet__ ?? false)}
+            onClick={() => setCollapsed((prev) => ({ ...prev, __tailnet__: !(prev.__tailnet__ ?? false) }))}
+            className="flex min-w-0 items-center gap-2 rounded-[6px] text-left text-tyba-text-muted outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
+            {collapsed.__tailnet__ ? (
+              <CaretRight size={13} className="shrink-0" />
+            ) : (
+              <CaretDown size={13} className="shrink-0" />
+            )}
+            <span className="size-2 shrink-0 rounded-[3px]" style={{ background: "var(--tyba-blue)" }} />
+            <span className="min-w-0 truncate text-[12.5px] font-semibold text-tyba-text">
+              {t("tailnetDevicesGroup")}
+            </span>
+            <span className="shrink-0 font-mono text-[11px] text-tyba-text-faint">{devices.length}</span>
+          </button>
+          <span className="h-px min-w-0 flex-1 bg-[var(--tyba-line)]" />
+        </div>
+        {!collapsed.__tailnet__ && (
+          <div className="mt-2 grid grid-cols-3 gap-3 @max-3xl:grid-cols-2 @max-lg:grid-cols-1">
+            {devices.map(renderDeviceCard)}
+          </div>
+        )}
+      </section>
+    ) : null;
+
   const renderSection = (section: {
     key: string;
     group: HostGroup | null;
@@ -643,9 +828,9 @@ export function ConnectionsView({
 
   const isLoading = hosts === null || groups === null;
   const isEmpty = !isLoading && hosts.length === 0 && groups.length === 0;
-  const connectedCount = (hosts ?? []).filter(
-    (h) => (liveSessions?.get(h.id)?.length ?? 0) > 0,
-  ).length;
+  const connectedCount =
+    (hosts ?? []).filter((h) => (liveSessions?.get(h.id)?.length ?? 0) > 0).length +
+    devices.filter((d) => (liveDevices?.get(d.id)?.length ?? 0) > 0).length;
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -654,11 +839,13 @@ export function ConnectionsView({
       <header className="flex h-[46px] shrink-0 items-center gap-2.5 tyba-divide-b px-6">
         <Rows size={16} className="shrink-0 text-[var(--tyba-primary)]" />
         <h1 className="m-0 shrink-0 text-[15px] leading-5 font-bold tracking-[-0.01em] text-tyba-text">
-          {t("connectionsTitle")}
+          {t(devicesSection ? "connectionsTitleAll" : "connectionsTitle")}
         </h1>
         {hosts !== null && (
           <span className="min-w-0 truncate text-[12.5px] text-tyba-text-muted">
-            {t("connectionsHostCount", { count: hosts.length })}
+            {devicesSection
+              ? t("connectionsAllCount", { count: hosts.length + devices.length })
+              : t("connectionsHostCount", { count: hosts.length })}
             {" · "}
             {t("connectionsConnectedCount", { count: connectedCount })}
           </span>
@@ -700,6 +887,15 @@ export function ConnectionsView({
           onClose={() => setPairing(false)}
         />
       )}
+      {opening && onOpenRemote && (
+        <TailnetOpenDialog
+          device={opening.id}
+          name={deviceName(opening)}
+          here={hereIds ?? new Set()}
+          onOpen={onOpenRemote}
+          onClose={() => setOpening(null)}
+        />
+      )}
       <div className="@container flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-[18px]">
 
         {loadError !== null ? (
@@ -728,7 +924,7 @@ export function ConnectionsView({
               />
             ))}
           </div>
-        ) : isEmpty ? (
+        ) : isEmpty && !devicesSection ? (
           <div className="flex flex-col items-center gap-2 px-3 py-10 text-center">
             <Plugs size={22} className="text-tyba-text-faint" />
             <p className="text-xs text-tyba-text-faint">
@@ -738,12 +934,16 @@ export function ConnectionsView({
               {t("connectionsEmptyHint")}
             </p>
           </div>
-        ) : sections.length === 0 ? (
+        ) : sections.length === 0 && !devicesSection ? (
           <p className="px-3 py-10 text-center text-xs text-tyba-text-faint">
             {t("hostPickerEmpty")}
           </p>
         ) : (
-          <div className="flex flex-col gap-[18px]">{sections.map(renderSection)}</div>
+          // Quadro T4a: os aparelhos do tailnet em cima, o SSH embaixo.
+          <div className="flex flex-col gap-[18px]">
+            {devicesSection}
+            {sections.map(renderSection)}
+          </div>
         )}
       </div>
 

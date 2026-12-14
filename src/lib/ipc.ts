@@ -1639,7 +1639,10 @@ export type TailnetStatus = TailnetServing & {
 export interface TailnetDevice {
   /** `tailnet:<chave>`: o `hostId` de `remoteSessionCreate`/`remoteSessionOpen`. */
   id: string;
+  /** O nome do nó no tailnet (o cliente disca por ele). */
   name: string | null;
+  /** O nome que o dono deu ao aparelho lá, vindo no pareamento (T7b); mostrar este primeiro. */
+  label: string | null;
   stableNodeId: string;
   login: string;
   /** Segundos Unix. */
@@ -1650,16 +1653,41 @@ export interface TailnetDevice {
   /** Conexões que ele tem abertas neste aparelho agora. */
   connectedHere: number;
 }
-/** Espelho de `tailnet::service::HereView` ("aparelho X nesta sessão"). */
+/**
+ * Espelho de `tailnet::service::HereView`: uma sessão deste aparelho e um
+ * aparelho de fora nela — aberta por ele (`opened`, morre na revogação), com
+ * ele ligado agora (`here`, "aparelho X nesta sessão"), ou os dois.
+ */
 export interface TailnetHere {
   sessionId: string;
   device: string;
+  /** O nome do aparelho (o do dono lá, ou o do nó). */
   name: string | null;
+  /** O nome da sessão no daemon, limpo e redigido no core. */
+  label: string | null;
+  opened: boolean;
+  here: boolean;
+  /** Segundos Unix, com `here`. */
+  since: number | null;
+}
+/** Espelho de `tailnet::service::Entered`: o aviso do SO já saiu do core. */
+export interface TailnetEntered {
+  sessionId: string;
+  device: string;
+  label: string | null;
 }
 /** Espelho de `tailnet::service::PairingEvent`. Uma tentativa por vez. */
 export type TailnetPairingEvent = { attempt: number; side: "respond" | "initiate" } & (
   | { phase: "waiting"; expiresInMs: number }
-  | { phase: "sas"; code: string; peerName: string | null; peerLogin: string | null }
+  | {
+      phase: "sas";
+      code: string;
+      /** O nome do nó do par (WhoIs). */
+      peerName: string | null;
+      /** O nome que o dono deu ao aparelho lá (T7b). */
+      peerLabel: string | null;
+      peerLogin: string | null;
+    }
   /** O outro lado já confirmou; este ainda não. */
   | { phase: "peerConfirmed" }
   | { phase: "paired"; device: TailnetDevice }
@@ -1674,6 +1702,8 @@ export const EVENT_TAILNET_PAIRING = "tailnet://pairing";
 export const EVENT_TAILNET_DEVICES = "tailnet://devices";
 /** As sessões abertas por aparelhos mudaram: reler `tailnetHere`. */
 export const EVENT_TAILNET_HERE = "tailnet://here";
+/** Um aparelho entrou numa sessão deste lado (o aviso do SO já saiu). */
+export const EVENT_TAILNET_ENTERED = "tailnet://entered";
 
 export const onTailnetState = (handler: (s: TailnetStatus) => void): Promise<UnlistenFn> =>
   listen<TailnetStatus>(EVENT_TAILNET_STATE, (e) => handler(e.payload));

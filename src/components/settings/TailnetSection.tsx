@@ -47,10 +47,14 @@ import {
 import { openExternalUrl, writeClipboardText } from "../../lib/clipboard";
 import { translateError } from "../../lib/errors";
 import {
+  LABEL_MAX,
   MAX_DEVICES,
   connectedDevices,
   daysUntil,
+  deviceName,
   deviceState,
+  labelLength,
+  revokedSessions,
   failureReason,
   nodeFailureKey,
   pairingsBroken,
@@ -398,8 +402,11 @@ export function TailnetSection() {
                     <Input
                       autoFocus
                       value={renaming}
-                      maxLength={40}
-                      onChange={(e) => setRenaming(e.target.value)}
+                      // O teto conta `char` como o core (emoji composto
+                      // inteiro), não unidades UTF-16 como o `maxLength`.
+                      onChange={(e) => {
+                        if (labelLength(e.target.value) <= LABEL_MAX) setRenaming(e.target.value);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") saveLabel();
                         if (e.key === "Escape") setRenaming(null);
@@ -449,7 +456,8 @@ export function TailnetSection() {
   })();
 
   const sessionsOf = (id: string) => here.filter((h) => h.device === id).length;
-  const hereSessions = here.length;
+  // Logout fecha as sessões que os aparelhos abriram aqui.
+  const hereSessions = here.filter((h) => h.opened).length;
 
   return (
     <>
@@ -561,7 +569,7 @@ export function TailnetSection() {
                     {devices.map((d) => {
                       const st = deviceState(d);
                       const sessions = sessionsOf(d.id);
-                      const name = d.name ?? d.stableNodeId;
+                      const name = deviceName(d);
                       return (
                         <tr key={d.id} className="[&>td]:border-b [&>td]:border-[var(--tyba-border-soft)] [&:last-child>td]:border-b-0">
                           <td className="py-[9px]">
@@ -647,15 +655,19 @@ export function TailnetSection() {
         />
       )}
 
-      {dialog !== null && typeof dialog === "object" && (
+      {dialog !== null && typeof dialog === "object" && (() => {
+        // As que caem: as que ele abriu aqui, pelo nome (gate do T7a).
+        const closing = revokedSessions(here, dialog.revoke.id);
+        const named = closing.flatMap((h) => (h.label ? [h.label] : []));
+        return (
         <ConfirmDialog
           icon={Prohibit}
-          title={t("tailnetRevokeTitle", { name: dialog.revoke.name ?? dialog.revoke.stableNodeId })}
+          title={t("tailnetRevokeTitle", { name: deviceName(dialog.revoke) })}
           body={t("tailnetRevokeBody")}
           busy={busy}
           confirm={
-            sessionsOf(dialog.revoke.id) > 0
-              ? t("tailnetRevokeConfirmSessions", { count: sessionsOf(dialog.revoke.id) })
+            closing.length > 0
+              ? t("tailnetRevokeConfirmSessions", { count: closing.length })
               : t("tailnetRevoke")
           }
           onCancel={() => setDialog(null)}
@@ -666,14 +678,34 @@ export function TailnetSection() {
           }}
           items={[
             ...(dialog.revoke.connectedHere > 0 ? [{ icon: LinkBreak, text: t("tailnetRevokeDrops") }] : []),
-            ...(sessionsOf(dialog.revoke.id) > 0
-              ? [{ icon: X, text: t("tailnetRevokeSessions", { count: sessionsOf(dialog.revoke.id) }) }]
+            ...(closing.length > 0
+              ? [
+                  {
+                    icon: X,
+                    text:
+                      named.length === closing.length ? (
+                        <>
+                          {t("tailnetRevokeSessionsNamed", { count: closing.length })}{" "}
+                          {named.map((n, i) => (
+                            <span key={i}>
+                              {i > 0 && (i === named.length - 1 ? ` ${t("tailnetAnd")} ` : ", ")}
+                              <span className="font-mono text-tyba-text">{n}</span>
+                            </span>
+                          ))}
+                          .
+                        </>
+                      ) : (
+                        t("tailnetRevokeSessions", { count: closing.length })
+                      ),
+                  },
+                ]
               : []),
             { icon: Check, text: t("tailnetRevokeKeeps") },
             { icon: ArrowUpRight, text: t("tailnetRevokeConsole") },
           ]}
         />
-      )}
+        );
+      })()}
     </>
   );
 }

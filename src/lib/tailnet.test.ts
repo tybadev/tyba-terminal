@@ -1,10 +1,21 @@
 import { describe, expect, test } from "bun:test";
 
-import type { TailnetDevice, TailnetStatus } from "./ipc";
+import type { RemoteSession, Session, TailnetDevice, TailnetHere, TailnetStatus } from "./ipc";
 import {
   PAIR_START,
+  LABEL_MAX,
+  clockTime,
   connectedDevices,
   countdown,
+  deviceAction,
+  deviceName,
+  isTailnetHost,
+  labelLength,
+  liveTailnetSessions,
+  openableSessions,
+  presentDevices,
+  presentIn,
+  revokedSessions,
   daysUntil,
   deviceState,
   failureReason,
@@ -34,6 +45,7 @@ const status = (over: Partial<TailnetStatus> = {}): TailnetStatus =>
 const device = (over: Partial<TailnetDevice> = {}): TailnetDevice => ({
   id: `tailnet:${"ab".repeat(32)}`,
   name: "work-laptop",
+  label: null,
   stableNodeId: "nSynth1",
   login: "alex@example.com",
   createdAt: 1,
@@ -234,5 +246,134 @@ describe("gate do T7a", () => {
     expect(pairingsResettable("pairings_version")).toBe(true);
     expect(pairingsResettable("pairings_file")).toBe(false);
     expect(pairingsBroken("pairings_file")).toBe(true);
+  });
+});
+
+const hereRow = (over: Partial<TailnetHere> = {}): TailnetHere => ({
+  sessionId: "s1",
+  device: "tailnet:aa",
+  name: "work-laptop",
+  label: null,
+  opened: false,
+  here: false,
+  since: null,
+  ...over,
+});
+
+describe("nome do aparelho (T7b)", () => {
+  test("o nome que o dono deu vence o do nó, que vence o id", () => {
+    expect(deviceName(device({ label: "studio-mac" }))).toBe("studio-mac");
+    expect(deviceName(device())).toBe("work-laptop");
+    expect(deviceName(device({ name: null }))).toBe("nSynth1");
+  });
+
+  test("o tamanho conta como o core: emoji composto é um ou dois char, não quatro unidades", () => {
+    expect(labelLength("  mac  ")).toBe(3);
+    // U+2699 U+FE0F: dois char no core, dois aqui.
+    expect(labelLength("⚙️")).toBe(2);
+    // Um emoji fora do BMP: um char (duas unidades UTF-16).
+    expect(labelLength("💻")).toBe(1);
+    expect("💻".repeat(LABEL_MAX).length).toBe(LABEL_MAX * 2);
+    expect(labelLength("💻".repeat(LABEL_MAX))).toBe(LABEL_MAX);
+  });
+
+  test("a tela de SAS mostra o nome que veio no pareamento", () => {
+    const ev = (phase: object) =>
+      ({ type: "event", now: 1_000, event: { attempt: 7, side: "respond", ...phase } }) as const;
+    let s = pairReducer(PAIR_START, { type: "begin", attempt: 7 });
+    s = pairReducer(
+      s,
+      ev({ phase: "sas", code: "482913", peerName: "tyba-p2w7", peerLabel: "work-laptop", peerLogin: null }) as never,
+    );
+    expect(s).toMatchObject({ peerName: "tyba-p2w7", peerLabel: "work-laptop" });
+  });
+
+  test("versão diferente do outro lado tem texto próprio", () => {
+    expect(pairFailure("peer_version", "initiate")).toMatchObject({ title: "tailnetPairVersionTitle" });
+  });
+});
+
+describe("revogar nomeia as sessões (T7b)", () => {
+  test("só as que ele abriu aqui caem", () => {
+    const here = [
+      hereRow({ sessionId: "a", opened: true, label: "build · api" }),
+      hereRow({ sessionId: "b", here: true }),
+      hereRow({ sessionId: "c", device: "tailnet:bb", opened: true }),
+    ];
+    expect(revokedSessions(here, "tailnet:aa").map((h) => h.sessionId)).toEqual(["a"]);
+  });
+});
+
+describe("quem está aqui (T4g)", () => {
+  test("agrupa por aparelho, com a primeira entrada e as sessões", () => {
+    const here = [
+      hereRow({ sessionId: "a", here: true, since: 200 }),
+      hereRow({ sessionId: "b", here: true, since: 100 }),
+      hereRow({ sessionId: "c", opened: true }),
+      hereRow({ sessionId: "d", device: "tailnet:bb", name: null, here: true, since: 50 }),
+    ];
+    expect(presentDevices(here)).toEqual([
+      { device: "tailnet:bb", name: "tailnet:bb", since: 50, sessions: ["d"] },
+      { device: "tailnet:aa", name: "work-laptop", since: 100, sessions: ["a", "b"] },
+    ]);
+    expect(presentIn(here, "c")).toEqual([]);
+    expect(presentIn(here, "a").map((h) => h.device)).toEqual(["tailnet:aa"]);
+    expect(presentDevices([])).toEqual([]);
+  });
+
+  test("a hora sai em HH:MM local", () => {
+    const at = new Date(2026, 0, 2, 9, 5).getTime() / 1000;
+    expect(clockTime(at)).toBe("09:05");
+  });
+});
+
+describe("aparelhos em Conexões (T4a/T4b)", () => {
+  test("Abrir com aba daqui, Conectar sem, Parear com o nó trocado", () => {
+    expect(deviceAction(device(), 1)).toBe("open");
+    expect(deviceAction(device(), 0)).toBe("connect");
+    expect(deviceAction(device({ needsRepair: true }), 3)).toBe("pair");
+  });
+
+  test("só o prefixo do tailnet conta como aparelho", () => {
+    expect(isTailnetHost("tailnet:ab")).toBe(true);
+    expect(isTailnetHost("host-1")).toBe(false);
+    expect(isTailnetHost(null)).toBe(false);
+  });
+
+  test("as abas no ar de cada aparelho, sem SSH nem encerradas", () => {
+    const remote = (id: string, host: string, over: Partial<Session> = {}) =>
+      ({
+        id,
+        kind: { type: "remote", host_id: host },
+        status: { state: "running" },
+        connection: "live",
+        ...over,
+      }) as unknown as Session;
+    const sessions = [
+      remote("1", "tailnet:aa"),
+      remote("2", "tailnet:aa", { connection: "dropped" } as never),
+      remote("3", "tailnet:aa", { status: { state: "exited", code: 0 } } as never),
+      remote("4", "host-1"),
+      remote("5", "tailnet:bb"),
+    ];
+    const live = liveTailnetSessions(sessions);
+    expect(live.get("tailnet:aa")).toEqual(["1"]);
+    expect(live.get("tailnet:bb")).toEqual(["5"]);
+    expect(live.has("host-1")).toBe(false);
+  });
+
+  test("Abrir não lista as mortas nem as do Orbit de lá", () => {
+    const s = (id: string, over: Partial<RemoteSession> = {}): RemoteSession => ({
+      id,
+      cols: 80,
+      rows: 24,
+      alive: true,
+      exit_code: null,
+      attached: false,
+      ...over,
+    });
+    expect(openableSessions([s("a"), s("b", { alive: false }), s("c", { orbit: true })]).map((x) => x.id)).toEqual([
+      "a",
+    ]);
   });
 });
