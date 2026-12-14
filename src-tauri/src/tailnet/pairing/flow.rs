@@ -21,6 +21,19 @@
 //!    tentativa não vale em outra. Se o envio do último `CONFIRM` falha, não
 //!    grava (o outro lado não o recebeu).
 //!
+//! **Versão e nome (T7b).** Logo depois do XX, antes do SAS, cada lado manda
+//! pelo canal cifrado um `HELLO` com a versão do pareamento
+//! ([`PAIR_VERSION`]) e o nome que o dono deu ao aparelho ([`Ctx::label`],
+//! escolha 4 do quadro), e só mostra o código depois de ler o `HELLO` do
+//! outro. A versão 1 (T4) não tinha `HELLO`: o primeiro byte depois do XX era
+//! a confirmação. Por isso a mudança **falha fechada nos dois sentidos**: o
+//! lado antigo lê o `HELLO` como mensagem fora do protocolo e acaba em
+//! `protocol` (mandando `CANCEL`, sem gravar); o lado novo, que lê um
+//! `CONFIRM`/`CANCEL` (ou um `HELLO` de outra versão) no lugar do `HELLO`,
+//! acaba em [`Failure::PeerVersion`]. Ninguém grava, e o código só aparece
+//! quando os dois falam a mesma versão. O nome do par é texto não confiável:
+//! passa pelo [`device_label`] inteiro ou o pareamento acaba em `protocol`.
+//!
 //! Toda saída que não é o pareamento gravado é uma [`Failure`] com código
 //! para a tela: nada acaba calado. `Closed` (EOF entre quadros) **não** é fim
 //! proposital (pode ser um intermediário cortando): vira falha de canal.
@@ -55,7 +68,7 @@ use std::time::{Duration, Instant};
 use super::super::identity::DeviceKey;
 use super::super::noise::{self, Binding, Paired, PairingWindow, Sas};
 use super::super::state::{PeerInfo, SelfInfo};
-use super::{check_peer, Device, Pairings, Refusal, VerifiedPeer};
+use super::{check_peer, device_label, Device, Pairings, Refusal, VerifiedPeer};
 
 /// Quanto a janela fica aberta.
 pub const WINDOW: Duration = Duration::from_secs(120);
@@ -66,8 +79,15 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Quanto o fim da confirmação espera o EOF do outro lado.
 pub const LINGER: Duration = Duration::from_secs(2);
 
+/// Quanto cada lado espera o `HELLO` do outro depois do XX.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// A versão do pareamento que este lado fala. A 1 (T4) não tinha `HELLO`.
+pub const PAIR_VERSION: u8 = 2;
+
 const CONFIRM: u8 = 1;
 const CANCEL: u8 = 2;
+/// `[HELLO, versão, nome em UTF-8…]`, a primeira mensagem depois do XX.
+const HELLO: u8 = 3;
 
 type Closer = Box<dyn Fn() + Send>;
 
@@ -264,6 +284,8 @@ pub enum Failure {
     Protocol,
     /// Confirmado dos dois lados, mas não gravou.
     Store(String),
+    /// O outro lado fala outra versão do pareamento (ou a 1, sem `HELLO`).
+    PeerVersion,
 }
 
 impl Failure {
@@ -279,6 +301,7 @@ impl Failure {
             Failure::Channel(e) => format!("channel:{e}"),
             Failure::Protocol => "protocol".into(),
             Failure::Store(e) => format!("store:{e}"),
+            Failure::PeerVersion => "peer_version".into(),
         }
     }
 }
@@ -423,6 +446,52 @@ pub struct Ctx<'a> {
     /// Chamado quando o `CONFIRM` do outro lado chega antes do deste (a tela
     /// mostra "já confirmou lá", escolha 31).
     pub on_peer_confirm: Option<&'a (dyn Fn() + Sync)>,
+    /// O nome deste aparelho, que vai ao outro lado no `HELLO` (já passado
+    /// pelo [`device_label`]; um fora do formato não vai).
+    pub label: Option<&'a str>,
+}
+
+/// O par no SAS: o que o WhoIs disse ([`VerifiedPeer`], pelo `Deref`) e o
+/// nome que ele mandou no `HELLO`.
+pub struct Met<'a> {
+    pub peer: &'a VerifiedPeer,
+    pub label: Option<&'a str>,
+}
+
+impl std::ops::Deref for Met<'_> {
+    type Target = VerifiedPeer;
+    fn deref(&self) -> &VerifiedPeer {
+        self.peer
+    }
+}
+
+/// O `HELLO` deste lado.
+fn hello_message(label: Option<&str>) -> Vec<u8> {
+    let mut m = vec![HELLO, PAIR_VERSION];
+    if let Some(l) = label.filter(|l| device_label(l).ok().flatten().as_deref() == Some(*l)) {
+        m.extend_from_slice(l.as_bytes());
+    }
+    m
+}
+
+/// Lê o `HELLO` do outro lado: a versão tem de ser a [`PAIR_VERSION`] e o
+/// nome (opcional) tem de passar inteiro pelo [`device_label`]. Qualquer
+/// outra primeira mensagem é um lado de outra versão (a 1 manda `CONFIRM`
+/// ou `CANCEL`).
+fn parse_hello(m: &[u8]) -> Result<Option<String>, Failure> {
+    match m {
+        [HELLO, v, rest @ ..] if *v == PAIR_VERSION => {
+            let text = std::str::from_utf8(rest).map_err(|_| Failure::Protocol)?;
+            if text.is_empty() {
+                return Ok(None);
+            }
+            match device_label(text) {
+                Ok(Some(l)) if l == text => Ok(Some(l)),
+                _ => Err(Failure::Protocol),
+            }
+        }
+        _ => Err(Failure::PeerVersion),
+    }
 }
 
 impl Ctx<'_> {
@@ -480,7 +549,7 @@ pub fn respond<C: Conn>(
     window: &Window,
     ctx: &Ctx,
     mut conn: C,
-    on_sas: impl FnOnce(Sas, &VerifiedPeer, Control),
+    on_sas: impl FnOnce(Sas, &Met, Control),
 ) -> Result<Device, Failure> {
     let peer = check_peer(ctx.me, ctx.peer).map_err(Failure::Refused)?;
     let my_id = ctx.my_id()?;
@@ -526,7 +595,7 @@ pub fn respond<C: Conn>(
 pub fn initiate<C: Conn>(
     ctx: &Ctx,
     mut conn: C,
-    on_sas: impl FnOnce(Sas, &VerifiedPeer, Control),
+    on_sas: impl FnOnce(Sas, &Met, Control),
 ) -> Result<Device, Failure> {
     let peer = check_peer(ctx.me, ctx.peer).map_err(Failure::Refused)?;
     let my_id = ctx.my_id()?;
@@ -547,12 +616,13 @@ fn confirm<C: Conn>(
     conn: C,
     paired: Paired,
     peer: VerifiedPeer,
-    on_sas: impl FnOnce(Sas, &VerifiedPeer, Control),
+    on_sas: impl FnOnce(Sas, &Met, Control),
 ) -> Result<Device, Failure> {
-    // Sem prazo de leitura: o prazo agora é o da confirmação. No macOS o
-    // `setsockopt` dá EINVAL num socket cujo par já fechou; aí a leitura
-    // seguinte já volta EOF e vira falha de canal, então o erro é ignorado.
-    let _ = conn.set_read_timeout(None);
+    // O `HELLO` tem o prazo dele; depois, sem prazo de leitura: o prazo
+    // passa a ser o da confirmação. No macOS o `setsockopt` dá EINVAL num
+    // socket cujo par já fechou; aí a leitura seguinte já volta EOF e vira
+    // falha de canal, então o erro é ignorado.
+    let _ = conn.set_read_timeout(Some(HELLO_TIMEOUT));
     let reader = conn.try_clone().map_err(io_failure)?;
     let closer = conn.try_clone().map_err(io_failure)?;
     let remote = paired.remote;
@@ -562,9 +632,34 @@ fn confirm<C: Conn>(
         failed: wrote.clone(),
     };
     let (mut rx, mut tx) = paired.transport.split(reader, out);
+    // Versão e nome antes do código (ver "Versão e nome" no topo).
+    let hello = tx
+        .send(&hello_message(ctx.label))
+        .and_then(|()| match lock_kind(&wrote).take() {
+            Some(k) => Err(noise::Error::Io(k)),
+            None => Ok(()),
+        })
+        .map_err(Failure::Channel)
+        .and_then(|()| rx.recv().map_err(Failure::Channel))
+        .and_then(|m| parse_hello(&m));
+    let peer_label = match hello {
+        Ok(l) => l,
+        Err(f) => {
+            // O outro lado (de outra versão) também sabe que acabou.
+            let _ = tx.send(&[CANCEL]);
+            closer.shutdown_write();
+            closer.shutdown();
+            return Err(f);
+        }
+    };
+    let _ = closer.set_read_timeout(None);
     // A fila nasce aqui: nada posto antes do SAS chega a ela.
     let (fwd, inbox) = mpsc::channel();
-    on_sas(paired.sas, &peer, Control(fwd.clone()));
+    let met = Met {
+        peer: &peer,
+        label: peer_label.as_deref(),
+    };
+    on_sas(paired.sas, &met, Control(fwd.clone()));
 
     let pump = std::thread::spawn(move || loop {
         let r = rx.recv();
@@ -645,7 +740,9 @@ fn confirm<C: Conn>(
     closer.shutdown();
     let _ = pump.join();
     result?;
-    ctx.store.pair(&remote, &peer).map_err(Failure::Store)
+    ctx.store
+        .pair_labeled(&remote, &peer, peer_label)
+        .map_err(Failure::Store)
 }
 
 #[cfg(test)]

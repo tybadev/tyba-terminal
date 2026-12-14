@@ -615,6 +615,10 @@ fn two_devices_pair_through_the_service() {
         ends: Mutex::default(),
     }));
 
+    // Cada dono deu um nome ao aparelho (escolha 4, T7b): o do outro lado
+    // vem no pareamento. B tem emoji composto.
+    a.svc.set_label(Some("studio-mac".into()));
+    b.svc.set_label(Some("⚙️ work-laptop".into()));
     // Confirmar antes de haver SAS não existe.
     let wa = a.svc.pair_open().unwrap();
     assert_eq!(a.svc.pair_confirm(wa), Err("no_sas".into()));
@@ -626,11 +630,13 @@ fn two_devices_pair_through_the_service() {
         Phase::Sas {
             code: ca,
             peer_name: na,
+            peer_label: ga,
             peer_login: la,
         },
         Phase::Sas {
             code: cb,
             peer_name: nb,
+            peer_label: gb,
             peer_login: lb,
         },
     ) = (sa.phase, sb.phase)
@@ -643,6 +649,10 @@ fn two_devices_pair_through_the_service() {
         (Some("tyba-bbb"), Some("tyba-aaa"))
     );
     assert_eq!((sa.side, sb.side), (Side::Respond, Side::Initiate));
+    assert_eq!(
+        (ga.as_deref(), gb.as_deref()),
+        (Some("⚙️ work-laptop"), Some("studio-mac"))
+    );
     // A conta do par vai junto com o nome (escolha 4/T3c).
     assert_eq!((la.as_deref(), lb.as_deref()), (Some(OWNER), Some(OWNER)));
     a.svc.pair_confirm(wa).unwrap();
@@ -655,6 +665,10 @@ fn two_devices_pair_through_the_service() {
     assert_eq!(da[0].id, device_id(&key_b));
     assert_eq!(db[0].id, device_id(&key_a));
     assert_eq!(db[0].name.as_deref(), Some("tyba-aaa"));
+    // O nome do dono fica gravado ao lado do nome do nó (que disca).
+    assert_eq!(db[0].label.as_deref(), Some("studio-mac"));
+    assert_eq!(da[0].label.as_deref(), Some("⚙️ work-laptop"));
+    assert_eq!(b.svc.device_name(&db[0].id).as_deref(), Some("studio-mac"));
     // O cliente de B já sabe discar A pelo nome que o WhoIs deu.
     let (dial, name) = b.svc.dial_for(&db[0].id).unwrap();
     assert_eq!(
@@ -1294,4 +1308,82 @@ fn the_side_that_has_not_confirmed_sees_the_peer_did() {
     assert!(!pairing(&a.events)
         .iter()
         .any(|p| matches!(p.phase, Phase::PeerConfirmed)));
+}
+
+/// Um nó cujo `dial` fica preso até o teste soltar (o auxiliar esperando
+/// um aparelho que não responde).
+struct SlowDial {
+    me: SelfInfo,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// A outra ponta da conexão entregue, para ver o que chegou nela.
+    far: Mutex<Option<UnixStream>>,
+}
+
+impl Dialer for SlowDial {
+    fn me(&self) -> Option<SelfInfo> {
+        Some(self.me.clone())
+    }
+    fn dial(&self, _host: &str, _port: u16) -> Result<(PeerInfo, OwnedFd), String> {
+        let _ = self.release.lock().unwrap().recv();
+        let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+        *self.far.lock().unwrap() = Some(theirs);
+        Ok((whois("nA", "tyba-aaa"), OwnedFd::from(ours)))
+    }
+}
+
+/// Gate do T7a: "Cancelar" de quem pede durante o `dial` acaba a tentativa
+/// na hora (a tela não espera o prazo do `dial`), outra pode começar, e a
+/// conexão que o `dial` entrega depois sai sem um byte.
+#[test]
+fn cancel_during_the_dial_ends_at_once_and_the_late_connection_is_dropped() {
+    let b = side("nB", None, None);
+    running(&b);
+    let (release, rx) = std::sync::mpsc::channel();
+    let slow = Arc::new(SlowDial {
+        me: self_info("nB"),
+        release: Mutex::new(rx),
+        far: Mutex::default(),
+    });
+    b.svc.set_dialer(slow.clone());
+    let id = b.svc.pair_dial("tyba-aaa").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let t = Instant::now();
+    b.svc.pair_cancel(id).unwrap();
+    let end = wait_phase(&b.events, |p| matches!(p, Phase::Failed { .. }));
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(
+        (end.attempt, end.phase),
+        (
+            id,
+            Phase::Failed {
+                code: "cancelled".into()
+            }
+        )
+    );
+    // O lugar ficou livre: outra tentativa começa (e é cancelada também).
+    let again = b.svc.pair_dial("tyba-aaa").unwrap();
+    assert_ne!(again, id);
+    b.svc.pair_cancel(again).unwrap();
+    // Os dois `dial` voltam agora: nenhum byte vai ao outro lado e nada
+    // mais aparece sobre as duas tentativas.
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    let far = loop {
+        if let Some(f) = slow.far.lock().unwrap().take() {
+            break f;
+        }
+        assert!(Instant::now() < deadline, "o dial voltou");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // No macOS dá EINVAL com o outro lado já fechado (aí a leitura volta EOF).
+    let _ = far.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = [0u8; 8];
+    assert_eq!(std::io::Read::read(&mut &far, &mut buf).unwrap(), 0);
+    std::thread::sleep(Duration::from_millis(100));
+    let ends = pairing(&b.events)
+        .into_iter()
+        .filter(|p| matches!(p.phase, Phase::Failed { .. } | Phase::Paired { .. }))
+        .count();
+    assert_eq!(ends, 2, "um fim por tentativa: {:?}", pairing(&b.events));
 }

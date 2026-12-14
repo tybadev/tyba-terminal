@@ -84,9 +84,41 @@ pub const LOCK_FILE: &str = "devices.lock";
 pub const MAX_FILE: u64 = 1 << 20;
 /// Teto de aparelhos pareados, na leitura e na escrita.
 pub const MAX_DEVICES: usize = 64;
-const FORMAT_VERSION: u32 = 1;
+/// Versão que se grava. A 2 (T7b) trouxe o [`Device::label`]; a 1 ainda se
+/// lê (é a 2 sem nomes). Um app anterior que lê a 2 recusa com
+/// `pairings_version` e não sobrescreve nada.
+const FORMAT_VERSION: u32 = 2;
+/// Versões que se leem.
+const READ_VERSIONS: std::ops::RangeInclusive<u32> = 1..=FORMAT_VERSION;
+/// Teto do nome de um aparelho, em `char` (o mesmo que a tela conta).
+pub const LABEL_MAX: usize = 40;
 /// Segundos entre duas gravações do "último uso" de um aparelho.
 pub const LAST_USED_EVERY: i64 = 300;
+
+// --- nome do aparelho --------------------------------------------------------
+
+/// O nome que a pessoa dá a este aparelho ("Este aparelho", T7), e que o
+/// outro lado recebe no pareamento (T7b): sem espaço nas pontas, até
+/// [`LABEL_MAX`] `char`s, sem controle e sem formatação invisível (bidi,
+/// largura zero), **menos** o ZWJ e os seletores de variação que montam
+/// emoji (`⚙️`, `👩‍💻`, [`tyba_redact::composes`], como a S6a). Vazio = sem
+/// nome. Fora disso → `bad_label` (nada é cortado nem trocado: o texto
+/// inteiro passa ou não passa).
+pub fn device_label(raw: &str) -> Result<Option<String>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let bad = |c: char| c.is_control() || (tyba_redact::invisible(c) && !tyba_redact::composes(c));
+    if t.chars().count() > LABEL_MAX || t.chars().any(bad) {
+        return Err("bad_label".into());
+    }
+    Ok(Some(t.to_string()))
+}
+
+fn label_ok(l: &str) -> bool {
+    device_label(l).ok().flatten().as_deref() == Some(l)
+}
 
 // --- WhoIs -------------------------------------------------------------------
 
@@ -182,8 +214,13 @@ pub struct Device {
     pub device_pubkey: PublicKey,
     pub stable_node_id: String,
     pub login: String,
-    /// Texto não confiável (do coordenador), já limpo.
+    /// Texto não confiável (do coordenador), já limpo. É o nome do nó no
+    /// tailnet: o cliente disca por ele.
     pub name: Option<String>,
+    /// O nome que o dono deu ao aparelho lá, recebido no pareamento (T7b,
+    /// escolha 4). Texto do par: passa por [`device_label`]. Só para mostrar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Segundos Unix.
     pub created_at: i64,
     pub last_used_at: Option<i64>,
@@ -199,6 +236,7 @@ impl Device {
                 .name
                 .as_ref()
                 .is_none_or(|n| clean_label(Some(n.clone())).as_deref() == Some(n.as_str()))
+            && self.label.as_deref().is_none_or(label_ok)
             && self.created_at >= 0
             && self.last_used_at.is_none_or(|t| t >= 0)
     }
@@ -507,11 +545,22 @@ impl Pairings {
     /// derruba as conexões vivas do que foi substituído. Aparelho que a
     /// leitura recusaria → `pairing_invalid`. Falha ao gravar → nada muda.
     pub fn pair(&self, key: &PublicKey, peer: &VerifiedPeer) -> Result<Device, String> {
+        self.pair_labeled(key, peer, None)
+    }
+
+    /// [`Pairings::pair`] com o nome que o par mandou no pareamento (T7b).
+    pub fn pair_labeled(
+        &self,
+        key: &PublicKey,
+        peer: &VerifiedPeer,
+        label: Option<String>,
+    ) -> Result<Device, String> {
         let device = Device {
             device_pubkey: *key,
             stable_node_id: peer.stable_node_id.clone(),
             login: peer.login.clone(),
             name: peer.name.clone(),
+            label,
             created_at: now(),
             last_used_at: None,
             needs_repair: false,
@@ -655,7 +704,7 @@ fn load(dir: &OwnedFd) -> Result<(Option<String>, Vec<Device>), String> {
         .map_err(|_| "pairings_file".to_string())?;
     let parsed: FileFormat =
         serde_json::from_slice(&bytes).map_err(|_| "pairings_corrupt".to_string())?;
-    if parsed.version != FORMAT_VERSION {
+    if !READ_VERSIONS.contains(&parsed.version) {
         return Err("pairings_version".into());
     }
     if parsed.devices.len() > MAX_DEVICES {

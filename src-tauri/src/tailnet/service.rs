@@ -118,7 +118,11 @@ pub enum Phase {
     #[serde(rename_all = "camelCase")]
     Sas {
         code: String,
+        /// O nome do nó do par no tailnet (do WhoIs).
         peer_name: Option<String>,
+        /// O nome que o dono deu ao aparelho lá, vindo no `HELLO` do
+        /// pareamento (T7b, escolha 4). A tela mostra este antes do do nó.
+        peer_label: Option<String>,
         /// A conta do par, vinda do WhoIs (escolha 4/T3c: "nome · conta").
         peer_login: Option<String>,
     },
@@ -147,7 +151,11 @@ pub struct PairingEvent {
 pub struct DeviceView {
     /// `tailnet:<chave>`: o `host_id` das sessões abertas nele.
     pub id: String,
+    /// O nome do nó no tailnet.
     pub name: Option<String>,
+    /// O nome que o dono deu ao aparelho lá (T7b); a tela mostra este
+    /// primeiro.
+    pub label: Option<String>,
     pub stable_node_id: String,
     pub login: String,
     pub created_at: i64,
@@ -200,6 +208,7 @@ fn view(d: &Device, pairings: &Pairings) -> DeviceView {
     DeviceView {
         id: device_id(&d.device_pubkey),
         name: d.name.clone(),
+        label: d.label.clone(),
         stable_node_id: d.stable_node_id.clone(),
         login: d.login.clone(),
         created_at: d.created_at,
@@ -273,6 +282,8 @@ pub struct Service {
     flag: Mutex<()>,
     /// O último `pairings_*` da abertura do núcleo (some quando abre).
     list_error: Mutex<Option<String>>,
+    /// O nome deste aparelho, que vai ao outro lado no pareamento (T7b).
+    label: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -300,6 +311,7 @@ impl Service {
             next_attempt: AtomicU64::new(1),
             flag: Mutex::new(()),
             list_error: Mutex::new(None),
+            label: Mutex::new(None),
         })
     }
 
@@ -749,6 +761,7 @@ impl Service {
             Err(e) => return self.end(id, Err(e)),
         };
         let peer_confirmed = || self.pairing_event(id, Side::Respond, Phase::PeerConfirmed);
+        let label = self.label();
         let ctx = Ctx {
             key: &core.key,
             me: &me,
@@ -756,6 +769,7 @@ impl Service {
             store: &core.pairings,
             confirm_timeout: flow::CONFIRM_TIMEOUT,
             on_peer_confirm: Some(&peer_confirmed),
+            label: label.as_deref(),
         };
         let r = flow::respond(&window, &ctx, stream, |sas, vp, control| {
             self.sas(id, Side::Respond, sas, vp, control)
@@ -787,14 +801,7 @@ impl Service {
         }
     }
 
-    fn sas(
-        &self,
-        id: u64,
-        side: Side,
-        sas: super::noise::Sas,
-        peer: &super::pairing::VerifiedPeer,
-        control: Control,
-    ) {
+    fn sas(&self, id: u64, side: Side, sas: super::noise::Sas, peer: &flow::Met, control: Control) {
         if let Some(a) = lock(&self.pairing).as_mut().filter(|a| a.id == id) {
             a.control = Some(control);
         }
@@ -804,6 +811,7 @@ impl Service {
             Phase::Sas {
                 code: sas.to_string(),
                 peer_name: peer.name().map(str::to_string),
+                peer_label: peer.label.map(str::to_string),
                 peer_login: Some(peer.login().to_string()),
             },
         );
@@ -862,6 +870,7 @@ impl Service {
         std::io::Write::write_all(&mut stream, &[PAIR_PREFACE])
             .map_err(|e| format!("channel:io:{}", e.kind()))?;
         let peer_confirmed = || self.pairing_event(id, Side::Initiate, Phase::PeerConfirmed);
+        let label = self.label();
         let ctx = Ctx {
             key: &core.key,
             me: &me,
@@ -869,6 +878,7 @@ impl Service {
             store: &core.pairings,
             confirm_timeout: flow::CONFIRM_TIMEOUT,
             on_peer_confirm: Some(&peer_confirmed),
+            label: label.as_deref(),
         };
         flow::initiate(&ctx, stream, |sas, vp, control| {
             self.sas(id, Side::Initiate, sas, vp, control)
@@ -894,7 +904,7 @@ impl Service {
     /// O miolo do `pair_cancel`, sem abrir o núcleo (o `stop` e o desligar
     /// da flag cancelam também).
     fn cancel_attempt(self: &Arc<Self>, id: u64) -> Result<(), String> {
-        let idle_window = {
+        let ends_now = {
             let mut slot = lock(&self.pairing);
             let a = slot.as_mut().filter(|a| a.id == id).ok_or("no_attempt")?;
             a.cancelled = true;
@@ -913,10 +923,15 @@ impl Service {
                     false
                 }
                 Some(_) => true,
-                None => false,
+                // Quem disca ainda no `dial` (sem conexão): o auxiliar pode
+                // levar até o prazo do `dial` para voltar, e a tela não
+                // espera (gate do T7a). A tentativa acaba agora; o `dial`
+                // que voltar depois acha outra (ou nenhuma) no lugar e larga
+                // a conexão sem um byte (`initiate`).
+                None => a.conn.is_none(),
             }
         };
-        if idle_window {
+        if ends_now {
             self.end(id, Err("cancelled".into()));
         }
         Ok(())
