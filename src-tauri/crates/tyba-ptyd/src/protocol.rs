@@ -136,6 +136,12 @@ pub fn clean_label(label: Option<String>) -> Option<String> {
     })
 }
 
+/// ZWJ e seletores de variação montam emoji (`👩‍💻`, `⚙️`) e não invertem
+/// direção nem escondem texto: quem limpa invisíveis para mostrar os mantém.
+pub fn composes(c: char) -> bool {
+    matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
+}
+
 /// Formatação e branco que não se vê (Unicode Cf, Zl, Zp e os preenchedores).
 pub fn invisible(c: char) -> bool {
     matches!(

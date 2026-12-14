@@ -32,7 +32,7 @@ use tyba_ptyd::protocol::{
 use tyba_registry::{Layout, Session, Tab};
 use uuid::Uuid;
 
-use tyba_ptyd::protocol::invisible;
+use tyba_ptyd::protocol::{composes, invisible};
 use tyba_registry::layout::MAX_LABEL_BYTES;
 
 use super::Gate;
@@ -71,12 +71,6 @@ pub fn view_kind(view: &str) -> Option<String> {
 /// legíveis (gate de correção da S6a). Vazio só se nada sobrar. A ordem é a
 /// da segurança: tirar antes de redigir junta um segredo partido por um
 /// invisível, e cortar depois não desfaz uma marca.
-/// ZWJ e seletores de variação montam emoji (`👩‍💻`, `⚙️`) e não invertem
-/// direção nem escondem texto: ficam. O resto dos invisíveis sai.
-fn composes(c: char) -> bool {
-    matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
-}
-
 pub fn peer_text(text: Option<String>) -> Option<String> {
     let shown: String = text?
         .chars()

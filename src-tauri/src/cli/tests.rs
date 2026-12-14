@@ -2715,6 +2715,21 @@ fn table_never_prints_control_characters() {
     assert!(text.contains("api?]52;c;ZXZpbA==?"), "{text:?}");
 }
 
+/// Emoji composto (ZWJ, seletor de variação) sai inteiro na tabela local;
+/// bidi continua virando `?`.
+#[test]
+fn table_keeps_composed_emoji_and_marks_bidi() {
+    let rows = [
+        (false, vec!["⚙\u{FE0F} infra".to_string()]),
+        (false, vec!["👩\u{200D}💻 api".to_string()]),
+        (false, vec!["ok\u{202E}txt.exe".to_string()]),
+    ];
+    let text = super::table(&["LABEL"], &rows, false);
+    assert!(text.contains("⚙\u{FE0F} infra"), "{text:?}");
+    assert!(text.contains("👩\u{200D}💻 api"), "{text:?}");
+    assert!(text.contains("ok?txt.exe"), "{text:?}");
+}
+
 // ======================= -S e `tyba hosts` (S6) ===============================
 
 /// Um app falso que guarda cada pedido e responde com a lista da fixture

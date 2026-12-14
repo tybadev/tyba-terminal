@@ -146,7 +146,9 @@ fn clean(text: &str) -> String {
     redact(text)
         .chars()
         .map(|c| {
-            if c.is_control() || tyba_ptyd::protocol::invisible(c) {
+            if c.is_control()
+                || (tyba_ptyd::protocol::invisible(c) && !tyba_ptyd::protocol::composes(c))
+            {
                 '?'
             } else {
                 c
@@ -410,6 +412,8 @@ mod tests {
             .chars()
             .any(|c| c.is_control() || tyba_ptyd::protocol::invisible(c)));
         assert!(shown.starts_with("ok?txt.exe"), "{shown:?}");
+        // Emoji composto passa inteiro.
+        assert_eq!(clean("👩\u{200D}💻 ⚙\u{FE0F}"), "👩\u{200D}💻 ⚙\u{FE0F}");
     }
 
     /// O nome vem do coordenador (texto de fora): sai redigido.
