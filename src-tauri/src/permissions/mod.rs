@@ -421,11 +421,116 @@ pub fn request(id: PermissionId) -> Result<PermissionState, String> {
     Err("só no macOS".into())
 }
 
+/// As três recomendadas, que o convite da primeira abertura mostra (quadro
+/// M3).
+pub const RECOMMENDED: [PermissionId; 3] = [
+    PermissionId::FullDiskAccess,
+    PermissionId::Notifications,
+    PermissionId::AppData,
+];
+
+/// A chave (tabela `settings`) que diz que o convite já foi decidido.
+pub const INVITE_SHOWN_KEY: &str = "permissions.invite_shown";
+
+/// Mostrar o convite? Só se nunca foi decidido e falta alguma recomendada.
+/// "O macOS não informa" conta como faltando (o quadro dá "Ligar" a Dados de
+/// outros apps). Fora do macOS o relatório é vazio: nunca.
+pub fn invite_due(shown: bool, items: &[PermissionStatus]) -> bool {
+    !shown
+        && items
+            .iter()
+            .any(|i| RECOMMENDED.contains(&i.id) && i.state != PermissionState::Granted)
+}
+
+/// Decide o convite uma vez só: a primeira leitura no Mac grava a chave,
+/// mostre ou não ("Agora não" não volta a perguntar). Sem conseguir gravar,
+/// não mostra: melhor perder o convite que repeti-lo a cada abertura.
+pub fn take_invite(store: &crate::session::store::Store, items: &[PermissionStatus]) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let shown = store
+        .get_setting(INVITE_SHOWN_KEY)
+        .map(|v| v.is_some_and(|v| !v.is_empty()))
+        .unwrap_or(true);
+    if shown {
+        return false;
+    }
+    store.set_setting(INVITE_SHOWN_KEY, "1").is_ok() && invite_due(false, items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
     use std::time::Duration;
+
+    fn item(id: PermissionId, state: PermissionState) -> PermissionStatus {
+        PermissionStatus { id, state }
+    }
+
+    fn recommended(
+        fda: PermissionState,
+        notify: PermissionState,
+        app: PermissionState,
+    ) -> Vec<PermissionStatus> {
+        vec![
+            item(PermissionId::FullDiskAccess, fda),
+            item(PermissionId::Notifications, notify),
+            item(PermissionId::AppData, app),
+            item(PermissionId::Microphone, PermissionState::NotAsked),
+        ]
+    }
+
+    #[test]
+    fn invite_only_when_a_recommended_one_is_missing() {
+        use PermissionState::*;
+        assert!(invite_due(false, &recommended(Denied, Granted, Granted)));
+        assert!(invite_due(false, &recommended(Granted, NotAsked, Granted)));
+        // Sem API de leitura conta como faltando.
+        assert!(invite_due(false, &recommended(Granted, Granted, Unknown)));
+        // As três prontas: as de "quando precisar" não chamam o convite.
+        assert!(!invite_due(false, &recommended(Granted, Granted, Granted)));
+        // Já decidido, nunca mais.
+        assert!(!invite_due(true, &recommended(Denied, Denied, Unknown)));
+        // Fora do macOS o relatório é vazio.
+        assert!(!invite_due(false, &[]));
+    }
+
+    #[test]
+    fn invite_is_decided_once_and_persisted() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        let store = Store::open_in_memory().unwrap();
+        let missing = recommended(Denied, Granted, Unknown);
+        assert!(take_invite(&store, &missing));
+        assert_eq!(
+            store.get_setting(INVITE_SHOWN_KEY).unwrap().as_deref(),
+            Some("1")
+        );
+        assert!(!take_invite(&store, &missing), "só na primeira abertura");
+    }
+
+    #[test]
+    fn invite_not_due_still_counts_as_the_first_opening() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        let store = Store::open_in_memory().unwrap();
+        assert!(!take_invite(
+            &store,
+            &recommended(Granted, Granted, Granted)
+        ));
+        // Revogar depois não traz o convite de volta: mora na seção.
+        assert!(!take_invite(&store, &recommended(Denied, Granted, Granted)));
+    }
+
+    #[test]
+    fn invite_off_the_mac_touches_nothing() {
+        use crate::session::store::Store;
+        let store = Store::open_in_memory().unwrap();
+        assert!(!take_invite(&store, &[]));
+        assert_eq!(store.get_setting(INVITE_SHOWN_KEY).unwrap(), None);
+    }
 
     #[test]
     fn serializes_snake_case() {

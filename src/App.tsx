@@ -219,6 +219,7 @@ import { PrDetailView } from "./components/PrDetailView";
 import { SubagentDetail } from "./components/SubagentViewer";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
+import { PermissionsInvite } from "./components/PermissionsInvite";
 import { SnippetArgsDialog } from "./components/SnippetArgsDialog";
 import { SaveSnippetDialog } from "./components/SaveSnippetDialog";
 import { SnippetSecretDialog } from "./components/SnippetSecretDialog";
@@ -8085,6 +8086,7 @@ export default function App() {
           setSshHosts((prev) => prev.map((h) => (h.id === saved.id ? saved : h)));
         }}
       />
+      <PermissionsInvite version={version} />
       <PasteConfirmDialog
         text={pastePrompt?.text ?? null}
         onCancel={() => setPastePrompt(null)}

@@ -10094,6 +10094,23 @@ async fn permissions_reopen_stale(app: AppHandle) -> Result<permissions::ReopenR
     .await
 }
 
+/// Convite da primeira abertura no Mac (Permissões do Mac, quadro M3): o
+/// relatório, se o convite deve aparecer agora, e `None` nas outras vezes.
+/// A decisão grava a chave na mesma hora: aparece uma vez só.
+#[tauri::command]
+async fn permissions_invite(
+    app: AppHandle,
+) -> Result<Option<permissions::PermissionsReport>, String> {
+    off_main(app, |app, state| {
+        let dir = std::env::var_os("TYBA_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| app.path().app_data_dir().ok());
+        let report = permissions::status(&state.sessions.live_local_spawns(), dir.as_deref());
+        permissions::take_invite(&state.store, &report.items).then_some(report)
+    })
+    .await
+}
+
 /// Um `.tyba/config.toml` aprovado, para "Ver aprovados" (Segurança).
 /// `current`: o arquivo de hoje é o mesmo que foi aprovado (mudou, vale de
 /// novo só depois de outra aprovação).
@@ -16764,6 +16781,7 @@ pub fn run() {
             permissions_open,
             permissions_request,
             permissions_reopen_stale,
+            permissions_invite,
             list_approved_configs,
             splash::splash_done,
         ])

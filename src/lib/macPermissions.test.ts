@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { PermissionId, PermissionsReport, PermissionState } from "./ipc";
-import { groupPermissions, newlyGranted, permissionAction, primaryPending } from "./macPermissions";
+import { groupPermissions, inviteRows, newlyGranted, permissionAction, primaryPending } from "./macPermissions";
 
 const report = (states: Partial<Record<PermissionId, PermissionState>>): PermissionsReport => ({
   items: Object.entries(states).map(([id, state]) => ({ id: id as PermissionId, state: state! })),
@@ -104,5 +104,20 @@ describe("newlyGranted", () => {
 
   test("a que não vinha na leitura anterior não acende", () => {
     expect(newlyGranted(report({}), report({ notifications: "granted" }))).toEqual([]);
+  });
+});
+
+describe("inviteRows", () => {
+  test("só as três recomendadas, com as prontas no fim (quadro M3)", () => {
+    expect(inviteRows(M1).map((i) => i.id)).toEqual(["full_disk_access", "app_data", "notifications"]);
+  });
+
+  test("nenhuma pronta: a ordem do quadro M1", () => {
+    const r = report({ app_data: "unknown", notifications: "not_asked", full_disk_access: "denied" });
+    expect(inviteRows(r).map((i) => i.id)).toEqual(["full_disk_access", "notifications", "app_data"]);
+  });
+
+  test("fora do macOS (relatório vazio) não há linha", () => {
+    expect(inviteRows(report({}))).toEqual([]);
   });
 });

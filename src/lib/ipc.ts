@@ -1277,6 +1277,9 @@ export interface ReopenReport {
   skipped_agents: number;
 }
 export const permissionsReopenStale = () => invoke<ReopenReport>("permissions_reopen_stale");
+/** Convite da primeira abertura no Mac: o relatório se ele aparece agora,
+ * `null` nas outras vezes (o core decide e grava que já apareceu). */
+export const permissionsInvite = () => invoke<PermissionsReport | null>("permissions_invite");
 
 /** Um `.tyba/config.toml` aprovado (Segurança → "Ver aprovados"). */
 export interface ApprovedRepoConfig {
