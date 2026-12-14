@@ -91,7 +91,9 @@ struct Shared {
     on_change: OnChange,
     stopping: std::sync::atomic::AtomicBool,
     /// "Sair do tailnet" em curso: o auxiliar sai sozinho depois do
-    /// `logout`, e essa saída não é queda (nada de `Failed`).
+    /// `logout`, e essa saída não é queda (nada de `Failed`). Só onde o
+    /// auxiliar existe.
+    #[cfg(unix)]
     logging_out: std::sync::atomic::AtomicBool,
     wake: std::sync::Condvar,
     wake_lock: Mutex<()>,
@@ -204,6 +206,7 @@ impl Node {
             serving: Mutex::new(Serving::No),
             on_change,
             stopping: Default::default(),
+            #[cfg(unix)]
             logging_out: Default::default(),
             wake: Default::default(),
             wake_lock: Mutex::new(()),
