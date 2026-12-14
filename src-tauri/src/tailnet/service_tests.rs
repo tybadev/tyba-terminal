@@ -219,6 +219,7 @@ where
                 bin,
             })
         }),
+        registry: Arc::new(|| false),
         window,
     };
     let events: Events = Arc::default();
@@ -350,6 +351,7 @@ fn flag_off_touches_nothing_and_every_command_refuses() {
         account: Box::new(|| panic!("conta com a flag desligada")),
         hooks: Arc::new(|| panic!("hooks com a flag desligada")),
         agent: Arc::new(|| panic!("agente com a flag desligada")),
+        registry: Arc::new(|| panic!("registro com a flag desligada")),
         window: Duration::from_secs(1),
     };
     let events: Events = Arc::default();

@@ -14,6 +14,8 @@
 //! existe (e o Windows ficou fora do primeiro corte, decisão de 2026-12-10).
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod cli;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod commands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod connect;

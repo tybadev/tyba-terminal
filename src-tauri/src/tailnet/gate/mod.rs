@@ -17,7 +17,8 @@
 //! 6. **Ponte cifrada** até o `tyba-ptyd` local: o primeiro quadro do par
 //!    tem de ser o `Hello`, com prazo; depois, cada pedido passa pelo
 //!    [`filter`] (o conjunto do cliente remoto do R2) e cada resposta
-//!    também. Os quadros do daemon viajam como um fluxo de bytes dentro das
+//!    também. Do registro de sessões, só a leitura, respondida pelo portão
+//!    com a visão do par ([`registry`], S6). Os quadros do daemon viajam como um fluxo de bytes dentro das
 //!    mensagens do Noise, com teto de cabeçalho e de corpo por quadro.
 //!
 //! ## Spawn montado deste lado
@@ -73,6 +74,7 @@
 pub mod filter;
 pub mod limit;
 pub mod owners;
+pub mod registry;
 pub mod salt;
 #[cfg(test)]
 mod tests;
@@ -228,6 +230,8 @@ pub struct Config {
     /// A pasta de dados privada do app: o aparelho de cada sessão aberta
     /// fica em `<base>/tailnet/gate` ([`owners`]).
     pub base: PathBuf,
+    /// Se a leitura do registro pode ser servida agora ([`registry`]).
+    pub registry: registry::RegistryServe,
 }
 
 /// Por que uma conexão foi recusada antes do handshake (o fd fechou).
@@ -636,6 +640,10 @@ impl Gate {
             let sent = match filter::request(frame, &self.known, &pending) {
                 Verdict::Forward(f) => write_frame(&mut daemon_out, &f),
                 Verdict::Refuse(r) => write_frame(&mut *lock(&to_peer), &r),
+                Verdict::Registry(seq) => {
+                    let r = self.registry_reply(seq);
+                    write_frame(&mut *lock(&to_peer), &r)
+                }
                 Verdict::Open(s) => match self.open(&s, &device) {
                     Ok(req) => write_frame(&mut daemon_out, &Frame::new(req)),
                     Err(message) => {

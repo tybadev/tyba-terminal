@@ -7,6 +7,7 @@
 use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
+use tyba_redact::invisible;
 use uuid::Uuid;
 
 /// Sobe quando um lado deixa de entender o outro. App e daemon de versões
@@ -134,26 +135,6 @@ pub fn clean_label(label: Option<String>) -> Option<String> {
             && l.len() <= MAX_LABEL_BYTES
             && !l.chars().any(|c| c.is_control() || invisible(c))
     })
-}
-
-/// Formatação e branco que não se vê (Unicode Cf, Zl, Zp e os preenchedores).
-fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{061C}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF9}'..='\u{FFFB}'
-    )
 }
 
 /// Pedido do app. `seq` volta na resposta; eventos (`Output`, `Exit`) não têm.
