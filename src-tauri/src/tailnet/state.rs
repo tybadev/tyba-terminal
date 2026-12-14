@@ -46,6 +46,20 @@ pub enum NodeState {
     },
 }
 
+/// Se o portão escuta (T6b). Falha no `listen` não derruba o nó: ele segue
+/// `Running`, só discando, e isto diz que não está servindo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serving", rename_all = "camelCase")]
+pub enum Serving {
+    /// Sem portão, ou o nó ainda não chegou a `Running`.
+    No,
+    Listening,
+    /// O `listen` falhou (uma tentativa por subida do auxiliar).
+    Failed {
+        reason: String,
+    },
+}
+
 impl NodeState {
     pub fn failed(reason: &str) -> NodeState {
         NodeState::Failed {

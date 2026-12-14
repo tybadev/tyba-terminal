@@ -3178,6 +3178,37 @@ async fn remote_session_create(
 ) -> Result<Session, crate::error::AppError> {
     remote_daemon_blocking(move || {
         let state = app.state::<AppState>();
+        if crate::remote::link::is_tailnet_id(&host_id) {
+            // T6b: um aparelho pareado. O spawn é montado do outro lado
+            // (o portão): daqui vão só o id, o tamanho e o nome.
+            let (link, name) = tailnet::commands::link(&app, &host_id)?;
+            link.room_for_session().map_err(|e| e.to_app_error())?;
+            let spawn = crate::daemon::client::RemoteSpawn {
+                argv: Vec::new(),
+                env: Vec::new(),
+                cwd: None,
+                label: None,
+            };
+            let exit_app = app.clone();
+            return state
+                .sessions
+                .create_remote_session(
+                    app.clone(),
+                    &state.pty_pool,
+                    uuid::Uuid::new_v4(),
+                    host_id,
+                    &name,
+                    link,
+                    spawn,
+                    cols,
+                    rows,
+                    move |id| session_exited(&exit_app, id),
+                )
+                .map_err(|e| {
+                    crate::error::AppError::new("remote.daemon_failed")
+                        .with("detail", e.to_string())
+                });
+        }
         let alias = remote_host_alias(&state, &host_id)?;
         let links = app
             .try_state::<crate::remote::link::Links>()
@@ -3251,12 +3282,7 @@ async fn remote_session_open(
 ) -> Result<RemoteOpened, crate::error::AppError> {
     remote_daemon_blocking(move || {
         let state = app.state::<AppState>();
-        let alias = remote_host_alias(&state, &host_id)?;
-        let links = app
-            .try_state::<crate::remote::link::Links>()
-            .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
-        let link = crate::remote::flow::connect_link(&app, &state.store, &links, &host_id, &alias)
-            .map_err(|e| e.to_app_error())?;
+        let (link, alias) = host_link(&app, &state, &host_id)?;
         link.room_for_session().map_err(|e| e.to_app_error())?;
         let list = link.client().list().map_err(|e| {
             crate::error::AppError::new("remote.daemon_failed")
@@ -3449,6 +3475,26 @@ async fn remote_session_create(
     let _ = (host_id, cols, rows);
     Err(crate::error::AppError::new("remote.unsupported_platform")
         .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
+}
+
+/// O link de pé (ou novo) com o host `host_id` e o nome dele: o Host SSH
+/// cadastrado (alias) ou o aparelho pareado do tailnet (T6b, `tailnet:…`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn host_link(
+    app: &AppHandle,
+    state: &AppState,
+    host_id: &str,
+) -> Result<(Arc<crate::remote::link::Link>, String), crate::error::AppError> {
+    if crate::remote::link::is_tailnet_id(host_id) {
+        return tailnet::commands::link(app, host_id);
+    }
+    let alias = remote_host_alias(state, host_id)?;
+    let links = app
+        .try_state::<crate::remote::link::Links>()
+        .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
+    let link = crate::remote::flow::connect_link(app, &state.store, &links, host_id, &alias)
+        .map_err(|e| e.to_app_error())?;
+    Ok((link, alias))
 }
 
 /// O alias do Host cadastrado, ou `ssh.host_not_found`.
@@ -3714,18 +3760,20 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
         return Verdict::Gone;
     };
     // Host apagado: o `delete_host` já esqueceu o link e o daemon dele.
-    // Erro de leitura do banco é passageiro (gate do 5c).
-    let alias = match remote_host_alias(&state, host_id) {
-        Ok(alias) => alias,
+    // Erro de leitura do banco é passageiro (gate do 5c). No tailnet (T6b),
+    // o aparelho revogado aqui é o "apagado"; nó fora do ar é passageiro.
+    let link = match host_link(app, &state, host_id) {
+        Ok((link, _)) => link,
         Err(e) if e.code == "ssh.host_not_found" => return Verdict::Gone,
+        Err(e)
+            if e.code == "tailnet.failed"
+                && e.params
+                    .get("reason")
+                    .is_some_and(|r| r == "not_paired" || r == "bad_device") =>
+        {
+            return Verdict::Gone
+        }
         Err(_) => return Verdict::Unreachable,
-    };
-    let Some(links) = app.try_state::<crate::remote::link::Links>() else {
-        return Verdict::Unreachable;
-    };
-    let Ok(link) = crate::remote::flow::connect_link(app, &state.store, &links, host_id, &alias)
-    else {
-        return Verdict::Unreachable;
     };
     if daemon.is_some_and(|daemon| link.client().daemon_id() != daemon) {
         return Verdict::Gone;
@@ -3789,6 +3837,15 @@ fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
         .name("tyba-remote-close".into())
         .spawn(move || {
             let state = app.state::<AppState>();
+            // Aparelho do tailnet (T6b): só pelo link (não há "Remover").
+            if crate::remote::link::is_tailnet_id(&host_id) {
+                if let Ok((link, _)) = tailnet::commands::link(&app, &host_id) {
+                    if kills_through_link(Some(link.client().daemon_id()), daemon) {
+                        let _ = link.client().kill(id);
+                    }
+                }
+                return;
+            }
             let (Ok(alias), Some(links)) = (
                 remote_host_alias(&state, &host_id),
                 app.try_state::<crate::remote::link::Links>(),
@@ -15813,6 +15870,16 @@ pub fn run() {
                 }
                 Err(e) => eprintln!("[tyba] links remotos desligados: {e}"),
             }
+            // O tailnet (T6b): com a flag ligada, o nó sobe numa thread;
+            // desligada, nada toca em disco nem em processo.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let flag = app
+                    .state::<AppState>()
+                    .config
+                    .get(config::schema::KEY_EXPERIMENTAL_TAILNET);
+                tailnet::commands::install(app.handle(), tailnet::enabled(flag.as_deref()));
+            }
             app.manage(EndingAll::default());
             app.manage(orbit::service::ServiceLogs::default());
             app.manage(orbit::service::StartedContainers::default());
@@ -16297,6 +16364,30 @@ pub fn run() {
             subagent_context,
             open_agents_panel,
             toggle_agent_queue,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_status,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_start,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_stop,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_devices,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_revoke,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_drop_device,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_here,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_pair_open,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_pair_dial,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_pair_confirm,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_pair_cancel,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_device_sessions,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             claude_plugin_status,
             #[cfg(any(target_os = "linux", target_os = "macos"))]

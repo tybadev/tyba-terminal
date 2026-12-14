@@ -55,11 +55,20 @@
 //! [`Known`]). O fim da ponte espera a resposta do daemon pela mesma
 //! conexão e mata a sessão que nasceu sem o `Spawned` chegar ao par.
 //!
+//! ## Pareamento na mesma porta (T6b)
+//! Quem disca para parear manda antes um byte [`PAIR_PREFACE`]. O quadro do
+//! IK começa com o tamanho em 16 bits e é sempre menor que 256 bytes, então o
+//! primeiro byte de uma conexão de sessão é `0`: o portão espia (sem
+//! consumir) o primeiro byte, dentro do prazo do handshake. `PAIR_PREFACE`
+//! vai à janela aberta à mão ([`Gate::set_pairing`]); sem janela, o fd fecha
+//! sem nenhum byte escrito (fora da janela, nem o pareamento responde). O
+//! WhoIs, a taxa e as vagas valem antes, para as duas.
+//!
 //! Atrás da flag `[experimental] tailnet`: sem ela, [`Gate::new`] recusa.
-//! Ainda sem a janela de pareamento na mesma porta (T7) e sem quem ligue o
-//! portão ao nó no app (T6b: [`Gate::handler`] em `Options::incoming`, que
-//! faz o nó escutar [`super::GATE_PORT`], e [`Gate::set_node`] no
-//! `on_change`). O pid mascarado usa o sal guardado ([`salt`]).
+//! Quem liga o portão ao nó no app é o `tailnet::service` (T6b:
+//! [`Gate::handler`] em `Options::incoming`, que faz o nó escutar
+//! [`super::GATE_PORT`], e [`Gate::set_node`] no `on_change`). O pid
+//! mascarado usa o sal guardado ([`salt`]).
 
 pub mod filter;
 pub mod limit;
@@ -147,6 +156,17 @@ impl Default for Limits {
     }
 }
 
+/// O primeiro byte de uma conexão de pareamento (ver o topo).
+pub const PAIR_PREFACE: u8 = b'P';
+
+/// Quem atende uma conexão de pareamento: o WhoIs cru (o fluxo confere de
+/// novo) e a conexão, já sem o [`PAIR_PREFACE`]. Roda na thread da conexão.
+pub type PairHook = Arc<dyn Fn(PeerInfo, UnixStream) + Send + Sync>;
+
+/// Avisado a cada mudança da tabela de sessões do portão (a T7 relê
+/// [`Gate::sessions`]).
+pub type OnSessions = Arc<dyn Fn() + Send + Sync>;
+
 /// Abre uma conexão nova com o `tyba-ptyd` local.
 pub type DaemonDial = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
 /// A pasta de hooks do guarda-corpo, conferida (e regravada) agora.
@@ -226,8 +246,13 @@ pub enum End {
     Hello,
     /// O daemon local não atendeu.
     Daemon,
-    /// O fechador do `admit` foi chamado: revogação, logout ou troca de nó.
+    /// O fechador do `admit` foi chamado: revogação, logout, troca de nó
+    /// ou "Derrubar".
     Revoked,
+    /// Conexão de pareamento: entregue à janela ([`Gate::set_pairing`]).
+    Pairing,
+    /// Conexão de pareamento sem janela aberta: o fd fechou sem resposta.
+    NoWindow,
     /// Rede, par ou daemon. Inclui o `Closed` limpo: nunca fim proposital.
     Dropped,
 }
@@ -250,6 +275,8 @@ pub struct Gate {
     total: Arc<AtomicUsize>,
     known: Arc<Known>,
     sessions: Sessions,
+    pairing: Mutex<Option<PairHook>>,
+    on_sessions: Arc<Mutex<Option<OnSessions>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -265,11 +292,19 @@ impl Gate {
         let store = owners::Owners::open(&cfg.base)?;
         let loaded = store.load()?;
         let checked = !loaded.is_empty();
+        let on_sessions: Arc<Mutex<Option<OnSessions>>> = Arc::default();
+        let notify = on_sessions.clone();
         let sessions = Sessions::with_store(
             cfg.limits.max_sessions,
             cfg.limits.max_sessions_per_device,
             loaded,
-            Box::new(move |all| store.save(all)),
+            Box::new(move |all| {
+                let saved = store.save(all);
+                if let Some(f) = lock(&notify).clone() {
+                    f();
+                }
+                saved
+            }),
         );
         let gate = Gate {
             cfg,
@@ -280,6 +315,8 @@ impl Gate {
             total: Default::default(),
             known: Default::default(),
             sessions,
+            pairing: Mutex::new(None),
+            on_sessions,
         };
         // As de antes que o daemon não tem mais saem. Sem daemon agora,
         // ficam: matar um id que já não existe não faz mal.
@@ -330,6 +367,24 @@ impl Gate {
         self.sessions.open()
     }
 
+    /// "Derrubar" (T7): sem revogar, as conexões que o aparelho abriu aqui
+    /// caem e as sessões que ele abriu morrem no daemon. Ele segue pareado e
+    /// pode abrir outras.
+    pub fn drop_device(&self, key: &PublicKey) {
+        self.cfg.pairings.disconnect(key, Direction::In);
+        self.kill(self.sessions.take(Some(key)));
+    }
+
+    /// Liga (ou solta, com `None`) a janela de pareamento aberta à mão.
+    pub fn set_pairing(&self, hook: Option<PairHook>) {
+        *lock(&self.pairing) = hook;
+    }
+
+    /// Quem é avisado quando a tabela de [`Gate::sessions`] muda.
+    pub fn on_sessions(&self, f: Option<OnSessions>) {
+        *lock(&self.on_sessions) = f;
+    }
+
     /// O que o [`super::Node`] chama a cada conexão que chega.
     pub fn handler(self: &Arc<Self>) -> super::Incoming {
         let gate = self.clone();
@@ -347,6 +402,7 @@ impl Gate {
     ) -> Result<JoinHandle<End>, Refused> {
         let lim = &self.cfg.limits;
         let me = lock(&self.me).clone().ok_or(Refused::NotServing)?;
+        let raw = peer.clone();
         let peer = check_peer(&me, &peer).map_err(Refused::Peer)?;
         if !self.rate.take(peer.stable_node_id(), Instant::now()) {
             return Err(Refused::Rate);
@@ -366,7 +422,7 @@ impl Gate {
             .name("tailnet-gate".into())
             .spawn(move || {
                 let _total = total;
-                gate.serve(&me, &peer, stream, (handshaking, node_handshaking))
+                gate.serve(&me, &peer, raw, stream, (handshaking, node_handshaking))
             })
             .map_err(|_| Refused::Busy)
     }
@@ -375,6 +431,7 @@ impl Gate {
         self: &Arc<Self>,
         me: &SelfInfo,
         peer: &VerifiedPeer,
+        raw: PeerInfo,
         mut stream: UnixStream,
         handshaking: (Slot, limit::KeySlot),
     ) -> End {
@@ -382,6 +439,23 @@ impl Gate {
         let Some(my_id) = me.stable_node_id.as_deref() else {
             return End::Handshake(noise::Error::BadBinding);
         };
+        let _ = stream.set_read_timeout(Some(lim.handshake_timeout));
+        match peek_byte(&stream) {
+            Ok(PAIR_PREFACE) => {
+                drop(handshaking);
+                let mut one = [0u8; 1];
+                let hook = lock(&self.pairing).clone();
+                return match hook {
+                    Some(hook) if stream.read_exact(&mut one).is_ok() => {
+                        hook(raw, stream);
+                        End::Pairing
+                    }
+                    _ => End::NoWindow,
+                };
+            }
+            Ok(_) => {}
+            Err(e) => return End::Handshake(noise::Error::Io(e.kind())),
+        }
         let b = Binding {
             initiator: peer.stable_node_id(),
             responder: my_id,
@@ -680,6 +754,26 @@ impl Gate {
                 }
                 Ok(Some(_)) => {}
                 _ => return,
+            }
+        }
+    }
+}
+
+/// O primeiro byte da conexão, sem consumir (respeita o prazo de leitura).
+fn peek_byte(s: &UnixStream) -> io::Result<u8> {
+    use std::os::fd::AsRawFd;
+    let mut b = 0u8;
+    loop {
+        // SAFETY: escreve no máximo 1 byte em `b`, que vive até o fim.
+        let n = unsafe { libc::recv(s.as_raw_fd(), (&mut b as *mut u8).cast(), 1, libc::MSG_PEEK) };
+        match n {
+            1 => return Ok(b),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
             }
         }
     }

@@ -1,0 +1,789 @@
+//! Tailscale embutido, bloco T6b: o tailnet ligado no app, só core (a tela é
+//! o T7). Junta o que os blocos anteriores deram — o nó (T2), a identidade
+//! (T3), os pareamentos (T4), o portão (T5) e o cliente (T6a) — num serviço
+//! que os comandos do Tauri (`tailnet::commands`) chamam e que avisa a tela
+//! por [`Event`].
+//!
+//! ## Flag
+//! Tudo atrás de `[experimental] tailnet`. Desligada: [`Service::status`]
+//! responde `enabled: false` e todo o resto recusa com `disabled` **sem
+//! tocar em disco** (nem chave, nem pasta, nem processo). Ligada, a primeira
+//! ação abre o núcleo ([`Core`]): a chave do aparelho, a lista de pareados,
+//! o sal do pid e a tabela de sessões do portão.
+//!
+//! ## Nó
+//! [`Service::start`] sobe o nó com o portão em `Options::incoming` (o nó
+//! escuta [`GATE_PORT`] ao chegar a `Running`) e liga o `on_change` ao
+//! [`Gate::set_node`]. O nome no tailnet sai da chave do aparelho
+//! ([`hostname_for`]): o mesmo a cada subida, sem guardar nada nem vazar o
+//! nome da máquina — e o outro aparelho disca por ele. **Falha no `listen`
+//! não derruba o nó** (decisão do T6b): ele segue `Running`, só discando, e
+//! o [`Status::serving`] diz `failed`.
+//!
+//! ## Pareamento
+//! Uma tentativa por vez ([`Side`]): quem atende abre a janela à mão
+//! ([`Service::pair_open`], ligada ao portão por [`Gate::set_pairing`]);
+//! quem disca dá o nome que a outra tela mostra ([`Service::pair_dial`]).
+//! Cada fase vai à tela ([`Phase`]); toda falha aparece, inclusive a de uma
+//! segunda conexão na mesma janela (`refused`, a tentativa segue). Confirmar
+//! só existe depois do SAS. Cancelar antes do SAS fecha a janela ou derruba
+//! a conexão.
+//!
+//! ## Aparelhos e "quem está aqui"
+//! Revogar e "Derrubar" vão **pelo portão** ([`Gate::revoke`],
+//! [`Gate::drop_device`]): a ponte cai e as sessões que o aparelho abriu
+//! morrem no daemon. O cliente abre sessão num aparelho pareado pelo
+//! [`TailnetDial`] de [`Service::dial_for`], no `Links::connect_tailnet` do
+//! R2, com o `host_id` [`device_id`].
+
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::connect::{Dialer, Limits, TailnetDial};
+use super::gate::{self, Gate, PAIR_PREFACE};
+use super::identity::{DeviceKey, PublicKey};
+use super::pairing::flow::{self, Control, Ctx, Window};
+use super::pairing::{Device, Pairings};
+use super::state::{NodeState, PeerInfo, Serving};
+use super::{Node, Options, GATE_PORT};
+use crate::remote::link::TAILNET_PREFIX;
+
+/// O que a tela recebe. O nome do evento sai de [`Event::name`].
+#[derive(Debug, Clone)]
+pub enum Event {
+    State(Status),
+    Pairing(PairingEvent),
+    /// A lista de aparelhos mudou: a tela relê [`Service::devices`].
+    Devices,
+    /// As sessões abertas por aparelhos mudaram: a tela relê
+    /// [`Service::here`].
+    Here,
+}
+
+pub const EVENT_STATE: &str = "tailnet://state";
+pub const EVENT_PAIRING: &str = "tailnet://pairing";
+pub const EVENT_DEVICES: &str = "tailnet://devices";
+pub const EVENT_HERE: &str = "tailnet://here";
+
+impl Event {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Event::State(_) => EVENT_STATE,
+            Event::Pairing(_) => EVENT_PAIRING,
+            Event::Devices => EVENT_DEVICES,
+            Event::Here => EVENT_HERE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub enabled: bool,
+    pub node: NodeState,
+    #[serde(flatten)]
+    pub serving: Serving,
+    /// O nome deste aparelho no tailnet (o que o outro digita para parear).
+    pub hostname: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Side {
+    /// Este lado abriu a janela e atende.
+    Respond,
+    /// Este lado discou.
+    Initiate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "phase", rename_all = "camelCase")]
+pub enum Phase {
+    /// Janela aberta, esperando o outro aparelho (só quem atende).
+    #[serde(rename_all = "camelCase")]
+    Waiting { expires_in_ms: u64 },
+    /// O código para comparar; confirmar/cancelar valem a partir daqui.
+    #[serde(rename_all = "camelCase")]
+    Sas {
+        code: String,
+        peer_name: Option<String>,
+    },
+    /// Pareado dos dois lados. Fim.
+    Paired { device: DeviceView },
+    /// A tentativa acabou sem gravar. Fim.
+    Failed { code: String },
+    /// Uma conexão a mais foi recusada; a tentativa segue.
+    Refused { code: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingEvent {
+    pub attempt: u64,
+    pub side: Side,
+    #[serde(flatten)]
+    pub phase: Phase,
+}
+
+/// Um aparelho pareado, para a tela.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    /// `tailnet:<chave>`: o `host_id` das sessões abertas nele.
+    pub id: String,
+    pub name: Option<String>,
+    pub stable_node_id: String,
+    pub login: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    /// Este nó saiu e voltou com outro `StableNodeID`: parear de novo.
+    pub needs_repair: bool,
+    /// Conexões que ele tem abertas neste portão agora.
+    pub connected_here: usize,
+}
+
+/// Uma sessão deste aparelho aberta por outro ("aparelho X nesta sessão").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HereView {
+    pub session_id: uuid::Uuid,
+    pub device: String,
+    pub name: Option<String>,
+}
+
+/// O `host_id` de um aparelho pareado.
+pub fn device_id(key: &PublicKey) -> String {
+    format!("{TAILNET_PREFIX}{}", key.to_hex())
+}
+
+/// A chave de um [`device_id`].
+pub fn parse_device_id(id: &str) -> Option<PublicKey> {
+    let hex = id.strip_prefix(TAILNET_PREFIX)?;
+    if hex.len() != 64 || !hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    PublicKey::from_slice(&bytes)
+}
+
+/// `tyba-<6 hex>` derivado da chave do aparelho: estável entre subidas sem
+/// guardar nada, e sem o nome da máquina.
+pub fn hostname_for(key: &PublicKey) -> String {
+    let d = Sha256::new()
+        .chain_update(b"TYBA-tailnet-hostname/1\0")
+        .chain_update(key.as_bytes())
+        .finalize();
+    let hex: String = d[..3].iter().map(|b| format!("{b:02x}")).collect();
+    format!("tyba-{hex}")
+}
+
+fn view(d: &Device, pairings: &Pairings) -> DeviceView {
+    DeviceView {
+        id: device_id(&d.device_pubkey),
+        name: d.name.clone(),
+        stable_node_id: d.stable_node_id.clone(),
+        login: d.login.clone(),
+        created_at: d.created_at,
+        last_used_at: d.last_used_at,
+        needs_repair: d.needs_repair,
+        connected_here: pairings.live_count(&d.device_pubkey),
+    }
+}
+
+type Sink = Arc<dyn Fn(Event) + Send + Sync>;
+type OnChange = Box<dyn Fn(&NodeState) + Send + Sync>;
+
+/// O que o app dá ao serviço. Os testes trocam o nó e a chave.
+pub struct Deps {
+    /// O `Node::start` (o auxiliar do bundle).
+    pub start_node: Box<dyn Fn(Options, OnChange) -> Node + Send + Sync>,
+    /// A chave do aparelho (Keychain no macOS, arquivo no Linux).
+    pub key: Box<dyn Fn() -> Result<DeviceKey, String> + Send + Sync>,
+    /// O lado que serve (ver [`gate::Config`]).
+    pub daemon: gate::DaemonDial,
+    pub account: Box<dyn Fn() -> Option<crate::remote::spawn::RemotePasswd> + Send + Sync>,
+    pub hooks: gate::HooksDir,
+    pub agent: gate::AgentDir,
+    /// Quanto a janela de pareamento fica aberta ([`flow::WINDOW`]).
+    pub window: Duration,
+}
+
+/// O que só existe com a flag ligada, aberto na primeira ação.
+struct Core {
+    key: Arc<DeviceKey>,
+    pairings: Pairings,
+    gate: Arc<Gate>,
+    hostname: String,
+}
+
+struct Attempt {
+    id: u64,
+    side: Side,
+    window: Option<Arc<Window>>,
+    /// Quem disca: a conexão, para cancelar antes do SAS.
+    conn: Option<UnixStream>,
+    control: Option<Control>,
+    /// Quem atende: conexões no fluxo agora.
+    inflight: usize,
+    cancelled: bool,
+}
+
+pub struct Service {
+    enabled: bool,
+    base: PathBuf,
+    deps: Deps,
+    sink: Sink,
+    /// Aberto na primeira ação com a flag ligada; um erro (Keychain, disco)
+    /// não fica guardado: a próxima ação tenta de novo.
+    core: Mutex<Option<Arc<Core>>>,
+    /// Serializa `start`/`stop`.
+    cycle: Mutex<()>,
+    node: Mutex<Option<Arc<Node>>>,
+    /// Quem disca (o nó; os testes põem um falso).
+    dialer: Mutex<Option<Arc<dyn Dialer>>>,
+    pairing: Mutex<Option<Attempt>>,
+    next_attempt: AtomicU64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Service {
+    pub fn new(
+        enabled: bool,
+        base: PathBuf,
+        deps: Deps,
+        sink: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Arc<Service> {
+        Arc::new(Service {
+            enabled,
+            base,
+            deps,
+            sink: Arc::new(sink),
+            core: Mutex::new(None),
+            cycle: Mutex::new(()),
+            node: Mutex::new(None),
+            dialer: Mutex::new(None),
+            pairing: Mutex::new(None),
+            next_attempt: AtomicU64::new(1),
+        })
+    }
+
+    fn emit(&self, e: Event) {
+        (self.sink)(e)
+    }
+
+    fn core(self: &Arc<Self>) -> Result<Arc<Core>, String> {
+        if !self.enabled {
+            return Err("disabled".into());
+        }
+        let mut slot = lock(&self.core);
+        if let Some(c) = slot.as_ref() {
+            return Ok(c.clone());
+        }
+        let c = Arc::new(self.open_core()?);
+        *slot = Some(c.clone());
+        Ok(c)
+    }
+
+    fn open_core(self: &Arc<Self>) -> Result<Core, String> {
+        let key = Arc::new((self.deps.key)()?);
+        let pairings = Pairings::open(true, &self.base)?;
+        let account = (self.deps.account)().ok_or("account")?;
+        let gate = Gate::new(
+            true,
+            gate::Config {
+                key: key.clone(),
+                pairings: pairings.clone(),
+                daemon: self.deps.daemon.clone(),
+                account,
+                hooks: self.deps.hooks.clone(),
+                agent: self.deps.agent.clone(),
+                limits: gate::Limits::default(),
+                pid_salt: gate::salt::pid_salt(true, &self.base)?,
+                base: self.base.clone(),
+            },
+        )?;
+        let weak = Arc::downgrade(self);
+        gate.on_sessions(Some(Arc::new(move || {
+            if let Some(s) = weak.upgrade() {
+                s.emit(Event::Here);
+            }
+        })));
+        Ok(Core {
+            hostname: hostname_for(&key.public()),
+            key,
+            pairings,
+            gate,
+        })
+    }
+
+    fn running_node(&self) -> Option<Arc<Node>> {
+        lock(&self.node).clone()
+    }
+
+    // --- nó ------------------------------------------------------------------
+
+    pub fn status(&self) -> Status {
+        let node = self.running_node();
+        Status {
+            enabled: self.enabled,
+            node: node.as_ref().map_or(NodeState::Off, |n| n.state()),
+            serving: node.as_ref().map_or(Serving::No, |n| n.serving()),
+            hostname: lock(&self.core).as_ref().map(|c| c.hostname.clone()),
+        }
+    }
+
+    fn emit_state(&self) {
+        self.emit(Event::State(self.status()));
+    }
+
+    /// Sobe o nó (no boot, com a flag ligada, e pelo "ligar" da tela).
+    pub fn start(self: &Arc<Self>) -> Result<(), String> {
+        let core = self.core()?;
+        let _cycle = lock(&self.cycle);
+        if self.running_node().is_some() {
+            return Ok(());
+        }
+        let gate = core.gate.clone();
+        let weak = Arc::downgrade(self);
+        let on_change: OnChange = Box::new(move |st: &NodeState| {
+            gate.set_node(st);
+            if let Some(s) = weak.upgrade() {
+                // `status` lê o nó: o estado que chegou vai como veio (o nó
+                // pode ainda não estar guardado, no `Starting` da subida;
+                // aí o `serving` sai `no`, e o `emit_state` do fim do
+                // `start` manda o certo: o último evento sempre vale).
+                let mut now = s.status();
+                now.node = st.clone();
+                s.emit(Event::State(now));
+                if matches!(st, NodeState::Running { .. }) {
+                    // A lista pode ter mudado (`bind_node`, decisão 8).
+                    s.emit(Event::Devices);
+                }
+            }
+        });
+        let opts = Options {
+            enabled: true,
+            base: self.base.clone(),
+            hostname: core.hostname.clone(),
+            incoming: Some(core.gate.handler()),
+        };
+        let node = Arc::new((self.deps.start_node)(opts, on_change));
+        *lock(&self.dialer) = Some(node.clone());
+        *lock(&self.node) = Some(node);
+        self.emit_state();
+        Ok(())
+    }
+
+    /// Para o nó: a tentativa de pareamento acaba e o auxiliar sai (as
+    /// conexões do tailnet caem com ele).
+    pub fn stop(self: &Arc<Self>) -> Result<(), String> {
+        self.core()?;
+        let _cycle = lock(&self.cycle);
+        let current = lock(&self.pairing).as_ref().map(|a| a.id);
+        if let Some(id) = current {
+            let _ = self.pair_cancel(id);
+        }
+        *lock(&self.dialer) = None;
+        let node = lock(&self.node).take();
+        if let Some(n) = node {
+            n.stop();
+        }
+        self.emit_state();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_dialer(&self, d: Arc<dyn Dialer>) {
+        *lock(&self.dialer) = Some(d);
+    }
+
+    #[cfg(test)]
+    pub(super) fn parts(self: &Arc<Self>) -> (Pairings, Arc<Gate>, PublicKey) {
+        let c = self.core().unwrap();
+        (c.pairings.clone(), c.gate.clone(), c.key.public())
+    }
+
+    // --- aparelhos -----------------------------------------------------------
+
+    pub fn devices(self: &Arc<Self>) -> Result<Vec<DeviceView>, String> {
+        let core = self.core()?;
+        Ok(core
+            .pairings
+            .list()
+            .iter()
+            .map(|d| view(d, &core.pairings))
+            .collect())
+    }
+
+    fn key_of(id: &str) -> Result<PublicKey, String> {
+        parse_device_id(id).ok_or_else(|| "bad_device".to_string())
+    }
+
+    /// Revoga pelo portão: a chave fixada sai, as conexões do aparelho (nos
+    /// dois sentidos) caem e as sessões que ele abriu aqui morrem.
+    pub fn revoke(self: &Arc<Self>, id: &str) -> Result<bool, String> {
+        let core = self.core()?;
+        let key = Self::key_of(id)?;
+        let r = core.gate.revoke(&key);
+        self.emit(Event::Devices);
+        self.emit(Event::Here);
+        r
+    }
+
+    /// "Derrubar": as sessões que o aparelho abriu aqui morrem e as conexões
+    /// dele aqui caem; segue pareado.
+    pub fn drop_device(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let core = self.core()?;
+        core.gate.drop_device(&Self::key_of(id)?);
+        self.emit(Event::Here);
+        Ok(())
+    }
+
+    /// As sessões deste aparelho abertas por outros.
+    pub fn here(self: &Arc<Self>) -> Result<Vec<HereView>, String> {
+        let core = self.core()?;
+        let devices = core.pairings.list();
+        Ok(core
+            .gate
+            .sessions()
+            .into_iter()
+            .map(|(session_id, key)| HereView {
+                session_id,
+                device: device_id(&key),
+                name: devices
+                    .iter()
+                    .find(|d| d.device_pubkey == key)
+                    .and_then(|d| d.name.clone()),
+            })
+            .collect())
+    }
+
+    /// O conector do cliente para o aparelho `id` (pareado, sem
+    /// `needs_repair`) e o nome dele (o rótulo da aba).
+    pub fn dial_for(self: &Arc<Self>, id: &str) -> Result<(TailnetDial, Option<String>), String> {
+        let core = self.core()?;
+        let key = Self::key_of(id)?;
+        let device = core
+            .pairings
+            .list()
+            .into_iter()
+            .find(|d| d.device_pubkey == key && !d.needs_repair)
+            .ok_or("not_paired")?;
+        let host = device.name.clone().ok_or("no_address")?;
+        let node = lock(&self.dialer).clone().ok_or("not_running")?;
+        Ok((
+            TailnetDial {
+                node,
+                key: core.key.clone(),
+                pairings: core.pairings.clone(),
+                device: key,
+                host,
+                port: GATE_PORT,
+                limits: Limits::default(),
+            },
+            device.name,
+        ))
+    }
+
+    // --- pareamento ----------------------------------------------------------
+
+    fn pairing_event(&self, attempt: u64, side: Side, phase: Phase) {
+        self.emit(Event::Pairing(PairingEvent {
+            attempt,
+            side,
+            phase,
+        }));
+    }
+
+    fn begin(&self, side: Side, window: Option<Arc<Window>>) -> Result<u64, String> {
+        let mut slot = lock(&self.pairing);
+        if slot.is_some() {
+            return Err("pairing_busy".into());
+        }
+        let id = self.next_attempt.fetch_add(1, Ordering::SeqCst);
+        *slot = Some(Attempt {
+            id,
+            side,
+            window,
+            conn: None,
+            control: None,
+            inflight: 0,
+            cancelled: false,
+        });
+        Ok(id)
+    }
+
+    /// A tentativa `id` acabou: sai do lugar, a janela fecha e a tela sabe.
+    fn end(self: &Arc<Self>, id: u64, result: Result<Device, String>) {
+        let ended = {
+            let mut slot = lock(&self.pairing);
+            match slot.as_ref() {
+                Some(a) if a.id == id => slot.take(),
+                _ => None,
+            }
+        };
+        let Some(a) = ended else { return };
+        if let Some(w) = &a.window {
+            if let Ok(core) = self.core() {
+                core.gate.set_pairing(None);
+            }
+            w.close();
+        }
+        let phase = match (result, self.core()) {
+            (Ok(d), Ok(core)) => {
+                self.emit(Event::Devices);
+                Phase::Paired {
+                    device: view(&d, &core.pairings),
+                }
+            }
+            (Err(code), _) | (Ok(_), Err(code)) => Phase::Failed { code },
+        };
+        self.pairing_event(id, a.side, phase);
+    }
+
+    fn me_running(&self) -> Result<super::SelfInfo, String> {
+        self.running_node()
+            .and_then(|n| n.me())
+            .ok_or_else(|| "not_running".to_string())
+    }
+
+    /// Abre a janela deste lado (o outro aparelho disca). Uma por clique.
+    pub fn pair_open(self: &Arc<Self>) -> Result<u64, String> {
+        let core = self.core()?;
+        self.me_running()?;
+        if let Some(node) = self.running_node() {
+            if node.serving() != Serving::Listening {
+                return Err("not_serving".into());
+            }
+        }
+        let window = Arc::new(Window::open_for(self.deps.window));
+        let id = self.begin(Side::Respond, Some(window))?;
+        let weak = Arc::downgrade(self);
+        core.gate.set_pairing(Some(Arc::new(move |peer, stream| {
+            if let Some(s) = weak.upgrade() {
+                s.respond(id, peer, stream);
+            }
+        })));
+        self.pairing_event(
+            id,
+            Side::Respond,
+            Phase::Waiting {
+                expires_in_ms: self.deps.window.as_millis() as u64,
+            },
+        );
+        // O prazo sem ninguém chegar: a janela fecha e a tela sabe.
+        let weak = Arc::downgrade(self);
+        let wait = self.deps.window;
+        let _ = std::thread::Builder::new()
+            .name("tailnet-pair-window".into())
+            .spawn(move || {
+                std::thread::sleep(wait);
+                if let Some(s) = weak.upgrade() {
+                    let idle = lock(&s.pairing)
+                        .as_ref()
+                        .is_some_and(|a| a.id == id && a.inflight == 0 && a.control.is_none());
+                    if idle {
+                        s.end(id, Err("window_expired".into()));
+                    }
+                }
+            });
+        Ok(id)
+    }
+
+    /// Uma conexão de pareamento que o portão entregou.
+    fn respond(self: &Arc<Self>, id: u64, peer: PeerInfo, stream: UnixStream) {
+        let window = {
+            let mut slot = lock(&self.pairing);
+            match slot.as_mut() {
+                Some(a) if a.id == id && a.window.is_some() => {
+                    a.inflight += 1;
+                    a.window.clone()
+                }
+                _ => None,
+            }
+        };
+        let (Some(window), Ok(core)) = (window, self.core()) else {
+            return;
+        };
+        let r = match self.me_running() {
+            Err(e) => Err(e),
+            Ok(me) => {
+                let ctx = Ctx {
+                    key: &core.key,
+                    me: &me,
+                    peer: &peer,
+                    store: &core.pairings,
+                    confirm_timeout: flow::CONFIRM_TIMEOUT,
+                };
+                flow::respond(&window, &ctx, stream, |sas, vp, control| {
+                    self.sas(id, Side::Respond, sas, vp.name(), control)
+                })
+                .map_err(|f| f.code())
+            }
+        };
+        // Uma conexão a mais na mesma janela (ou o WhoIs que o fluxo recusa)
+        // não acaba a tentativa que está no fluxo.
+        let extra = {
+            let mut slot = lock(&self.pairing);
+            match slot.as_mut() {
+                Some(a) if a.id == id => {
+                    a.inflight = a.inflight.saturating_sub(1);
+                    let busy = a.inflight > 0 || a.control.is_some();
+                    match &r {
+                        Err(c) if c.starts_with("refused:") => true,
+                        Err(c) if c == "window_closed" => busy,
+                        _ => false,
+                    }
+                }
+                // A tentativa já acabou: esta é uma a mais.
+                _ => r.is_err(),
+            }
+        };
+        match r {
+            Err(code) if extra => self.pairing_event(id, Side::Respond, Phase::Refused { code }),
+            r => self.end(id, r),
+        }
+    }
+
+    fn sas(
+        &self,
+        id: u64,
+        side: Side,
+        sas: super::noise::Sas,
+        name: Option<&str>,
+        control: Control,
+    ) {
+        if let Some(a) = lock(&self.pairing).as_mut().filter(|a| a.id == id) {
+            a.control = Some(control);
+        }
+        self.pairing_event(
+            id,
+            side,
+            Phase::Sas {
+                code: sas.to_string(),
+                peer_name: name.map(str::to_string),
+            },
+        );
+    }
+
+    /// Disca o aparelho `host` (o nome que a outra tela mostra) para parear.
+    pub fn pair_dial(self: &Arc<Self>, host: &str) -> Result<u64, String> {
+        self.core()?;
+        self.me_running()?;
+        let host = host.trim().to_string();
+        if host.is_empty() || host.len() > 253 {
+            return Err("bad_host".into());
+        }
+        let dialer = lock(&self.dialer).clone().ok_or("not_running")?;
+        let id = self.begin(Side::Initiate, None)?;
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tailnet-pair-dial".into())
+            .spawn(move || {
+                let r = me.initiate(id, &*dialer, &host);
+                let cancelled = lock(&me.pairing)
+                    .as_ref()
+                    .is_some_and(|a| a.id == id && a.cancelled);
+                me.end(
+                    id,
+                    r.map_err(|e| if cancelled { "cancelled".into() } else { e }),
+                );
+            });
+        if spawned.is_err() {
+            self.end(id, Err("spawn".into()));
+        }
+        Ok(id)
+    }
+
+    fn initiate(
+        self: &Arc<Self>,
+        id: u64,
+        dialer: &dyn Dialer,
+        host: &str,
+    ) -> Result<Device, String> {
+        let core = self.core()?;
+        let me = self.me_running()?;
+        let (peer, fd) = dialer
+            .dial(host, GATE_PORT)
+            .map_err(|e| format!("dial:{e}"))?;
+        let mut stream = UnixStream::from(fd);
+        {
+            let mut slot = lock(&self.pairing);
+            match slot.as_mut() {
+                Some(a) if a.id == id && !a.cancelled => {
+                    a.conn = Some(stream.try_clone().map_err(|e| format!("io:{}", e.kind()))?);
+                }
+                _ => return Err("cancelled".into()),
+            }
+        }
+        std::io::Write::write_all(&mut stream, &[PAIR_PREFACE])
+            .map_err(|e| format!("channel:io:{}", e.kind()))?;
+        let ctx = Ctx {
+            key: &core.key,
+            me: &me,
+            peer: &peer,
+            store: &core.pairings,
+            confirm_timeout: flow::CONFIRM_TIMEOUT,
+        };
+        flow::initiate(&ctx, stream, |sas, vp, control| {
+            self.sas(id, Side::Initiate, sas, vp.name(), control)
+        })
+        .map_err(|f| f.code())
+    }
+
+    /// Confirma o SAS da tentativa `id` (só depois do SAS).
+    pub fn pair_confirm(self: &Arc<Self>, id: u64) -> Result<(), String> {
+        self.core()?;
+        let slot = lock(&self.pairing);
+        let a = slot.as_ref().filter(|a| a.id == id).ok_or("no_attempt")?;
+        a.control.as_ref().ok_or("no_sas")?.confirm();
+        Ok(())
+    }
+
+    /// Cancela a tentativa `id`, em qualquer fase. O fim chega pelo evento.
+    pub fn pair_cancel(self: &Arc<Self>, id: u64) -> Result<(), String> {
+        self.core()?;
+        let idle_window = {
+            let mut slot = lock(&self.pairing);
+            let a = slot.as_mut().filter(|a| a.id == id).ok_or("no_attempt")?;
+            a.cancelled = true;
+            if let Some(c) = &a.control {
+                c.cancel();
+                return Ok(());
+            }
+            if let Some(conn) = &a.conn {
+                let _ = conn.shutdown(std::net::Shutdown::Both);
+            }
+            match &a.window {
+                // Uma conexão no handshake: a janela a derruba e o fluxo
+                // acaba em `cancelled`.
+                Some(w) if a.inflight > 0 => {
+                    w.close();
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if idle_window {
+            self.end(id, Err("cancelled".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;

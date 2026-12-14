@@ -1,0 +1,230 @@
+//! Os comandos do Tauri do tailnet (T6b) e a montagem do
+//! [`Service`](super::service::Service) no app. Só a ponte: a regra mora no
+//! serviço. A sessão num aparelho pareado vai pelos comandos do R2
+//! (`remote_session_create`/`remote_session_open` com o `host_id`
+//! `tailnet:<chave>`); aqui só a lista das sessões dele.
+
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use super::gate::LocalAgent;
+use super::service::{
+    Deps, DeviceView, Event, HereView, Service, Status, EVENT_DEVICES, EVENT_HERE,
+};
+use crate::error::AppError;
+
+/// O serviço no estado do Tauri.
+pub struct Tailnet(pub Arc<Service>);
+
+/// O `tyba-ptyd` local, ao lado do executável do app (`externalBin`, como o
+/// `tyba-tailnet`). Entra no bundle no T8; até lá, sem ele, o portão recusa
+/// sessão nova (sem o agente não há sessão, como sem o `pre-push`).
+pub const LOCAL_PTYD: &str = "tyba-ptyd";
+
+/// A pasta de dados privada: a da instância (`TYBA_DATA_DIR`) ou a do
+/// perfil.
+fn base_dir() -> Option<PathBuf> {
+    std::env::var_os("TYBA_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(crate::lsp::resolve_data_dir)
+}
+
+fn account() -> Option<crate::remote::spawn::RemotePasswd> {
+    let a = tyba_ptyd::remote::account()?;
+    Some(crate::remote::spawn::RemotePasswd {
+        user: a.user,
+        home: a.home,
+        shell: a.shell,
+    })
+}
+
+fn local_agent() -> Result<LocalAgent, String> {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.join(LOCAL_PTYD)))
+        .filter(|p| p.is_file())
+        .ok_or("sem o tyba-ptyd local")?;
+    let home = account().ok_or("account")?.home;
+    Ok(LocalAgent {
+        bin,
+        wrapper_dir: super::gate::ensure_agent_dir(std::path::Path::new(&home))?,
+        socket: crate::daemon::resolve_daemon_socket_path(),
+    })
+}
+
+/// Monta o serviço e o põe no estado. Com a flag ligada, sobe o nó numa
+/// thread (o boot não espera o Keychain nem o auxiliar). Desligada, nada
+/// toca em disco.
+pub fn install(app: &AppHandle, enabled: bool) {
+    // Sem pasta de dados (sem `HOME`), caminho vazio: a pasta do nó não
+    // abre e a primeira ação falha, sem cair num temporário.
+    let base = base_dir().unwrap_or_default();
+    let key_base = base.clone();
+    let deps = Deps {
+        start_node: Box::new(|opts, on_change| super::Node::start(opts, on_change)),
+        key: Box::new(move || {
+            super::identity::load_or_create(&*super::identity::default_store(&key_base))
+        }),
+        daemon: Arc::new(|| UnixStream::connect(crate::daemon::resolve_daemon_socket_path())),
+        account: Box::new(account),
+        hooks: Arc::new(crate::session::ensure_git_hooks),
+        agent: Arc::new(local_agent),
+        window: super::pairing::flow::WINDOW,
+    };
+    let handle = app.clone();
+    let service = Service::new(enabled, base, deps, move |e: Event| {
+        let name = e.name();
+        let _ = match e {
+            Event::State(s) => handle.emit(name, s),
+            Event::Pairing(p) => handle.emit(name, p),
+            Event::Devices => handle.emit(EVENT_DEVICES, ()),
+            Event::Here => handle.emit(EVENT_HERE, ()),
+        };
+    });
+    app.manage(Tailnet(service.clone()));
+    if enabled {
+        let _ = std::thread::Builder::new()
+            .name("tailnet-boot".into())
+            .spawn(move || {
+                if let Err(e) = service.start() {
+                    eprintln!("[tyba] tailnet: o nó não subiu ({})", redact(&e));
+                }
+            });
+    }
+}
+
+fn redact(s: &str) -> String {
+    crate::session::redact::redact(s).into_owned()
+}
+
+/// `disabled` vira `tailnet.disabled`; o resto, `tailnet.failed` com o
+/// motivo (códigos, sem texto livre do par).
+pub fn app_error(code: String) -> AppError {
+    if code == "disabled" {
+        AppError::new("tailnet.disabled")
+    } else {
+        AppError::new("tailnet.failed").with("reason", redact(&code))
+    }
+}
+
+pub fn service(app: &AppHandle) -> Result<Arc<Service>, AppError> {
+    app.try_state::<Tailnet>()
+        .map(|t| t.0.clone())
+        .ok_or_else(|| AppError::new("tailnet.disabled"))
+}
+
+/// Fora da thread do IPC: Keychain, disco e o auxiliar.
+async fn blocking<T: Send + 'static>(
+    app: AppHandle,
+    run: impl FnOnce(&Arc<Service>) -> Result<T, String> + Send + 'static,
+) -> Result<T, AppError> {
+    let s = service(&app)?;
+    tauri::async_runtime::spawn_blocking(move || run(&s).map_err(app_error))
+        .await
+        .map_err(|e| app_error(e.to_string()))?
+}
+
+#[tauri::command]
+pub fn tailnet_status(app: AppHandle) -> Result<Status, AppError> {
+    Ok(service(&app)?.status())
+}
+
+#[tauri::command]
+pub async fn tailnet_start(app: AppHandle) -> Result<Status, AppError> {
+    blocking(app, |s| s.start().map(|()| s.status())).await
+}
+
+#[tauri::command]
+pub async fn tailnet_stop(app: AppHandle) -> Result<Status, AppError> {
+    blocking(app, |s| s.stop().map(|()| s.status())).await
+}
+
+#[tauri::command]
+pub async fn tailnet_devices(app: AppHandle) -> Result<Vec<DeviceView>, AppError> {
+    blocking(app, |s| s.devices()).await
+}
+
+/// Revoga pelo portão e esquece o link deste lado com o aparelho.
+#[tauri::command]
+pub async fn tailnet_revoke(app: AppHandle, device: String) -> Result<bool, AppError> {
+    let links = app.clone();
+    blocking(app, move |s| {
+        let r = s.revoke(&device);
+        if let Some(l) = links.try_state::<crate::remote::link::Links>() {
+            l.forget(&device);
+        }
+        r
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn tailnet_drop_device(app: AppHandle, device: String) -> Result<(), AppError> {
+    blocking(app, move |s| s.drop_device(&device)).await
+}
+
+#[tauri::command]
+pub async fn tailnet_here(app: AppHandle) -> Result<Vec<HereView>, AppError> {
+    blocking(app, |s| s.here()).await
+}
+
+#[tauri::command]
+pub async fn tailnet_pair_open(app: AppHandle) -> Result<u64, AppError> {
+    blocking(app, |s| s.pair_open()).await
+}
+
+#[tauri::command]
+pub async fn tailnet_pair_dial(app: AppHandle, host: String) -> Result<u64, AppError> {
+    blocking(app, move |s| s.pair_dial(&host)).await
+}
+
+#[tauri::command]
+pub async fn tailnet_pair_confirm(app: AppHandle, attempt: u64) -> Result<(), AppError> {
+    blocking(app, move |s| s.pair_confirm(attempt)).await
+}
+
+#[tauri::command]
+pub async fn tailnet_pair_cancel(app: AppHandle, attempt: u64) -> Result<(), AppError> {
+    blocking(app, move |s| s.pair_cancel(attempt)).await
+}
+
+/// O link de pé com o aparelho `host_id` (`tailnet:<chave>`), ou um novo
+/// pelo [`TailnetDial`](super::connect::TailnetDial). Devolve também o nome
+/// do aparelho (o rótulo da aba).
+pub fn link(
+    app: &AppHandle,
+    host_id: &str,
+) -> Result<(Arc<crate::remote::link::Link>, String), AppError> {
+    let s = service(app)?;
+    let (dial, name) = s.dial_for(host_id).map_err(app_error)?;
+    let links = app
+        .try_state::<crate::remote::link::Links>()
+        .ok_or_else(|| AppError::new("remote.unsupported_platform"))?;
+    let link = links
+        .connect_tailnet(host_id, Arc::new(dial))
+        .map_err(|e| e.to_app_error())?;
+    Ok((link, name.unwrap_or_else(|| "tailnet".into())))
+}
+
+/// As sessões do daemon do aparelho (a lista para "Abrir"), como a do R2:
+/// sem `pid` nem `meta`, o Orbit marcado.
+#[tauri::command]
+pub async fn tailnet_device_sessions(
+    app: AppHandle,
+    device: String,
+) -> Result<Vec<crate::remote::hello_list::RemoteSession>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (link, _) = link(&app, &device)?;
+        let list = link
+            .client()
+            .list()
+            .map_err(|e| AppError::new("remote.daemon_failed").with("detail", redact(&e)))?;
+        Ok(list.into_iter().map(Into::into).collect())
+    })
+    .await
+    .map_err(|e| app_error(e.to_string()))?
+}

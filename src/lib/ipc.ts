@@ -1532,6 +1532,111 @@ export const remoteSessionDetach = (id: SessionId) =>
 export const remoteElsewhereSessions = () =>
   invoke<SessionId[]>("remote_elsewhere_sessions");
 
+// --- Tailscale embutido (T6b: só core; a tela é o T7) ----------------------
+// Tudo atrás de `[experimental] tailnet`: com a flag desligada, `tailnetStatus`
+// responde `enabled: false` e o resto falha com `tailnet.disabled`. Outros
+// erros: `tailnet.failed` com `params.reason` (código). Só macOS e Linux.
+
+/** Espelho de `tailnet::state::SelfInfo` (texto já limpo no core). */
+export interface TailnetSelf {
+  login: string | null;
+  userId: number;
+  stableNodeId: string | null;
+  dnsName: string | null;
+  ips: string[];
+  /** RFC 3339; `null` = a chave não expira. */
+  keyExpiry: string | null;
+}
+/** Espelho de `tailnet::state::NodeState`. `url` já validada (https, coordenador oficial). */
+export type TailnetNodeState =
+  | { state: "off" }
+  | { state: "starting" }
+  | { state: "needsLogin"; url: string | null }
+  | { state: "needsApproval" }
+  | { state: "running"; me: TailnetSelf }
+  | { state: "failed"; reason: string };
+/** Espelho de `tailnet::state::Serving`: o nó pode estar `running` só discando. */
+export type TailnetServing =
+  | { serving: "no" }
+  | { serving: "listening" }
+  | { serving: "failed"; reason: string };
+/** Espelho de `tailnet::service::Status`. */
+export type TailnetStatus = TailnetServing & {
+  enabled: boolean;
+  node: TailnetNodeState;
+  /** O nome deste aparelho no tailnet (o que o outro digita para parear). */
+  hostname: string | null;
+};
+/** Espelho de `tailnet::service::DeviceView`. */
+export interface TailnetDevice {
+  /** `tailnet:<chave>`: o `hostId` de `remoteSessionCreate`/`remoteSessionOpen`. */
+  id: string;
+  name: string | null;
+  stableNodeId: string;
+  login: string;
+  /** Segundos Unix. */
+  createdAt: number;
+  lastUsedAt: number | null;
+  /** Este nó voltou com outro StableNodeID: parear de novo. */
+  needsRepair: boolean;
+  /** Conexões que ele tem abertas neste aparelho agora. */
+  connectedHere: number;
+}
+/** Espelho de `tailnet::service::HereView` ("aparelho X nesta sessão"). */
+export interface TailnetHere {
+  sessionId: string;
+  device: string;
+  name: string | null;
+}
+/** Espelho de `tailnet::service::PairingEvent`. Uma tentativa por vez. */
+export type TailnetPairingEvent = { attempt: number; side: "respond" | "initiate" } & (
+  | { phase: "waiting"; expiresInMs: number }
+  | { phase: "sas"; code: string; peerName: string | null }
+  | { phase: "paired"; device: TailnetDevice }
+  | { phase: "failed"; code: string }
+  /** Uma conexão a mais na mesma janela foi recusada; a tentativa segue. */
+  | { phase: "refused"; code: string }
+);
+
+export const EVENT_TAILNET_STATE = "tailnet://state";
+export const EVENT_TAILNET_PAIRING = "tailnet://pairing";
+/** A lista de aparelhos mudou: reler `tailnetDevices`. */
+export const EVENT_TAILNET_DEVICES = "tailnet://devices";
+/** As sessões abertas por aparelhos mudaram: reler `tailnetHere`. */
+export const EVENT_TAILNET_HERE = "tailnet://here";
+
+export const onTailnetState = (handler: (s: TailnetStatus) => void): Promise<UnlistenFn> =>
+  listen<TailnetStatus>(EVENT_TAILNET_STATE, (e) => handler(e.payload));
+export const onTailnetPairing = (handler: (e: TailnetPairingEvent) => void): Promise<UnlistenFn> =>
+  listen<TailnetPairingEvent>(EVENT_TAILNET_PAIRING, (e) => handler(e.payload));
+export const onTailnetDevices = (handler: () => void): Promise<UnlistenFn> =>
+  listen(EVENT_TAILNET_DEVICES, () => handler());
+export const onTailnetHere = (handler: () => void): Promise<UnlistenFn> =>
+  listen(EVENT_TAILNET_HERE, () => handler());
+
+export const tailnetStatus = () => invoke<TailnetStatus>("tailnet_status");
+/** Sobe o nó (o boot já sobe com a flag ligada). */
+export const tailnetStart = () => invoke<TailnetStatus>("tailnet_start");
+export const tailnetStop = () => invoke<TailnetStatus>("tailnet_stop");
+export const tailnetDevices = () => invoke<TailnetDevice[]>("tailnet_devices");
+/** Revoga pelo portão: a ponte cai e as sessões que o aparelho abriu aqui morrem. */
+export const tailnetRevoke = (device: string) => invoke<boolean>("tailnet_revoke", { device });
+/** "Derrubar": as sessões que o aparelho abriu aqui morrem; ele segue pareado. */
+export const tailnetDropDevice = (device: string) => invoke<void>("tailnet_drop_device", { device });
+export const tailnetHere = () => invoke<TailnetHere[]>("tailnet_here");
+/** Abre a janela de pareamento deste lado; devolve o `attempt`. */
+export const tailnetPairOpen = () => invoke<number>("tailnet_pair_open");
+/** Disca o aparelho `host` (o `hostname` que a outra tela mostra) para parear. */
+export const tailnetPairDial = (host: string) => invoke<number>("tailnet_pair_dial", { host });
+/** Só depois do SAS (`phase: "sas"`). */
+export const tailnetPairConfirm = (attempt: number) =>
+  invoke<void>("tailnet_pair_confirm", { attempt });
+export const tailnetPairCancel = (attempt: number) =>
+  invoke<void>("tailnet_pair_cancel", { attempt });
+/** As sessões do daemon do aparelho pareado (a lista para "Abrir"). */
+export const tailnetDeviceSessions = (device: string) =>
+  invoke<RemoteSession[]>("tailnet_device_sessions", { device });
+
 /** Espelho de `remote::state` (tela do R1): consentimento e última conferência por Host. */
 export type RemoteConsent =
   | { kind: "ask" }

@@ -62,7 +62,7 @@ fn built() -> Option<&'static (PathBuf, [u8; 32])> {
     .as_ref()
 }
 
-fn private_base() -> tempfile::TempDir {
+pub(super) fn private_base() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     d
@@ -261,7 +261,7 @@ fn real_helper_up_reaches_needs_login_with_valid_url() {
 // --- ciclo do nó contra um auxiliar falso ---
 
 /// O que o roteiro do auxiliar falso faz com um pedido.
-enum Reply {
+pub(super) enum Reply {
     /// Responde com este corpo (o `id` do pedido é posto aqui).
     Send(Value),
     /// Não responde (um `up` lento).
@@ -270,13 +270,13 @@ enum Reply {
     Hangup,
 }
 
-fn ok(v: Value) -> Reply {
+pub(super) fn ok(v: Value) -> Reply {
     let mut v = v;
     v["ok"] = json!(true);
     Reply::Send(v)
 }
 
-fn err(code: &str) -> Reply {
+pub(super) fn err(code: &str) -> Reply {
     Reply::Send(json!({"ok": false, "error": code}))
 }
 
@@ -312,7 +312,7 @@ fn fake(
 }
 
 /// [`fake`] com um portão (`incoming`): o nó escuta em `Running`.
-fn fake_with(
+pub(super) fn fake_with(
     base: PathBuf,
     code: i32,
     mut script: impl FnMut(&Value) -> Reply + Send + 'static,
@@ -369,7 +369,7 @@ fn fake_with(
     })
 }
 
-const FAST: Duration = Duration::from_millis(20);
+pub(super) const FAST: Duration = Duration::from_millis(20);
 
 fn on(base: &Path) -> Options {
     Options {
