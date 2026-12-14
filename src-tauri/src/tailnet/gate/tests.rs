@@ -83,6 +83,35 @@ fn listed() -> Vec<PtyInfo> {
     vec![info(GRID, Sweep::Never), info(ORBIT, Sweep::OnKill)]
 }
 
+/// Uma chave AWS inventada (formato de `AKIA` + 16), no rótulo.
+const FAKE_KEY: &str = "AKIAZZZZEXAMPLE00000";
+
+/// O registro do daemon falso: uma sessão com uma aba da grade, uma do Orbit
+/// e uma de tela, com pasta, cor e grupo (tudo inventado).
+fn fake_registry() -> tyba_registry::Layout {
+    use tyba_registry::{Layout, Session, Tab, Tag};
+    let mut grid = Tab::from_pty(GRID);
+    grid.title = Some(format!("build {FAKE_KEY}"));
+    let mut s = Session::new(
+        &format!("api {FAKE_KEY}"),
+        Some("/home/dev/secret-project".into()),
+        grid,
+        Tag {
+            lock_label: true,
+            color: Some("#ff0000".into()),
+            group: Some("client-acme".into()),
+        },
+    );
+    s.tabs.push(Tab::from_pty(ORBIT));
+    s.tabs
+        .push(Tab::from_view("files:/home/dev/secret-project/.env"));
+    s.side_view = Some("git:/home/dev/secret-project".into());
+    Layout {
+        active_session: Some(s.id),
+        sessions: vec![s],
+    }
+}
+
 impl FakeDaemon {
     fn start() -> FakeDaemon {
         let dir = tmp();
@@ -157,6 +186,18 @@ fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>, alive: &Mutex<Vec<Uui
                 line_echo: Some(true),
             },
             Request::Write { seq, .. } => Reply::Ok { seq },
+            Request::RegistryGet { seq } => {
+                let body = serde_json::to_vec(&fake_registry()).unwrap();
+                let version = tyba_ptyd::protocol::RegistryVersion {
+                    instance: Uuid::from_u128(0x77),
+                    generation: 3,
+                };
+                let frame = Frame::with_body(Reply::Registry { seq, version }, body);
+                if write_frame(&mut out, &frame).is_err() {
+                    return;
+                }
+                continue;
+            }
             _ => continue,
         };
         if write_frame(&mut out, &Frame::new(reply)).is_err() {
@@ -168,6 +209,8 @@ fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>, alive: &Mutex<Vec<Uui
 // --- o portão e o par --------------------------------------------------------
 
 struct Rig {
+    /// O que o app diria a [`Config::registry`] (desligado por padrão).
+    serve_registry: Arc<std::sync::atomic::AtomicBool>,
     _base: tempfile::TempDir,
     home: tempfile::TempDir,
     key: Arc<DeviceKey>,
@@ -180,6 +223,7 @@ struct Rig {
 use super::super::identity::PublicKey;
 
 fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
+    let serve_registry = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let base = tmp();
     let home = tmp();
     let pairings = Pairings::open(true, base.path()).unwrap();
@@ -209,11 +253,16 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
             limits,
             pid_salt: [3; 16],
             base: base.path().to_path_buf(),
+            registry: {
+                let serve = serve_registry.clone();
+                Arc::new(move || serve.load(Ordering::SeqCst))
+            },
         },
     )
     .unwrap();
     gate.set_node(&NodeState::Running { me: me() });
     Rig {
+        serve_registry,
         _base: base,
         home,
         key,
@@ -759,13 +808,14 @@ fn list_hides_the_orbit_pids_and_meta_and_only_listed_ids_pass() {
             line_echo: Some(true)
         })
     );
-    // Pedidos do registro: fora.
+    // Pedidos do registro: a leitura só com o app deixando (S6, ver
+    // `the_registry_is_read_only_and_served_only_when_the_app_allows`).
     p.send(Request::RegistryGet { seq: 9 });
     assert_eq!(
         p.recv(),
         Some(Reply::Error {
             seq: 9,
-            message: filter::OUTSIDE.into()
+            message: registry::REGISTRY_OFF.into()
         })
     );
     p.send(Request::RegistryWatch { seq: 10 });
@@ -938,6 +988,7 @@ fn disabled_flag_builds_nothing() {
         limits: Limits::default(),
         pid_salt: [3; 16],
         base: untouched.path().to_path_buf(),
+        registry: Arc::new(|| panic!("registro com a flag desligada")),
     };
     assert_eq!(Gate::new(false, cfg).err().as_deref(), Some("disabled"));
     assert!(!untouched.path().join("tailnet").exists(), "nada em disco");
@@ -964,6 +1015,7 @@ fn no_hooks_no_session() {
             limits: Limits::default(),
             pid_salt: [3; 16],
             base: r._base.path().to_path_buf(),
+            registry: Arc::new(|| false),
         },
     )
     .unwrap();
@@ -1096,6 +1148,7 @@ fn no_agent_dir_no_session() {
             limits: Limits::default(),
             pid_salt: [3; 16],
             base: r._base.path().to_path_buf(),
+            registry: Arc::new(|| false),
         },
     )
     .unwrap();
@@ -1288,6 +1341,7 @@ fn regate(r: &Rig, daemon: DaemonDial, limits: Limits) -> Arc<Gate> {
             limits,
             pid_salt: [3; 16],
             base: r._base.path().to_path_buf(),
+            registry: Arc::new(|| false),
         },
     )
     .unwrap();
@@ -1348,4 +1402,172 @@ fn a_restarted_gate_still_knows_whose_sessions_they_are() {
     assert_eq!(after.len(), before.len() + 2, "{after:?}");
     assert!(after.contains(&alive) && after.contains(&next));
     assert!(r.gate.sessions().is_empty());
+}
+
+// --- o registro (S6) ---------------------------------------------------------
+
+fn is_registry(r: &Request) -> bool {
+    matches!(
+        r,
+        Request::RegistryGet { .. }
+            | Request::RegistryChange { .. }
+            | Request::RegistryReplace { .. }
+            | Request::RegistryWatch { .. }
+    )
+}
+
+/// S6: o par lê o registro só quando o app deixa (boot pronto, layout no
+/// daemon), e lê a visão dele: só a grade, rótulos redigidos, sem pasta,
+/// cor, grupo nem tela. Mudar, trocar e se inscrever são recusados sem
+/// chegar ao daemon.
+#[test]
+fn the_registry_is_read_only_and_served_only_when_the_app_allows() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    p.hello();
+
+    // O app não deixa (boot em curso, layout fora do daemon): recusado, e o
+    // daemon nem é perguntado.
+    p.send(Request::RegistryGet { seq: 1 });
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 1,
+            message: registry::REGISTRY_OFF.into()
+        })
+    );
+    assert!(!d.seen().iter().any(is_registry));
+
+    r.serve_registry.store(true, Ordering::SeqCst);
+    // `seq` do par diferente do da leitura própria do portão (2): o daemon
+    // ver o 2, e nunca o 20, prova que a leitura não foi encaminhada.
+    p.send(Request::RegistryGet { seq: 20 });
+    let f = p.recv_frame().expect("resposta");
+    let Reply::Registry { seq: 20, version } = f.header else {
+        panic!("{:?}", f.header)
+    };
+    assert_eq!(version.generation, 3);
+    let view: tyba_registry::Layout = serde_json::from_slice(&f.body).unwrap();
+    let s = &view.sessions[0];
+    assert_eq!(s.tabs.len(), 2, "a aba do Orbit saiu");
+    assert_eq!(s.tabs[0].ptys(), vec![GRID]);
+    assert_eq!(s.tabs[1].view.as_deref(), Some("files"));
+    let text = String::from_utf8(f.body).unwrap();
+    for leak in [
+        FAKE_KEY,
+        "secret-project",
+        "client-acme",
+        "#ff0000",
+        ".env",
+        &ORBIT.to_string(),
+    ] {
+        assert!(!text.contains(leak), "{leak} saiu: {text}");
+    }
+
+    // Só leitura: nada de mudar, trocar ou se inscrever.
+    p.send(Request::RegistryChange {
+        seq: 3,
+        change: tyba_registry::Change::BackTab,
+        expect: None,
+    });
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 3,
+            message: filter::READ_ONLY.into()
+        })
+    );
+    p.send(Request::RegistryReplace {
+        seq: 4,
+        expect: None,
+        migrate: true,
+    });
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 4,
+            message: filter::READ_ONLY.into()
+        })
+    );
+    let body = serde_json::to_vec(&tyba_registry::Layout::default()).unwrap();
+    p.send_body(
+        Request::RegistryReplace {
+            seq: 5,
+            expect: None,
+            migrate: false,
+        },
+        body,
+    );
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 5,
+            message: filter::OUTSIDE.into()
+        })
+    );
+    p.send(Request::RegistryWatch { seq: 6 });
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 6,
+            message: filter::OUTSIDE.into()
+        })
+    );
+    // O daemon só viu a leitura própria do portão (seq 2, a do
+    // `read_registry`), nunca a do par (20) nem uma escrita.
+    let seen: Vec<_> = d.seen().into_iter().filter(is_registry).collect();
+    assert_eq!(seen, vec![Request::RegistryGet { seq: 2 }], "{seen:?}");
+    drop(p);
+    assert_eq!(join(h), End::Dropped);
+}
+
+/// O daemon que não serve o registro (ou que não responde) vira uma recusa
+/// fixa, sem texto do daemon.
+#[test]
+fn a_daemon_without_registry_is_a_fixed_refusal() {
+    // O daemon falso que fecha a conexão ao ver o pedido do registro.
+    let dir = tmp();
+    let path = dir.path().join("n.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { return };
+            std::thread::spawn(move || {
+                let mut out = conn.try_clone().unwrap();
+                let mut input = BufReader::new(conn);
+                while let Ok(Some(f)) = read_frame::<Request>(&mut input) {
+                    let reply = match f.header {
+                        Request::Hello { v } => Reply::HelloOk { v, pid: 1 },
+                        Request::List { seq } => Reply::Ptys {
+                            seq,
+                            ptys: listed(),
+                        },
+                        Request::RegistryGet { seq } => Reply::Error {
+                            seq,
+                            message: "/home/dev/.local/share/x: sem registro".into(),
+                        },
+                        _ => continue,
+                    };
+                    if write_frame(&mut out, &Frame::new(reply)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let r = rig(Arc::new(move || UnixStream::connect(&path)));
+    r.serve_registry.store(true, Ordering::SeqCst);
+    let (mut p, h) = dial(&r);
+    p.hello();
+    p.send(Request::RegistryGet { seq: 1 });
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 1,
+            message: registry::REGISTRY_FAILED.into()
+        })
+    );
+    drop(p);
+    assert_eq!(join(h), End::Dropped);
 }

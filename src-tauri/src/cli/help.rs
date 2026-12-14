@@ -4,8 +4,8 @@
 
 /// Os comandos que a CLI conhece, na ordem do `--help`.
 pub const COMMANDS: &[&str] = &[
-    "ls", "session", "tab", "pane", "whoami", "capture", "events", "run", "wait", "send", "focus",
-    "resize", "swap", "move", "close", "zoom", "skill", "help",
+    "ls", "session", "tab", "pane", "hosts", "whoami", "capture", "events", "run", "wait", "send",
+    "focus", "resize", "swap", "move", "close", "zoom", "skill", "help",
 ];
 
 /// Os comandos que são grupo (`tyba session ls`) e os subcomandos de cada.
@@ -30,6 +30,7 @@ Sessions
   tab ls [-s S]         List tabs, of every session or of S
   pane ls [-s S] [-t T]
                         List panes, numbered inside S or T
+  hosts                 List paired devices on the tailnet
 
 Inspect
   whoami                Show the pane you are calling from
@@ -56,6 +57,7 @@ Agents
 Options
   -s, --session <S>     Look for <pane> in session S (`run`: open there)
   -t, --tab <T>         Look for <pane> in tab T (`run`: split it)
+  -S, --server <D>      `session|tab|pane ls` of paired device D (tailnet)
   --json                Machine-readable output (every command)
   -h, --help            Show help
 
@@ -102,12 +104,18 @@ a row number to -s.
 With TYBA closed, it lists what the session daemon keeps (macOS, Linux);
 --json then adds \"source\": \"daemon\".
 
+With -S D, it lists the sessions of paired device D over the tailnet (see
+`tyba hosts`; needs TYBA open here and on D). Read-only; --json adds
+\"source\": \"host\" and \"host\": {\"id\", \"name\"}.
+
 Options
+  -S, --server D    The sessions of paired device D
   --json    {\"sessions\": [{\"id\", \"short_id\", \"label\", \"active\",
             \"tabs\", \"panes\"}]}
 
-Example
-  tyba session ls";
+Examples
+  tyba session ls
+  tyba session ls -S tyba-a1b2c3";
 
 const TAB: &str = "\
 tyba tab ls — list tabs
@@ -122,8 +130,14 @@ With TYBA closed, it lists what the session daemon keeps (macOS, Linux);
 an untitled terminal tab has no label, and --json adds
 \"source\": \"daemon\".
 
+With -S D, it lists them on paired device D over the tailnet (see
+`tyba hosts`; needs TYBA open here and on D). Read-only, from D's session
+list: panes have no label or agent and kind `unknown`. --json adds
+\"source\": \"host\" and \"host\": {\"id\", \"name\"}.
+
 Options
   -s, --session S    Only the tabs of session S
+  -S, --server D     The tabs of paired device D
   --json             {\"tabs\": [{\"session\", \"session_label\", \"id\",
                      \"short_id\", \"position\", \"label\", \"active\",
                      \"panes\"}]}
@@ -144,15 +158,38 @@ With TYBA closed, it lists what the session daemon keeps (macOS, Linux):
 panes have no label or agent and kind `unknown`, and --json adds
 \"source\": \"daemon\".
 
+With -S D, it lists them on paired device D over the tailnet (see
+`tyba hosts`; needs TYBA open here and on D). Read-only, from D's session
+list: panes have no label or agent and kind `unknown`. --json adds
+\"source\": \"host\" and \"host\": {\"id\", \"name\"}.
+
 Options
   -s, --session S    Only the panes of session S
   -t, --tab T        Only the panes of tab T
+  -S, --server D     The panes of paired device D
   --json             {\"panes\": [{\"id\", \"position\", \"session\",
                      \"session_label\", \"tab\", \"tab_position\",
                      \"label\", \"kind\", \"agent\"}]}
 
 Example
   tyba pane ls -s api -t 2";
+
+const HOSTS: &str = "\
+tyba hosts — list paired devices on the tailnet
+
+Usage: tyba hosts [--json]
+
+One line per device paired with this TYBA over the tailnet: its name on
+the tailnet, its id, and whether it is connected here now or must be
+paired again. Pass the name or the id to -S (`tyba session ls -S D`).
+Needs TYBA open, with the tailnet on.
+
+Options
+  --json    [{\"id\", \"name\", \"needs_repair\", \"connected_here\",
+            \"last_used_at\"}]
+
+Example
+  tyba hosts";
 
 const WHOAMI: &str = "\
 tyba whoami — show the pane you are calling from
@@ -407,6 +444,7 @@ pub fn command(command: &str) -> Option<&'static str> {
         "session" => SESSION,
         "tab" => TAB,
         "pane" => PANE,
+        "hosts" => HOSTS,
         "whoami" => WHOAMI,
         "capture" => CAPTURE,
         "events" => EVENTS,

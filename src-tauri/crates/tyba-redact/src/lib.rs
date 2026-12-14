@@ -15,6 +15,35 @@ use regex::Regex;
 
 pub const REDACTION_MARK: &str = "[REDACTED]";
 
+// Texto que se mostra em outra tela (rótulo, título, célula de tabela): o
+// mesmo critério no app e no daemon, em todo SO.
+
+/// ZWJ e seletores de variação montam emoji (`👩‍💻`, `⚙️`) e não invertem
+/// direção nem escondem texto: quem limpa invisíveis para mostrar os mantém.
+pub fn composes(c: char) -> bool {
+    matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
+}
+
+/// Formatação e branco que não se vê (Unicode Cf, Zl, Zp e os preenchedores).
+pub fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
 /// Começo e fim de um bloco de chave privada: PEM (PKCS#1/#8, EC, OpenSSH,
 /// cifrada), PGP armor e a parte privada do `.ppk` do PuTTY.
 const KEY_START: &str =
