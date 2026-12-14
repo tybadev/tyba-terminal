@@ -3737,6 +3737,54 @@ fn conduct_back(
     }
 }
 
+/// A volta sem link: host apagado é `Gone` (o `delete_host` já esqueceu o
+/// link e o daemon dele); erro de leitura do banco é passageiro (gate do 5c).
+/// No tailnet (T6b), o aparelho revogado aqui é o "apagado"; nó fora do ar
+/// e `needs_repair` (o nó de um dos lados mudou; parear de novo traz de
+/// volta) são passageiros: a aba não fecha.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn link_error_verdict(e: &crate::error::AppError) -> crate::remote::back::Verdict {
+    use crate::remote::back::Verdict;
+    let tailnet_gone = e.code == "tailnet.failed"
+        && e.params
+            .get("reason")
+            .is_some_and(|r| r == "not_paired" || r == "bad_device");
+    if e.code == "ssh.host_not_found" || tailnet_gone {
+        Verdict::Gone
+    } else {
+        Verdict::Unreachable
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod link_error_verdict_tests {
+    use super::*;
+    use crate::remote::back::Verdict;
+
+    #[test]
+    fn needs_repair_is_unreachable_and_revoked_is_gone() {
+        let tailnet = |r: &str| tailnet::commands::app_error(r.into());
+        assert_eq!(
+            link_error_verdict(&tailnet("needs_repair")),
+            Verdict::Unreachable
+        );
+        assert_eq!(
+            link_error_verdict(&tailnet("not_running")),
+            Verdict::Unreachable
+        );
+        assert_eq!(link_error_verdict(&tailnet("not_paired")), Verdict::Gone);
+        assert_eq!(link_error_verdict(&tailnet("bad_device")), Verdict::Gone);
+        assert_eq!(
+            link_error_verdict(&crate::error::AppError::new("ssh.host_not_found")),
+            Verdict::Gone
+        );
+        assert_eq!(
+            link_error_verdict(&crate::error::AppError::new("tailnet.disabled")),
+            Verdict::Unreachable
+        );
+    }
+}
+
 /// A sonda da volta: o link de agora, o mesmo daemon da queda e o id na
 /// lista dele → o `attach` no mesmo id, com replay (o daemon já contou como
 /// visto o que estava em voo na queda). Outro daemon, ou o id fora da
@@ -3760,21 +3808,9 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
     let SessionKind::Remote { host_id } = &session.kind else {
         return Verdict::Gone;
     };
-    // Host apagado: o `delete_host` já esqueceu o link e o daemon dele.
-    // Erro de leitura do banco é passageiro (gate do 5c). No tailnet (T6b),
-    // o aparelho revogado aqui é o "apagado"; nó fora do ar é passageiro.
     let link = match host_link(app, &state, host_id) {
         Ok((link, _)) => link,
-        Err(e) if e.code == "ssh.host_not_found" => return Verdict::Gone,
-        Err(e)
-            if e.code == "tailnet.failed"
-                && e.params
-                    .get("reason")
-                    .is_some_and(|r| r == "not_paired" || r == "bad_device") =>
-        {
-            return Verdict::Gone
-        }
-        Err(_) => return Verdict::Unreachable,
+        Err(e) => return link_error_verdict(&e),
     };
     if daemon.is_some_and(|daemon| link.client().daemon_id() != daemon) {
         return Verdict::Gone;
@@ -18760,6 +18796,13 @@ mod command_threading_tests {
         let src = include_str!("lib.rs");
         // Se o leitor parar de achar os commands, a guarda passaria calada.
         assert!(sync_commands(src).len() > 50, "leitor de commands quebrou");
+        // Os do tailnet (T6b) moram fora do lib.rs e são todos async: o
+        // serviço lê o nó e abre o núcleo (Keychain, disco).
+        let tailnet = sync_commands(include_str!("tailnet/commands.rs"));
+        assert!(
+            tailnet.is_empty(),
+            "command síncrono no tailnet: {tailnet:?}"
+        );
         let found = offenders(src);
         assert!(
             found.is_empty(),

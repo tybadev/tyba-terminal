@@ -100,6 +100,11 @@ struct Shared {
 
 impl Shared {
     fn set(&self, next: NodeState) {
+        // Fora de `Running` o portão não atende: quem lê o `serving` no
+        // `on_change` (ou depois) não vê o `Listening` de antes da queda.
+        if !matches!(next, NodeState::Running { .. }) {
+            *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = Serving::No;
+        }
         let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if *cur != next {
             *cur = next.clone();
@@ -625,6 +630,9 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
     let mut tracker = state::Tracker::default();
     let mut status_fails = 0u32;
     let mut listening = false;
+    // O resultado do `listen` desta subida, que volta a valer a cada
+    // `Running` (o `set` põe `No` fora dele).
+    let mut served = Serving::No;
     loop {
         if shared.stopping() {
             session.stop();
@@ -672,13 +680,15 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
         // `serving` diz por quê. Não tenta de novo nesta subida do auxiliar.
         if !listening && session.serving() && matches!(step.state, NodeState::Running { .. }) {
             listening = true;
-            let next = match session.listen(GATE_PORT) {
+            served = match session.listen(GATE_PORT) {
                 Ok(()) => Serving::Listening,
                 Err(e) => Serving::Failed {
                     reason: format!("listen:{e}"),
                 },
             };
-            *shared.serving.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        }
+        if matches!(step.state, NodeState::Running { .. }) {
+            *shared.serving.lock().unwrap_or_else(|e| e.into_inner()) = served.clone();
         }
         shared.set(step.state);
         if step.request_login {

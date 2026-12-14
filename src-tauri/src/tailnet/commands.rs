@@ -42,12 +42,19 @@ fn account() -> Option<crate::remote::spawn::RemotePasswd> {
     })
 }
 
+/// O `tyba-ptyd` em `dir`, com as conferências do auxiliar
+/// ([`helper::check_owner`](super::helper::check_owner): sem symlink, dono
+/// eu ou root, sem escrita de grupo/outros no arquivo e na pasta). O hash
+/// entra no T8, com o binário no bundle.
+fn local_ptyd(dir: &std::path::Path) -> Result<PathBuf, String> {
+    let bin = dir.join(LOCAL_PTYD);
+    super::helper::check_owner(&bin).map_err(|e| format!("tyba-ptyd local: {e}"))?;
+    Ok(bin)
+}
+
 fn local_agent() -> Result<LocalAgent, String> {
-    let bin = std::env::current_exe()
-        .ok()
-        .and_then(|e| Some(e.parent()?.join(LOCAL_PTYD)))
-        .filter(|p| p.is_file())
-        .ok_or("sem o tyba-ptyd local")?;
+    let exe = std::env::current_exe().map_err(|_| "sem o executável")?;
+    let bin = local_ptyd(exe.parent().ok_or("sem a pasta do executável")?)?;
     let home = account().ok_or("account")?.home;
     Ok(LocalAgent {
         bin,
@@ -128,9 +135,10 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| app_error(e.to_string()))?
 }
 
+/// Também fora da thread do IPC: o `status` lê o estado do nó.
 #[tauri::command]
-pub fn tailnet_status(app: AppHandle) -> Result<Status, AppError> {
-    Ok(service(&app)?.status())
+pub async fn tailnet_status(app: AppHandle) -> Result<Status, AppError> {
+    blocking(app, |s| Ok(s.status())).await
 }
 
 #[tauri::command]
@@ -227,4 +235,44 @@ pub async fn tailnet_device_sessions(
     })
     .await
     .map_err(|e| app_error(e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &std::path::Path, m: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    }
+
+    /// O `tyba-ptyd` local passa pelas mesmas conferências do auxiliar:
+    /// symlink, arquivo ou pasta com escrita de grupo são recusados.
+    #[test]
+    fn local_ptyd_is_checked_like_the_helper() {
+        let d = tempfile::tempdir().unwrap();
+        mode(d.path(), 0o700);
+        let bin = d.path().join(LOCAL_PTYD);
+        assert!(local_ptyd(d.path()).is_err(), "sem o arquivo");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        mode(&bin, 0o755);
+        assert_eq!(local_ptyd(d.path()), Ok(bin.clone()));
+
+        mode(&bin, 0o775);
+        assert!(
+            local_ptyd(d.path()).is_err(),
+            "arquivo com escrita de grupo"
+        );
+        mode(&bin, 0o755);
+        mode(d.path(), 0o770);
+        assert!(local_ptyd(d.path()).is_err(), "pasta com escrita de grupo");
+        mode(d.path(), 0o700);
+
+        // Um symlink no lugar do binário, mesmo apontando para um bom.
+        let other = tempfile::tempdir().unwrap();
+        mode(other.path(), 0o700);
+        std::fs::rename(&bin, other.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(other.path().join("real"), &bin).unwrap();
+        assert!(local_ptyd(d.path()).is_err(), "symlink");
+    }
 }

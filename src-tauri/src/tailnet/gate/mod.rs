@@ -276,7 +276,7 @@ pub struct Gate {
     known: Arc<Known>,
     sessions: Sessions,
     pairing: Mutex<Option<PairHook>>,
-    on_sessions: Arc<Mutex<Option<OnSessions>>>,
+    on_sessions: Mutex<Option<OnSessions>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -292,19 +292,11 @@ impl Gate {
         let store = owners::Owners::open(&cfg.base)?;
         let loaded = store.load()?;
         let checked = !loaded.is_empty();
-        let on_sessions: Arc<Mutex<Option<OnSessions>>> = Arc::default();
-        let notify = on_sessions.clone();
         let sessions = Sessions::with_store(
             cfg.limits.max_sessions,
             cfg.limits.max_sessions_per_device,
             loaded,
-            Box::new(move |all| {
-                let saved = store.save(all);
-                if let Some(f) = lock(&notify).clone() {
-                    f();
-                }
-                saved
-            }),
+            Box::new(move |all| store.save(all)),
         );
         let gate = Gate {
             cfg,
@@ -316,7 +308,7 @@ impl Gate {
             known: Default::default(),
             sessions,
             pairing: Mutex::new(None),
-            on_sessions,
+            on_sessions: Mutex::new(None),
         };
         // As de antes que o daemon não tem mais saem. Sem daemon agora,
         // ficam: matar um id que já não existe não faz mal.
@@ -336,7 +328,7 @@ impl Gate {
                 let bound = self.cfg.pairings.bind_node(id);
                 if bound == Ok(true) {
                     // Nó novo: as conexões já caíram.
-                    self.kill(self.sessions.take(None));
+                    self.end_sessions(self.sessions.take(None));
                 }
                 bound.ok().map(|_| me.clone())
             }),
@@ -349,7 +341,7 @@ impl Gate {
     /// sessões que ele abriu morrem no daemon, mesmo se a gravação falhar.
     pub fn revoke(&self, key: &PublicKey) -> Result<bool, String> {
         let r = self.cfg.pairings.revoke(key);
-        self.kill(self.sessions.take(Some(key)));
+        self.end_sessions(self.sessions.take(Some(key)));
         r
     }
 
@@ -357,7 +349,7 @@ impl Gate {
     /// o portão abriu morre no daemon.
     pub fn logout(&self) -> Result<(), String> {
         let r = self.cfg.pairings.logout();
-        self.kill(self.sessions.take(None));
+        self.end_sessions(self.sessions.take(None));
         r
     }
 
@@ -372,7 +364,7 @@ impl Gate {
     /// pode abrir outras.
     pub fn drop_device(&self, key: &PublicKey) {
         self.cfg.pairings.disconnect(key, Direction::In);
-        self.kill(self.sessions.take(Some(key)));
+        self.end_sessions(self.sessions.take(Some(key)));
     }
 
     /// Liga (ou solta, com `None`) a janela de pareamento aberta à mão.
@@ -383,6 +375,23 @@ impl Gate {
     /// Quem é avisado quando a tabela de [`Gate::sessions`] muda.
     pub fn on_sessions(&self, f: Option<OnSessions>) {
         *lock(&self.on_sessions) = f;
+    }
+
+    /// Avisa depois de a mudança já valer em [`Gate::sessions`] (e fora da
+    /// trava da tabela: quem é avisado pode relê-la na hora).
+    fn sessions_changed(&self) {
+        let f = lock(&self.on_sessions).clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    /// As abertas que saíram da tabela: o aviso e depois a morte no daemon.
+    fn end_sessions(&self, open: Vec<uuid::Uuid>) {
+        if !open.is_empty() {
+            self.sessions_changed();
+        }
+        self.kill(open);
     }
 
     /// O que o [`super::Node`] chama a cada conexão que chega.
@@ -618,8 +627,12 @@ impl Gate {
         let _ = replies.join();
         let orphans = std::mem::take(&mut *lock(&undelivered));
         self.kill(orphans.clone());
+        let forgot = !orphans.is_empty();
         for id in orphans {
             self.sessions.forget(id);
+        }
+        if forgot {
+            self.sessions_changed();
         }
         // Spawn sem resposta nem no prazo: a reserva sai (o id pode nem ser
         // do portão).
@@ -636,6 +649,9 @@ impl Gate {
             self.sessions.cancel(id);
         } else if !self.sessions.confirm(id) {
             self.kill(vec![id]);
+        } else {
+            // Abriu: agora aparece em `sessions()`.
+            self.sessions_changed();
         }
     }
 
@@ -749,7 +765,9 @@ impl Gate {
                         .filter(|p| p.exited.is_none())
                         .map(|p| p.id)
                         .collect();
-                    self.sessions.retain_alive(&alive);
+                    if self.sessions.retain_alive(&alive) {
+                        self.sessions_changed();
+                    }
                     return;
                 }
                 Ok(Some(_)) => {}

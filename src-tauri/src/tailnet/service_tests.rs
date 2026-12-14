@@ -118,6 +118,8 @@ type Events = Arc<Mutex<Vec<Event>>>;
 struct Dev {
     svc: Arc<Service>,
     events: Events,
+    /// O que `here()` dizia no momento de cada aviso `Here`.
+    here_seen: Arc<Mutex<Vec<Vec<uuid::Uuid>>>>,
     _base: tempfile::TempDir,
     /// Conexões abertas com o daemon local pelo portão.
     daemon_hits: Arc<AtomicUsize>,
@@ -125,6 +127,21 @@ struct Dev {
 
 /// Um aparelho com a flag ligada e o nó falso `node`.
 fn side(node: &'static str, listen: Option<&'static str>, daemon: Option<&Daemon>) -> Dev {
+    side_with(daemon, Duration::from_secs(10), move || {
+        script(node, listen)
+    })
+}
+
+/// [`side`] com o prazo da janela e o roteiro do auxiliar falso (um novo a
+/// cada subida do nó).
+fn side_with<S>(
+    daemon: Option<&Daemon>,
+    window: Duration,
+    make_script: impl Fn() -> S + Send + Sync + 'static,
+) -> Dev
+where
+    S: FnMut(&Value) -> Reply + Send + 'static,
+{
     let base = tmp();
     let b = base.path().to_path_buf();
     let hits: Arc<AtomicUsize> = Arc::default();
@@ -142,7 +159,7 @@ fn side(node: &'static str, listen: Option<&'static str>, daemon: Option<&Daemon
             Node::start_with(
                 opts,
                 on_change,
-                fake_with(base, 0, script(node, listen), pid, incoming),
+                fake_with(base, 0, make_script(), pid, incoming),
                 FAST,
             )
         }),
@@ -180,14 +197,36 @@ fn side(node: &'static str, listen: Option<&'static str>, daemon: Option<&Daemon
                 bin,
             })
         }),
-        window: Duration::from_secs(10),
+        window,
     };
     let events: Events = Arc::default();
     let log = events.clone();
-    let svc = Service::new(true, b, deps, move |e| log.lock().unwrap().push(e));
+    let here_seen: Arc<Mutex<Vec<Vec<uuid::Uuid>>>> = Arc::default();
+    let seen = here_seen.clone();
+    let me: Arc<std::sync::OnceLock<std::sync::Weak<Service>>> = Arc::default();
+    let me_in_sink = me.clone();
+    let svc = Service::new(true, b, deps, move |e| {
+        if matches!(e, Event::Here) {
+            // Relê na hora, como a tela; numa thread com prazo, para um
+            // aviso dado com a tabela travada falhar em vez de travar.
+            if let Some(svc) = me_in_sink.get().and_then(|w| w.upgrade()) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let ids: Vec<_> = svc.here().unwrap().iter().map(|h| h.session_id).collect();
+                    let _ = tx.send(ids);
+                });
+                if let Ok(ids) = rx.recv_timeout(Duration::from_secs(2)) {
+                    seen.lock().unwrap().push(ids);
+                }
+            }
+        }
+        log.lock().unwrap().push(e)
+    });
+    let _ = me.set(Arc::downgrade(&svc));
     Dev {
         svc,
         events,
+        here_seen,
         _base: base,
         daemon_hits: hits,
     }
@@ -205,6 +244,19 @@ fn running(s: &Dev) {
     s.svc.start().unwrap();
     wait("Running", || {
         matches!(s.svc.status().node, NodeState::Running { .. })
+    });
+    // O `status` vê `Running` antes do `on_change` ligar o portão ao nó; o
+    // evento de estado sai depois dele.
+    wait("portão ligado", || {
+        s.events.lock().unwrap().iter().any(|e| {
+            matches!(
+                e,
+                Event::State(Status {
+                    node: NodeState::Running { .. },
+                    ..
+                })
+            )
+        })
     });
 }
 
@@ -438,6 +490,15 @@ fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
     let first = uuid::Uuid::new_v4();
     let _pair = link.client().spawn_tailnet(first, size, None).unwrap();
     assert!(daemon.alive(first));
+    // Gate do T6b: o aviso `Here` vem quando a sessão já aparece em
+    // `here()` (no `Opening`→`Open`), não só na reserva.
+    wait("aviso com a sessão", || {
+        s.here_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ids| ids.contains(&first))
+    });
     wait("aqui", || {
         s.svc.here().unwrap().iter().any(|h| h.session_id == first)
     });
@@ -617,4 +678,215 @@ fn device_id_round_trips_and_the_hostname_is_stable() {
     assert_eq!(h, hostname_for(&k));
     assert!(h.starts_with("tyba-") && h.len() == 11);
     assert_ne!(h, hostname_for(&DeviceKey::generate().unwrap().public()));
+}
+
+// --- achados do gate do T6b -------------------------------------------------------
+
+/// Roteiro que chega a `Running` e, depois de `polls` leituras, some (o
+/// auxiliar cai: `Failed("exited")`). Só na primeira subida se `once`.
+fn falls_after(
+    polls: usize,
+    starts: Arc<AtomicUsize>,
+) -> impl Fn() -> Box<dyn FnMut(&Value) -> Reply + Send> + Send + Sync {
+    move || {
+        let first = starts.fetch_add(1, Ordering::SeqCst) == 0;
+        let mut inner = script("nA", None);
+        let mut n = 0;
+        Box::new(move |req: &Value| {
+            if first && req["op"] == "status" {
+                n += 1;
+                if n > polls {
+                    return Reply::Hangup;
+                }
+            }
+            inner(req)
+        })
+    }
+}
+
+fn failed(s: &Dev) {
+    wait("Failed", || {
+        matches!(s.svc.status().node, NodeState::Failed { .. })
+    });
+}
+
+/// O nó cai depois de servir: o estado anunciado e o `status` dizem que não
+/// serve mais (sem o `Listening` de antes da queda).
+#[test]
+fn a_failed_node_is_not_serving() {
+    let s = side_with(
+        None,
+        Duration::from_secs(10),
+        falls_after(5, Arc::default()),
+    );
+    running(&s);
+    assert_eq!(s.svc.status().serving, Serving::Listening);
+    failed(&s);
+    assert_eq!(s.svc.status().serving, Serving::No);
+    let ev = s.events.lock().unwrap();
+    let st = ev
+        .iter()
+        .find_map(|e| match e {
+            Event::State(st) if matches!(st.node, NodeState::Failed { .. }) => Some(st.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(st.serving, Serving::No);
+}
+
+/// `start` com o nó `Failed` para e sobe de novo.
+#[test]
+fn start_after_failed_restarts_the_node() {
+    let starts: Arc<AtomicUsize> = Arc::default();
+    let s = side_with(
+        None,
+        Duration::from_secs(10),
+        falls_after(3, starts.clone()),
+    );
+    running(&s);
+    failed(&s);
+    running(&s);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(s.svc.status().serving, Serving::Listening);
+}
+
+/// A janela sem ninguém até o prazo acaba em `failed{window_expired}`.
+#[test]
+fn an_idle_window_expires_visibly() {
+    let s = side_with(None, Duration::from_millis(300), || script("nA", None));
+    running(&s);
+    let id = s.svc.pair_open().unwrap();
+    let end = wait_phase(&s.events, |p| matches!(p, Phase::Failed { .. }));
+    assert_eq!(
+        (end.attempt, end.phase),
+        (
+            id,
+            Phase::Failed {
+                code: "window_expired".into()
+            }
+        )
+    );
+    // E outra pode começar.
+    let again = s.svc.pair_open().unwrap();
+    s.svc.pair_cancel(again).unwrap();
+}
+
+fn pair_dialer(gate: Arc<Gate>) -> Arc<ToGate> {
+    Arc::new(ToGate {
+        gate,
+        me: self_info("nB"),
+        seen_as: whois("nB", "tyba-bbb"),
+        answers: whois("nA", "tyba-aaa"),
+        ends: Mutex::default(),
+    })
+}
+
+/// Uma conexão de pareamento crua no portão de `gate`, só com o `P`: entra
+/// na janela e fica calada (nem msg 1).
+fn mute_pairing(gate: &Arc<Gate>, node: &str) -> UnixStream {
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    std::io::Write::write_all(&mut ours, &[gate::PAIR_PREFACE]).unwrap();
+    gate.incoming(whois(node, "tyba-ccc"), OwnedFd::from(theirs))
+        .unwrap();
+    ours
+}
+
+fn confirm_both(a: &Dev, wa: u64, b: &Dev, wb: u64) {
+    wait_phase(&a.events, |p| matches!(p, Phase::Sas { .. }));
+    wait_phase(&b.events, |p| matches!(p, Phase::Sas { .. }));
+    a.svc.pair_confirm(wa).unwrap();
+    b.svc.pair_confirm(wb).unwrap();
+    wait_phase(&a.events, |p| matches!(p, Phase::Paired { .. }));
+    wait_phase(&b.events, |p| matches!(p, Phase::Paired { .. }));
+}
+
+/// Uma segunda conexão na mesma janela, com a primeira já no SAS, é
+/// recusada à vista (`refused{window_closed}`) e a tentativa segue.
+#[test]
+fn a_second_connection_in_the_window_is_refused_and_the_attempt_goes_on() {
+    let a = side("nA", None, None);
+    let b = side("nB", None, None);
+    running(&a);
+    running(&b);
+    let (_, gate_a, _) = a.svc.parts();
+    b.svc.set_dialer(pair_dialer(gate_a.clone()));
+    let wa = a.svc.pair_open().unwrap();
+    let wb = b.svc.pair_dial("tyba-aaa").unwrap();
+    wait_phase(&a.events, |p| matches!(p, Phase::Sas { .. }));
+
+    let _extra = mute_pairing(&gate_a, "nC");
+    let refused = wait_phase(&a.events, |p| matches!(p, Phase::Refused { .. }));
+    assert_eq!(
+        (refused.attempt, refused.phase),
+        (
+            wa,
+            Phase::Refused {
+                code: "window_closed".into()
+            }
+        )
+    );
+    confirm_both(&a, wa, &b, wb);
+    assert_eq!(a.svc.devices().unwrap().len(), 1);
+    assert!(!pairing(&a.events)
+        .iter()
+        .any(|p| matches!(p.phase, Phase::Failed { .. })));
+}
+
+/// Gate do T6b (segurança): uma conexão que entrou na janela e caiu antes de
+/// uma msg 1 inteira não derruba a que tomou a janela e já está no SAS.
+#[test]
+fn a_mute_connection_that_drops_does_not_end_the_attempt() {
+    let a = side("nA", None, None);
+    let b = side("nB", None, None);
+    running(&a);
+    running(&b);
+    let (_, gate_a, _) = a.svc.parts();
+    b.svc.set_dialer(pair_dialer(gate_a.clone()));
+    let wa = a.svc.pair_open().unwrap();
+
+    // A muda entra primeiro e fica no fluxo, esperando a msg 1.
+    let mute = mute_pairing(&gate_a, "nC");
+    wait("a muda no fluxo", || {
+        lock(&a.svc.pairing)
+            .as_ref()
+            .is_some_and(|t| t.inflight == 1)
+    });
+    // A legítima toma a janela e chega ao SAS; aí a muda cai.
+    let wb = b.svc.pair_dial("tyba-aaa").unwrap();
+    wait_phase(&a.events, |p| matches!(p, Phase::Sas { .. }));
+    drop(mute);
+    let refused = wait_phase(&a.events, |p| matches!(p, Phase::Refused { .. }));
+    assert_eq!(refused.attempt, wa);
+    assert!(
+        matches!(&refused.phase, Phase::Refused { code } if code.starts_with("handshake:")),
+        "{refused:?}"
+    );
+    confirm_both(&a, wa, &b, wb);
+    assert_eq!(a.svc.devices().unwrap().len(), 1);
+    assert_eq!(b.svc.devices().unwrap().len(), 1);
+}
+
+/// Aparelho com `needs_repair` não é "não pareado": `dial_for` diz
+/// `needs_repair` (a volta trata como fora do ar, sem fechar a aba).
+#[test]
+fn dial_for_a_device_that_needs_repair_says_so() {
+    let s = side("nA", None, None);
+    running(&s);
+    let (pairings, _, _) = s.svc.parts();
+    let other = DeviceKey::generate().unwrap().public();
+    pairings
+        .pair(
+            &other,
+            &check_peer(&self_info("nA"), &whois("nB", "tyba-bbb")).unwrap(),
+        )
+        .unwrap();
+    let id = device_id(&other);
+    assert!(s.svc.dial_for(&id).is_ok());
+    pairings.logout().unwrap();
+    assert_eq!(s.svc.dial_for(&id).map(|_| ()), Err("needs_repair".into()));
+    let unknown = device_id(&DeviceKey::generate().unwrap().public());
+    assert_eq!(
+        s.svc.dial_for(&unknown).map(|_| ()),
+        Err("not_paired".into())
+    );
 }

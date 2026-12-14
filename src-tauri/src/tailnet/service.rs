@@ -48,7 +48,7 @@ use sha2::{Digest, Sha256};
 use super::connect::{Dialer, Limits, TailnetDial};
 use super::gate::{self, Gate, PAIR_PREFACE};
 use super::identity::{DeviceKey, PublicKey};
-use super::pairing::flow::{self, Control, Ctx, Window};
+use super::pairing::flow::{self, Control, Ctx, Failure, Window};
 use super::pairing::{Device, Pairings};
 use super::state::{NodeState, PeerInfo, Serving};
 use super::{Node, Options, GATE_PORT};
@@ -243,8 +243,11 @@ pub struct Service {
     deps: Deps,
     sink: Sink,
     /// Aberto na primeira ação com a flag ligada; um erro (Keychain, disco)
-    /// não fica guardado: a próxima ação tenta de novo.
+    /// não fica guardado: a próxima ação tenta de novo. A trava só cobre ler
+    /// e pôr: o `status` não espera o Keychain.
     core: Mutex<Option<Arc<Core>>>,
+    /// Serializa a abertura do núcleo (uma por vez, sem segurar `core`).
+    opening: Mutex<()>,
     /// Serializa `start`/`stop`.
     cycle: Mutex<()>,
     node: Mutex<Option<Arc<Node>>>,
@@ -271,6 +274,7 @@ impl Service {
             deps,
             sink: Arc::new(sink),
             core: Mutex::new(None),
+            opening: Mutex::new(()),
             cycle: Mutex::new(()),
             node: Mutex::new(None),
             dialer: Mutex::new(None),
@@ -287,12 +291,15 @@ impl Service {
         if !self.enabled {
             return Err("disabled".into());
         }
-        let mut slot = lock(&self.core);
-        if let Some(c) = slot.as_ref() {
-            return Ok(c.clone());
+        if let Some(c) = lock(&self.core).clone() {
+            return Ok(c);
+        }
+        let _opening = lock(&self.opening);
+        if let Some(c) = lock(&self.core).clone() {
+            return Ok(c);
         }
         let c = Arc::new(self.open_core()?);
-        *slot = Some(c.clone());
+        *lock(&self.core) = Some(c.clone());
         Ok(c)
     }
 
@@ -352,8 +359,14 @@ impl Service {
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         let core = self.core()?;
         let _cycle = lock(&self.cycle);
-        if self.running_node().is_some() {
-            return Ok(());
+        if let Some(n) = self.running_node() {
+            if !matches!(n.state(), NodeState::Failed { .. }) {
+                return Ok(());
+            }
+            // Caiu (`Failed`): o auxiliar já saiu; para e sobe de novo.
+            *lock(&self.dialer) = None;
+            *lock(&self.node) = None;
+            n.stop();
         }
         let gate = core.gate.clone();
         let weak = Arc::downgrade(self);
@@ -479,8 +492,13 @@ impl Service {
             .pairings
             .list()
             .into_iter()
-            .find(|d| d.device_pubkey == key && !d.needs_repair)
+            .find(|d| d.device_pubkey == key)
             .ok_or("not_paired")?;
+        // Pareado, mas o nó de um dos lados mudou: parear de novo (a aba
+        // não fecha por isso; a volta trata como fora do ar).
+        if device.needs_repair {
+            return Err("needs_repair".into());
+        }
         let host = device.name.clone().ok_or("no_address")?;
         let node = lock(&self.dialer).clone().ok_or("not_running")?;
         Ok((
@@ -617,33 +635,34 @@ impl Service {
         let (Some(window), Ok(core)) = (window, self.core()) else {
             return;
         };
-        let r = match self.me_running() {
-            Err(e) => Err(e),
-            Ok(me) => {
-                let ctx = Ctx {
-                    key: &core.key,
-                    me: &me,
-                    peer: &peer,
-                    store: &core.pairings,
-                    confirm_timeout: flow::CONFIRM_TIMEOUT,
-                };
-                flow::respond(&window, &ctx, stream, |sas, vp, control| {
-                    self.sas(id, Side::Respond, sas, vp.name(), control)
-                })
-                .map_err(|f| f.code())
-            }
+        let me = match self.me_running() {
+            Ok(me) => me,
+            Err(e) => return self.end(id, Err(e)),
         };
-        // Uma conexão a mais na mesma janela (ou o WhoIs que o fluxo recusa)
-        // não acaba a tentativa que está no fluxo.
+        let ctx = Ctx {
+            key: &core.key,
+            me: &me,
+            peer: &peer,
+            store: &core.pairings,
+            confirm_timeout: flow::CONFIRM_TIMEOUT,
+        };
+        let r = flow::respond(&window, &ctx, stream, |sas, vp, control| {
+            self.sas(id, Side::Respond, sas, vp.name(), control)
+        });
+        // Só a conexão que tomou a janela (a msg 1 dela entrou) acaba a
+        // tentativa. Uma a mais na mesma janela, o WhoIs que o fluxo recusa
+        // ou a que caiu antes de uma msg 1 inteira não derrubam a que está
+        // no fluxo (regra do T3); com a janela ainda aberta, ela segue.
         let extra = {
             let mut slot = lock(&self.pairing);
             match slot.as_mut() {
                 Some(a) if a.id == id => {
                     a.inflight = a.inflight.saturating_sub(1);
                     let busy = a.inflight > 0 || a.control.is_some();
+                    let open = window.is_open();
                     match &r {
-                        Err(c) if c.starts_with("refused:") => true,
-                        Err(c) if c == "window_closed" => busy,
+                        Err(Failure::Refused(_) | Failure::BeforeMsg1(_)) => busy || open,
+                        Err(Failure::WindowClosed | Failure::WindowExpired) => busy,
                         _ => false,
                     }
                 }
@@ -651,7 +670,7 @@ impl Service {
                 _ => r.is_err(),
             }
         };
-        match r {
+        match r.map_err(|f| f.code()) {
             Err(code) if extra => self.pairing_event(id, Side::Respond, Phase::Refused { code }),
             r => self.end(id, r),
         }
