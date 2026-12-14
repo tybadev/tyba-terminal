@@ -3656,7 +3656,9 @@ fn boot_remote(
 /// e com host que autentica sem perguntar. Host de senha sem master espera
 /// o "Reconectar" (decisão 8); host que sumiu do cadastro sonda para a aba
 /// terminar como saída ("sumiu"). `asks` (o `ssh -O check` do host de
-/// senha) roda só no "Retomar" e uma vez por host, não por aba.
+/// senha) roda só no "Retomar" e uma vez por host, não por aba. Aparelho
+/// do tailnet (`tailnet:…`, T7) não está no cadastro nem pergunta senha:
+/// volta sozinho no "Retomar", sem `ssh -O check`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remote_boot_plan(
     mode: session::StartupMode,
@@ -3670,9 +3672,10 @@ fn remote_boot_plan(
         .iter()
         .map(|(id, host_id)| {
             let alone = resume
-                && !*asked
-                    .entry(host_id.as_str())
-                    .or_insert_with(|| alias_of(host_id).is_some_and(|a| asks(&a)));
+                && !*asked.entry(host_id.as_str()).or_insert_with(|| {
+                    !crate::remote::link::is_tailnet_id(host_id)
+                        && alias_of(host_id).is_some_and(|a| asks(&a))
+                });
             (*id, alone)
         })
         .collect()
@@ -4955,6 +4958,15 @@ fn open_services_panel(
     Ok(())
 }
 
+/// A sessão que vive no daemon de outro computador (host SSH do R2 ou
+/// aparelho do tailnet, `tailnet:…`) não tem painel de arquivos por aqui: o
+/// disco daqui responderia sobre outra máquina (regra 25), e o tailnet não
+/// tem SFTP.
+fn files_root_refused(kind: &SessionKind) -> Option<&'static str> {
+    matches!(kind, SessionKind::Remote { .. })
+        .then_some("o painel de arquivos não abre numa sessão de outro computador")
+}
+
 fn resolve_files_root(
     state: &AppState,
     id: SessionId,
@@ -4963,6 +4975,9 @@ fn resolve_files_root(
         .sessions
         .get(id)
         .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    if let Some(why) = files_root_refused(&session.kind) {
+        return Err(why.to_string());
+    }
     if let Some(wt) = session.worktree {
         let root = repo::canonicalize_or(&wt.path);
         return Ok((
@@ -8353,6 +8368,11 @@ fn emit_config_changes(
     }
     if let Some(warnings) = changes.warnings {
         let _ = app.emit(config::EVENT_WARNINGS, warnings);
+    }
+    // A flag do tailnet em runtime (T7): desligar para o nó na hora.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if changes.tailnet {
+        tailnet::commands::flag_changed(app, config.clone());
     }
     if changes.theme {
         let slots = themes.slot_warnings();
@@ -16689,6 +16709,14 @@ pub fn run() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tailnet::commands::tailnet_device_sessions,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_logout,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_reset_pairings,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_label,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tailnet::commands::tailnet_set_label,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             claude_plugin_status,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             install_claude_plugin,
@@ -17291,6 +17319,41 @@ mod tests {
             assert!(plan.iter().all(|(_, alone)| !alone));
         }
         assert_eq!(checks.get(), 2, "sem \"Retomar\", nenhum `ssh -O check`");
+    }
+
+    /// Aba de um aparelho do tailnet (T7): nunca procura alias nem pergunta
+    /// senha; volta sozinha no "Retomar".
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_tailnet_tab_comes_back_alone_without_an_ssh_check() {
+        use session::StartupMode::{Fresh, Resume};
+        let t = uuid::Uuid::new_v4();
+        let detached = vec![(t, format!("tailnet:{}", "ab".repeat(32)))];
+        let asked = std::cell::Cell::new(0);
+        let alias_of = |_: &str| Some("would-ask".to_string());
+        let plan = remote_boot_plan(Resume, &detached, alias_of, |_| {
+            asked.set(asked.get() + 1);
+            true
+        });
+        assert_eq!(plan, vec![(t, true)]);
+        assert_eq!(asked.get(), 0);
+        let plan = remote_boot_plan(Fresh, &detached, alias_of, |_| true);
+        assert_eq!(plan, vec![(t, false)]);
+    }
+
+    /// O painel de arquivos nunca resolve pelo disco daqui uma sessão que
+    /// vive no daemon de outro computador (SSH R2 ou tailnet; regra 25).
+    #[test]
+    fn the_files_panel_refuses_a_session_on_another_computer() {
+        let tailnet = SessionKind::Remote {
+            host_id: format!("tailnet:{}", "ab".repeat(32)),
+        };
+        let ssh = SessionKind::Remote {
+            host_id: "host-1".into(),
+        };
+        assert!(files_root_refused(&tailnet).is_some());
+        assert!(files_root_refused(&ssh).is_some());
+        assert!(files_root_refused(&SessionKind::Shell).is_none());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

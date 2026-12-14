@@ -334,6 +334,14 @@ fn close_all(conns: Vec<LiveConn>) {
     }
 }
 
+/// Se o `pairings_*` diz que o **conteúdo** da lista é ruim (JSON
+/// estragado, versão desconhecida): só aí "Recomeçar lista" vale. Erro de
+/// I/O ou de dono/permissão (`pairings_file`) pode ser passageiro (EMFILE,
+/// EIO) e não põe a lista de lado.
+pub fn content_error(code: &str) -> bool {
+    matches!(code, "pairings_corrupt" | "pairings_version")
+}
+
 impl Pairings {
     /// Abre (cria a pasta, se faltar) e lê a lista. Flag desligada →
     /// `disabled`, sem tocar em disco.
@@ -392,6 +400,13 @@ impl Pairings {
 
     pub fn list(&self) -> Vec<Device> {
         self.shared.inner().devices.clone()
+    }
+
+    /// O `StableNodeID` a que a lista está presa (o deste nó desde a
+    /// primeira subida, até um logout). A tela usa para dizer "login
+    /// expirado" (já houve nó) em vez de "entrar" (nunca houve).
+    pub fn bound_node(&self) -> Option<String> {
+        self.shared.inner().node.clone()
     }
 
     /// Para o `authorize` do IK: só consulta, sem efeito colateral.
@@ -556,17 +571,21 @@ impl Pairings {
     }
 
     /// Logout do nó (decisão 8): todos passam a `needs_repair` e toda conexão
-    /// viva cai. Gravação que falha como em [`Pairings::revoke`]: a lista
-    /// não muda, as conexões caem.
+    /// viva cai. A lista se solta do `StableNodeID` (T7): o nó saiu, e o
+    /// próximo é outro — que já encontra todos em `needs_repair`. Gravação
+    /// que falha como em [`Pairings::revoke`]: a lista não muda (segue presa
+    /// ao nó, e o nó novo a marca no [`Pairings::bind_node`]), as conexões
+    /// caem.
     pub fn logout(&self) -> Result<(), String> {
         let mut inner = self.shared.inner();
         let mut next = inner.devices.clone();
         for d in &mut next {
             d.needs_repair = true;
         }
-        let saved = save(&self.shared.dir, inner.node.as_deref(), &next);
+        let saved = save(&self.shared.dir, None, &next);
         if saved.is_ok() {
             inner.devices = next;
+            inner.node = None;
         }
         let conns = take_live(&mut inner, |_| true);
         drop(inner);
