@@ -63,10 +63,89 @@ fn local_agent() -> Result<LocalAgent, String> {
     })
 }
 
-/// Monta o serviço e o põe no estado. Com a flag ligada, sobe o nó numa
-/// thread (o boot não espera o Keychain nem o auxiliar). Desligada, nada
-/// toca em disco.
+/// O interruptor "Entrar no tailnet" (T7), guardado entre execuções:
+/// `on`/`off` nas configurações do banco. Ausente = desligado.
+pub const KEY_UP: &str = "tailnet.up";
+/// O nome deste aparelho na tela ("Este aparelho", T7). O nó segue
+/// `tyba-<hex>`; a escolha 4 do quadro pede também que o outro lado veja
+/// este nome no pareamento, o que muda o protocolo e ficou para o T7b: por
+/// ora o nome é só local.
+pub const KEY_LABEL: &str = "tailnet.label";
+const LABEL_MAX: usize = 40;
+
+/// O boot sobe o nó só com a flag **e** o interruptor ligados: desligar na
+/// tela vale também para a próxima abertura.
+pub fn boot_up(flag: bool, switch: Option<&str>) -> bool {
+    flag && switch == Some("on")
+}
+
+/// O nome que a pessoa deu a este aparelho, limpo: sem controle nem
+/// espaço nas pontas, até [`LABEL_MAX`] caracteres. Vazio = sem nome (a tela
+/// mostra o do nó). Inválido → `bad_label`.
+pub fn clean_device_label(raw: &str) -> Result<Option<String>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.chars().count() > LABEL_MAX || t.chars().any(|c| c.is_control()) {
+        return Err("bad_label".into());
+    }
+    tyba_ptyd::protocol::clean_label(Some(t.to_string()))
+        .map(Some)
+        .ok_or_else(|| "bad_label".into())
+}
+
+fn remember(app: &AppHandle, key: &str, value: &str) {
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        if let Err(e) = state.store.set_setting(key, value) {
+            eprintln!("[tyba] tailnet: não gravou {key} ({e})");
+        }
+    }
+}
+
+fn recall(app: &AppHandle, key: &str) -> Option<String> {
+    app.try_state::<crate::AppState>()?
+        .store
+        .get_setting(key)
+        .ok()
+        .flatten()
+}
+
+/// A flag mudou no `config.toml` (o `emit_config_changes` do `lib.rs`).
+/// Cada mudança solta uma thread, mas elas passam uma por vez
+/// ([`Service::apply_flag`]) e cada uma lê a flag **atual** da config: duas
+/// mudanças seguidas que rodam fora de ordem acabam no valor do fim.
+pub fn flag_changed(app: &AppHandle, config: crate::config::SharedConfig) {
+    let Ok(s) = service(app) else { return };
+    let keep = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("tailnet-flag".into())
+        .spawn(move || {
+            let current = || {
+                super::enabled(
+                    config
+                        .get(crate::config::schema::KEY_EXPERIMENTAL_TAILNET)
+                        .as_deref(),
+                )
+            };
+            let switch = || recall(&keep, KEY_UP).as_deref() == Some("on");
+            if let Err(e) = s.apply_flag(&current, &switch) {
+                eprintln!("[tyba] tailnet: o nó não subiu ({})", redact(&e));
+            }
+        });
+}
+
+/// O nome de um aparelho pareado (`tailnet:<chave>`) para quem procura o
+/// Host de uma sessão pelo `host_id`. `None` sem o serviço ou fora da lista.
+pub fn device_name(app: &AppHandle, host_id: &str) -> Option<String> {
+    service(app).ok()?.device_name(host_id)
+}
+
+/// Monta o serviço e o põe no estado. Com a flag e o interruptor ligados
+/// ([`boot_up`]), sobe o nó numa thread (o boot não espera o Keychain nem o
+/// auxiliar). Flag desligada: nada toca em disco.
 pub fn install(app: &AppHandle, enabled: bool) {
+    let up = boot_up(enabled, recall(app, KEY_UP).as_deref());
     // Sem pasta de dados (sem `HOME`), caminho vazio: a pasta do nó não
     // abre e a primeira ação falha, sem cair num temporário.
     let base = base_dir().unwrap_or_default();
@@ -97,7 +176,7 @@ pub fn install(app: &AppHandle, enabled: bool) {
         };
     });
     app.manage(Tailnet(service.clone()));
-    if enabled {
+    if up {
         let _ = std::thread::Builder::new()
             .name("tailnet-boot".into())
             .spawn(move || {
@@ -162,14 +241,63 @@ pub async fn tailnet_status(app: AppHandle) -> Result<Status, AppError> {
     blocking(app, |s| Ok(s.status())).await
 }
 
+/// O interruptor ligado: sobe o nó e lembra para o próximo boot.
 #[tauri::command]
 pub async fn tailnet_start(app: AppHandle) -> Result<Status, AppError> {
-    blocking(app, |s| s.start().map(|()| s.status())).await
+    let keep = app.clone();
+    blocking(app, move |s| {
+        s.start()?;
+        remember(&keep, KEY_UP, "on");
+        Ok(s.status())
+    })
+    .await
 }
 
+/// O interruptor desligado: para o nó (sem sair do tailnet) e lembra.
 #[tauri::command]
 pub async fn tailnet_stop(app: AppHandle) -> Result<Status, AppError> {
-    blocking(app, |s| s.stop().map(|()| s.status())).await
+    let keep = app.clone();
+    blocking(app, move |s| {
+        s.stop()?;
+        remember(&keep, KEY_UP, "off");
+        Ok(s.status())
+    })
+    .await
+}
+
+/// "Sair do tailnet" (T1f): o interruptor fica desligado depois.
+#[tauri::command]
+pub async fn tailnet_logout(app: AppHandle) -> Result<Status, AppError> {
+    let keep = app.clone();
+    blocking(app, move |s| {
+        remember(&keep, KEY_UP, "off");
+        s.logout()?;
+        Ok(s.status())
+    })
+    .await
+}
+
+/// "Recomeçar lista" (T2c), só depois de um `pairings_*`.
+#[tauri::command]
+pub async fn tailnet_reset_pairings(app: AppHandle) -> Result<(), AppError> {
+    blocking(app, |s| s.reset_pairings()).await
+}
+
+/// O nome deste aparelho na tela; `None` = o do nó.
+#[tauri::command]
+pub async fn tailnet_label(app: AppHandle) -> Result<Option<String>, AppError> {
+    service(&app)?;
+    let label = recall(&app, KEY_LABEL);
+    Ok(label.and_then(|l| clean_device_label(&l).ok().flatten()))
+}
+
+/// "Renomear": grava o nome limpo (vazio apaga).
+#[tauri::command]
+pub async fn tailnet_set_label(app: AppHandle, label: String) -> Result<Option<String>, AppError> {
+    service(&app)?;
+    let clean = clean_device_label(&label).map_err(app_error)?;
+    remember(&app, KEY_LABEL, clean.as_deref().unwrap_or(""));
+    Ok(clean)
 }
 
 #[tauri::command]
@@ -262,6 +390,32 @@ pub async fn tailnet_device_sessions(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// O boot só sobe o nó com a flag e o interruptor ligados.
+    #[test]
+    fn boot_needs_the_flag_and_the_switch() {
+        assert!(boot_up(true, Some("on")));
+        assert!(!boot_up(true, Some("off")));
+        assert!(!boot_up(true, None), "padrão: desligado");
+        assert!(!boot_up(false, Some("on")), "sem a flag, nunca");
+    }
+
+    #[test]
+    fn device_label_is_trimmed_bounded_and_clean() {
+        assert_eq!(
+            clean_device_label("  studio-mac "),
+            Ok(Some("studio-mac".into()))
+        );
+        assert_eq!(clean_device_label("   "), Ok(None));
+        assert_eq!(
+            clean_device_label("Mac do estúdio"),
+            Ok(Some("Mac do estúdio".into()))
+        );
+        assert!(clean_device_label("a\u{7}b").is_err());
+        assert!(clean_device_label("a\nb").is_err());
+        assert!(clean_device_label(&"x".repeat(41)).is_err());
+        assert!(clean_device_label("\u{202e}evil").is_err(), "bidi");
+    }
 
     /// S6: o boot que morre entre religar o registro e o `restore_on_boot`
     /// do Orbit abre o `ready`, mas o portão não serve o registro; nem o

@@ -5,6 +5,7 @@ import {
   CaretDown,
   CaretRight,
   CircleNotch,
+  Devices,
   DotsThree,
   FolderPlus,
   FolderSimple,
@@ -60,7 +61,11 @@ import {
   type HostGroup,
   type HostGroupInput,
   type SessionId,
+  onTailnetState,
+  tailnetStatus,
+  type TailnetStatus,
 } from "@/lib/ipc";
+import { TailnetPairDialog } from "@/components/settings/TailnetPair";
 import {
   ColorPicker,
   FormField,
@@ -249,6 +254,21 @@ function GroupDialog({
   );
 }
 
+/** O nó deste aparelho quando o tailnet está de pé; `null` sem a flag ou fora. */
+function useTailnetRunning(): string | null {
+  const [node, setNode] = useState<string | null>(null);
+  useEffect(() => {
+    const apply = (s: TailnetStatus) =>
+      setNode(s.enabled && s.node.state === "running" ? (s.hostname ?? null) : null);
+    tailnetStatus()
+      .then(apply)
+      .catch(() => setNode(null));
+    const off = onTailnetState(apply);
+    return () => void off.then((f) => f());
+  }, []);
+  return node;
+}
+
 export function ConnectionsView({
   onConnect,
   connectingHostIds,
@@ -262,6 +282,9 @@ export function ConnectionsView({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  // "Parear aparelho" (T3, quem pede): só com o nó do tailnet de pé.
+  const tailnet = useTailnetRunning();
+  const [pairing, setPairing] = useState(false);
   const [confirmingDeleteHost, setConfirmingDeleteHost] = useState<
     string | null
   >(null);
@@ -649,6 +672,12 @@ export function ConnectionsView({
             aria-label={t("connectionsFilter")}
             className="w-[220px]"
           />
+          {tailnet && (
+            <Button size="sm" variant="outline" onClick={() => setPairing(true)}>
+              <Devices />
+              {t("tailnetPairDeviceShort")}
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"
@@ -663,6 +692,14 @@ export function ConnectionsView({
           </Button>
         </span>
       </header>
+      {pairing && tailnet && (
+        <TailnetPairDialog
+          side="initiate"
+          selfName={tailnet}
+          node={tailnet}
+          onClose={() => setPairing(false)}
+        />
+      )}
       <div className="@container flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-[18px]">
 
         {loadError !== null ? (

@@ -58,6 +58,7 @@ import {
 } from "@/lib/notifyPrefs";
 import { ClaudePluginSetting } from "./ClaudePluginSetting";
 import { SshSection } from "./settings/SshSection";
+import { TailnetSection } from "./settings/TailnetSection";
 import { ProfilesSection, type ProfileActions } from "./settings/ProfilesSection";
 import { PermissionsSection } from "./settings/PermissionsSection";
 import { AppIconPicker } from "./AppIconPicker";
@@ -1541,6 +1542,7 @@ export function SettingsView({
                 </SettingLine>
               </SettingGroup>
               <SshSection remote={remote} />
+              <TailnetSection />
               <SettingGroup title={t("settingsEditor")}>
                 <SettingLine label={t("cfgEditor")} hint={editorPath ?? t("cfgEditorHint")}>
                   <Select
