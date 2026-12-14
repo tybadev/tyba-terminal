@@ -54,7 +54,8 @@ import { queueIndicator, reorderIds, slotAt, type QueueTone } from "../lib/promp
 import { toastError } from "../lib/toast";
 import { formatElapsed } from "../lib/agentTree";
 import { useNow } from "./ui/loading";
-import { AgentsPanel, RobotIcon } from "./AgentsPanel";
+import { AgentsPanel } from "./AgentsPanel";
+import { RobotIcon } from "./AgentsSidebar";
 import { PLATE, PLATE_FLOAT, PLATE_LINE } from "./plate";
 import { TurnPanel } from "./TurnPanel";
 import { usePromptQueue } from "./usePromptQueue";
