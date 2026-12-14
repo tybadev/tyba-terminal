@@ -73,6 +73,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WindowControls, WindowResizeEdges } from "./components/WindowChrome";
 import { UpdateToast } from "./components/UpdateToast";
 import { IS_MAC, IS_WINDOWS } from "./lib/platform";
+import { EDITOR_PREF_KEY } from "./lib/fileLinks";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { dropPointToCss, dropText, paneAtPoint } from "./lib/fileDrop";
 import { uiScaleFactor } from "./uiScale";
@@ -219,6 +220,7 @@ import { PrDetailView } from "./components/PrDetailView";
 import { SubagentDetail } from "./components/SubagentViewer";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
+import { PermissionsInvite } from "./components/PermissionsInvite";
 import { SnippetArgsDialog } from "./components/SnippetArgsDialog";
 import { SaveSnippetDialog } from "./components/SaveSnippetDialog";
 import { SnippetSecretDialog } from "./components/SnippetSecretDialog";
@@ -747,7 +749,6 @@ const DETAILS_OVERRIDES_KEY = "pref.session_details";
 const TOOLBAR_PREF_KEY = "pref.toolbar";
 const WORKTREE_DEFAULT_KEY = "pref.worktree_default";
 const FOCUS_HUD_KEY = "pref.focus_hud";
-const EDITOR_PREF_KEY = "pref.editor";
 const REVIEW_AGENT_KEY = "pref.review_agent";
 const DEFAULT_REVIEW_AGENT = "claude";
 const ACCOUNT_NAME_KEY = "pref.account_name";
@@ -8085,6 +8086,7 @@ export default function App() {
           setSshHosts((prev) => prev.map((h) => (h.id === saved.id ? saved : h)));
         }}
       />
+      <PermissionsInvite version={version} />
       <PasteConfirmDialog
         text={pastePrompt?.text ?? null}
         onCancel={() => setPastePrompt(null)}

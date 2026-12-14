@@ -1277,6 +1277,9 @@ export interface ReopenReport {
   skipped_agents: number;
 }
 export const permissionsReopenStale = () => invoke<ReopenReport>("permissions_reopen_stale");
+/** Convite da primeira abertura no Mac: o relatório se ele aparece agora,
+ * `null` nas outras vezes (o core decide e grava que já apareceu). */
+export const permissionsInvite = () => invoke<PermissionsReport | null>("permissions_invite");
 
 /** A janelinha encostada nos Ajustes (quadro PermissoesMac, M2a e M2b): o
  * estado vem pronto do core, a cada segundo. */
@@ -4125,6 +4128,9 @@ export const lspSignature = (
 
 export const lspOpenExternal = (path: string, editor?: string) =>
   invoke<void>("lsp_open_external", { path, editor: editor ?? null });
+
+export const terminalOpenPathExternal = (id: SessionId, path: string, editor?: string) =>
+  invoke<void>("terminal_open_path_external", { id, path, editor: editor ?? null });
 
 export const lspManagedRegistry = () =>
   invoke<LspManagedCard[]>("lsp_managed_registry", {});
