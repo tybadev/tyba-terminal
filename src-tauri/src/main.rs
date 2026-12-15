@@ -39,5 +39,6 @@ fn main() {
     }
     // Só o app: os modos acima rodam dentro de um pane e precisam do env dele.
     tyba_lib::agent::inherited_env::scrub_inherited_session_markers();
+    tyba_lib::apply_linux_webkit_defaults();
     tyba_lib::run()
 }
