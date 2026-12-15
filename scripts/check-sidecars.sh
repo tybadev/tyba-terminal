@@ -71,9 +71,11 @@ extract_appimage() { # <.AppImage> <destino>; sai em <destino>/squashfs-root
 # Bibliotecas que o AppImage não pode levar: têm de casar com o driver
 # gráfico do sistema. A `libwayland` do Ubuntu 22.04 com o Mesa de uma distro
 # nova (Arch, Fedora atual) faz o WebKit morrer com `EGL_BAD_PARAMETER` e a
-# janela não abre (relato na 2.1.0, KDE no Wayland). Quem tira é
-# `scripts/appimage-system-libs.sh`; aqui só se confere.
-APPIMAGE_SYSTEM_LIBS=('libwayland-*')
+# janela não abre (relato na 2.1.0, KDE no Wayland). Saem só as três que o
+# GTK 3 já exige do sistema (quem roda app GTK as tem); a `libwayland-server`
+# fica, porque o `tyba` a pede e distro sem Mesa completo pode não ter.
+# Quem tira é `scripts/appimage-system-libs.sh`; aqui só se confere.
+APPIMAGE_SYSTEM_LIBS=('libwayland-client.so*' 'libwayland-egl.so*' 'libwayland-cursor.so*')
 
 no_system_libs() { # <usr/lib do AppImage extraído>
   local pattern found

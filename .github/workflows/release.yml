@@ -612,6 +612,19 @@ jobs:
         if: "!startsWith(matrix.os, 'windows')"
         run: scripts/check-sidecars.sh "$GITHUB_WORKSPACE/src-tauri/target/${{ matrix.target }}/release/bundle"
 
+      # A janela tem de abrir fora do Ubuntu onde o pacote é montado: a 2.1.0
+      # saiu e não abria no Arch (EGL_BAD_PARAMETER), e ninguém aqui viu.
+      # Distros atuais, sem tela (Xvfb + Mesa por software); falha se o app ou
+      # o WebKit morrerem.
+      - name: Abrir o AppImage em distros atuais (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          set -euo pipefail
+          f=$(find src-tauri/target/${{ matrix.target }}/release/bundle/appimage -maxdepth 1 -name '*.AppImage')
+          for image in archlinux:latest fedora:latest ubuntu:24.04; do
+            scripts/smoke-appimage.sh "$f" "$image"
+          done
+
       - name: Verificar os artefatos do Windows
         if: startsWith(matrix.os, 'windows')
         shell: bash
