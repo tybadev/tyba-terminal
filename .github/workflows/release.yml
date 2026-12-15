@@ -22,6 +22,10 @@ jobs:
   # gates itself instead of trusting that someone else already did.
   gates:
     uses: ./.github/workflows/gates.yml
+    with:
+      # O teste no macOS só roda quando o release publica macOS (mesma conta do
+      # job `matrix`: dispatch, depois RELEASE_PLATFORMS, depois `all`).
+      macos: ${{ contains(format(',{0},', inputs.platforms || vars.RELEASE_PLATFORMS || 'all'), ',macos,') || (inputs.platforms || vars.RELEASE_PLATFORMS || 'all') == 'all' }}
 
   # The version lives in three manifests. If the tag says v0.2.0 and they still say
   # 0.1.0, Tauri happily builds `Tyba_0.1.0.dmg` and publishes it under the v0.2.0

@@ -104,7 +104,7 @@ git push origin v0.1.0
 
 O que acontece, em ordem:
 
-1. `gates` → `version` (tag × manifestos) → `matrix` (lê `RELEASE_PLATFORMS`).
+1. `gates` → `version` (tag × manifestos) → `matrix` (lê `RELEASE_PLATFORMS`). O teste Rust no runner macOS só entra nos gates quando o release publica macOS (`RELEASE_PLATFORMS` com `macos` ou `all`): sem `.dmg`, ele não guarda binário nenhum, e a fila de macOS arm64 do GitHub já segurou o `dry-v2.1.1` três vezes sem runner. O macOS segue coberto pelo gate local no Mac antes do merge.
 2. **Pausa ou não pausa, conforme a plataforma** — e a diferença importa:
    - **`macos` → PAUSA.** O build vai para o Environment `release`, que exige **revisor humano (o dono)**. Aparece como *"Review deployments"* na aba Actions. **Não é bug — é a trava funcionando, e ninguém além do dono aprova.**
    - **`linux`/`windows` → NÃO pausa.** Eles buildam no Environment **`release-unsigned`**, que não tem revisor.

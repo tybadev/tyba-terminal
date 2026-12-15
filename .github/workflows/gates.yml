@@ -11,6 +11,13 @@ name: Gates
 # ran a single test.
 on:
   workflow_call:
+    inputs:
+      # O release passa `false` enquanto não publica macOS: o teste Rust no
+      # runner macOS do GitHub não guarda nenhum binário que vá sair, e a fila
+      # de macOS arm64 já segurou um release inteiro sem runner (dry-v2.1.1).
+      macos:
+        type: boolean
+        default: true
 
 jobs:
   # The repo is public: the whole history is already clonable. A secret committed
@@ -94,7 +101,9 @@ jobs:
       matrix:
         # macOS fora do PR: o gate roda no Mac local antes do push (decisão do
         # dono, 2026-12-08). No push da integração e no agendado os 3 SOs rodam.
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest","windows-latest"]') || fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') }}
+        # No release, só quando ele publica macOS (input `macos`; dono,
+        # 2026-12-15).
+        os: ${{ (github.event_name == 'pull_request' || !inputs.macos) && fromJSON('["ubuntu-latest","windows-latest"]') || fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
