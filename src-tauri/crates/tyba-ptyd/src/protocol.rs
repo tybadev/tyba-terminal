@@ -7,7 +7,7 @@
 use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
-use tyba_redact::invisible;
+use tyba_redact::{invisible, stacked_marks};
 use uuid::Uuid;
 
 /// Sobe quando um lado deixa de entender o outro. App e daemon de versões
@@ -125,7 +125,8 @@ impl AgentEvent {
 /// O `label` que dá para guardar e mostrar: não vazio, até
 /// [`MAX_LABEL_BYTES`], sem caractere de controle e sem os que mudam a ordem
 /// ou somem na tela (bidi, largura zero, separador de linha, preenchedor em
-/// branco) — vai a uma lista na tela de outro app, e um nome que se desenha
+/// branco) e sem pilha de marcas combinantes acima de
+/// [`tyba_redact::MAX_MARKS`] (T8) — vai a uma lista na tela de outro app, e um nome que se desenha
 /// diferente do que é engana quem escolhe a sessão. Fora disso, nenhum: o
 /// nome é enfeite, nunca motivo de recusa. Vale nos dois lados: o daemon
 /// confere o que recebe e o app, o que lê de um daemon de outra máquina.
@@ -134,6 +135,7 @@ pub fn clean_label(label: Option<String>) -> Option<String> {
         !l.trim().is_empty()
             && l.len() <= MAX_LABEL_BYTES
             && !l.chars().any(|c| c.is_control() || invisible(c))
+            && !stacked_marks(l)
     })
 }
 
@@ -555,6 +557,16 @@ pub fn read_frame_within<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gate do T8b, S2: o nome de sessão (que o par manda no `Spawn` e no
+    /// `Label`) com pilha de marcas não é guardado; o birmanês real é.
+    #[test]
+    fn a_session_label_with_stacked_marks_is_dropped() {
+        let zalgo = format!("api{}", "\u{0301}".repeat(tyba_redact::MAX_MARKS + 1));
+        assert_eq!(clean_label(Some(zalgo)), None);
+        let real = "api \u{101C}\u{103B}\u{103E}\u{1031}\u{102C}\u{1037}".to_string();
+        assert_eq!(clean_label(Some(real.clone())), Some(real));
+    }
 
     fn info(exited: Option<Option<i32>>) -> PtyInfo {
         PtyInfo {

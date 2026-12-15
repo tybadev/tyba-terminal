@@ -119,10 +119,13 @@ pub struct Limits {
     pub max_handshaking_per_node: usize,
     /// Conexões no total (em handshake e vivas). Cada ponte viva é uma
     /// conexão com o `tyba-ptyd` local, que tem 256 no total para o app
-    /// daqui também (T8): o portão fica com no máximo um quarto.
+    /// daqui também (T8): o portão fica com menos da metade.
     pub max_total: usize,
     /// Conexões vivas por aparelho (uma de controle, uma por PTY e uma por
-    /// `capture|wait -S`).
+    /// `capture|wait -S`). Folga para as pontes velhas de um cliente que
+    /// caiu e religou: a ponte ociosa não é detectada deste lado (o fd vem
+    /// do auxiliar por socket unix, sem keepalive TCP aqui, e uma aba parada
+    /// não manda nada), gate do T8b.
     pub max_per_device: usize,
     /// Leituras do daemon que o par dispara sem ponte própria (o
     /// `RegistryGet`, a poda de um `Spawn` no teto): taxa por aparelho e
@@ -139,6 +142,9 @@ pub struct Limits {
     /// recebe o anel): o par lento nunca segura a leitura do daemon, e com
     /// ela o PTY daqui (T8, princípio 4).
     pub peer_backlog: usize,
+    /// Quadros à espera de um par lento, como o `OUTBOX_FRAMES` do daemon
+    /// (gate do T8b): quadro de corpo vazio também conta.
+    pub peer_backlog_frames: usize,
     /// Sessões abertas pelo portão, no total e por aparelho.
     pub max_sessions: usize,
     pub max_sessions_per_device: usize,
@@ -158,22 +164,24 @@ impl Default for Limits {
             write_timeout: Duration::from_secs(30),
             max_handshaking: 16,
             max_handshaking_per_node: 2,
-            max_total: 64,
-            max_per_device: 32,
+            max_total: 96,
+            max_per_device: 48,
             // O `events -S` relê a cada 2 s, até 4 por app: 2 por segundo.
             read_rate: Rate {
                 burst: 16.0,
                 per_sec: 4.0,
             },
+            // 3–4 aparelhos com uso real ao mesmo tempo (gate do T8b).
             global_read_rate: Rate {
-                burst: 32.0,
-                per_sec: 8.0,
+                burst: 48.0,
+                per_sec: 16.0,
             },
             // Os 4 `events -S` de um app relendo juntos.
             max_reads_per_device: 4,
-            max_reads: 8,
+            max_reads: 16,
             enter_every: Duration::from_secs(60),
             peer_backlog: 4 << 20,
+            peer_backlog_frames: 1024,
             max_sessions: 16,
             max_sessions_per_device: 8,
             node_rate: Rate {
@@ -846,7 +854,7 @@ impl Gate {
         // Do daemon ao par por uma fila com teto e uma thread que escreve
         // (T8): a leitura do daemon nunca espera o par. Par lento demais = a
         // ponte cai (ver [`Limits::peer_backlog`]).
-        let queue = Arc::new(PeerQueue::new(lim.peer_backlog));
+        let queue = Arc::new(PeerQueue::new(lim.peer_backlog, lim.peer_backlog_frames));
         let writer = {
             let (queue, to_peer, undelivered) =
                 (queue.clone(), to_peer.clone(), undelivered.clone());
@@ -1204,13 +1212,14 @@ fn mask(salt: &[u8; salt::LEN], pid: u32) -> u32 {
 /// [`PeerQueue::push`] e [`PeerQueue::fail`] para o fim da ponte matar.
 struct PeerQueue {
     cap: usize,
+    max_frames: usize,
     state: Mutex<QueueState>,
     ready: std::sync::Condvar,
 }
 
 #[derive(Default)]
 struct QueueState {
-    frames: std::collections::VecDeque<(Frame<Reply>, Vec<uuid::Uuid>)>,
+    frames: std::collections::VecDeque<(Frame<Reply>, Vec<uuid::Uuid>, usize)>,
     bytes: usize,
     /// O par caiu ou ficou para trás: nada mais entra nem sai.
     gone: bool,
@@ -1218,15 +1227,21 @@ struct QueueState {
     closed: bool,
 }
 
-/// O peso de um quadro na fila: o corpo e uma folga para o cabeçalho.
+/// O peso de um quadro na fila: o quadro inteiro como vai ao fio
+/// (tamanhos, cabeçalho e corpo). O cabeçalho conta: o `Ptys` não tem corpo
+/// e pode ser grande (gate do T8b, S1).
 fn queued_size(f: &Frame<Reply>) -> usize {
-    f.body.len() + 256
+    let header = serde_json::to_vec(&f.header)
+        .map(|h| h.len())
+        .unwrap_or(tyba_ptyd::protocol::MAX_HEADER_BYTES as usize);
+    8 + header + f.body.len()
 }
 
 impl PeerQueue {
-    fn new(cap: usize) -> PeerQueue {
+    fn new(cap: usize, max_frames: usize) -> PeerQueue {
         PeerQueue {
             cap,
+            max_frames,
             state: Mutex::default(),
             ready: std::sync::Condvar::new(),
         }
@@ -1240,14 +1255,15 @@ impl PeerQueue {
         if s.gone {
             return Err(born);
         }
-        if !s.frames.is_empty() && s.bytes.saturating_add(size) > self.cap {
+        let full = s.bytes.saturating_add(size) > self.cap || s.frames.len() >= self.max_frames;
+        if !s.frames.is_empty() && full {
             drop(s);
             let mut lost = born;
             lost.extend(self.fail());
             return Err(lost);
         }
         s.bytes += size;
-        s.frames.push_back((f, born));
+        s.frames.push_back((f, born, size));
         self.ready.notify_all();
         Ok(())
     }
@@ -1260,8 +1276,8 @@ impl PeerQueue {
             if s.gone {
                 return None;
             }
-            if let Some((f, born)) = s.frames.pop_front() {
-                s.bytes -= queued_size(&f);
+            if let Some((f, born, size)) = s.frames.pop_front() {
+                s.bytes -= size;
                 return Some((f, born));
             }
             if s.closed {
@@ -1277,7 +1293,7 @@ impl PeerQueue {
         let mut s = lock(&self.state);
         s.gone = true;
         s.bytes = 0;
-        let lost = s.frames.drain(..).flat_map(|(_, born)| born).collect();
+        let lost = s.frames.drain(..).flat_map(|(_, born, _)| born).collect();
         self.ready.notify_all();
         lost
     }

@@ -50,24 +50,55 @@ pub fn invisible(c: char) -> bool {
     )
 }
 
-/// Marcas combinantes (Unicode `M`) seguidas que um texto mostrado mantém.
-/// Texto real empilha até 3 ou 4 (vietnamita decomposto, tibetano); acima
-/// disso é "zalgo", que cobre as linhas vizinhas da tela (T8).
-pub const MAX_MARKS: usize = 4;
+/// Marcas combinantes (Unicode `M`) que um mesmo caractere-base mostrado
+/// mantém. Escrita real chega a 5 ou 6 numa sílaba (birmanês "လျှော့": Mc Mn Mc
+/// Mc Mn; tibetano com subjuntas); acima de 8 é "zalgo", que cobre as linhas
+/// vizinhas da tela (T8). A conta é por caractere-base: os invisíveis no meio
+/// (ZWJ, seletores) não a zeram, senão `marca×4 + ZWJ` repetido passaria.
+pub const MAX_MARKS: usize = 8;
 
-static MARK_RUN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"\p{{M}}{{{},}}", MAX_MARKS + 1)).unwrap());
+static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{M}$").unwrap());
 
-/// Há mais de [`MAX_MARKS`] marcas combinantes seguidas?
-pub fn stacked_marks(text: &str) -> bool {
-    MARK_RUN.is_match(text)
+fn is_mark(c: char) -> bool {
+    let mut buf = [0u8; 4];
+    MARK.is_match(c.encode_utf8(&mut buf))
 }
 
-/// O texto com cada pilha de marcas combinantes cortada em [`MAX_MARKS`].
-pub fn cap_marks(text: &str) -> Cow<'_, str> {
-    MARK_RUN.replace_all(text, |c: &regex::Captures| {
-        c[0].chars().take(MAX_MARKS).collect::<String>()
+/// Cada caractere de `text` e se ele passa de [`MAX_MARKS`] marcas no
+/// caractere-base dele. Os seletores (`FE00–FE0F`, que também são `M`) e os
+/// invisíveis não contam nem zeram a conta.
+fn over_marks(text: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let mut run = 0usize;
+    text.chars().map(move |c| {
+        if composes(c) || invisible(c) {
+            (c, false)
+        } else if is_mark(c) {
+            run += 1;
+            (c, run > MAX_MARKS)
+        } else {
+            run = 0;
+            (c, false)
+        }
     })
+}
+
+/// Algum caractere-base leva mais de [`MAX_MARKS`] marcas combinantes?
+pub fn stacked_marks(text: &str) -> bool {
+    over_marks(text).any(|(_, over)| over)
+}
+
+/// O texto sem as marcas combinantes além de [`MAX_MARKS`] em cada
+/// caractere-base.
+pub fn cap_marks(text: &str) -> Cow<'_, str> {
+    if !stacked_marks(text) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        over_marks(text)
+            .filter(|(_, over)| !over)
+            .map(|(c, _)| c)
+            .collect(),
+    )
 }
 
 /// Começo e fim de um bloco de chave privada: PEM (PKCS#1/#8, EC, OpenSSH,
@@ -299,7 +330,8 @@ mod tests {
     }
 
     /// T8: pilhas de marcas combinantes acima de [`MAX_MARKS`] são cortadas;
-    /// o acento real, o emoji com seletor e o keycap ficam inteiros.
+    /// o acento real, o birmanês, o emoji com seletor e o keycap ficam
+    /// inteiros.
     #[test]
     fn stacked_combining_marks_are_capped() {
         let zalgo = format!("a{}b", "\u{0301}".repeat(40));
@@ -309,7 +341,7 @@ mod tests {
             format!("a{}b", "\u{0301}".repeat(MAX_MARKS))
         );
         // Marcas de tipos diferentes contam juntas.
-        let mixed = "e\u{0301}\u{0302}\u{0323}\u{0308}\u{20DD}\u{0489}x";
+        let mixed = "e\u{0301}\u{0302}\u{0323}\u{0308}\u{20DD}\u{0489}\u{0300}\u{0304}\u{0306}x";
         assert!(stacked_marks(mixed));
         assert_eq!(cap_marks(mixed).chars().count(), 1 + MAX_MARKS + 1);
         for real in [
@@ -318,10 +350,30 @@ mod tests {
             "1\u{FE0F}\u{20E3}", // keycap
             "café",
             "\u{0E01}\u{0E34}\u{0E48}", // tailandês: vogal + tom
+            "Mac \u{101C}\u{103B}\u{103E}\u{1031}\u{102C}\u{1037}", // birmanês, 5 marcas
+            "👩\u{200D}💻 api",
             &format!("x{}", "\u{0301}".repeat(MAX_MARKS)),
         ] {
             assert!(!stacked_marks(real), "{real:?}");
             assert!(matches!(cap_marks(real), Cow::Borrowed(_)), "{real:?}");
+        }
+    }
+
+    /// Gate do T8b, S2: ZWJ ou seletor no meio da pilha não zeram a conta.
+    #[test]
+    fn invisibles_inside_a_stack_do_not_reset_the_count() {
+        for joiner in ["\u{200D}", "\u{FE0F}", "\u{200B}"] {
+            let zalgo = format!(
+                "a{}b",
+                format!("{}{joiner}", "\u{0301}".repeat(4)).repeat(7)
+            );
+            assert!(stacked_marks(&zalgo), "{joiner:?}");
+            let capped = cap_marks(&zalgo);
+            assert_eq!(
+                capped.chars().filter(|c| *c == '\u{0301}').count(),
+                MAX_MARKS,
+                "{joiner:?}"
+            );
         }
     }
 

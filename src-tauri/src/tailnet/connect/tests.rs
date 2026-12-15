@@ -1045,3 +1045,94 @@ fn a_paired_device_captures_and_waits_on_a_pane_of_the_other_one() {
     let _ = local.kill(grid);
     let _ = local.kill(orbit);
 }
+
+/// Gate do T8b, C4, ponta a ponta (daemon real, portão real, cliente pelo
+/// tailnet): o `observe` do `capture|wait -S` não mexe no "visto" do daemon
+/// de lá, nem quando acaba normal (`Detach`) nem quando a ponte cai no meio.
+#[test]
+fn observing_through_the_tailnet_never_moves_what_the_daemon_counts_as_seen() {
+    use crate::daemon::client::{Connector, Seen};
+    use portable_pty::CommandBuilder;
+    use tyba_ptyd::protocol::Sweep;
+
+    let r = Rig::with(Daemon::start_with(true));
+    let local = DaemonClient::connect(&r.daemon.socket).unwrap();
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    cmd.args(["-c", "printf 'OBSERVED_OUT\\r\\n'; sleep 30"]);
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin");
+    let grid = Uuid::new_v4();
+    // A aba daqui fica ligada (largá-la contaria como visto o que levou).
+    let _tab = local
+        .spawn(grid, &cmd, size(24, 80), Sweep::Never, None)
+        .unwrap();
+    // O `seen` que um `Attach` novo daqui recebe, sem mexer nele (sai com
+    // `Detach { processed: 0 }` e espera o `Ok`).
+    let socket = r.daemon.socket.clone();
+    let seen_here = move || {
+        use tyba_ptyd::protocol::{read_frame, write_frame, Frame, Reply, Request};
+        let conn = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        conn.set_read_timeout(Some(WAIT)).unwrap();
+        let mut out = conn.try_clone().unwrap();
+        let mut input = std::io::BufReader::new(conn);
+        let v = tyba_ptyd::protocol::PROTOCOL_VERSION;
+        write_frame(&mut out, &Frame::new(Request::Hello { v })).unwrap();
+        write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id: grid })).unwrap();
+        let mut seen = None;
+        while seen.is_none() {
+            if let Reply::Attached { seen: s, .. } =
+                read_frame::<Reply>(&mut input).unwrap().unwrap().header
+            {
+                seen = Some(s);
+            }
+        }
+        let detach = Request::Detach {
+            seq: 2,
+            id: grid,
+            processed: Some(0),
+        };
+        write_frame(&mut out, &Frame::new(detach)).unwrap();
+        while !matches!(
+            read_frame::<Reply>(&mut input).unwrap().unwrap().header,
+            Reply::Ok { seq: 2 }
+        ) {}
+        seen.unwrap()
+    };
+    let client =
+        DaemonClient::connect_via(Connector::Tailnet(r.dial()), Duration::from_secs(5)).unwrap();
+    // O `List` filtrado põe o id entre os que o par pode tocar.
+    assert!(client.list().unwrap().iter().any(|p| p.id == grid));
+
+    // Até a saída chegar e, depois, um fim normal (`Detach`).
+    let observe_until_output = |cut: bool| {
+        let mut got = Vec::new();
+        let _ = client.observe(grid, &mut |s| {
+            match s {
+                Seen::Ring { bytes, .. } | Seen::Output(bytes) => got.extend_from_slice(bytes),
+                _ => {}
+            }
+            if String::from_utf8_lossy(&got).contains("OBSERVED_OUT") {
+                if cut {
+                    // A ponte cai sem `Detach`.
+                    r.node.cut();
+                    return true;
+                }
+                return false;
+            }
+            true
+        });
+        assert!(String::from_utf8_lossy(&got).contains("OBSERVED_OUT"));
+    };
+    observe_until_output(false);
+    assert_eq!(seen_here(), 0, "o fim normal do observe");
+    observe_until_output(true);
+    let until = Instant::now() + WAIT;
+    while !r.gate.presence().is_empty() {
+        assert!(Instant::now() < until, "a ponte não acabou");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // O daemon solta a conexão do portão logo depois da presença sair.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(seen_here(), 0, "a queda do observe");
+    let _ = local.kill(grid);
+}

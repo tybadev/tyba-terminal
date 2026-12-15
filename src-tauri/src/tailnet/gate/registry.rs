@@ -440,6 +440,16 @@ mod tests {
             peer_text(Some("ok\u{E0072}\u{E006D}\u{2800}\u{1D173}x".into())).as_deref(),
             Some("okx")
         );
+        // Gate do T8b: com ZWJ no meio, a pilha conta inteira; o birmanês
+        // real fica inteiro.
+        let joined = format!("a{}b", "\u{0301}\u{0301}\u{0301}\u{0301}\u{200D}".repeat(7));
+        let kept = peer_text(Some(joined)).unwrap();
+        assert_eq!(
+            kept.chars().filter(|c| *c == '\u{0301}').count(),
+            tyba_redact::MAX_MARKS
+        );
+        let burmese = "\u{101C}\u{103B}\u{103E}\u{1031}\u{102C}\u{1037}";
+        assert_eq!(peer_text(Some(burmese.into())).as_deref(), Some(burmese));
         let zalgo = format!("a{}b", "\u{0301}".repeat(30));
         assert_eq!(
             peer_text(Some(zalgo)),

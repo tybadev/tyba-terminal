@@ -703,8 +703,18 @@ fn load(dir: &OwnedFd) -> Result<(Option<String>, Vec<Device>), String> {
         .take(MAX_FILE + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "pairings_file".to_string())?;
-    let parsed: FileFormat =
+    let mut parsed: FileFormat =
         serde_json::from_slice(&bytes).map_err(|_| "pairings_corrupt".to_string())?;
+    // O nome que o dono de lá deu é só para mostrar, e a regra dele aperta
+    // entre versões (gate do T8b: tags, marcas empilhadas): o que não passa
+    // mais sai na leitura (a tela cai para o nome do nó) em vez de derrubar
+    // a lista inteira. O `name` e o `login` seguem conferidos: o cliente
+    // disca pelo `name` e o `authorize` confere o `login`.
+    for d in &mut parsed.devices {
+        if d.label.as_deref().is_some_and(|l| !label_ok(l)) {
+            d.label = None;
+        }
+    }
     if !READ_VERSIONS.contains(&parsed.version) {
         return Err("pairings_version".into());
     }

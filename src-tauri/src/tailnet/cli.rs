@@ -235,10 +235,22 @@ fn shown(host: &HostRef) -> String {
     host.name.clone().unwrap_or_else(|| host.id.clone())
 }
 
+/// A recusa passageira do portão de lá (taxa ou leituras demais em curso,
+/// [`super::gate::registry::REGISTRY_BUSY`]): repete-se, não é aparelho
+/// perdido (gate do T8b).
+pub fn is_busy(error: &str) -> bool {
+    error.contains(super::gate::registry::REGISTRY_BUSY)
+}
+
+const BUSY: &str = "is busy answering list requests; try again in a moment";
+
 /// A falha de leitura como resposta da CLI.
 fn read_failure(host: &HostRef, failure: ReadFailure) -> ControlResponse {
     let shown = shown(host);
     match failure {
+        ReadFailure::Refused(e) if is_busy(&e) => {
+            ControlResponse::error(EXIT_FAILURE, format!("{shown} {BUSY}"))
+        }
         ReadFailure::Unreachable(e) => ControlResponse::error(
             EXIT_FAILURE,
             format!("could not reach {shown}: {}", clean(&e)),
@@ -750,6 +762,9 @@ pub fn stream_events(
             Ok(l) => l,
             // Quem chamou saiu durante a releitura: nada a avisar.
             Err(_) if !alive() => return,
+            // O portão de lá está ocupado (taxa): tenta de novo na próxima
+            // volta, no mesmo intervalo (gate do T8b).
+            Err(e) if is_busy(&e) => continue,
             Err(_) => {
                 let _ = emit(Pending {
                     kind: "closed",
@@ -1483,8 +1498,18 @@ mod tests {
                 ..Default::default()
             }],
         };
+        let busy = || {
+            Err(format!(
+                "x: {}",
+                super::super::gate::registry::REGISTRY_BUSY
+            ))
+        };
         let mut reads = vec![
             Ok(listing(vec![pane("p1")])),
+            // Gate do T8b, C2: a recusa passageira do portão não fecha o
+            // fluxo; a releitura seguinte segue.
+            busy(),
+            busy(),
             Ok(listing(vec![pane("p1"), pane("p2")])),
             Err("gone".to_string()),
         ]
@@ -1523,6 +1548,18 @@ mod tests {
             &|| false,
         );
         assert_eq!(calls, 0);
+    }
+
+    /// Gate do T8b, C2: `ls -S`/`capture -S` dizem "ocupado, tente de novo"
+    /// quando o portão de lá recusa pela taxa.
+    #[test]
+    fn a_busy_gate_reads_as_busy() {
+        let busy = format!("x: {}", super::super::gate::registry::REGISTRY_BUSY);
+        let r = read_failure(&host(), ReadFailure::Refused(busy));
+        let error = r.error.unwrap();
+        assert!(error.contains(BUSY), "{error}");
+        let r = read_failure(&host(), ReadFailure::Refused("other".into()));
+        assert!(!r.error.unwrap().contains(BUSY));
     }
 
     #[test]

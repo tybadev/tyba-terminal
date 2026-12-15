@@ -732,7 +732,10 @@ fn device_label_counts_chars_and_keeps_composed_emoji() {
 #[test]
 fn device_label_refuses_tag_chars_and_stacked_marks() {
     let zalgo = format!("mac{}", "\u{0301}".repeat(tyba_redact::MAX_MARKS + 1));
+    // Gate do T8b, S2: o ZWJ no meio da pilha não zera a conta.
+    let joined = format!("a{}", "\u{0301}\u{0301}\u{0301}\u{0301}\u{200D}".repeat(7));
     for bad in [
+        joined.as_str(),
         "mac\u{E0072}\u{E006D}",
         "\u{E0001}mac",
         "mac\u{2800}",
@@ -745,10 +748,14 @@ fn device_label_refuses_tag_chars_and_stacked_marks() {
         device_label("Mac do estu\u{0301}dio"),
         Ok(Some("Mac do estu\u{0301}dio".into()))
     );
+    // Gate do T8b, C1: birmanês real (5 marcas numa sílaba) passa.
+    let burmese = "Mac \u{101C}\u{103B}\u{103E}\u{1031}\u{102C}\u{1037}";
+    assert_eq!(device_label(burmese), Ok(Some(burmese.into())));
 }
 
 /// O nome do par vai ao arquivo (versão 2) e volta; a versão 1 (sem nomes)
-/// ainda se lê; um nome fora do formato no arquivo é conteúdo estragado.
+/// ainda se lê; um nome que a regra de agora recusa sai na leitura, sem
+/// derrubar a lista (gate do T8b, S3).
 #[test]
 fn label_is_saved_and_version_one_still_reads() {
     let b = base();
@@ -774,12 +781,21 @@ fn label_is_saved_and_version_one_still_reads() {
     assert_eq!(p.list()[0].label, None);
     drop(p);
 
-    let bad = good.replace("⚙️ studio", "studio\\u202e");
-    std::fs::write(file(b.path()), &bad).unwrap();
-    assert_eq!(
-        Pairings::open(true, b.path()).err().unwrap(),
-        "pairings_corrupt"
-    );
+    let tags: String = "rm"
+        .chars()
+        .map(|c| format!("\\u{:04x}\\u{:04x}", 0xdb40, 0xdc00 + c as u32))
+        .collect();
+    let zalgo = format!("studio{}", "\\u0301".repeat(tyba_redact::MAX_MARKS + 1));
+    for bad_label in ["studio\\u202e".to_string(), format!("studio{tags}"), zalgo] {
+        let bad = good.replace("⚙️ studio", &bad_label);
+        assert_ne!(bad, good);
+        std::fs::write(file(b.path()), &bad).unwrap();
+        let p = Pairings::open(true, b.path()).expect(&bad_label);
+        let list = p.list();
+        assert_eq!(list.len(), 1, "{bad_label}");
+        assert_eq!(list[0].label, None, "{bad_label}");
+        assert_eq!(list[0].stable_node_id, "nPEER");
+    }
 }
 
 /// `pair_labeled` recusa o nome que a leitura recusaria.

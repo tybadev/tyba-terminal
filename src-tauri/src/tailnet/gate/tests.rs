@@ -1746,9 +1746,9 @@ fn the_gate_leaves_most_daemon_connections_to_this_app() {
     let l = Limits::default();
     let daemon = tyba_ptyd::server::MAX_CONNECTIONS;
     // + 3: a poda, o `kill` e os nomes da tela, um de cada por vez.
-    assert!(l.max_total + l.max_reads + 3 <= daemon / 3, "{l:?}");
+    assert!(l.max_total + l.max_reads + 3 <= daemon / 2, "{l:?}");
     assert!(
-        l.max_per_device + l.max_reads_per_device <= daemon / 6,
+        l.max_per_device + l.max_reads_per_device <= daemon / 4,
         "{l:?}"
     );
     assert!(l.max_per_device < l.max_total);
@@ -1776,21 +1776,48 @@ fn the_read_rate_lets_four_event_streams_through_and_stops_a_flood() {
     assert_eq!(passed, l.read_rate.burst as usize);
 }
 
+/// Gate do T8b, S4: a taxa global deixa 4 aparelhos, cada um com 4
+/// `events -S` e um `ls -S` a cada 10 s, passarem juntos por 10 minutos.
+#[test]
+fn the_global_read_rate_lets_four_devices_through() {
+    let l = Limits::default();
+    let rate = RateLimit::new(l.read_rate, l.global_read_rate);
+    let t0 = Instant::now();
+    for tick in 0..300u64 {
+        let now = t0 + Duration::from_secs(tick * 2);
+        for dev in ["d1", "d2", "d3", "d4"] {
+            for _ in 0..4 {
+                assert!(rate.take(dev, now), "{dev} no tick {tick}");
+            }
+            if tick % 5 == 0 {
+                assert!(rate.take(dev, now), "ls de {dev} no tick {tick}");
+            }
+        }
+    }
+}
+
 /// T8: as leituras próprias do daemon que um aparelho dispara têm vagas por
 /// aparelho e no total; a vaga volta no `drop`.
 #[test]
 fn side_reads_are_capped_per_device_and_in_total() {
     let d = FakeDaemon::start();
     let r = rig(d.dial());
-    let (a, b) = (r.peer_key.public(), DeviceKey::generate().unwrap().public());
+    let a = r.peer_key.public();
     let lim = Limits::default();
     let mine: Vec<_> = (0..lim.max_reads_per_device)
         .map(|_| r.gate.side_read(&a).expect("vaga"))
         .collect();
     assert!(r.gate.side_read(&a).is_none(), "teto do aparelho");
-    let theirs: Vec<_> = (0..lim.max_reads - lim.max_reads_per_device)
-        .map(|_| r.gate.side_read(&b).expect("vaga"))
+    // Os outros aparelhos enchem o resto do total.
+    let others: Vec<_> = (0..lim.max_reads / lim.max_reads_per_device - 1)
+        .map(|_| DeviceKey::generate().unwrap().public())
         .collect();
+    let theirs: Vec<_> = others
+        .iter()
+        .flat_map(|o| (0..lim.max_reads_per_device).map(move |_| o))
+        .map(|o| r.gate.side_read(o).expect("vaga"))
+        .collect();
+    assert_eq!(theirs.len() + mine.len(), lim.max_reads);
     let c = DeviceKey::generate().unwrap().public();
     assert!(r.gate.side_read(&c).is_none(), "teto do total");
     drop(theirs);
@@ -2018,4 +2045,46 @@ fn a_slow_peer_is_cut_instead_of_holding_the_daemon() {
     assert!(bytes > 256 << 10, "{bytes}");
     assert!(r.gate.presence().is_empty());
     drop(p);
+}
+
+/// Gate do T8b, S1: a fila do par conta o quadro inteiro (o `Ptys` tem
+/// corpo vazio e cabeçalho grande) e tem teto de quadros; passou de um ou
+/// de outro, o par é dado por perdido e os ids voltam.
+#[test]
+fn the_peer_queue_counts_headers_and_caps_frames() {
+    let ptys = |n: usize| {
+        Frame::new(Reply::Ptys {
+            seq: 1,
+            ptys: (0..n)
+                .map(|i| PtyInfo {
+                    id: Uuid::from_u128(i as u128),
+                    pid: None,
+                    cols: 80,
+                    rows: 24,
+                    exited: None,
+                    meta: None,
+                    sweep: Sweep::Never,
+                    attached: false,
+                    label: Some("x".repeat(200)),
+                })
+                .collect(),
+        })
+    };
+    let one = queued_size(&ptys(16));
+    assert!(one > 16 * 200, "{one}");
+    // Cabem 4 desses; o 5º derruba.
+    let q = PeerQueue::new(4 * one, 1024);
+    for _ in 0..4 {
+        assert!(q.push(ptys(16), vec![]).is_ok());
+    }
+    let born = Uuid::from_u128(0xb0);
+    assert_eq!(q.push(ptys(16), vec![born]), Err(vec![born]));
+    assert!(q.is_gone());
+
+    // Teto de quadros: quadros minúsculos também enchem.
+    let q = PeerQueue::new(usize::MAX, 8);
+    for _ in 0..8 {
+        assert!(q.push(Frame::new(Reply::Ok { seq: 1 }), vec![]).is_ok());
+    }
+    assert!(q.push(Frame::new(Reply::Ok { seq: 1 }), vec![]).is_err());
 }
