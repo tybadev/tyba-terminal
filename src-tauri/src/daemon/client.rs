@@ -564,6 +564,16 @@ fn listen(
 }
 
 /// A conexão de dados de um PTY, já ligada.
+/// O motivo que o portão do tailnet manda antes de fechar no "Derrubar" do
+/// dono de lá (gate do T7b, C1), num `Reply::Error` de `seq` 0: a queda que
+/// vem depois é fim, não rede, e a aba não religa sozinha.
+pub const DROPPED_BY_OWNER: &str = "tailnet_dropped_by_owner";
+
+/// O quadro é o aviso de "Derrubar" do dono de lá ([`DROPPED_BY_OWNER`]).
+fn dropped_by_owner(reply: &Reply) -> bool {
+    matches!(reply, Reply::Error { seq: 0, message } if message == DROPPED_BY_OWNER)
+}
+
 struct Attachment {
     output: Receiver<Vec<u8>>,
     exit: Arc<ExitSlot>,
@@ -581,6 +591,8 @@ struct Attachment {
     cut: Arc<AtomicBool>,
     /// A conexão remota caiu sem `Exit`: ver [`DaemonMaster::dropped`].
     dropped: Arc<AtomicBool>,
+    /// O dono de lá derrubou: ver [`DaemonMaster::held`].
+    held: Arc<AtomicBool>,
     wake: Weak<SyncSender<Vec<u8>>>,
     /// O que segura esta conexão (a ponte): com o master e com a thread.
     keep: Option<Keep>,
@@ -656,6 +668,7 @@ fn attach(
     let data = Arc::new(data);
     let cut = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(false));
     let remote = connector.is_remote();
     let exit = Arc::new(ExitSlot::default());
     let ring_len = ring.len();
@@ -675,6 +688,7 @@ fn attach(
         start,
         cut: Arc::clone(&cut),
         dropped: Arc::clone(&dropped),
+        held: Arc::clone(&held),
         wake: Arc::downgrade(&data),
         keep: keep.clone(),
     };
@@ -689,6 +703,11 @@ fn attach(
             let _out = out;
             let _keep = keep;
             while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                // Só o daemon remoto (o portão do tailnet) derruba assim.
+                if remote && dropped_by_owner(&frame.header) {
+                    held.store(true, Ordering::SeqCst);
+                    continue;
+                }
                 match frame.header {
                     // Depois do corte, o que chega não é do app: volta como
                     // não visto no próximo `attach`. A leitura segue para o
@@ -1326,6 +1345,7 @@ impl DaemonClient {
             start: a.start,
             cut: a.cut,
             dropped: a.dropped,
+            held: a.held,
             wake: a.wake,
             _keep: a.keep,
         };
@@ -1758,6 +1778,7 @@ pub struct DaemonMaster {
     start: Option<u64>,
     cut: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
     wake: Weak<SyncSender<Vec<u8>>>,
     /// O que segura a conexão de dados (a ponte), com a thread dela.
     _keep: Option<Keep>,
@@ -1769,6 +1790,12 @@ impl DaemonMaster {
     /// daemon local é sempre `false` (lá a queda é a saída, D6).
     pub fn dropped(&self) -> bool {
         self.dropped.load(Ordering::SeqCst)
+    }
+
+    /// A queda foi o "Derrubar" do dono de lá ([`DROPPED_BY_OWNER`]): a aba
+    /// não religa sozinha.
+    pub fn held(&self) -> bool {
+        self.dropped() && self.held.load(Ordering::SeqCst)
     }
 
     /// O daemon desta sessão, opaco (para a volta e o kill depois da queda
@@ -2117,6 +2144,20 @@ fn start_daemon() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gate do T7b, C1: só o aviso do portão, de `seq` 0 e com o motivo
+    /// exato, conta como "Derrubar"; qualquer outro erro é erro.
+    #[test]
+    fn only_the_gate_notice_is_dropped_by_owner() {
+        let notice = |seq, message: &str| Reply::Error {
+            seq,
+            message: message.into(),
+        };
+        assert!(dropped_by_owner(&notice(0, DROPPED_BY_OWNER)));
+        assert!(!dropped_by_owner(&notice(3, DROPPED_BY_OWNER)));
+        assert!(!dropped_by_owner(&notice(0, "outro erro")));
+        assert!(!dropped_by_owner(&Reply::Ok { seq: 0 }));
+    }
 
     fn reader(output: Receiver<Vec<u8>>) -> DaemonReader {
         DaemonReader {

@@ -61,15 +61,30 @@ pub enum Event {
     Pairing(PairingEvent),
     /// A lista de aparelhos mudou: a tela relê [`Service::devices`].
     Devices,
-    /// As sessões abertas por aparelhos mudaram: a tela relê
-    /// [`Service::here`].
+    /// As sessões abertas por aparelhos (ou em que um aparelho está) mudaram:
+    /// a tela relê [`Service::here`].
     Here,
+    /// Um aparelho entrou numa sessão deste lado (T7b, escolha 25): o aviso
+    /// do SO.
+    Entered(Entered),
+}
+
+/// "work-laptop entrou em claude · tyba-service".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entered {
+    pub session_id: uuid::Uuid,
+    /// O nome do aparelho (o que o dono deu lá, ou o do nó).
+    pub device: String,
+    /// O nome da sessão no daemon, se houver.
+    pub label: Option<String>,
 }
 
 pub const EVENT_STATE: &str = "tailnet://state";
 pub const EVENT_PAIRING: &str = "tailnet://pairing";
 pub const EVENT_DEVICES: &str = "tailnet://devices";
 pub const EVENT_HERE: &str = "tailnet://here";
+pub const EVENT_ENTERED: &str = "tailnet://entered";
 
 impl Event {
     pub fn name(&self) -> &'static str {
@@ -78,6 +93,7 @@ impl Event {
             Event::Pairing(_) => EVENT_PAIRING,
             Event::Devices => EVENT_DEVICES,
             Event::Here => EVENT_HERE,
+            Event::Entered(_) => EVENT_ENTERED,
         }
     }
 }
@@ -118,7 +134,11 @@ pub enum Phase {
     #[serde(rename_all = "camelCase")]
     Sas {
         code: String,
+        /// O nome do nó do par no tailnet (do WhoIs).
         peer_name: Option<String>,
+        /// O nome que o dono deu ao aparelho lá, vindo no `HELLO` do
+        /// pareamento (T7b, escolha 4). A tela mostra este antes do do nó.
+        peer_label: Option<String>,
         /// A conta do par, vinda do WhoIs (escolha 4/T3c: "nome · conta").
         peer_login: Option<String>,
     },
@@ -147,7 +167,11 @@ pub struct PairingEvent {
 pub struct DeviceView {
     /// `tailnet:<chave>`: o `host_id` das sessões abertas nele.
     pub id: String,
+    /// O nome do nó no tailnet.
     pub name: Option<String>,
+    /// O nome que o dono deu ao aparelho lá (T7b); a tela mostra este
+    /// primeiro.
+    pub label: Option<String>,
     pub stable_node_id: String,
     pub login: String,
     pub created_at: i64,
@@ -158,13 +182,27 @@ pub struct DeviceView {
     pub connected_here: usize,
 }
 
-/// Uma sessão deste aparelho aberta por outro ("aparelho X nesta sessão").
+/// Uma sessão deste aparelho e um aparelho de fora nela: aberta por ele
+/// (`opened`), com ele ligado agora (`here`), ou os dois ("aparelho X nesta
+/// sessão", T4g; as que caem na revogação, T2b).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HereView {
     pub session_id: uuid::Uuid,
     pub device: String,
+    /// O nome do aparelho (o que o dono deu lá, o do nó, ou o StableNodeID);
+    /// nunca a chave. `None` só se ele saiu da lista no meio.
     pub name: Option<String>,
+    /// A conta do aparelho ("Quem está aqui": `<conta> · desde 14:02`).
+    pub login: Option<String>,
+    /// O nome da sessão no daemon (o que a revogação diz que fecha).
+    pub label: Option<String>,
+    /// O aparelho abriu esta sessão: ela morre se ele for revogado.
+    pub opened: bool,
+    /// O aparelho está ligado a ela agora (vê a tela e pode digitar).
+    pub here: bool,
+    /// Desde quando (segundos Unix), com `here`.
+    pub since: Option<i64>,
 }
 
 /// O `host_id` de um aparelho pareado.
@@ -200,6 +238,7 @@ fn view(d: &Device, pairings: &Pairings) -> DeviceView {
     DeviceView {
         id: device_id(&d.device_pubkey),
         name: d.name.clone(),
+        label: d.label.clone(),
         stable_node_id: d.stable_node_id.clone(),
         login: d.login.clone(),
         created_at: d.created_at,
@@ -273,6 +312,8 @@ pub struct Service {
     flag: Mutex<()>,
     /// O último `pairings_*` da abertura do núcleo (some quando abre).
     list_error: Mutex<Option<String>>,
+    /// O nome deste aparelho, que vai ao outro lado no pareamento (T7b).
+    label: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -300,6 +341,7 @@ impl Service {
             next_attempt: AtomicU64::new(1),
             flag: Mutex::new(()),
             list_error: Mutex::new(None),
+            label: Mutex::new(None),
         })
     }
 
@@ -363,6 +405,15 @@ impl Service {
                 registry: self.deps.registry.clone(),
             },
         )?;
+        let weak = Arc::downgrade(self);
+        gate.on_enter(Some(Arc::new(move |device, session| {
+            if let Some(s) = weak.upgrade() {
+                // O nome da sessão pede o daemon: fora da thread da ponte.
+                let _ = std::thread::Builder::new()
+                    .name("tailnet-entered".into())
+                    .spawn(move || s.entered(device, session));
+            }
+        })));
         let weak = Arc::downgrade(self);
         gate.on_sessions(Some(Arc::new(move || {
             if let Some(s) = weak.upgrade() {
@@ -533,8 +584,8 @@ impl Service {
         r
     }
 
-    /// "Derrubar": as sessões que o aparelho abriu aqui morrem e as conexões
-    /// dele aqui caem; segue pareado.
+    /// "Derrubar" (escolha 24): as conexões dele aqui caem e as sessões
+    /// ficam abertas; segue pareado.
     pub fn drop_device(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let core = self.core()?;
         core.gate.drop_device(&Self::key_of(id)?);
@@ -542,23 +593,84 @@ impl Service {
         Ok(())
     }
 
-    /// As sessões deste aparelho abertas por outros.
+    /// As sessões deste aparelho com um aparelho de fora: as que ele abriu
+    /// ([`Gate::sessions`]) e as em que ele está agora
+    /// ([`Gate::presence`]), uma por (sessão, aparelho), com o nome da
+    /// sessão no daemon.
     pub fn here(self: &Arc<Self>) -> Result<Vec<HereView>, String> {
         let core = self.core()?;
         let devices = core.pairings.list();
-        Ok(core
-            .gate
-            .sessions()
-            .into_iter()
-            .map(|(session_id, key)| HereView {
+        let of = |key: &PublicKey| devices.iter().find(|d| d.device_pubkey == *key);
+        let name = |key: &PublicKey| {
+            of(key).map(|d| {
+                d.label
+                    .clone()
+                    .or_else(|| d.name.clone())
+                    .unwrap_or_else(|| d.stable_node_id.clone())
+            })
+        };
+        let login = |key: &PublicKey| of(key).map(|d| d.login.clone());
+        let mut out: Vec<HereView> = Vec::new();
+        for (session_id, key) in core.gate.sessions() {
+            out.push(HereView {
                 session_id,
                 device: device_id(&key),
-                name: devices
-                    .iter()
-                    .find(|d| d.device_pubkey == key)
-                    .and_then(|d| d.name.clone()),
-            })
-            .collect())
+                name: name(&key),
+                login: login(&key),
+                label: None,
+                opened: true,
+                here: false,
+                since: None,
+            });
+        }
+        for p in core.gate.presence() {
+            let id = device_id(&p.device);
+            match out
+                .iter_mut()
+                .find(|h| h.session_id == p.session && h.device == id)
+            {
+                Some(h) => {
+                    h.here = true;
+                    h.since = Some(p.since);
+                }
+                None => out.push(HereView {
+                    session_id: p.session,
+                    device: id,
+                    name: name(&p.device),
+                    login: login(&p.device),
+                    label: None,
+                    opened: false,
+                    here: true,
+                    since: Some(p.since),
+                }),
+            }
+        }
+        let ids: Vec<uuid::Uuid> = out.iter().map(|h| h.session_id).collect();
+        let labels = core.gate.labels(&ids);
+        for h in &mut out {
+            h.label = labels.get(&h.session_id).cloned();
+        }
+        Ok(out)
+    }
+
+    /// Um aparelho entrou numa sessão: o aviso, com os nomes.
+    fn entered(&self, device: PublicKey, session: uuid::Uuid) {
+        let Some(core) = lock(&self.core).clone() else {
+            return;
+        };
+        let name = core
+            .pairings
+            .list()
+            .into_iter()
+            .find(|d| d.device_pubkey == device)
+            .and_then(|d| d.label.or(d.name))
+            .unwrap_or_else(|| hostname_for(&device));
+        let label = core.gate.labels(&[session]).remove(&session);
+        self.emit(Event::Entered(Entered {
+            session_id: session,
+            device: name,
+            label,
+        }));
     }
 
     /// O conector do cliente para o aparelho `id` (pareado, sem
@@ -749,13 +861,16 @@ impl Service {
             Err(e) => return self.end(id, Err(e)),
         };
         let peer_confirmed = || self.pairing_event(id, Side::Respond, Phase::PeerConfirmed);
+        let label = self.label();
         let ctx = Ctx {
             key: &core.key,
             me: &me,
             peer: &peer,
             store: &core.pairings,
             confirm_timeout: flow::CONFIRM_TIMEOUT,
+            hello_timeout: flow::HELLO_TIMEOUT,
             on_peer_confirm: Some(&peer_confirmed),
+            label: label.as_deref(),
         };
         let r = flow::respond(&window, &ctx, stream, |sas, vp, control| {
             self.sas(id, Side::Respond, sas, vp, control)
@@ -787,14 +902,7 @@ impl Service {
         }
     }
 
-    fn sas(
-        &self,
-        id: u64,
-        side: Side,
-        sas: super::noise::Sas,
-        peer: &super::pairing::VerifiedPeer,
-        control: Control,
-    ) {
+    fn sas(&self, id: u64, side: Side, sas: super::noise::Sas, peer: &flow::Met, control: Control) {
         if let Some(a) = lock(&self.pairing).as_mut().filter(|a| a.id == id) {
             a.control = Some(control);
         }
@@ -804,6 +912,7 @@ impl Service {
             Phase::Sas {
                 code: sas.to_string(),
                 peer_name: peer.name().map(str::to_string),
+                peer_label: peer.label.map(str::to_string),
                 peer_login: Some(peer.login().to_string()),
             },
         );
@@ -862,13 +971,16 @@ impl Service {
         std::io::Write::write_all(&mut stream, &[PAIR_PREFACE])
             .map_err(|e| format!("channel:io:{}", e.kind()))?;
         let peer_confirmed = || self.pairing_event(id, Side::Initiate, Phase::PeerConfirmed);
+        let label = self.label();
         let ctx = Ctx {
             key: &core.key,
             me: &me,
             peer: &peer,
             store: &core.pairings,
             confirm_timeout: flow::CONFIRM_TIMEOUT,
+            hello_timeout: flow::HELLO_TIMEOUT,
             on_peer_confirm: Some(&peer_confirmed),
+            label: label.as_deref(),
         };
         flow::initiate(&ctx, stream, |sas, vp, control| {
             self.sas(id, Side::Initiate, sas, vp, control)
@@ -894,7 +1006,7 @@ impl Service {
     /// O miolo do `pair_cancel`, sem abrir o núcleo (o `stop` e o desligar
     /// da flag cancelam também).
     fn cancel_attempt(self: &Arc<Self>, id: u64) -> Result<(), String> {
-        let idle_window = {
+        let ends_now = {
             let mut slot = lock(&self.pairing);
             let a = slot.as_mut().filter(|a| a.id == id).ok_or("no_attempt")?;
             a.cancelled = true;
@@ -913,10 +1025,15 @@ impl Service {
                     false
                 }
                 Some(_) => true,
-                None => false,
+                // Quem disca ainda no `dial` (sem conexão): o auxiliar pode
+                // levar até o prazo do `dial` para voltar, e a tela não
+                // espera (gate do T7a). A tentativa acaba agora; o `dial`
+                // que voltar depois acha outra (ou nenhuma) no lugar e larga
+                // a conexão sem um byte (`initiate`).
+                None => a.conn.is_none(),
             }
         };
-        if idle_window {
+        if ends_now {
             self.end(id, Err("cancelled".into()));
         }
         Ok(())

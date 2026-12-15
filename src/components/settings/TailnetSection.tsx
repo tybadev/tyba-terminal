@@ -47,10 +47,14 @@ import {
 import { openExternalUrl, writeClipboardText } from "../../lib/clipboard";
 import { translateError } from "../../lib/errors";
 import {
+  LABEL_MAX,
   MAX_DEVICES,
   connectedDevices,
   daysUntil,
+  deviceName,
   deviceState,
+  labelLength,
+  revokedSessions,
   failureReason,
   nodeFailureKey,
   pairingsBroken,
@@ -183,6 +187,69 @@ function ConfirmDialog({
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * "Revogar X?" (quadro T2c): nomeia as sessões que ele abriu aqui, que
+ * fecham, e o botão diz o número. O mesmo em Configurações e em Conexões.
+ */
+export function TailnetRevokeDialog({
+  device,
+  here,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  device: TailnetDevice;
+  here: TailnetHere[];
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  // As que caem: as que ele abriu aqui, pelo nome (gate do T7a).
+  const closing = revokedSessions(here, device.id);
+  const named = closing.flatMap((h) => (h.label ? [h.label] : []));
+  return (
+    <ConfirmDialog
+      icon={Prohibit}
+      title={t("tailnetRevokeTitle", { name: deviceName(device) })}
+      body={t("tailnetRevokeBody")}
+      busy={busy}
+      confirm={
+        closing.length > 0 ? t("tailnetRevokeConfirmSessions", { count: closing.length }) : t("tailnetRevoke")
+      }
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+      items={[
+        ...(device.connectedHere > 0 ? [{ icon: LinkBreak, text: t("tailnetRevokeDrops") }] : []),
+        ...(closing.length > 0
+          ? [
+              {
+                icon: X,
+                text:
+                  named.length === closing.length ? (
+                    <>
+                      {t("tailnetRevokeSessionsNamed", { count: closing.length })}{" "}
+                      {named.map((n, i) => (
+                        <span key={i}>
+                          {i > 0 && (i === named.length - 1 ? ` ${t("tailnetAnd")} ` : ", ")}
+                          <span className="font-mono text-tyba-text">{n}</span>
+                        </span>
+                      ))}
+                      .
+                    </>
+                  ) : (
+                    t("tailnetRevokeSessions", { count: closing.length })
+                  ),
+              },
+            ]
+          : []),
+        { icon: Check, text: t("tailnetRevokeKeeps") },
+        { icon: ArrowUpRight, text: t("tailnetRevokeConsole") },
+      ]}
+    />
   );
 }
 
@@ -398,8 +465,11 @@ export function TailnetSection() {
                     <Input
                       autoFocus
                       value={renaming}
-                      maxLength={40}
-                      onChange={(e) => setRenaming(e.target.value)}
+                      // O teto conta `char` como o core (emoji composto
+                      // inteiro), não unidades UTF-16 como o `maxLength`.
+                      onChange={(e) => {
+                        if (labelLength(e.target.value) <= LABEL_MAX) setRenaming(e.target.value);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") saveLabel();
                         if (e.key === "Escape") setRenaming(null);
@@ -449,7 +519,8 @@ export function TailnetSection() {
   })();
 
   const sessionsOf = (id: string) => here.filter((h) => h.device === id).length;
-  const hereSessions = here.length;
+  // Logout fecha as sessões que os aparelhos abriram aqui.
+  const hereSessions = here.filter((h) => h.opened).length;
 
   return (
     <>
@@ -561,7 +632,7 @@ export function TailnetSection() {
                     {devices.map((d) => {
                       const st = deviceState(d);
                       const sessions = sessionsOf(d.id);
-                      const name = d.name ?? d.stableNodeId;
+                      const name = deviceName(d);
                       return (
                         <tr key={d.id} className="[&>td]:border-b [&>td]:border-[var(--tyba-border-soft)] [&:last-child>td]:border-b-0">
                           <td className="py-[9px]">
@@ -648,30 +719,16 @@ export function TailnetSection() {
       )}
 
       {dialog !== null && typeof dialog === "object" && (
-        <ConfirmDialog
-          icon={Prohibit}
-          title={t("tailnetRevokeTitle", { name: dialog.revoke.name ?? dialog.revoke.stableNodeId })}
-          body={t("tailnetRevokeBody")}
+        <TailnetRevokeDialog
+          device={dialog.revoke}
+          here={here}
           busy={busy}
-          confirm={
-            sessionsOf(dialog.revoke.id) > 0
-              ? t("tailnetRevokeConfirmSessions", { count: sessionsOf(dialog.revoke.id) })
-              : t("tailnetRevoke")
-          }
           onCancel={() => setDialog(null)}
           onConfirm={() => {
             const id = dialog.revoke.id;
             setDialog(null);
             run(tailnetRevoke(id).then(loadDevices));
           }}
-          items={[
-            ...(dialog.revoke.connectedHere > 0 ? [{ icon: LinkBreak, text: t("tailnetRevokeDrops") }] : []),
-            ...(sessionsOf(dialog.revoke.id) > 0
-              ? [{ icon: X, text: t("tailnetRevokeSessions", { count: sessionsOf(dialog.revoke.id) }) }]
-              : []),
-            { icon: Check, text: t("tailnetRevokeKeeps") },
-            { icon: ArrowUpRight, text: t("tailnetRevokeConsole") },
-          ]}
         />
       )}
     </>

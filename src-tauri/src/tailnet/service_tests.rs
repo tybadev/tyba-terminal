@@ -493,9 +493,10 @@ fn client_of(server: &Dev, key: Arc<DeviceKey>, base: &Path) -> (TailnetDial, Ar
 }
 
 /// Revogar pelo serviço vai pelo portão: a ponte cai e a sessão que o
-/// aparelho abriu aqui morre no daemon. "Derrubar" faz o mesmo sem revogar.
+/// aparelho abriu aqui morre no daemon. "Derrubar" (escolha 24) só fecha as
+/// conexões: as sessões ficam abertas e seguem dele.
 #[test]
-fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
+fn revoke_kills_the_device_sessions_and_drop_only_disconnects() {
     let daemon = Daemon::start();
     let s = side("nSERVER", None, Some(&daemon));
     running(&s);
@@ -519,10 +520,14 @@ fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
         pixel_height: 0,
     };
 
-    // "Derrubar": a sessão morre, o aparelho segue pareado.
+    // "Derrubar" (T7b, escolha 24): a conexão cai, a sessão fica aberta e
+    // segue dele; o aparelho segue pareado.
     let link = links.connect_tailnet("tailnet:srv", dial.clone()).unwrap();
     let first = uuid::Uuid::new_v4();
-    let _pair = link.client().spawn_tailnet(first, size, None).unwrap();
+    let _pair = link
+        .client()
+        .spawn_tailnet(first, size, Some("build · api".into()))
+        .unwrap();
     assert!(daemon.alive(first));
     // Gate do T6b: o aviso `Here` vem quando a sessão já aparece em
     // `here()` (no `Opening`→`Open`), não só na reserva.
@@ -533,21 +538,50 @@ fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
             .iter()
             .any(|ids| ids.contains(&first))
     });
+    // O `spawn` liga a saída: o aparelho está na sessão agora (T4g).
     wait("aqui", || {
-        s.svc.here().unwrap().iter().any(|h| h.session_id == first)
+        s.svc
+            .here()
+            .unwrap()
+            .iter()
+            .any(|h| h.session_id == first && h.here)
     });
     let here = s.svc.here().unwrap();
+    assert_eq!(here.len(), 1, "um por (sessão, aparelho): {here:?}");
     assert_eq!(here[0].device, client_id);
     assert_eq!(here[0].name.as_deref(), Some("tyba-cli001"));
+    assert!(here[0].login.is_some(), "a conta vai a \"Quem está aqui\"");
+    assert!(here[0].opened && here[0].since.is_some());
+    // O nome da sessão, para a revogação dizer o que fecha (gate do T7a).
+    assert_eq!(here[0].label.as_deref(), Some("build · api"));
+    // O aviso do SO da primeira entrada (escolha 25).
+    wait("aviso de entrada", || {
+        s.events.lock().unwrap().iter().any(|e| {
+            matches!(e, Event::Entered(x) if x.session_id == first
+                && x.device == "tyba-cli001"
+                && x.label.as_deref() == Some("build · api"))
+        })
+    });
     assert!(s.svc.devices().unwrap()[0].connected_here > 0);
     s.svc.drop_device(&client_id).unwrap();
-    wait("derrubada", || !daemon.alive(first));
-    assert!(s.svc.here().unwrap().is_empty());
+    wait("derrubada", || {
+        s.svc.devices().unwrap()[0].connected_here == 0
+    });
+    wait("saiu da sessão", || {
+        s.svc.here().unwrap().iter().all(|h| !h.here)
+    });
+    assert!(daemon.alive(first), "derrubar não fecha a sessão");
+    let here = s.svc.here().unwrap();
+    assert!(
+        here.len() == 1 && here[0].opened && here[0].session_id == first,
+        "segue dele: {here:?}"
+    );
     assert_eq!(s.svc.devices().unwrap().len(), 1, "segue pareado");
     drop(_pair);
     drop(link);
 
-    // Revogar: a sessão nova morre, o aparelho sai e não entra mais.
+    // Revogar: as sessões que ele abriu (a de antes e a nova) morrem, o
+    // aparelho sai e não entra mais.
     wait("link caiu", || {
         links.state("tailnet:srv") != Some(LinkState::Up)
     });
@@ -556,12 +590,12 @@ fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
     let _pair = link.client().spawn_tailnet(second, size, None).unwrap();
     assert!(daemon.alive(second));
     assert_eq!(s.svc.revoke(&client_id), Ok(true));
-    wait("revogada", || !daemon.alive(second));
+    wait("revogada", || !daemon.alive(second) && !daemon.alive(first));
     wait("link caiu", || {
         links.state("tailnet:srv") == Some(LinkState::Down)
     });
     assert!(s.svc.devices().unwrap().is_empty());
-    assert!(s.svc.here().unwrap().is_empty());
+    wait("ninguém aqui", || s.svc.here().unwrap().is_empty());
     let ev = s.events.lock().unwrap();
     assert!(ev.iter().any(|e| matches!(e, Event::Devices)));
     assert!(ev.iter().any(|e| matches!(e, Event::Here)));
@@ -615,6 +649,10 @@ fn two_devices_pair_through_the_service() {
         ends: Mutex::default(),
     }));
 
+    // Cada dono deu um nome ao aparelho (escolha 4, T7b): o do outro lado
+    // vem no pareamento. B tem emoji composto.
+    a.svc.set_label(Some("studio-mac".into()));
+    b.svc.set_label(Some("⚙️ work-laptop".into()));
     // Confirmar antes de haver SAS não existe.
     let wa = a.svc.pair_open().unwrap();
     assert_eq!(a.svc.pair_confirm(wa), Err("no_sas".into()));
@@ -626,11 +664,13 @@ fn two_devices_pair_through_the_service() {
         Phase::Sas {
             code: ca,
             peer_name: na,
+            peer_label: ga,
             peer_login: la,
         },
         Phase::Sas {
             code: cb,
             peer_name: nb,
+            peer_label: gb,
             peer_login: lb,
         },
     ) = (sa.phase, sb.phase)
@@ -643,6 +683,10 @@ fn two_devices_pair_through_the_service() {
         (Some("tyba-bbb"), Some("tyba-aaa"))
     );
     assert_eq!((sa.side, sb.side), (Side::Respond, Side::Initiate));
+    assert_eq!(
+        (ga.as_deref(), gb.as_deref()),
+        (Some("⚙️ work-laptop"), Some("studio-mac"))
+    );
     // A conta do par vai junto com o nome (escolha 4/T3c).
     assert_eq!((la.as_deref(), lb.as_deref()), (Some(OWNER), Some(OWNER)));
     a.svc.pair_confirm(wa).unwrap();
@@ -655,6 +699,10 @@ fn two_devices_pair_through_the_service() {
     assert_eq!(da[0].id, device_id(&key_b));
     assert_eq!(db[0].id, device_id(&key_a));
     assert_eq!(db[0].name.as_deref(), Some("tyba-aaa"));
+    // O nome do dono fica gravado ao lado do nome do nó (que disca).
+    assert_eq!(db[0].label.as_deref(), Some("studio-mac"));
+    assert_eq!(da[0].label.as_deref(), Some("⚙️ work-laptop"));
+    assert_eq!(b.svc.device_name(&db[0].id).as_deref(), Some("studio-mac"));
     // O cliente de B já sabe discar A pelo nome que o WhoIs deu.
     let (dial, name) = b.svc.dial_for(&db[0].id).unwrap();
     assert_eq!(
@@ -1294,4 +1342,82 @@ fn the_side_that_has_not_confirmed_sees_the_peer_did() {
     assert!(!pairing(&a.events)
         .iter()
         .any(|p| matches!(p.phase, Phase::PeerConfirmed)));
+}
+
+/// Um nó cujo `dial` fica preso até o teste soltar (o auxiliar esperando
+/// um aparelho que não responde).
+struct SlowDial {
+    me: SelfInfo,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// As outras pontas das conexões entregues, para ver o que chegou nelas.
+    far: Mutex<Vec<UnixStream>>,
+}
+
+impl Dialer for SlowDial {
+    fn me(&self) -> Option<SelfInfo> {
+        Some(self.me.clone())
+    }
+    fn dial(&self, _host: &str, _port: u16) -> Result<(PeerInfo, OwnedFd), String> {
+        let _ = self.release.lock().unwrap().recv();
+        let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+        self.far.lock().unwrap().push(theirs);
+        Ok((whois("nA", "tyba-aaa"), OwnedFd::from(ours)))
+    }
+}
+
+/// Gate do T7a: "Cancelar" de quem pede durante o `dial` acaba a tentativa
+/// na hora (a tela não espera o prazo do `dial`), outra pode começar, e a
+/// conexão que o `dial` entrega depois sai sem um byte.
+#[test]
+fn cancel_during_the_dial_ends_at_once_and_the_late_connection_is_dropped() {
+    let b = side("nB", None, None);
+    running(&b);
+    let (release, rx) = std::sync::mpsc::channel();
+    let slow = Arc::new(SlowDial {
+        me: self_info("nB"),
+        release: Mutex::new(rx),
+        far: Mutex::default(),
+    });
+    b.svc.set_dialer(slow.clone());
+    let id = b.svc.pair_dial("tyba-aaa").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let t = Instant::now();
+    b.svc.pair_cancel(id).unwrap();
+    let end = wait_phase(&b.events, |p| matches!(p, Phase::Failed { .. }));
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(
+        (end.attempt, end.phase),
+        (
+            id,
+            Phase::Failed {
+                code: "cancelled".into()
+            }
+        )
+    );
+    // O lugar ficou livre: outra tentativa começa (e é cancelada também).
+    let again = b.svc.pair_dial("tyba-aaa").unwrap();
+    assert_ne!(again, id);
+    b.svc.pair_cancel(again).unwrap();
+    // Os dois `dial` voltam agora: nenhum byte vai ao outro lado e nada
+    // mais aparece sobre as duas tentativas.
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while slow.far.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "os dois dial voltaram");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // As duas conexões atrasadas fecham sem um byte.
+    for far in std::mem::take(&mut *slow.far.lock().unwrap()) {
+        // No macOS dá EINVAL com o outro lado já fechado (a leitura volta EOF).
+        let _ = far.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 8];
+        assert_eq!(std::io::Read::read(&mut &far, &mut buf).unwrap(), 0);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let ends = pairing(&b.events)
+        .into_iter()
+        .filter(|p| matches!(p.phase, Phase::Failed { .. } | Phase::Paired { .. }))
+        .count();
+    assert_eq!(ends, 2, "um fim por tentativa: {:?}", pairing(&b.events));
 }

@@ -186,6 +186,15 @@ fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>, alive: &Mutex<Vec<Uui
                 line_echo: Some(true),
             },
             Request::Write { seq, .. } => Reply::Ok { seq },
+            Request::Attach { seq, id } => Reply::Attached {
+                seq,
+                id,
+                exited: None,
+                seen: 0,
+                lost: 0,
+                start: None,
+            },
+            Request::Detach { seq, .. } => Reply::Ok { seq },
             Request::RegistryGet { seq } => {
                 let body = serde_json::to_vec(&fake_registry()).unwrap();
                 let version = tyba_ptyd::protocol::RegistryVersion {
@@ -1570,4 +1579,159 @@ fn a_daemon_without_registry_is_a_fixed_refusal() {
     );
     drop(p);
     assert_eq!(join(h), End::Dropped);
+}
+
+// --- quem está aqui (T7b) ------------------------------------------------------
+
+/// "Aparelho X nesta sessão": o `Attached` que chega ao par põe o aparelho
+/// na sessão (com aviso de entrada só na primeira), o `Detach` o tira, o fim
+/// da ponte também. Vale para a sessão da grade que ele só abriu para ver.
+#[test]
+fn presence_follows_attach_detach_and_the_end_of_the_bridge() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let entered: Arc<Mutex<Vec<(PublicKey, Uuid)>>> = Arc::default();
+    let seen = entered.clone();
+    r.gate
+        .on_enter(Some(Arc::new(move |k, id| lock(&seen).push((k, id)))));
+    let (mut p, h) = dial(&r);
+    p.hello();
+    p.send(Request::List { seq: 1 });
+    assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
+    assert!(r.gate.presence().is_empty());
+
+    p.send(Request::Attach { seq: 2, id: GRID });
+    assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
+    let here = r.gate.presence();
+    assert_eq!(here.len(), 1);
+    assert_eq!(
+        (here[0].session, here[0].device),
+        (GRID, r.peer_key.public())
+    );
+    assert_eq!(*lock(&entered), vec![(r.peer_key.public(), GRID)]);
+    // A sessão da grade não é dele: a revogação não a mataria.
+    assert!(r.gate.sessions().is_empty());
+
+    // Uma segunda conexão do mesmo aparelho na mesma sessão: um só "aqui",
+    // nenhum aviso a mais.
+    let (mut q, hq) = dial(&r);
+    q.hello();
+    q.send(Request::List { seq: 1 });
+    assert!(matches!(q.recv(), Some(Reply::Ptys { .. })));
+    q.send(Request::Attach { seq: 2, id: GRID });
+    assert!(matches!(q.recv(), Some(Reply::Attached { .. })));
+    assert_eq!(r.gate.presence().len(), 1);
+    assert_eq!(lock(&entered).len(), 1);
+
+    p.send(Request::Detach {
+        seq: 3,
+        id: GRID,
+        processed: None,
+    });
+    assert_eq!(p.recv(), Some(Reply::Ok { seq: 3 }));
+    assert_eq!(r.gate.presence().len(), 1, "a outra conexão segue nela");
+    q.sock.shutdown(Shutdown::Both).unwrap();
+    assert_eq!(join(hq), End::Dropped);
+    assert!(r.gate.presence().is_empty(), "a ponte acabou");
+    p.sock.shutdown(Shutdown::Both).unwrap();
+    join(h);
+}
+
+/// "Derrubar" (escolha 24) fecha as conexões do aparelho e deixa as sessões
+/// que ele abriu: seguem dele (a revogação ainda as mata).
+#[test]
+fn drop_device_disconnects_and_keeps_the_sessions() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    p.hello();
+    let id = Uuid::new_v4();
+    assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
+    p.send(Request::Attach { seq: 9, id });
+    assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
+    assert_eq!(r.gate.presence().len(), 1);
+    r.gate.drop_device(&r.peer_key.public());
+    // O motivo chega antes do fim (gate do T7b, C1): o cliente não religa.
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 0,
+            message: crate::daemon::client::DROPPED_BY_OWNER.into(),
+        })
+    );
+    // O fechador do `admit` é o mesmo da revogação: o fim diz isso.
+    assert_eq!(join(h), End::Revoked);
+    assert!(r.gate.presence().is_empty(), "saiu de todas");
+    assert!(!d.seen().iter().any(|q| matches!(q, Request::Kill { .. })));
+    assert_eq!(r.gate.sessions(), vec![(id, r.peer_key.public())]);
+    assert_eq!(r.pairings.list().len(), 1, "segue pareado");
+    let _ = r.gate.revoke(&r.peer_key.public());
+    assert!(d
+        .seen()
+        .iter()
+        .any(|q| matches!(q, Request::Kill { id: k, .. } if *k == id)));
+}
+
+/// O nome das sessões vem do `List` do daemon, limpo (bidi fora) e
+/// redigido; sem daemon, nenhum.
+#[test]
+fn labels_come_from_the_daemon_clean() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    assert!(
+        r.gate.labels(&[GRID]).is_empty(),
+        "o rótulo com bidi da grade não sai"
+    );
+    let (mut p, h) = dial(&r);
+    p.hello();
+    let id = Uuid::new_v4();
+    assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
+    p.sock.shutdown(Shutdown::Both).unwrap();
+    join(h);
+    // O falso não guarda o nome do `Spawn`: nenhum.
+    assert_eq!(r.gate.labels(&[id]).get(&id), None);
+    let none = rig(Arc::new(|| Err(std::io::ErrorKind::NotFound.into())));
+    assert!(none.gate.labels(&[GRID]).is_empty());
+}
+
+/// Gate do T7b, S2: digitar, redimensionar ou matar sem `Attach` também é
+/// estar na sessão; sai no fim da ponte. A revogação não manda o aviso de
+/// "Derrubar" (o par não volta de jeito nenhum).
+#[test]
+fn writing_without_attach_counts_as_here() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let entered: Arc<Mutex<Vec<(PublicKey, Uuid)>>> = Arc::default();
+    let seen = entered.clone();
+    r.gate
+        .on_enter(Some(Arc::new(move |k, id| lock(&seen).push((k, id)))));
+    let (mut p, h) = dial(&r);
+    p.hello();
+    p.send(Request::List { seq: 1 });
+    assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
+    p.send_body(Request::Write { seq: 2, id: GRID }, b"ls\n".to_vec());
+    assert_eq!(p.recv(), Some(Reply::Ok { seq: 2 }));
+    let here = r.gate.presence();
+    assert_eq!(here.len(), 1);
+    assert_eq!(
+        (here[0].session, here[0].device),
+        (GRID, r.peer_key.public())
+    );
+    assert_eq!(*lock(&entered), vec![(r.peer_key.public(), GRID)]);
+    // De novo na mesma sessão: nenhum aviso a mais.
+    p.send(Request::Resize {
+        seq: 3,
+        id: GRID,
+        cols: 100,
+        rows: 30,
+    });
+    let _ = p.recv();
+    assert_eq!(lock(&entered).len(), 1);
+    let _ = r.gate.revoke(&r.peer_key.public());
+    assert!(
+        !matches!(p.recv(), Some(Reply::Error { seq: 0, .. })),
+        "revogar não diz \"derrubado\""
+    );
+    join(h);
+    assert!(r.gate.presence().is_empty(), "a ponte acabou");
 }

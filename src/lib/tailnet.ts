@@ -2,7 +2,16 @@
 // Puro e testado; a regra mora no core (`tailnet::service`), aqui só se
 // escolhe o desenho de cada estado do quadro (T1–T3).
 
-import type { TailnetDevice, TailnetPairingEvent, TailnetStatus } from "./ipc";
+import type {
+  RemoteSession,
+  Session,
+  SessionId,
+  TailnetDevice,
+  TailnetHere,
+  TailnetPairingEvent,
+  TailnetStatus,
+} from "./ipc";
+import { isFinishedStatus } from "./sessionStatus";
 
 /** Os estados do grupo "Tailscale" (quadro T1a–T1e). `hidden`: sem a flag. */
 export type TailnetCard =
@@ -69,6 +78,105 @@ export function connectedDevices(devices: TailnetDevice[]): number {
   return devices.filter((d) => !d.needsRepair && d.connectedHere > 0).length;
 }
 
+/** O nome a mostrar de um aparelho: o que o dono deu lá (T7b), o do nó, ou o id do nó. */
+export function deviceName(d: Pick<TailnetDevice, "label" | "name" | "stableNodeId">): string {
+  return d.label ?? d.name ?? d.stableNodeId;
+}
+
+/** O teto do nome do aparelho no core (`pairing::LABEL_MAX`), em `char`. */
+export const LABEL_MAX = 40;
+
+/**
+ * O tamanho do nome como o core conta (`chars().count()`, pontos de
+ * código), depois de tirar o espaço das pontas. O `maxLength` do `<input>`
+ * conta unidades UTF-16 e recusaria um emoji que o core aceita.
+ */
+export function labelLength(raw: string): number {
+  return Array.from(raw.trim()).length;
+}
+
+/** O prefixo do `hostId` de um aparelho pareado (`remote::link::TAILNET_PREFIX`). */
+export const TAILNET_PREFIX = "tailnet:";
+
+export function isTailnetHost(hostId: string | null | undefined): boolean {
+  return !!hostId && hostId.startsWith(TAILNET_PREFIX);
+}
+
+/** As sessões que a revogação de `device` fecha: as que ele abriu aqui (T2b). */
+export function revokedSessions(here: TailnetHere[], device: string): TailnetHere[] {
+  return here.filter((h) => h.device === device && h.opened);
+}
+
+/** Um aparelho que está aqui agora (T4g, "Quem está aqui"). */
+export interface PresentDevice {
+  device: string;
+  /** `null`: sem nome (a tela diz "aparelho"); nunca a chave crua. */
+  name: string | null;
+  login: string | null;
+  /** Segundos Unix da primeira entrada que ainda vale. */
+  since: number | null;
+  sessions: string[];
+}
+
+/** Os aparelhos ligados a sessões deste lado agora, na ordem de chegada. */
+export function presentDevices(here: TailnetHere[]): PresentDevice[] {
+  const out: PresentDevice[] = [];
+  for (const h of here) {
+    if (!h.here) continue;
+    let d = out.find((x) => x.device === h.device);
+    if (!d) {
+      d = { device: h.device, name: h.name, login: h.login, since: h.since, sessions: [] };
+      out.push(d);
+    }
+    if (h.since !== null && (d.since === null || h.since < d.since)) d.since = h.since;
+    if (!d.sessions.includes(h.sessionId)) d.sessions.push(h.sessionId);
+  }
+  return out.sort((a, b) => (a.since ?? 0) - (b.since ?? 0));
+}
+
+/** "14:02": a hora local de um instante em segundos Unix ("desde 14:02"). */
+export function clockTime(unixSeconds: number): string {
+  const d = new Date(unixSeconds * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Quem está na sessão `id` agora (a faixa e a etiqueta da lateral, T4g). */
+export function presentIn(here: TailnetHere[], id: string): TailnetHere[] {
+  return here.filter((h) => h.here && h.sessionId === id);
+}
+
+/**
+ * As abas daqui abertas em cada aparelho pareado (sessões no daemon de lá,
+ * no ar e não encerradas): o "N sessões" e o "Abrir" do cartão (T4a).
+ */
+export function liveTailnetSessions(sessions: readonly Session[]): Map<string, SessionId[]> {
+  const out = new Map<string, SessionId[]>();
+  for (const s of sessions) {
+    if (s.kind.type !== "remote" || !isTailnetHost(s.kind.host_id)) continue;
+    const live = s.connection === undefined || s.connection === "live";
+    if (!live || isFinishedStatus(s.status)) continue;
+    out.set(s.kind.host_id, [...(out.get(s.kind.host_id) ?? []), s.id]);
+  }
+  return out;
+}
+
+/** O botão do cartão de um aparelho em Conexões (T4a, escolha 14). */
+export type DeviceAction = "open" | "connect" | "pair";
+
+export function deviceAction(d: TailnetDevice, liveTabs: number): DeviceAction {
+  if (d.needsRepair) return "pair";
+  return liveTabs > 0 ? "open" : "connect";
+}
+
+/**
+ * As sessões de lá que "Abrir" lista (T4b): vivas e fora do Orbit (o core já
+ * marca `orbit`; o portão do outro lado nem as manda).
+ */
+export function openableSessions(list: RemoteSession[]): RemoteSession[] {
+  return list.filter((s) => s.alive && !s.orbit);
+}
+
 /** O teto do core (`pairing::MAX_DEVICES`): no 64º, "Parear" desliga. */
 export const MAX_DEVICES = 64;
 
@@ -120,6 +228,8 @@ export interface PairState {
   window: number | null;
   sas: string | null;
   peerName: string | null;
+  /** O nome que o dono deu ao aparelho lá (T7b); mostrar antes do do nó. */
+  peerLabel: string | null;
   /** A conta do par, do WhoIs ("nome · conta", T3c). */
   peerLogin: string | null;
   /** Este lado já confirmou e espera o outro (T3d). */
@@ -139,6 +249,7 @@ export const PAIR_START: PairState = {
   window: null,
   sas: null,
   peerName: null,
+  peerLabel: null,
   peerLogin: null,
   confirmed: false,
   peerConfirmed: false,
@@ -184,6 +295,7 @@ export function pairReducer(state: PairState, action: PairAction): PairState {
             step: "sas",
             sas: e.code,
             peerName: e.peerName,
+            peerLabel: e.peerLabel,
             peerLogin: e.peerLogin,
             confirmed: false,
             peerConfirmed: false,
@@ -263,6 +375,10 @@ export function pairFailure(code: string, side: PairSide): PairFailure {
       title: "tailnetPairPeerCancelledTitle",
       body: "tailnetPairPeerCancelledBody",
     };
+  }
+  if (code === "peer_version") {
+    // O outro aparelho tem um TYBA que pareia de outro jeito (T7b).
+    return { tone: "red", icon: "xCircle", title: "tailnetPairVersionTitle", body: "tailnetPairVersionBody" };
   }
   if (code === "window_expired") {
     return { tone: "amber", icon: "hourglass", title: "tailnetPairExpiredTitle", body: "tailnetPairExpiredBody" };

@@ -1785,6 +1785,18 @@ fn session_exited(app: &AppHandle, id: SessionId) {
             track_host_drop(app, id, Some(daemon), back, decision);
             return;
         }
+        // O "Derrubar" do dono de lá (tailnet, gate do T7b): sem religar
+        // sozinha; o véu diz que foi derrubada lá e oferece "Reconectar".
+        Some(pty::HostExit::Held(daemon)) => {
+            if REMOTE_MARKS.lock().is_detached(id) {
+                state.pty_pool.detach_on_host(id);
+                return;
+            }
+            state.sessions.mark_dropped_by_owner(id);
+            let (back, decision) = crate::remote::back::Back::held(std::time::Instant::now());
+            track_host_drop(app, id, Some(daemon), back, decision);
+            return;
+        }
         Some(pty::HostExit::Quit) => return,
         Some(pty::HostExit::Exited) | None => {}
     }

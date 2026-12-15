@@ -1166,6 +1166,9 @@ impl<F: FnMut(&[u8]) + Send> Tap for F {
 pub enum HostExit {
     /// A conexão caiu sem `Exit`: o processo segue no daemon de lá.
     Dropped(crate::daemon::client::DaemonId),
+    /// O dono de lá derrubou a conexão (o "Derrubar" do tailnet, gate do
+    /// T7b): o processo segue lá, mas a aba não religa sozinha.
+    Held(crate::daemon::client::DaemonId),
     /// O ⌘Q desligou o app: o processo segue lá e o boot religa.
     Quit,
     /// O processo saiu lá.
@@ -3716,6 +3719,20 @@ impl PtyPool {
     /// nada lá: a escrita passa a
     /// dar `NotFound` (a entrada trava) e a fila da aba larga o link dela.
     /// O handle cai fora da trava `ptys` — o link largado pode fazer rede.
+    /// A sessão de host `id` caiu pelo "Derrubar" do dono de lá
+    /// ([`crate::daemon::client::DaemonMaster::held`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn held_on_host(&self, id: PtyId) -> bool {
+        let ptys = self.ptys.lock();
+        ptys.get(&id).is_some_and(|h| {
+            let master: &dyn MasterPty = &*h.master;
+            h.on_host.is_some()
+                && master
+                    .downcast_ref::<crate::daemon::client::DaemonMaster>()
+                    .is_some_and(|m| m.held())
+        })
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn release_dropped(&self, id: PtyId) -> Option<crate::daemon::client::DaemonId> {
         let (handle, daemon) = {
@@ -3752,8 +3769,13 @@ impl PtyPool {
     /// processo: o banco não pode gravar a aba como encerrada.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn host_exit(&self, id: PtyId) -> HostExit {
+        let held = self.held_on_host(id);
         if let Some(daemon) = self.release_dropped(id) {
-            return HostExit::Dropped(daemon);
+            return if held {
+                HostExit::Held(daemon)
+            } else {
+                HostExit::Dropped(daemon)
+            };
         }
         if self.quitting() {
             return HostExit::Quit;

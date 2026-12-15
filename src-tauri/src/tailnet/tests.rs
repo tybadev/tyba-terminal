@@ -472,6 +472,65 @@ fn logout_reaches_the_helper_and_its_exit_is_not_a_failure() {
     );
 }
 
+/// Gate do T7a: com o coordenador lento, o `Logout` espera, e a sondagem
+/// de estado não pode derrubar o auxiliar no meio dele. Aqui o `logout`
+/// nunca responde e todo `status` depois dele falharia: o auxiliar segue
+/// vivo, nenhum `status` sai durante o `Logout`, e o `stop` encerra.
+#[test]
+fn a_slow_logout_is_not_killed_by_the_status_poll() {
+    let base = private_base();
+    let (pid_tx, pid_rx) = mpsc::channel();
+    let (logout_tx, logout_rx) = mpsc::channel();
+    let after = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let polled = after.clone();
+    let mut out = false;
+    let s = script(move |op| match op {
+        "logout" => {
+            out = true;
+            let _ = logout_tx.send(());
+            Reply::Silent
+        }
+        _ if out => {
+            polled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            err("status_failed")
+        }
+        _ => running(),
+    });
+    let node = Arc::new(Node::start_with(
+        on(base.path()),
+        |_| {},
+        fake(base.path().into(), 0, s, pid_tx),
+        FAST,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.me().is_none() {
+        assert!(Instant::now() < deadline, "Running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = pid_rx.recv().unwrap();
+    let n = node.clone();
+    let out = std::thread::spawn(move || n.logout());
+    logout_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("o logout chegou ao auxiliar");
+    // Antes da correção, 4 `status_failed` (20 ms cada) derrubavam o
+    // auxiliar em bem menos que isso.
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        !gone(pid),
+        "a sondagem derrubou o auxiliar no meio do Logout"
+    );
+    assert!(!out.is_finished(), "o Logout ainda espera o coordenador");
+    assert_eq!(
+        after.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nenhuma sondagem durante o Logout"
+    );
+    node.stop();
+    assert_eq!(out.join().unwrap().unwrap_err(), "closed");
+    wait_gone(pid);
+}
+
 #[test]
 fn panic_in_on_change_does_not_leave_the_helper_alive() {
     let base = private_base();
