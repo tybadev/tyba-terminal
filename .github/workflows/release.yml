@@ -184,9 +184,12 @@ jobs:
         run: cargo build -p tyba-ptyd --release --locked --target ${{ matrix.target }}
 
       # Strip ANTES de conferir e de calcular o hash: o que se confere é o que sai.
-      # "Estático" conferido no ELF, não na palavra do `file`: o x86_64 sai como
-      # static-pie e o aarch64 como estático puro. O que importa nos dois é não
-      # haver interpretador (ld.so) nem biblioteca dinâmica pedida. A saída do
+      # "Estático" conferido no ELF, não na palavra do `file`: sem interpretador
+      # (ld.so), sem biblioteca dinâmica pedida e NÃO-PIE (ET_EXEC, sem segmento
+      # DYNAMIC; src-tauri/.cargo/config.toml). O static-pie, padrão do Rust
+      # para musl, tem DYNAMIC: o linuxdeploy do AppImage grava RUNPATH nele e
+      # muda o `tyba-ptyd-local` do tailnet depois do hash (ensaio
+      # dry-v2.0.0-7). A saída do
       # readelf vai para variável antes do grep: `grep -q` num pipe com pipefail
       # pode fechar o pipe cedo, o readelf morre de SIGPIPE e o `if` lê falha
       # onde havia achado. E roda: o runner é da mesma arquitetura, e sem
@@ -207,6 +210,10 @@ jobs:
           fi
           if grep -q NEEDED <<<"$dynamic"; then
             echo "::error::tyba-ptyd pede biblioteca dinâmica"; exit 1
+          fi
+          elf=$(readelf -hW "$bin")
+          if ! grep -Eq 'Type:[[:space:]]+EXEC' <<<"$elf" || grep -q DYNAMIC <<<"$headers"; then
+            echo "::error::tyba-ptyd não saiu não-PIE (ET_EXEC sem DYNAMIC): o linuxdeploy mexeria nele"; exit 1
           fi
           code=0; "$bin" >/dev/null 2>&1 || code=$?
           if [ "$code" -ne 2 ]; then

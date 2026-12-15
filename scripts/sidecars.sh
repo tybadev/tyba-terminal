@@ -7,8 +7,10 @@
 #
 # No Linux o `tyba-ptyd` local é o MUSL ESTÁTICO, o mesmo binário (e o mesmo
 # hash) do daemon remoto do job `ptyd-musl`: o linuxdeploy do AppImage grava
-# `RUNPATH $ORIGIN/../lib` em todo ELF dinâmico de `usr/bin`, e um build gnu
-# mudaria de bytes depois do hash. Estático, ele passa intacto. O release
+# `RUNPATH $ORIGIN/../lib` em todo ELF com seção DYNAMIC de `usr/bin` (build
+# gnu e também o static-pie, padrão do Rust para musl), e ele mudaria de bytes
+# depois do hash. Por isso o musl sai estático não-PIE (ET_EXEC sem DYNAMIC,
+# src-tauri/.cargo/config.toml), como o Go, e passa intacto. O release
 # passa o arquivo já conferido em SIDECAR_LOCAL_PTYD; sem a variável, o
 # script compila o musl aqui (precisa do alvo `*-unknown-linux-musl` no
 # rustup). A conta (passwd) da sessão não depende dele: quem a resolve é o
