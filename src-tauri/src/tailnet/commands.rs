@@ -23,7 +23,11 @@ pub struct Tailnet(pub Arc<Service>);
 /// põe ali com o `tyba-tailnet`, T8). Sem ele, ou sem o hash compilado (build
 /// de dev), o portão recusa sessão nova (sem o agente não há sessão, como sem
 /// o `pre-push`).
-pub const LOCAL_PTYD: &str = "tyba-ptyd";
+///
+/// O nome não é `tyba-ptyd` porque nenhum sidecar pode ter nome de pacote do
+/// workspace: o `tauri-build` copia o `externalBin` para uma pasta onde o
+/// Cargo novo guarda `build/<pacote>/` (ver `scripts/sidecars.sh`).
+pub const LOCAL_PTYD: &str = "tyba-ptyd-local";
 
 /// A pasta de dados privada: a da instância (`TYBA_DATA_DIR`) ou a do
 /// perfil.
@@ -522,5 +526,47 @@ mod tests {
         std::fs::rename(&bin, other.path().join("real")).unwrap();
         std::os::unix::fs::symlink(other.path().join("real"), &bin).unwrap();
         assert!(check(Some(good)).is_err(), "symlink");
+    }
+
+    /// Nenhum sidecar tem nome de pacote do workspace (o `tauri-build` morre
+    /// com `IsADirectory` no layout novo do Cargo, ensaio dry-v2.0.0-4), e os
+    /// nomes que o app procura são os que `scripts/sidecars.sh` põe no bundle.
+    #[test]
+    fn sidecar_names_never_collide_with_workspace_packages() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut manifests = vec![root.join("Cargo.toml")];
+        for e in std::fs::read_dir(root.join("crates")).unwrap() {
+            let m = e.unwrap().path().join("Cargo.toml");
+            if m.exists() {
+                manifests.push(m);
+            }
+        }
+        let packages: Vec<String> = manifests
+            .iter()
+            .filter_map(|m| {
+                let text = std::fs::read_to_string(m).unwrap();
+                let pkg = text.split("[package]").nth(1)?;
+                let line = pkg.lines().find(|l| l.trim_start().starts_with("name"))?;
+                Some(line.split('"').nth(1)?.to_string())
+            })
+            .collect();
+        assert!(packages.contains(&"tyba-ptyd".to_string()), "{packages:?}");
+        for sidecar in [LOCAL_PTYD, super::super::helper::BINARY] {
+            assert!(
+                !packages.iter().any(|p| p == sidecar),
+                "{sidecar} × {packages:?}"
+            );
+        }
+        let script = std::fs::read_to_string(root.join("../scripts/sidecars.sh")).unwrap();
+        for sidecar in [LOCAL_PTYD, super::super::helper::BINARY] {
+            assert!(
+                script.contains(&format!("\"MacOS/{sidecar}\"")),
+                "{sidecar} no macOS"
+            );
+            assert!(
+                script.contains(&format!("\"sidecars/{sidecar}\"")),
+                "{sidecar} no Linux"
+            );
+        }
     }
 }

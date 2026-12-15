@@ -122,6 +122,6 @@ bunx tauri build --bundles app \
   --config src-tauri/tauri.sidecars.conf.json
 ```
 
-As variáveis têm de estar no env do **mesmo** shell do `tauri build` (o `build.rs` recompila quando mudam). Confira antes de instalar: `Contents/MacOS/` do `TYBA Dev.app` leva `tyba-tailnet` e `tyba-ptyd` com os hashes de `src-tauri/sidecars/sidecars.sha256`, e `grep -c -a <hash> "…/Contents/MacOS/tyba"` dá 1 para cada um. Rodar o `sidecars.sh` de novo muda o `tyba-ptyd` (build novo) e pede rebuild do app.
+As variáveis têm de estar no env do **mesmo** shell do `tauri build` (o `build.rs` recompila quando mudam). Confira antes de instalar: `Contents/MacOS/` do `TYBA Dev.app` leva `tyba-tailnet` e `tyba-ptyd-local` (o `tyba-ptyd` local; o nome não pode ser o de um pacote do workspace) com os hashes de `src-tauri/sidecars/sidecars.sha256`, e `grep -c -a <hash> "…/Contents/MacOS/tyba"` dá 1 para cada um. Rodar o `sidecars.sh` de novo muda o `tyba-ptyd` (build novo) e pede rebuild do app.
 
 Os testes não usam rede nem login: o nó é um falso atrás da interface `node`. O teste de integração com tailnet de verdade só roda à mão (`live_test.go`, tags `tailnet_live` mais `$TAILNET_TAGS`).

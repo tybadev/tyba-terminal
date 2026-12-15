@@ -16,7 +16,15 @@
 # `tyba-ptyd` local só roda `_jail`/`_codex`/`_hook`, que leem o env.
 #
 # Saída (src-tauri/, nada versionado):
-#   sidecars/tyba-tailnet-<triplo>, sidecars/tyba-ptyd-<triplo>
+#   sidecars/tyba-tailnet-<triplo>, sidecars/tyba-ptyd-local-<triplo>
+#
+# O nome `tyba-ptyd-local` (e não `tyba-ptyd`) é de propósito: no Linux o
+# `tauri-build` copia cada `externalBin` para `<pasta deduzida do OUT_DIR>/
+# <nome sem o triplo>`, e no layout novo do Cargo (`build/<pacote>/<hash>/
+# out`) essa pasta é `target/<triplo>/release/build/`, onde `tyba-ptyd/` é a
+# pasta do build script do pacote `tyba-ptyd` do workspace: o `remove_file`
+# dele morre com `IsADirectory`. Nenhum sidecar pode ter nome de pacote do
+# workspace (teste em `tailnet::commands`).
 #   sidecars/sidecars.sha256     formato sha256sum; conferência de build, o app
 #                                NÃO lê (a raiz de confiança é o hash compilado)
 #   sidecars/sidecars.env        TYBA_TAILNET_SHA256=… e TYBA_LOCAL_PTYD_SHA256=…
@@ -50,7 +58,7 @@ esac
 rm -rf "$out"
 mkdir -p "$out"
 tailnet="$out/tyba-tailnet-$target"
-ptyd="$out/tyba-ptyd-$target"
+ptyd="$out/tyba-ptyd-local-$target"
 
 GOOS=$goos GOARCH=$goarch "$root/scripts/build-tailnet.sh" "$tailnet"
 
@@ -96,7 +104,7 @@ if [ "$goos" = darwin ]; then
     "macOS": {
       "files": {
         "MacOS/tyba-tailnet": "sidecars/tyba-tailnet-$target",
-        "MacOS/tyba-ptyd": "sidecars/tyba-ptyd-$target"
+        "MacOS/tyba-ptyd-local": "sidecars/tyba-ptyd-local-$target"
       }
     }
   }
@@ -106,7 +114,7 @@ else
   cat > "$tauri/tauri.sidecars.conf.json" <<'EOF'
 {
   "bundle": {
-    "externalBin": ["sidecars/tyba-tailnet", "sidecars/tyba-ptyd"]
+    "externalBin": ["sidecars/tyba-tailnet", "sidecars/tyba-ptyd-local"]
   }
 }
 EOF
