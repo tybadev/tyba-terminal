@@ -493,6 +493,17 @@ jobs:
         with:
           args: --target ${{ matrix.target }} --config ${{ github.workspace }}/src-tauri/tauri.remote-server.conf.json --config ${{ github.workspace }}/src-tauri/tauri.sidecars.conf.json
 
+      # O AppImage não pode levar a `libwayland` do 22.04: com o Mesa de uma
+      # distro nova o WebKit morre com EGL_BAD_PARAMETER e a janela não abre
+      # (2.1.0 no Arch/KDE Wayland). Antes da conferência e dos checksums.
+      - name: AppImage sem bibliotecas do sistema (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          set -euo pipefail
+          for f in src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage; do
+            scripts/appimage-system-libs.sh "$f"
+          done
+
       # Sem env de assinatura: o bundler gera o NSIS (.exe) e o MSI sem certificado
       # Authenticode. Instala, mas o SmartScreen mostra "editor desconhecido" até
       # existir um certificado de code signing. O aviso é aceito de propósito para
@@ -600,6 +611,19 @@ jobs:
       - name: Conferir os sidecars do tailnet dentro do bundle
         if: "!startsWith(matrix.os, 'windows')"
         run: scripts/check-sidecars.sh "$GITHUB_WORKSPACE/src-tauri/target/${{ matrix.target }}/release/bundle"
+
+      # A janela tem de abrir fora do Ubuntu onde o pacote é montado: a 2.1.0
+      # saiu e não abria no Arch (EGL_BAD_PARAMETER), e ninguém aqui viu.
+      # Distros atuais, sem tela (Xvfb + Mesa por software); falha se o app ou
+      # o WebKit morrerem.
+      - name: Abrir o AppImage em distros atuais (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          set -euo pipefail
+          f=$(find src-tauri/target/${{ matrix.target }}/release/bundle/appimage -maxdepth 1 -name '*.AppImage')
+          for image in archlinux:latest fedora:latest ubuntu:24.04; do
+            scripts/smoke-appimage.sh "$f" "$image"
+          done
 
       - name: Verificar os artefatos do Windows
         if: startsWith(matrix.os, 'windows')

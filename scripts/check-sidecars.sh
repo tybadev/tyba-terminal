@@ -49,17 +49,41 @@ extract_rpm() { # <.rpm> <destino>
 # artefato (nem o `--appimage-extract`, que roda o que acabou de sair do
 # bundler e não roda sob emulação): o squashfs começa onde o ELF termina,
 # no fim da tabela de seções.
-extract_appimage() { # <.AppImage> <destino>; sai em <destino>/squashfs-root
+appimage_offset() { # <.AppImage>; imprime onde o squashfs começa
   local header shoff shentsize shnum
-  mkdir -p "$2"
   header=$(readelf -hW "$1") || fail "readelf não leu o cabeçalho de $1"
   shoff=$(awk -F: '/Start of section headers/ { print $2 + 0 }' <<<"$header")
   shentsize=$(awk -F: '/Size of section headers/ { print $2 + 0 }' <<<"$header")
   shnum=$(awk -F: '/Number of section headers/ { print $2 + 0 }' <<<"$header")
   [ "${shoff:-0}" -gt 0 ] && [ "${shentsize:-0}" -gt 0 ] && [ "${shnum:-0}" -gt 0 ] \
     || fail "cabeçalho ELF de $1 sem tabela de seções"
-  unsquashfs -no-progress -q -d "$2/squashfs-root" -o $((shoff + shentsize * shnum)) "$1" >/dev/null \
+  echo $((shoff + shentsize * shnum))
+}
+
+extract_appimage() { # <.AppImage> <destino>; sai em <destino>/squashfs-root
+  local off
+  mkdir -p "$2"
+  off=$(appimage_offset "$1")
+  unsquashfs -no-progress -q -d "$2/squashfs-root" -o "$off" "$1" >/dev/null \
     || fail "unsquashfs não extraiu $1"
+}
+
+# Bibliotecas que o AppImage não pode levar: têm de casar com o driver
+# gráfico do sistema. A `libwayland` do Ubuntu 22.04 com o Mesa de uma distro
+# nova (Arch, Fedora atual) faz o WebKit morrer com `EGL_BAD_PARAMETER` e a
+# janela não abre (relato na 2.1.0, KDE no Wayland). Saem só as três que o
+# GTK 3 já exige do sistema (quem roda app GTK as tem); a `libwayland-server`
+# fica, porque o `tyba` a pede e distro sem Mesa completo pode não ter.
+# Quem tira é `scripts/appimage-system-libs.sh`; aqui só se confere.
+APPIMAGE_SYSTEM_LIBS=('libwayland-client.so*' 'libwayland-egl.so*' 'libwayland-cursor.so*')
+
+no_system_libs() { # <usr/lib do AppImage extraído>
+  local pattern found
+  for pattern in "${APPIMAGE_SYSTEM_LIBS[@]}"; do
+    found=$(find "$1" -name "$pattern" | head -5)
+    [ -z "$found" ] || fail "o AppImage leva biblioteca do sistema ($pattern): $(printf '%s' "$found" | tr '\n' ' ')"
+  done
+  echo "ok: AppImage sem ${APPIMAGE_SYSTEM_LIBS[*]}"
 }
 
 extract_tarball() { # <.tar.gz> <destino>
@@ -115,6 +139,7 @@ main() {
   one f "$bundle/appimage" '*.AppImage'
   extract_appimage "$f" "$x/appimage"
   check "$x/appimage/squashfs-root/usr/bin" AppImage
+  no_system_libs "$x/appimage/squashfs-root/usr/lib"
   one f "$bundle/tarball" '*.tar.gz'
   extract_tarball "$f" "$x/tgz"
   check "$x/tgz/bin" tarball
