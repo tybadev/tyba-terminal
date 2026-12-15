@@ -162,12 +162,14 @@ type Opener =
 #[cfg(unix)]
 const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Teto do `dial` deste lado. **Menor** que o do auxiliar (`dialTimeout` de
-/// 30 s mais o WhoIs de 5 s, até ~40 s com o canal): um `dial` lento desiste
-/// aqui antes de o auxiliar desistir lá. Alinhar os dois prazos fica para o
-/// T8 (gate do T6a).
+/// Teto do `dial` deste lado. **Maior** que o do auxiliar (`dialTimeout` de
+/// 15 s mais o WhoIs de 5 s, `tailnet/server.go`), com 5 s de folga para o
+/// canal (T8): quem faz o trabalho desiste primeiro. Assim o motivo chega
+/// (`dial_failed`/`whois_failed`, não um `timeout` mudo), o auxiliar solta a
+/// vaga dele, e nenhum fd chega depois de ninguém esperar. Este prazo só vale
+/// para um auxiliar travado. Um teste lê o Go e confere a folga.
 #[cfg(unix)]
-const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// O auxiliar dá 15 s ao `Logout` no coordenador; folga para o canal.
 #[cfg(unix)]
@@ -463,9 +465,9 @@ mod session {
             incoming: Option<Incoming>,
         ) -> Result<Session, String> {
             let binary = binary.ok_or("missing")?;
-            helper::verify(binary, expected)?;
+            let verified = helper::verify(binary, expected)?;
             let dir = statedir::prepare(base)?;
-            let (helper, stream) = helper::spawn(binary, dir.path())?;
+            let (helper, stream) = helper::spawn(&verified, dir.path())?;
             Self::attach(helper, stream, dir, register, incoming)
         }
 

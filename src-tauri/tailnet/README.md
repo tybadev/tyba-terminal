@@ -97,12 +97,14 @@ Erros não fatais: `unknown_op`, `bad_args`, `not_up`, `already_up`, `already_li
 
 ## Build e testes
 
-Go `1.27.4`, fixado pela linha `go` do `go.mod`: o `tailscale.com v1.106.5` exige essa versão. Uma diretiva `toolchain go1.27.4` igual seria redundante, e o Go a recusa ("updates to go.mod needed"). O CI usa a versão do `go.mod` com `GOTOOLCHAIN=local`.
+Go `1.27.4`, fixado pela linha `go` do `go.mod`: o `tailscale.com v1.106.5` exige essa versão. Uma diretiva `toolchain go1.27.4` igual seria redundante, e o Go a recusa ("updates to go.mod needed"). O release e o job `tailnet` do CI instalam esse Go do tarball oficial conferido contra o sha256 fixado em `go-toolchain.sha256` (`scripts/install-go.sh`) e rodam com `GOTOOLCHAIN=local`. Subir o Go é mudar o `go.mod` e o `go-toolchain.sha256` no mesmo PR (as linhas saem de `https://go.dev/dl/?mode=json`).
+
+O build que vai no app é o de `scripts/build-tailnet.sh` (a única definição das flags): `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false`, `-ldflags="-s -w -buildid="`, `-mod=readonly`, `go mod verify` antes, e recusa Go diferente do `go.mod`. É **reprodutível**: de outra pasta e com cache vazio sai byte a byte igual (o CI confere para linux e darwin, amd64 e arm64). O release compila, assina no macOS, calcula o sha256 e compila esse hash no app (`TYBA_TAILNET_SHA256`, `scripts/sidecars.sh`); o app só executa o binário da pasta do próprio executável cujo hash bate.
 
 ```
 go vet ./...
 go test -race -tags "$TAILNET_TAGS" ./...
-CGO_ENABLED=0 go build -trimpath -tags "$TAILNET_TAGS" -ldflags="-s -w" -o tyba-tailnet .
+GOOS=darwin GOARCH=arm64 ../../scripts/build-tailnet.sh tyba-tailnet
 ./tyba-tailnet -state /x </dev/null   # sai com 4: passou do build e do env, parou no stdin
 ```
 

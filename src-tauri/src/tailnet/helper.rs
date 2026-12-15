@@ -1,14 +1,21 @@
 //! O processo `tyba-tailnet`: onde fica, conferência do sha256 e spawn.
 //!
 //! - **Integridade:** o sha256 vem compilado no app (`TYBA_TAILNET_SHA256`,
-//!   posto pelo build do release no T8, como o `tyba-ptyd` do R1). O arquivo
-//!   ao lado do executável é só a fonte dos bytes. Arquivo e a pasta **pai**
-//!   têm de ser do usuário (ou root) e sem escrita de grupo/outros; os
-//!   ancestrais acima dela não são conferidos. Divergiu → não executa.
-//!   Limite conhecido: o hash é do arquivo lido, e o `exec` é **pelo
-//!   caminho**, então sobra uma janela entre a conferência e o `exec` para
-//!   quem puder trocar o arquivo ou um ancestral. Executar pelo descritor
-//!   conferido (`fexecve` no Linux) e conferir os ancestrais ficam para o T8.
+//!   posto pelo build do release, T8, como o `tyba-ptyd` do R1). O arquivo
+//!   ao lado do executável é só a fonte dos bytes. [`verify`] confere, nesta
+//!   ordem: arquivo comum (sem seguir symlink); arquivo e pasta **pai** do
+//!   usuário (ou root) e sem escrita de grupo/outros; cada **ancestral** acima
+//!   do pai ([`check_ancestors`]); e o sha256 dos bytes lidos de um fd aberto
+//!   com `O_NOFOLLOW`. Divergiu → não executa (falha fechado; build sem o
+//!   hash é `no_hash`).
+//! - **Executar o que se conferiu:** no Linux o `exec` é pelo fd conferido
+//!   (`/proc/self/fd/<n>`, o `fexecve` da libc): trocar o arquivo ou um
+//!   ancestral depois da conferência não muda o que roda. O macOS não tem
+//!   `fexecve`; lá o `exec` é pelo caminho, e o que fecha a janela entre a
+//!   conferência e o `exec` é a regra dos ancestrais (só eu ou root mexem no
+//!   caminho). Limite registrado: pasta de root com escrita de grupo é aceita
+//!   (`/Applications` é `root:admin 0775`); quem é do grupo `admin` já vira
+//!   root com `sudo`, então não há fronteira a proteger ali.
 //! - **Spawn** pela trait `Sandbox` (princípio 2; passthrough), com o
 //!   socketpair de controle no stdin, **env vazio** e grupo de processo próprio
 //!   (`killpg` ao parar, princípio 9).
@@ -16,7 +23,7 @@
 //! Env vazio, sem exceção: o auxiliar não lê nada do env (a pasta vem por
 //! `-state`, os logs saem por tag, não há `HOME`/`PATH` a resolver) e recusa
 //! subir com qualquer `TS_*`/`TSNET_*`. Consequência registrada: proxy HTTP por
-//! env (`HTTPS_PROXY`) não chega ao coordenador; reavaliar no T8.
+//! env (`HTTPS_PROXY`) não chega ao coordenador.
 
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -30,8 +37,9 @@ use sha2::{Digest, Sha256};
 
 use crate::sandbox::Sandbox;
 
-/// Nome do binário ao lado do executável do app (convenção do `externalBin`
-/// do Tauri, que tira o triplo do nome; o bundle é do T8).
+/// Nome do binário ao lado do executável do app (o bundle do release põe ali,
+/// sem o triplo: `externalBin` no Linux, `macOS.files` no macOS — ver
+/// `scripts/sidecars.sh`).
 pub const BINARY: &str = "tyba-tailnet";
 
 /// Teto do arquivo lido para o hash (o binário tem ~20 MB).
@@ -40,6 +48,12 @@ const MAX_BINARY: u64 = 128 << 20;
 /// O hash compilado; `None` em dev (sem a variável) ou fora do formato.
 pub fn expected() -> Option<[u8; 32]> {
     parse_hex(option_env!("TYBA_TAILNET_SHA256")?)
+}
+
+/// O hash compilado do `tyba-ptyd` local (o `TYBA_BIN` das sessões que o
+/// portão abre), posto pelo mesmo build; `None` em dev.
+pub fn expected_local_ptyd() -> Option<[u8; 32]> {
+    parse_hex(option_env!("TYBA_LOCAL_PTYD_SHA256")?)
 }
 
 /// 64 hex minúsculo, nada mais.
@@ -59,18 +73,62 @@ pub fn bundled_path() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join(BINARY))
 }
 
+/// O binário conferido: o caminho e o fd de onde saíram os bytes do hash.
+/// O [`spawn`] executa pelo fd no Linux.
+pub struct Verified {
+    path: PathBuf,
+    // Fora do Linux não há `fexecve`: o fd não é lido, o `exec` vai pelo
+    // caminho (ver o topo do módulo).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    file: Option<std::fs::File>,
+}
+
+impl Verified {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Um binário qualquer, sem conferência (só testes: scripts de shell no
+    /// papel do auxiliar, que não rodam pelo fd).
+    #[cfg(test)]
+    pub(super) fn unchecked(path: &Path) -> Verified {
+        Verified {
+            path: path.to_path_buf(),
+            file: None,
+        }
+    }
+
+    /// O programa do `exec`: o fd conferido no Linux, o caminho no resto.
+    fn program(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(f) = &self.file {
+            use std::os::fd::AsRawFd;
+            return PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+        }
+        self.path.clone()
+    }
+}
+
 /// Confere o binário antes de executar. Os motivos são os do `Failed`.
-pub fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<(), &'static str> {
+pub fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<Verified, &'static str> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
 
     if std::fs::symlink_metadata(path).is_err() {
         return Err("missing");
     }
     let expected = expected.ok_or("no_hash")?;
     check_owner(path)?;
-    let file = std::fs::File::open(path).map_err(|_| "missing")?;
+    check_ancestors(path.parent().ok_or("binary_perms")?)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| "missing")?;
+    // O fd aberto tem de ser o arquivo conferido acima (nada trocou no meio).
+    check_open(&file, path)?;
     let mut hasher = Sha256::new();
-    let mut reader = file.take(MAX_BINARY + 1);
+    let mut reader = (&file).take(MAX_BINARY + 1);
     let mut buf = vec![0u8; 1 << 16];
     let mut total = 0u64;
     loop {
@@ -88,28 +146,81 @@ pub fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<(), &'static st
     if got != expected {
         return Err("integrity");
     }
+    Ok(Verified {
+        path: path.to_path_buf(),
+        file: Some(file),
+    })
+}
+
+/// Dono eu ou root e sem escrita de grupo/outros.
+fn owner_ok(uid: u32, mode: u32) -> bool {
+    // SAFETY: geteuid não tem pré-condição nem falha.
+    let me = unsafe { libc::geteuid() };
+    (uid == me || uid == 0) && mode & 0o022 == 0
+}
+
+/// O fd aberto é o mesmo arquivo do caminho conferido, comum e com dono e
+/// modo certos.
+fn check_open(file: &std::fs::File, path: &Path) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+
+    let open = file.metadata().map_err(|_| "binary_perms")?;
+    let named = std::fs::symlink_metadata(path).map_err(|_| "binary_perms")?;
+    if !open.file_type().is_file()
+        || !owner_ok(open.uid(), open.mode())
+        || (open.dev(), open.ino()) != (named.dev(), named.ino())
+    {
+        return Err("binary_perms");
+    }
     Ok(())
 }
 
 /// As conferências do binário sem o hash: arquivo comum (sem seguir
 /// symlink), dono eu ou root e sem escrita de grupo/outros, no arquivo e na
-/// pasta. O `tyba-ptyd` local usa o mesmo até o T8 pôr o hash.
+/// pasta.
 pub fn check_owner(path: &Path) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt;
 
     let meta = std::fs::symlink_metadata(path).map_err(|_| "missing")?;
-    // SAFETY: geteuid não tem pré-condição nem falha.
-    let me = unsafe { libc::geteuid() };
-    let safe = |uid: u32, mode: u32| (uid == me || uid == 0) && mode & 0o022 == 0;
-    if !meta.file_type().is_file() || !safe(meta.uid(), meta.mode()) {
+    if !meta.file_type().is_file() || !owner_ok(meta.uid(), meta.mode()) {
         return Err("binary_perms");
     }
     let parent = path.parent().ok_or("binary_perms")?;
     let pmeta = std::fs::symlink_metadata(parent).map_err(|_| "binary_perms")?;
-    if !pmeta.is_dir() || !safe(pmeta.uid(), pmeta.mode()) {
+    if !pmeta.is_dir() || !owner_ok(pmeta.uid(), pmeta.mode()) {
         return Err("binary_perms");
     }
     Ok(())
+}
+
+/// Os ancestrais de `dir` (a pasta do binário), do caminho canônico até `/`:
+/// cada um é pasta, do usuário ou de root, e ninguém de fora troca o que tem
+/// dentro. Escrita de outros só com o sticky bit (`/tmp`: ninguém renomeia o
+/// que não é dele, e o próximo componente já é meu ou de root). Escrita de
+/// grupo só em pasta de root (`/Applications`, `root:admin 0775`: o grupo
+/// `admin` já é root por `sudo`).
+pub fn check_ancestors(dir: &Path) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid não tem pré-condição nem falha.
+    let me = unsafe { libc::geteuid() };
+    // O kernel segue os links do caminho (`/var` → `/private/var` no macOS):
+    // confere o que ele de fato atravessa.
+    let canonical = std::fs::canonicalize(dir).map_err(|_| "binary_perms")?;
+    for a in canonical.ancestors() {
+        let m = std::fs::symlink_metadata(a).map_err(|_| "binary_perms")?;
+        if !m.is_dir() || !ancestor_ok(me, m.uid(), m.mode()) {
+            return Err("binary_perms");
+        }
+    }
+    Ok(())
+}
+
+fn ancestor_ok(me: u32, uid: u32, mode: u32) -> bool {
+    let root = uid == 0;
+    let world_ok = mode & 0o002 == 0 || mode & 0o1000 != 0;
+    let group_ok = mode & 0o020 == 0 || root;
+    (root || uid == me) && world_ok && group_ok
 }
 
 /// Recusa nome de env que o auxiliar recusaria (e que nunca deve sair daqui).
@@ -237,20 +348,23 @@ fn control_pair() -> std::io::Result<(UnixStream, OwnedFd)> {
     Ok((core, child.into()))
 }
 
-/// Sobe o auxiliar com `-state <pasta>` e env vazio; devolve o processo e a
-/// ponta do core do canal.
-pub fn spawn(binary: &Path, state: &Path) -> Result<(Helper, UnixStream), &'static str> {
+/// Sobe o auxiliar conferido com `-state <pasta>` e env vazio; devolve o
+/// processo e a ponta do core do canal.
+pub fn spawn(binary: &Verified, state: &Path) -> Result<(Helper, UnixStream), &'static str> {
     spawn_with(binary, state, &[], false)
 }
 
 /// `env`/`allow_ts` só nos testes: provam que o próprio auxiliar recusa `TS_*`.
 pub(super) fn spawn_with(
-    binary: &Path,
+    verified: &Verified,
     state: &Path,
     env: &[(&str, &str)],
     allow_ts: bool,
 ) -> Result<(Helper, UnixStream), &'static str> {
-    let mut cmd = CommandBuilder::new(binary);
+    let binary = verified.path();
+    // No Linux, o fd conferido (`/proc/self/fd/<n>`): o `exec` abre o mesmo
+    // inode cujo hash bateu. O fd é CLOEXEC: o filho não fica com ele.
+    let mut cmd = CommandBuilder::new(verified.program());
     cmd.env_clear();
     cmd.arg("-state");
     cmd.arg(state);
@@ -361,28 +475,94 @@ mod tests {
         let d = private_dir();
         let bin = d.path().join(BINARY);
         let good: [u8; 32] = Sha256::digest(b"binary").into();
-        assert_eq!(verify(&bin, Some(good)), Err("missing"));
+        let v = |p: &Path, h| verify(p, h).map(|_| ());
+        assert_eq!(v(&bin, Some(good)), Err("missing"));
         std::fs::write(&bin, b"binary").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(verify(&bin, None), Err("no_hash"));
-        assert_eq!(verify(&bin, Some(good)), Ok(()));
-        assert_eq!(verify(&bin, Some([0; 32])), Err("integrity"));
+        assert_eq!(v(&bin, None), Err("no_hash"));
+        assert_eq!(v(&bin, Some(good)), Ok(()));
+        assert_eq!(v(&bin, Some([0; 32])), Err("integrity"));
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert_eq!(verify(&bin, Some(good)), Err("binary_perms"));
+        assert_eq!(v(&bin, Some(good)), Err("binary_perms"));
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert_eq!(verify(&bin, Some(good)), Err("binary_perms"));
+        assert_eq!(v(&bin, Some(good)), Err("binary_perms"));
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let link = d.path().join("link");
         std::os::unix::fs::symlink(&bin, &link).unwrap();
-        assert_eq!(verify(&link, Some(good)), Err("binary_perms"));
+        assert_eq!(v(&link, Some(good)), Err("binary_perms"));
+    }
+
+    /// Um ancestral acima da pasta do binário que outro usuário poderia
+    /// trocar (escrita de grupo/outros sem sticky) recusa, mesmo com o pai e
+    /// o arquivo certos e o hash batendo.
+    #[test]
+    fn verify_refuses_a_writable_ancestor() {
+        let d = private_dir();
+        let mid = d.path().join("mid");
+        let dir = mid.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.join(BINARY);
+        std::fs::write(&bin, b"binary").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let good: [u8; 32] = Sha256::digest(b"binary").into();
+        let v = |h| verify(&bin, h).map(|_| ());
+        for (mode, want) in [
+            (0o755, Ok(())),
+            (0o775, Err("binary_perms")),
+            (0o777, Err("binary_perms")),
+            // Sticky com escrita de outros só vale em pasta de root (`/tmp`,
+            // em `ancestor_rule`); numa minha, a escrita de grupo recusa.
+            (0o1777, Err("binary_perms")),
+            (0o1757, Ok(())),
+        ] {
+            std::fs::set_permissions(&mid, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(v(Some(good)), want, "{mode:o}");
+        }
+        std::fs::set_permissions(&mid, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn ancestor_rule() {
+        let me = 501;
+        assert!(ancestor_ok(me, me, 0o755));
+        assert!(ancestor_ok(me, 0, 0o755));
+        // `/Applications`: root:admin 0775.
+        assert!(ancestor_ok(me, 0, 0o775));
+        assert!(ancestor_ok(me, 0, 0o1777));
+        assert!(!ancestor_ok(me, me, 0o775));
+        assert!(!ancestor_ok(me, 0, 0o777));
+        assert!(!ancestor_ok(me, 502, 0o755));
+    }
+
+    /// No Linux o `exec` é pelo fd conferido: trocar o arquivo depois do
+    /// `verify` não muda o que roda.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_execs_the_verified_fd() {
+        let d = private_dir();
+        let bin = d.path().join(BINARY);
+        std::fs::copy("/bin/true", &bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sha: [u8; 32] = Sha256::digest(std::fs::read(&bin).unwrap()).into();
+        let verified = verify(&bin, Some(sha)).unwrap();
+        assert!(verified.program().starts_with("/proc/self/fd/"));
+        // Troca o caminho por um script que deixaria rastro.
+        let marker = d.path().join("ran");
+        std::fs::remove_file(&bin).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (h, _core) = spawn(&verified, d.path()).unwrap();
+        assert_eq!(h.stop(Duration::from_secs(5)), Some(0), "rodou o /bin/true");
+        assert!(!marker.exists(), "rodou o arquivo trocado");
     }
 
     #[test]
     fn ts_env_is_refused_before_spawning() {
         let d = private_dir();
         let r = spawn_with(
-            Path::new("/bin/true"),
+            &Verified::unchecked(Path::new("/bin/true")),
             d.path(),
             &[("TS_AUTHKEY", "x")],
             false,
@@ -466,7 +646,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (helper, core) = spawn(&script, d.path()).unwrap();
+        let (helper, core) = spawn(&Verified::unchecked(&script), d.path()).unwrap();
         let grandchild = {
             let p = out.with_extension("grandchild");
             let deadline = Instant::now() + Duration::from_secs(5);

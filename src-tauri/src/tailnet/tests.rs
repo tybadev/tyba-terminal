@@ -94,9 +94,10 @@ fn real_helper_hello_status_and_clean_stop() {
 
 #[test]
 fn real_helper_refuses_ts_env_and_child_end_is_closed() {
-    let Some((bin, _)) = built() else { return };
+    let Some((bin, sha)) = built() else { return };
     let base = private_base();
     let dir = statedir::prepare(base.path()).unwrap();
+    let bin = &helper::verify(bin, Some(*sha)).unwrap();
     let (h, mut stream) =
         helper::spawn_with(bin, dir.path(), &[("TS_AUTHKEY", "tskey-synthetic")], true).unwrap();
     // Se a ponta do filho ficasse aberta no core, este read nunca veria EOF.
@@ -810,4 +811,28 @@ fn reasons_after_the_fact() {
         "status:closed"
     );
     assert_eq!(reason(None, None, true, "status:closed"), "status:closed");
+}
+
+/// O prazo do `dial` no core é maior que o do auxiliar inteiro (dial + WhoIs)
+/// com folga: quem faz o trabalho desiste primeiro (T8). Lê as constantes do
+/// Go, para os dois lados não se desalinharem de novo.
+#[test]
+fn dial_deadline_outlasts_the_helper() {
+    let src =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tailnet/server.go"))
+            .unwrap();
+    let secs = |name: &str| -> u64 {
+        let line = src
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with(name) && l.contains("* time.Second"))
+            .unwrap_or_else(|| panic!("{name} em server.go"));
+        let n = line.split('=').nth(1).unwrap().split('*').next().unwrap();
+        n.trim().parse().unwrap()
+    };
+    let helper = Duration::from_secs(secs("dialTimeout") + secs("whoisTimeout"));
+    assert!(
+        DIAL_TIMEOUT >= helper + Duration::from_secs(5),
+        "core {DIAL_TIMEOUT:?} × auxiliar {helper:?}"
+    );
 }

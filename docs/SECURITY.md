@@ -119,6 +119,49 @@ O core faz shell-out de `git` num diretório que vem do **OSC 7** — atacante-c
 - Os três testes `git_in_neutralizes_*` deixaram de ser `#[ignore]` e provam a jaula (o `touch` do filtro não cria o marcador, `status`/`diff` seguem corretos). ADR: `tyba/decisions/2026-07-12-git-sob-sandbox-jaula-do-filtro`.
 - **Pendente**: `sh .tyba/setup.sh` também roda fora do sandbox — mesma trait, item separado.
 
+## Tailnet: Tailscale embutido (`[experimental] tailnet`, 2.1)
+
+Abre sessões entre aparelhos da **mesma pessoa** pelo tailnet dela, sem SSH. Desligado por padrão: sem a flag, nada toca em disco nem sobe processo; com a flag, o nó só entra no tailnet pelo interruptor "Entrar no tailnet". Só macOS e Linux (o Windows compila sem nada disso).
+
+### Modelo de ameaça
+- **Estar no tailnet não autoriza.** A política padrão de um tailnet pessoal é "todos falam com todos": celular, servidor com tag (runner de CI), aparelho de outra pessoa num tailnet de equipe, nó compartilhado de outro tailnet. Qualquer um pode estar comprometido.
+- **O coordenador distribui as chaves WireGuard.** Comprometido (ou um Headscale de outra pessoa), pode pôr um nó no meio. Ele consegue negar o serviço, não abrir sessão nem ler: as camadas abaixo não dependem dele.
+- **Aparelho pareado comprometido = shell como o dono na outra máquina**, como uma chave SSH sem senha. Escrever num pane é executar; escrever no prompt de um agente vivo faz o agente agir com as permissões já dadas; ver a tela expõe o que passa nela. Por isso a revogação é imediata e cada conexão aparece em "quem está aqui".
+- **Outro processo do mesmo usuário** lê a chave do aparelho e a do nó. É o nível de `~/.ssh/id_*`, e o mesmo uid já fala com o daemon local. A chave do aparelho fica no Keychain no macOS; no Linux, arquivo `0600` numa pasta `0700` conferida componente a componente (`O_NOFOLLOW`, dono, modo).
+
+### Camadas (todas obrigatórias)
+1. **WireGuard** do tailnet (o `tsnet`, num processo à parte: abaixo).
+2. **WhoIs** de cada conexão, antes de qualquer byte: recusa nó com tag, nó compartilhado de fora e usuário que não é o dono deste nó (`user_id` **e** login).
+3. **Pareamento por aparelho, Noise XX + SAS (versão 2 do pareamento).** Só numa janela aberta à mão no lado que serve (2 min), com um código de 6 dígitos nas duas telas e "Confirmar" dos dois lados. Quem inicia se compromete com a própria chave na 1ª mensagem e só a revela na 3ª: um intermediário ativo não consegue moer o código. A janela aceita um único handshake, então a chance dele é 10⁻⁶ por janela. O pareamento fixa a chave pública do aparelho, o `StableNodeID` e o login; a versão e o nome do aparelho vão no `HELLO` cifrado. Fora da janela, nem o pareamento responde.
+4. **Canal Noise IK** com as chaves fixadas, por cima do WireGuard, com o `StableNodeID` dos dois lados no prólogo (o coordenador que entrega a conexão a outro nó quebra o handshake). Quem atende só aceita depois da confirmação do iniciador (sem replay da 1ª mensagem nem KCI). Rekey a cada 65 536 mensagens.
+
+Antes do Noise, o portão aplica taxa por nó e global, vagas de conexão e de handshake (no total e por nó) e prazo absoluto: par que não passou não segura recurso.
+
+### O que o portão permite e recusa
+O portão (`tailnet::gate`) fica entre o par e o `tyba-ptyd` local. A fronteira é **WhoIs + pareamento + Noise + revogação**; o filtro é defesa em profundidade contra o par pareado e fronteira só contra quem não passou do Noise.
+- **Passa:** `Hello` (primeiro quadro, com prazo), `List` sem `pid`/`meta` e sem as sessões do Orbit, `Attach`/`Detach`, `Write`, `Resize` (com teto), `Label` (redigido e limpo), `Query`, `Kill` só de id que o par já viu listado, e a leitura do registro de sessões (respondida pelo portão com a visão do par).
+- **Nunca passa:** o `Spawn` do par (argv e env completos = RCE). O par pede "sessão nova" (id, tamanho, nome) e o spawn é montado **deste lado**: shell de login do usuário, env mínimo pela conta (passwd, nunca o env do app), `core.hooksPath` com o `pre-push` do TYBA e o shim do agente (`TYBA_BIN` = o `tyba-ptyd` local conferido, `TYBA_WRAPPER_DIR`, `TYBA_PTYD_SOCKET`), para o `claude`/`codex` digitado ali levar o guarda-corpo por texto. Sem o `pre-push`, sem a pasta do agente ou sem o `tyba-ptyd` local conferido, **não há sessão** (`SPAWN_REFUSED`). Também nunca passam `AgentEvent`, o socket da CLI, o socket de hooks, `TYBA_PANE_TOKEN`, pids, o env local, caminhos de socket, o SQLite, a LocalAPI do `tsnet`, Funnel, `serve` e web client.
+- **Nos dois sentidos:** o par que serve não abre aba, não mata e não roda nada no cliente. Textos do par passam por `clean_label` e redação; a tela ao vivo vai crua (como no SSH) e quem recebe redige antes do SQLite.
+- Tetos de sessões no total e por aparelho; a tabela "sessão → aparelho" sobrevive ao reinício do app.
+
+### Revogar × derrubar
+- **Revogar** tira o pareamento (gravado antes de mudar a memória) e, na hora, derruba toda conexão do aparelho **e mata no daemon as sessões que ele abriu**. Se a gravação falhar, a lista não muda, mas as conexões caem e as sessões morrem do mesmo jeito. Para voltar, só pareando de novo.
+- **Derrubar** ("quem está aqui") só corta as conexões dele agora: as sessões que ele abriu **ficam abertas** e ele segue pareado. O cliente de lá recebe o motivo e não religa sozinho, só no "Reconectar" de lá. Para tirar o acesso, revogue.
+- **Sair do tailnet** (logout) e nó trocado (outro `StableNodeID`) marcam todos os aparelhos como "parear de novo", derrubam as conexões e matam as sessões abertas por eles.
+
+### O auxiliar `tyba-tailnet` e a supply chain
+- **Processo à parte, em Go, sobre o `tsnet`** (nada de runtime Go no processo do app). Fala com o core só por um socketpair herdado no stdin. Sobe com **env vazio** (recusa qualquer `TS_*`/`TSNET_*`), cwd `/`, grupo de processo próprio (`killpg` ao parar) e pela trait `Sandbox` (passthrough). Compilado sem logtail, peerapi, c2n, SSH, Taildrop, serve, web client, relay e afins (tags `ts_omit_*`; o binário recusa subir sem elas), e com `SetNoLogsNoSupport`: nada vai para `log.tailscale.com`, e o único socket TCP escutando é a porta do portão, dentro do tailnet. Os sockets UDP do WireGuard (magicsock) e o portmapper (UPnP/PCP) seguem o padrão do Tailscale.
+- **No bundle**, na pasta do executável do app, junto do `tyba-ptyd` local (macOS e Linux).
+- **Hash compilado no app.** O release calcula o sha256 de cada um e o compila no app (`TYBA_TAILNET_SHA256`, `TYBA_LOCAL_PTYD_SHA256`), como o do daemon remoto. Antes de executar, o app confere: arquivo comum (sem seguir link), arquivo e pasta do usuário ou de root e sem escrita de grupo/outros, **cada ancestral** do caminho (do usuário ou de root; escrita de outros só com sticky; escrita de grupo só em pasta de root, como `/Applications` `root:admin`, porque quem é `admin` já é root), e o sha256 lido de um fd aberto com `O_NOFOLLOW` e conferido contra o caminho. Divergiu, faltou ou build sem hash (dev): **não executa**. O `tyba-ptyd` local é conferido a cada sessão nova que o portão abre.
+- **Executa o que conferiu.** No Linux, o `exec` do auxiliar é pelo próprio fd conferido (`/proc/self/fd/<n>`): trocar o arquivo depois não muda o que roda. O macOS não tem `fexecve`: lá o que fecha a janela é a regra dos ancestrais. O `tyba-ptyd` local é executado depois, pelo caminho, pelo shell da sessão (`TYBA_BIN`): mesma regra dos ancestrais.
+- **Build reprodutível e Go fixado.** Go da versão exata do `go.mod`, do tarball oficial conferido contra o sha256 fixado no repo (`src-tauri/tailnet/go-toolchain.sha256`), com `GOTOOLCHAIN=local`; módulos conferidos contra o `go.sum` (`go mod verify`, `-mod=readonly`); `CGO_ENABLED=0`, `-trimpath`, sem VCS e sem build id (`scripts/build-tailnet.sh`). O CI compila de novo de outra pasta com cache vazio e exige os mesmos bytes, para linux e darwin.
+- **Assinatura no macOS.** Os dois são assinados com o Developer ID (hardened runtime, carimbo de tempo) **antes** do hash, e entram no `.app` por `bundle.macOS.files`, não por `externalBin` (o bundler do Tauri reassina todo `externalBin` e mudaria os bytes depois de o hash estar compilado).
+- **Conferência no release.** Depois do bundle, o release extrai o `.app`, o `.deb`, o `.rpm`, o AppImage e o tarball e confere os dois binários contra o hash compilado; o hash deles vai também para o `SHA256SUMS` do release e para a atestação de procedência.
+- **Atualização.** O `tailscale.com` publica boletins de segurança (TS-YYYY-NNN) e o Go também; cada correção que afete o `tsnet` ou o runtime pede uma versão nova do TYBA (Go e `go.mod` sobem juntos com o `go-toolchain.sha256`).
+
+### Recomendado: Tailnet Lock
+Ligue o [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock): com ele, o coordenador não consegue pôr um nó novo no tailnet sem a assinatura de um aparelho de confiança. O TYBA já não depende do coordenador para autenticar (camadas 3 e 4), mas o lock fecha a negação de serviço e o nó intruso no próprio tailnet. O auxiliar é compilado com suporte ao lock (sem ele, um tailnet com lock quebraria). Por enquanto o único coordenador aceito é o da Tailscale (`login.tailscale.com`); Headscale (coordenador próprio) foi aceito pelo dono e entra com a opção de URL, com o mesmo raciocínio: quem controla o coordenador nega serviço, não abre sessão.
+
 ## Conteúdo externo é input não-confiável
 
 Quando existir "agente, resolve a issue #42": o corpo da issue entra no prompt com framing de dado (não instrução). No agente livre, quem aprova a ação é o prompt do próprio CLI — o mesmo risco do Claude Code puro; o TYBA só garante o guarda-corpo (push na main e merge de PR). Não confiar em sanitização de prompt.
