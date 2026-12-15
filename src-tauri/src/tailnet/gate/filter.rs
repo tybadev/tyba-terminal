@@ -6,7 +6,7 @@
 //! - `List` passa; a resposta só leva a grade (`sweep` `Never`: nada do
 //!   Orbit, decisão 4 do R2), sem `pid` nem `meta`, com o nome conferido e
 //!   redigido ([`foreign_label`], o mesmo do `list()` remoto).
-//! - `Attach`, `Detach`, `Write`, `Resize`, `Query`, `Kill` e `Label` só em
+//! - `Attach`, `Observe`, `Detach`, `Write`, `Resize`, `Query`, `Kill` e `Label` só em
 //!   ids que o par pode tocar ([`Known`]): os que um `List` filtrado mostrou
 //!   e os que o portão abriu. Um id de fora (uma sessão do Orbit que o par
 //!   adivinhou) é recusado aqui e não chega ao daemon. O `Label` vai limpo e
@@ -181,7 +181,7 @@ pub const UNKNOWN_ID: &str = crate::daemon::client::GATE_UNKNOWN_ID;
 pub const SPAWN_FROM_PEER: &str = "o par não monta o spawn";
 pub const OUTSIDE: &str = "pedido fora do protocolo do tailnet";
 pub const IN_FLIGHT: &str = "seq ainda em voo";
-/// `Resize` acima do teto de tamanho ([`crate::pty::MAX_PEER_COLS`]).
+/// `Spawn` ou `Resize` acima do teto de tamanho ([`crate::pty::MAX_PEER_COLS`]).
 pub const TOO_BIG: &str = "tamanho de terminal acima do teto";
 /// O par só lê o registro deste aparelho.
 pub const READ_ONLY: &str = "o registro pelo tailnet é só leitura";
@@ -253,6 +253,10 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
             {
                 return refuse(seq, SPAWN_FROM_PEER);
             }
+            // O mesmo teto do `Resize` (T8): o PTY nasce no tamanho pedido.
+            if cols > crate::pty::MAX_PEER_COLS || rows > crate::pty::MAX_PEER_ROWS {
+                return refuse(seq, TOO_BIG);
+            }
             if !pending.begin(seq, InFlight::Spawn(id)) {
                 return refuse(seq, IN_FLIGHT);
             }
@@ -317,6 +321,13 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
             Request::Attach { seq, id },
             body,
         ),
+        Request::Observe { seq, id } => touch(
+            seq,
+            id,
+            InFlight::Attach(id),
+            Request::Observe { seq, id },
+            body,
+        ),
         Request::Query { seq, id } => {
             touch(seq, id, InFlight::Query, Request::Query { seq, id }, body)
         }
@@ -333,6 +344,7 @@ fn seq_of(r: &Request) -> Option<u64> {
         | Request::Kill { seq, .. }
         | Request::List { seq }
         | Request::Attach { seq, .. }
+        | Request::Observe { seq, .. }
         | Request::Detach { seq, .. }
         | Request::Query { seq, .. }
         | Request::RegistryGet { seq }
@@ -484,14 +496,18 @@ mod tests {
     const ORBIT: Uuid = Uuid::from_u128(0x22);
 
     fn spawn(seq: u64, id: Uuid) -> Request {
+        spawn_sized(seq, id, 80, 24)
+    }
+
+    fn spawn_sized(seq: u64, id: Uuid, cols: u16, rows: u16) -> Request {
         Request::Spawn {
             seq,
             id,
             argv: vec![],
             env: vec![],
             cwd: None,
-            cols: 80,
-            rows: 24,
+            cols,
+            rows,
             meta: None,
             sweep: Sweep::Never,
             label: None,
@@ -610,6 +626,33 @@ mod tests {
         assert!(matches!(req(at_cap, &known, &pending), Verdict::Forward(_)));
     }
 
+    /// T8: o `Spawn` do par leva o mesmo teto do `Resize`. Acima dele, a
+    /// recusa sai sem ir ao daemon e sem ocupar o `seq`; no teto, abre.
+    #[test]
+    fn a_spawn_above_the_cap_never_reaches_the_daemon() {
+        use crate::pty::{MAX_PEER_COLS, MAX_PEER_ROWS};
+        let known = Known::default();
+        let pending = Pending::default();
+        for (cols, rows) in [
+            (u16::MAX, u16::MAX),
+            (MAX_PEER_COLS + 1, 24),
+            (80, MAX_PEER_ROWS + 1),
+        ] {
+            let v = req(spawn_sized(1, NOVO, cols, rows), &known, &pending);
+            let refused = matches!(
+                &v,
+                Verdict::Refuse(f) if matches!(&f.header, Reply::Error { message, .. } if message == TOO_BIG)
+            );
+            assert!(refused, "{v:?}");
+            assert!(pending.spawns().is_empty());
+        }
+        let at_cap = spawn_sized(1, NOVO, MAX_PEER_COLS, MAX_PEER_ROWS);
+        assert!(matches!(
+            req(at_cap, &known, &pending),
+            Verdict::Open(NewSession { id: NOVO, .. })
+        ));
+    }
+
     /// Variações: só a resposta do tipo do pedido resolve o `seq`.
     #[test]
     fn only_the_reply_of_the_same_kind_resolves_a_seq() {
@@ -705,6 +748,39 @@ mod tests {
         rep(attached(S), &known, &pending);
         assert!(matches!(
             req(Request::Query { seq: 8, id: S }, &known, &pending),
+            Verdict::Forward(_)
+        ));
+    }
+
+    /// T8: o `Observe` (o `Attach` só de leitura) segue as regras do
+    /// `Attach`: só em id conhecido, passa como `Observe`, e o `Attached`
+    /// dele resolve o `seq`.
+    #[test]
+    fn observe_follows_the_attach_rules() {
+        let known = known_with(&[S]);
+        let pending = Pending::default();
+        assert!(matches!(
+            req(Request::Observe { seq: 1, id: ORBIT }, &known, &pending),
+            Verdict::Refuse(_)
+        ));
+        assert!(matches!(
+            req(Request::Observe { seq: 1, id: S }, &known, &pending),
+            Verdict::Forward(Frame {
+                header: Request::Observe { seq: 1, id: S },
+                ..
+            })
+        ));
+        let attached = Reply::Attached {
+            seq: 1,
+            id: S,
+            exited: None,
+            seen: 0,
+            lost: 0,
+            start: None,
+        };
+        assert!(rep(attached, &known, &pending).0.is_some());
+        assert!(matches!(
+            req(Request::Observe { seq: 1, id: S }, &known, &pending),
             Verdict::Forward(_)
         ));
     }

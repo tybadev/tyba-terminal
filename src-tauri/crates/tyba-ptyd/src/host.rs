@@ -162,6 +162,9 @@ struct Subscriber {
     /// devido a esta conexão (com o `replay` que teria). Sem bloquear o PTY,
     /// [`retry_agent`] tenta de novo até a fila ter vaga.
     agent_due: Option<bool>,
+    /// Ligado pelo `Observe` (só leitura): ao sair, não mexe no
+    /// [`Output::seen`], nem no `Detach` nem na queda (T8).
+    observe: bool,
 }
 
 /// Até onde a fila recebeu e se ela ainda recebe. Fechada pelo
@@ -485,8 +488,16 @@ impl Host {
 
     /// Liga `outbox` à saída de `id`. A resposta `Attached` (com o anel) entra
     /// na fila ANTES de qualquer `Output` novo: as duas coisas acontecem sob o
-    /// mesmo lock que a leitura usa para repassar.
-    pub fn attach(&self, id: Uuid, seq: u64, conn: u64, outbox: &Outbox) -> Result<(), String> {
+    /// mesmo lock que a leitura usa para repassar. `observe`: só leitura
+    /// (ver [`Subscriber::observe`]).
+    pub fn attach(
+        &self,
+        id: Uuid,
+        seq: u64,
+        conn: u64,
+        outbox: &Outbox,
+        observe: bool,
+    ) -> Result<(), String> {
         let pty = self.get(id)?;
         let mut output = pty.output.lock();
         let ring = ring_from_line_start(&output.ring, output.trimmed);
@@ -537,6 +548,7 @@ impl Host {
                     outbox: outbox.clone(),
                     delivered,
                     agent_due,
+                    observe,
                 },
             );
             if agent_due.is_some() {
@@ -557,7 +569,7 @@ impl Host {
 
     /// A conexão caiu: sai de todo PTY em que estava ligada. O que a fila
     /// dela levou conta como visto, como no `detach` — um app que caiu pode
-    /// não ter processado o fim (D6).
+    /// não ter processado o fim (D6). A ligação do `Observe` não conta (T8).
     pub fn drop_connection(&self, conn: u64) {
         let all: Vec<_> = self.ptys.lock().values().cloned().collect();
         for pty in all {
@@ -826,6 +838,9 @@ fn unsubscribe(pty: &Pty, conn: u64, processed: Option<u64>) {
         return;
     };
     let delivered = close_delivery(&subscriber.delivered);
+    if subscriber.observe {
+        return;
+    }
     let upto = processed.map_or(delivered, |p| p.min(delivered));
     let mut output = pty.output.lock();
     output.seen = output.seen.max(upto);
@@ -1292,6 +1307,65 @@ mod tests {
         (host, id, pty)
     }
 
+    /// O `seen` do `Attached` de uma ligação nova (que sai sem contar nada).
+    fn seen_on_attach(host: &Host, id: Uuid, conn: u64) -> u64 {
+        let (outbox, queue) = channel(64);
+        host.attach(id, 0, conn, &outbox, false).unwrap();
+        let seen = match queue.recv().unwrap().header {
+            Reply::Attached { seen, .. } => seen,
+            other => panic!("{other:?}"),
+        };
+        host.detach(id, conn, Some(0));
+        seen
+    }
+
+    /// T8 (adiado da S6b): a ligação do `Observe` que cai sem `Detach` não
+    /// conta como visto o que foi para a fila dela; a do `Attach` conta (D6).
+    #[test]
+    fn an_observe_that_drops_does_not_count_as_seen() {
+        let host = Host::new();
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "sleep 0.3; printf observed-out; sleep 30".into(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+        })
+        .unwrap();
+        let (outbox, queue) = channel(64);
+        host.attach(id, 1, 1, &outbox, true).unwrap();
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains("observed-out") {
+            let frame = queue
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            if matches!(frame.header, Reply::Attached { .. } | Reply::Output { .. }) {
+                got.extend(frame.body);
+            }
+        }
+        host.drop_connection(1);
+        assert_eq!(seen_on_attach(&host, id, 2), 0, "a queda do observe");
+        // E o `Detach` dele, nem com `processed` acima do entregue.
+        host.attach(id, 3, 3, &outbox, true).unwrap();
+        host.detach(id, 3, None);
+        assert_eq!(seen_on_attach(&host, id, 4), 0, "o detach do observe");
+        // A aba (`Attach`) que cai segue contando o que levou.
+        let (tab, _q) = channel(64);
+        host.attach(id, 5, 5, &tab, false).unwrap();
+        host.drop_connection(5);
+        assert!(seen_on_attach(&host, id, 6) > 0, "a queda da aba conta");
+        host.kill(id).unwrap();
+    }
+
     fn agent(n: u32) -> AgentEvent {
         AgentEvent {
             hook_event_name: "PreToolUse".into(),
@@ -1310,7 +1384,7 @@ mod tests {
     /// Liga uma fila de `cap` quadros e tira o `Attached` dela.
     fn attached(host: &Host, id: Uuid, conn: u64, cap: usize) -> (Outbox, Queue) {
         let (outbox, queue) = channel(cap);
-        host.attach(id, conn, conn, &outbox).unwrap();
+        host.attach(id, conn, conn, &outbox, false).unwrap();
         assert!(matches!(
             queue.recv().unwrap().header,
             Reply::Attached { .. }

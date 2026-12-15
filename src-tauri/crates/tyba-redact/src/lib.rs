@@ -25,6 +25,9 @@ pub fn composes(c: char) -> bool {
 }
 
 /// Formatação e branco que não se vê (Unicode Cf, Zl, Zp e os preenchedores).
+/// Inclui as tags (`U+E0000–E007F`: escondem texto ASCII inteiro, o
+/// "ASCII smuggling"), a formatação musical (`U+1D173–1D17A`) e o braille
+/// em branco (`U+2800`, T8). A bandeira de subdivisão (🏴 + tags) vira 🏴.
 pub fn invisible(c: char) -> bool {
     matches!(
         c,
@@ -41,6 +44,60 @@ pub fn invisible(c: char) -> bool {
             | '\u{FEFF}'
             | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{2800}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Marcas combinantes (Unicode `M`) que um mesmo caractere-base mostrado
+/// mantém. Escrita real chega a 5 ou 6 numa sílaba (birmanês "လျှော့": Mc Mn Mc
+/// Mc Mn; tibetano com subjuntas); acima de 8 é "zalgo", que cobre as linhas
+/// vizinhas da tela (T8). A conta é por caractere-base: os invisíveis no meio
+/// (ZWJ, seletores) não a zeram, senão `marca×4 + ZWJ` repetido passaria.
+pub const MAX_MARKS: usize = 8;
+
+static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{M}$").unwrap());
+
+fn is_mark(c: char) -> bool {
+    let mut buf = [0u8; 4];
+    MARK.is_match(c.encode_utf8(&mut buf))
+}
+
+/// Cada caractere de `text` e se ele passa de [`MAX_MARKS`] marcas no
+/// caractere-base dele. Os seletores (`FE00–FE0F`, que também são `M`) e os
+/// invisíveis não contam nem zeram a conta.
+fn over_marks(text: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let mut run = 0usize;
+    text.chars().map(move |c| {
+        if composes(c) || invisible(c) {
+            (c, false)
+        } else if is_mark(c) {
+            run += 1;
+            (c, run > MAX_MARKS)
+        } else {
+            run = 0;
+            (c, false)
+        }
+    })
+}
+
+/// Algum caractere-base leva mais de [`MAX_MARKS`] marcas combinantes?
+pub fn stacked_marks(text: &str) -> bool {
+    over_marks(text).any(|(_, over)| over)
+}
+
+/// O texto sem as marcas combinantes além de [`MAX_MARKS`] em cada
+/// caractere-base.
+pub fn cap_marks(text: &str) -> Cow<'_, str> {
+    if !stacked_marks(text) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        over_marks(text)
+            .filter(|(_, over)| !over)
+            .map(|(c, _)| c)
+            .collect(),
     )
 }
 
@@ -241,6 +298,84 @@ impl LineRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T8: tags, formatação musical e braille em branco são invisíveis; o
+    /// resto do plano 14 e o braille com pontos não.
+    #[test]
+    fn tag_chars_musical_format_and_blank_braille_are_invisible() {
+        for c in [
+            '\u{E0000}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{2800}',
+        ] {
+            assert!(invisible(c), "{:X}", c as u32);
+        }
+        for c in ['\u{E0080}', '\u{1D172}', '\u{1D17B}', '\u{2801}', 'a'] {
+            assert!(!invisible(c), "{:X}", c as u32);
+        }
+        // "ASCII smuggling": "ok" + "rm -rf" em tags some inteiro.
+        let hidden: String = "rm -rf"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+            .collect();
+        let shown: String = format!("ok{hidden}")
+            .chars()
+            .filter(|c| !invisible(*c))
+            .collect();
+        assert_eq!(shown, "ok");
+    }
+
+    /// T8: pilhas de marcas combinantes acima de [`MAX_MARKS`] são cortadas;
+    /// o acento real, o birmanês, o emoji com seletor e o keycap ficam
+    /// inteiros.
+    #[test]
+    fn stacked_combining_marks_are_capped() {
+        let zalgo = format!("a{}b", "\u{0301}".repeat(40));
+        assert!(stacked_marks(&zalgo));
+        assert_eq!(
+            cap_marks(&zalgo),
+            format!("a{}b", "\u{0301}".repeat(MAX_MARKS))
+        );
+        // Marcas de tipos diferentes contam juntas.
+        let mixed = "e\u{0301}\u{0302}\u{0323}\u{0308}\u{20DD}\u{0489}\u{0300}\u{0304}\u{0306}x";
+        assert!(stacked_marks(mixed));
+        assert_eq!(cap_marks(mixed).chars().count(), 1 + MAX_MARKS + 1);
+        for real in [
+            "e\u{0323}\u{0302}", // ệ decomposto
+            "⚙\u{FE0F} infra",   // seletor
+            "1\u{FE0F}\u{20E3}", // keycap
+            "café",
+            "\u{0E01}\u{0E34}\u{0E48}", // tailandês: vogal + tom
+            "Mac \u{101C}\u{103B}\u{103E}\u{1031}\u{102C}\u{1037}", // birmanês, 5 marcas
+            "👩\u{200D}💻 api",
+            &format!("x{}", "\u{0301}".repeat(MAX_MARKS)),
+        ] {
+            assert!(!stacked_marks(real), "{real:?}");
+            assert!(matches!(cap_marks(real), Cow::Borrowed(_)), "{real:?}");
+        }
+    }
+
+    /// Gate do T8b, S2: ZWJ ou seletor no meio da pilha não zeram a conta.
+    #[test]
+    fn invisibles_inside_a_stack_do_not_reset_the_count() {
+        for joiner in ["\u{200D}", "\u{FE0F}", "\u{200B}"] {
+            let zalgo = format!(
+                "a{}b",
+                format!("{}{joiner}", "\u{0301}".repeat(4)).repeat(7)
+            );
+            assert!(stacked_marks(&zalgo), "{joiner:?}");
+            let capped = cap_marks(&zalgo);
+            assert_eq!(
+                capped.chars().filter(|c| *c == '\u{0301}').count(),
+                MAX_MARKS,
+                "{joiner:?}"
+            );
+        }
+    }
 
     /// PEM sintético lido por ferramenta: cru, `cat -n` com tab, Read do
     /// Claude com `→` e `grep -n` com caminho. Nenhuma linha de corpo nem o

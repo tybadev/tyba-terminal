@@ -1408,7 +1408,8 @@ impl DaemonClient {
     }
 
     /// Olha a saída de `id` só para ler (S6b: `tyba capture|wait -S`):
-    /// `Attach` numa conexão própria, o anel e depois a saída nova, até
+    /// `Observe` (o `Attach` só de leitura, T8: nem a queda conta como visto)
+    /// numa conexão própria, o anel e depois a saída nova, até
     /// `see` devolver `false`, o processo sair ou a conexão cair. No fim,
     /// `Detach` com `processed: 0`: nada conta como visto no daemon (a conta
     /// do app que serve fica como estava). Nunca escreve, redimensiona nem
@@ -1421,7 +1422,7 @@ impl DaemonClient {
         let connector = &self.connector;
         let (mut out, mut input, _, keep) = open(connector, None)?;
         let failed = |e: std::io::Error| connector.told(e.to_string());
-        write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id })).map_err(failed)?;
+        write_frame(&mut out, &Frame::new(Request::Observe { seq: 1, id })).map_err(failed)?;
         input
             .get_ref()
             .set_read_timeout(Some(connector.deadlines().reply))

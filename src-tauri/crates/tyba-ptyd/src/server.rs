@@ -26,7 +26,7 @@ const OUTBOX_FRAMES: usize = 1024;
 /// esperando um cliente que não lê.
 const OUTBOX_BYTES: usize = 16 * 1024 * 1024;
 /// O app abre uma conexão de controle e uma de dados por aba (D2).
-const MAX_CONNECTIONS: usize = 256;
+pub const MAX_CONNECTIONS: usize = 256;
 /// O primeiro quadro (`hello` ou `AgentEvent`) tem de chegar INTEIRO neste
 /// prazo, contado uma vez desde a conexão (não por leitura: quem goteja um
 /// byte de cada vez não segura a vaga); depois do `hello`, a conexão pode
@@ -348,7 +348,11 @@ impl Server {
             }),
             // A resposta do `attach` entra na fila pelo próprio host, junto
             // com o registro: nada a mandar daqui quando deu certo.
-            Request::Attach { seq, id } => match self.host.attach(id, seq, conn, outbox) {
+            Request::Attach { seq, id } => match self.host.attach(id, seq, conn, outbox, false) {
+                Ok(()) => return None,
+                Err(message) => Frame::new(Reply::Error { seq, message }),
+            },
+            Request::Observe { seq, id } => match self.host.attach(id, seq, conn, outbox, true) {
                 Ok(()) => return None,
                 Err(message) => Frame::new(Reply::Error { seq, message }),
             },

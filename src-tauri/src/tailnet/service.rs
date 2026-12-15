@@ -84,6 +84,9 @@ pub const EVENT_STATE: &str = "tailnet://state";
 pub const EVENT_PAIRING: &str = "tailnet://pairing";
 pub const EVENT_DEVICES: &str = "tailnet://devices";
 pub const EVENT_HERE: &str = "tailnet://here";
+/// Janela em que as mudanças de "Quem está aqui" vindas do portão viram um
+/// só [`EVENT_HERE`] (T8).
+pub const HERE_COALESCE: Duration = Duration::from_millis(250);
 pub const EVENT_ENTERED: &str = "tailnet://entered";
 
 impl Event {
@@ -316,6 +319,38 @@ pub struct Service {
     label: Mutex<Option<String>>,
 }
 
+/// `f` no fim de uma janela de `every`: a primeira chamada arma a janela, as
+/// que vêm até lá entram nela, e as de depois armam outra (quem relê vê
+/// sempre o estado final). Uma thread por vez; sem thread, chama na hora.
+pub(crate) fn coalesced(every: Duration, f: impl Fn() + Send + Sync + 'static) -> gate::OnSessions {
+    let f = Arc::new(f);
+    let due = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if due.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let flush = {
+            let (f, due) = (f.clone(), due.clone());
+            move || {
+                due.store(false, Ordering::SeqCst);
+                f();
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("tailnet-here".into())
+            .spawn({
+                let flush = flush.clone();
+                move || {
+                    std::thread::sleep(every);
+                    flush();
+                }
+            });
+        if spawned.is_err() {
+            flush();
+        }
+    })
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -414,8 +449,10 @@ impl Service {
                     .spawn(move || s.entered(device, session));
             }
         })));
+        // Coalescido (T8): o laço `Attach`/`Detach` de um aparelho não vira
+        // um `Here` (e um `here()` com `List` no daemon) por volta.
         let weak = Arc::downgrade(self);
-        gate.on_sessions(Some(Arc::new(move || {
+        gate.on_sessions(Some(coalesced(HERE_COALESCE, move || {
             if let Some(s) = weak.upgrade() {
                 s.emit(Event::Here);
             }
