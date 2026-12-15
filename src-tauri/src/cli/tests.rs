@@ -1361,6 +1361,7 @@ fn serve_events(dir: &Path, hub: Arc<events::Hub>, shared: Shared) -> (ControlSe
             let (layout, sessions) = shared.lock().unwrap().clone();
             (0, layout, sessions)
         }),
+        remote: None,
     };
     (
         ControlServer::bind_with_events(&socket, handler, Some(feed)).unwrap(),
@@ -2767,9 +2768,22 @@ fn serve_recording(dir: &Path) -> (ControlServer, PathBuf, Arc<Mutex<Vec<Control
                 id: "tailnet:aaaa".into(),
                 name: Some("tyba-a1b2c3".into()),
             };
-            return ControlResponse::ok(
-                serde_json::to_value(HostListing { host, listing }).unwrap(),
-            );
+            let pane = "pane-of-the-other-device".to_string();
+            let value = match req.op.as_str() {
+                "capture" => serde_json::to_value(CaptureResult {
+                    pane,
+                    lines: vec!["hello from there".into()],
+                    host: Some(host),
+                }),
+                "wait" => serde_json::to_value(WaitResult {
+                    pane,
+                    exit_code: Some(3),
+                    waited: true,
+                    host: Some(host),
+                }),
+                _ => serde_json::to_value(HostListing { host, listing }),
+            };
+            return ControlResponse::ok(value.unwrap());
         }
         ControlResponse::ok(serde_json::to_value(listing).unwrap())
     });
@@ -2784,13 +2798,32 @@ fn an_app_that_ignores_the_server_never_passes_its_list_as_the_device() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ctl").join("control.sock");
     let (layout, sessions) = fixture();
-    let handler: ControlHandler = Arc::new(move |_, _| {
-        ControlResponse::ok(serde_json::to_value(build_listing(&layout, &sessions)).unwrap())
+    // O app anterior olha um pane DAQUI no `capture`/`wait` (S6b).
+    let handler: ControlHandler = Arc::new(move |req, _| {
+        let pane = "pane-of-this-machine".to_string();
+        let value = match req.op.as_str() {
+            "capture" => serde_json::to_value(CaptureResult {
+                pane,
+                lines: vec!["local secret screen".into()],
+                host: None,
+            }),
+            "wait" => serde_json::to_value(WaitResult {
+                pane,
+                exit_code: Some(0),
+                waited: false,
+                host: None,
+            }),
+            _ => serde_json::to_value(build_listing(&layout, &sessions)),
+        };
+        ControlResponse::ok(value.unwrap())
     });
     let _server = ControlServer::bind(&socket, handler).unwrap();
     for list in [
         &["session", "ls", "-S", "tyba-a1b2c3"][..],
         &["pane", "ls", "-S", "tyba-a1b2c3", "--json"],
+        &["capture", "1", "-S", "tyba-a1b2c3"],
+        &["capture", "1", "-S", "tyba-a1b2c3", "--json"],
+        &["wait", "1", "-S", "tyba-a1b2c3"],
     ] {
         let (code, out, err) = run_capture(list, &socket);
         assert_eq!(code, EXIT_FAILURE, "{list:?}");
@@ -2801,10 +2834,11 @@ fn an_app_that_ignores_the_server_never_passes_its_list_as_the_device() {
     assert_eq!(run_capture(&["session", "ls"], &socket).0, EXIT_OK);
 }
 
-/// `-S` só vale nos `session|tab|pane ls` e vai no pedido; nos outros
-/// comandos é erro de uso antes de conectar.
+/// `-S` só vale nos comandos de leitura (`session|tab|pane ls`, `capture`,
+/// `wait`, `events`) e vai no pedido; nos outros comandos (os que escrevem
+/// ou mexem na tela) é erro de uso antes de conectar.
 #[test]
-fn the_server_flag_is_only_for_the_list_commands() {
+fn the_server_flag_is_only_for_the_read_commands() {
     let dir = tempfile::tempdir().unwrap();
     let (_server, socket, seen) = serve_recording(dir.path());
 
@@ -2831,16 +2865,186 @@ fn the_server_flag_is_only_for_the_list_commands() {
 
     for bad in [
         &["ls", "-S", "x"][..],
-        &["capture", "1", "-S", "x"],
         &["run", "-S", "x", "--", "echo"],
+        &["run", "--server=x", "--wait", "--", "echo"],
         &["send", "1", "--server=x", "hi"],
+        &["send", "1", "-S", "x", "--", "hi"],
+        &["focus", "1", "-S", "x"],
+        &["close", "1", "-S", "x"],
+        &["resize", "1", "50", "-S", "x"],
+        &["zoom", "1", "-S", "x"],
+        &["whoami", "-S", "x"],
         &["hosts", "-S", "x"],
         &["session", "ls", "-S"],
+        &["capture", "1", "-S"],
+        &["wait", "1", "--server"],
     ] {
         let (code, _, err) = run_capture(bad, &socket);
         assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
     }
     assert_eq!(seen.lock().unwrap().len(), 2, "nenhum pedido a mais saiu");
+
+    // `capture` e `wait` (S6b): o `-S` e o resto do alvo vão no pedido.
+    let (code, out, err) = run_capture(
+        &[
+            "capture",
+            "build",
+            "-S",
+            "tyba-a1b2c3",
+            "-s",
+            "api",
+            "--lines",
+            "5",
+        ],
+        &socket,
+    );
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(out, "hello from there\n");
+    let (code, out, _) = run_capture(
+        &["capture", "1", "--server=tailnet:aaaa", "--json"],
+        &socket,
+    );
+    assert_eq!(code, EXIT_OK);
+    let json: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(json["host"]["id"], "tailnet:aaaa");
+    // O `wait -S` sai com o código do comando de lá, como o local.
+    let (code, _, err) = run_capture(&["wait", "2", "-S", "tyba-a1b2c3", "--for", "5s"], &socket);
+    assert_eq!(code, 3, "{err}");
+    let seen_now = seen.lock().unwrap().clone();
+    assert_eq!(seen_now.len(), 5);
+    assert_eq!(
+        (seen_now[2].op.as_str(), seen_now[2].target.as_deref()),
+        ("capture", Some("build"))
+    );
+    assert_eq!(seen_now[2].server.as_deref(), Some("tyba-a1b2c3"));
+    assert_eq!(seen_now[2].session.as_deref(), Some("api"));
+    assert_eq!(seen_now[2].lines, Some(5));
+    assert_eq!(seen_now[3].server.as_deref(), Some("tailnet:aaaa"));
+    assert_eq!(seen_now[4].op, "wait");
+    assert_eq!(seen_now[4].timeout_ms, Some(5000));
+    assert_eq!(seen_now[4].server.as_deref(), Some("tyba-a1b2c3"));
+}
+
+/// Um `events` cujos quadros vêm de `remote` (o `events -S`), com o hub
+/// vazio.
+fn serve_remote_events(
+    dir: &Path,
+    remote: Option<super::server::RemoteEvents>,
+) -> (ControlServer, PathBuf, Arc<events::Hub>) {
+    let socket = dir.join("ctl").join("control.sock");
+    let handler: ControlHandler =
+        Arc::new(|_, _| ControlResponse::error(EXIT_FAILURE, "só events"));
+    let hub = Arc::new(events::Hub::default());
+    let (layout, sessions) = fixture();
+    let feed = super::server::EventsFeed {
+        hub: hub.clone(),
+        state: Arc::new(move || (0, layout.clone(), sessions.clone())),
+        remote,
+    };
+    (
+        ControlServer::bind_with_events(&socket, handler, Some(feed)).unwrap(),
+        socket,
+        hub,
+    )
+}
+
+fn host_ref() -> HostRef {
+    HostRef {
+        id: "tailnet:aaaa".into(),
+        name: Some("tyba-a1b2c3".into()),
+    }
+}
+
+fn snapshot_frame(host: Option<HostRef>) -> events::Pending {
+    events::Pending {
+        kind: "snapshot",
+        revision: 0,
+        payload: serde_json::to_string(&events::Snapshot {
+            through_seq: 0,
+            listing: Listing::default(),
+            host,
+        })
+        .unwrap(),
+    }
+}
+
+/// `tyba events -S` (S6b): os quadros do aparelho, numerados como os
+/// locais; o aparelho que some fecha com erro (sai 1); e o socket nunca
+/// troca o `-S` pelo hub daqui.
+#[test]
+fn events_with_a_server_streams_the_device_and_never_the_local_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = asked.clone();
+    let remote: super::server::RemoteEvents = Arc::new(move |server, emit, _alive| {
+        log.lock().unwrap().push(server.to_string());
+        let opened = events::Event::PaneOpened {
+            pane: "11111111-2222-3333-4444-555555555555".into(),
+            session: "s".into(),
+            workspace: "s".into(),
+            label: String::new(),
+            kind: "unknown".into(),
+            agent: None,
+        };
+        let frames = [
+            snapshot_frame(Some(host_ref())),
+            events::Pending {
+                kind: "pane_opened",
+                revision: 1,
+                payload: serde_json::to_string(&opened).unwrap(),
+            },
+            events::Pending {
+                kind: "closed",
+                revision: 1,
+                payload: format!(r#"{{"reason":"{}"}}"#, events::REMOTE_LOST),
+            },
+        ];
+        for f in frames {
+            if !emit(f) {
+                break;
+            }
+        }
+        Ok(())
+    });
+    let (_server, socket, hub) = serve_remote_events(dir.path(), Some(remote));
+    let (code, out, err) = run_capture(&["events", "-S", "tyba-a1b2c3", "--json"], &socket);
+    assert_eq!(code, EXIT_FAILURE, "{err}");
+    let line: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(line["event"], "pane_opened");
+    assert_eq!(line["seq"], 1);
+    assert!(err.contains("lost the connection to tyba-a1b2c3"), "{err}");
+    assert_eq!(asked.lock().unwrap().as_slice(), ["tyba-a1b2c3"]);
+    assert_eq!(hub.subscriber_count(), 0, "o hub daqui nunca assinou");
+
+    // Sem `remote` no app: recusa, e o hub daqui também não assina.
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket, hub) = serve_remote_events(dir.path(), None);
+    let (code, out, err) = run_capture(&["events", "-S", "tyba-a1b2c3"], &socket);
+    assert_eq!(code, EXIT_FAILURE);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("other devices"), "{err}");
+    assert_eq!(hub.subscriber_count(), 0);
+}
+
+/// Um app que manda o `snapshot` sem o `host` (anterior à S6b, que ignora
+/// o `server` e manda os eventos daqui): a CLI recusa e não imprime nada.
+#[test]
+fn events_from_an_app_that_ignores_the_server_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote: super::server::RemoteEvents = Arc::new(|_, emit, _| {
+        emit(snapshot_frame(None));
+        emit(events::Pending {
+            kind: "pane_closed",
+            revision: 1,
+            payload: r#"{"event":"pane_closed","pane":"x"}"#.into(),
+        });
+        Ok(())
+    });
+    let (_server, socket, _) = serve_remote_events(dir.path(), Some(remote));
+    let (code, out, err) = run_capture(&["events", "-S", "tyba-a1b2c3"], &socket);
+    assert_eq!(code, EXIT_FAILURE);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("older than this CLI"), "{err}");
 }
 
 /// `tyba hosts`: a tabela e o JSON; o nome vem de fora e não chega cru ao

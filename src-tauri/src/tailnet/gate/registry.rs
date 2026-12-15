@@ -149,7 +149,20 @@ fn peer_session(session: Session) -> Session {
 /// daemon tem) e com só os campos que a lista precisa. Ver o topo.
 pub fn peer_layout(layout: Layout, visible: &HashSet<Uuid>) -> Layout {
     let mut layout = layout;
+    // A sessão que só tinha abas fora da visão do par (as do Orbit) sai
+    // inteira: vazia, ela mostraria só o rótulo de algo que o par não vê
+    // (adiado da S6a). A que já não tinha aba segue, como no app.
+    let had_tabs: HashSet<Uuid> = layout
+        .sessions
+        .iter()
+        .filter(|s| !s.tabs.is_empty())
+        .map(|s| s.id)
+        .collect();
     layout.prune_ptys(visible);
+    layout
+        .sessions
+        .retain(|s| !s.tabs.is_empty() || !had_tabs.contains(&s.id));
+    layout.repair_refs();
     let Layout {
         sessions,
         active_session,
@@ -316,6 +329,36 @@ mod tests {
             assert!(!json.contains(leak), "{leak} saiu: {json}");
         }
         assert!(!json.contains(&ORBIT.to_string()), "{json}");
+    }
+
+    /// Adiado da S6a: a sessão cuja única aba era do Orbit não aparece vazia
+    /// na visão do par (o rótulo dela também não sai). A que já não tinha
+    /// aba segue, e a sessão ativa volta a apontar para uma que ficou.
+    #[test]
+    fn a_session_left_empty_by_the_orbit_prune_does_not_leave() {
+        let mut only_orbit = Tab::from_pty(ORBIT);
+        only_orbit.title = Some("orbit".into());
+        let hidden = Session::new("orbit-only-session", None, only_orbit, Default::default());
+        let mut empty = Session::new(
+            "never-had-tabs",
+            None,
+            Tab::from_pty(Uuid::from_u128(0xdead)),
+            Default::default(),
+        );
+        empty.tabs.clear();
+        let mut l = layout();
+        let kept = l.sessions[0].id;
+        l.active_session = Some(hidden.id);
+        l.sessions.insert(0, hidden);
+        l.sessions.push(empty);
+        let view = peer_layout(l, &HashSet::from([GRID]));
+        let labels: Vec<&str> = view.sessions.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(view.sessions.len(), 2, "{labels:?}");
+        assert_eq!(view.sessions[0].id, kept);
+        assert_eq!(labels[1], "never-had-tabs");
+        assert_eq!(view.active_session, Some(kept));
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("orbit-only-session"), "{json}");
     }
 
     /// O literal do Orbit carregado nesta execução (depois de o registro

@@ -48,6 +48,12 @@ const SUBCOMMANDS: &[&str] = &[
     "ls", "session", "tab", "pane", "hosts", "capture", "run", "events", "send", "skill", "focus",
     "close", "resize", "zoom", "swap", "move", "whoami", "wait", "help", "--help", "-h",
 ];
+/// Os comandos (fora os `ls`) que aceitam `-S/--server` (S6b): só os de
+/// leitura. `run` e `send` escreveriam pelo tailnet: ficam de fora.
+const SERVER_OPS: &[&str] = &["capture", "wait", "events"];
+/// A recusa do `-S` em qualquer outro comando.
+pub const SERVER_ONLY: &str =
+    "-S/--server works only with `tyba session|tab|pane ls`, `capture`, `wait` and `events`";
 /// Os comandos que recebem `<pane>` e, com ele, `-s/--session` e `-t/--tab`.
 const PANE_OPS: &[&str] = &[
     "capture", "wait", "send", "focus", "zoom", "swap", "move", "close", "resize",
@@ -479,6 +485,10 @@ pub struct CaptureResult {
     pub pane: String,
     /// Já redigidas: o texto cru nunca sai do app.
     pub lines: Vec<String>,
+    /// Com `-S` (S6b): o aparelho de onde a tela veio, como o app o
+    /// resolveu. Sem `-S`, ausente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostRef>,
 }
 
 /// A saída do `tyba whoami --json`. Campos estáveis: só se acrescenta.
@@ -525,6 +535,9 @@ pub struct WaitResult {
     /// `true`: havia um comando rodando e ele terminou. `false`: o shell já
     /// estava no prompt, e `exit_code` é o do último comando.
     pub waited: bool,
+    /// Com `-S` (S6b): o aparelho onde o pane está. Sem `-S`, ausente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostRef>,
 }
 
 /// A saída de `tyba focus|close|resize|zoom|swap|move --json`.
@@ -784,6 +797,7 @@ pub fn handle(
             to_response(serde_json::to_value(CaptureResult {
                 pane,
                 lines: capture_lines(raw, request),
+                host: None,
             }))
         }
         "whoami" => {
@@ -923,7 +937,7 @@ pub fn scoped_panes(listing: &Listing, scope: Scope) -> Vec<(&PaneEntry, usize)>
         .collect()
 }
 
-fn resolve_pane(
+pub(crate) fn resolve_pane(
     listing: &Listing,
     request: &ControlRequest,
     target: &str,
@@ -1242,6 +1256,8 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         || op == "run"
         || matches!(list, Some(ListView::Tabs | ListView::Panes));
     let takes_tab = PANE_OPS.contains(&op.as_str()) || op == "run" || list == Some(ListView::Panes);
+    // `-S` (S6): só leitura — os `ls`, o `capture`, o `wait` e o `events`.
+    let takes_server = list.is_some() || SERVER_OPS.contains(&op.as_str());
     let mut session: Option<String> = None;
     let mut tab: Option<String> = None;
     let mut server: Option<String> = None;
@@ -1272,16 +1288,16 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 tab = Some(rest.next().ok_or("--tab takes a tab")?.clone());
                 continue;
             }
-            "-S" | "--server" if list.is_some() => {
+            "-S" | "--server" if takes_server => {
                 server = Some(rest.next().ok_or("--server takes a paired device")?.clone());
                 continue;
             }
-            other if list.is_some() && other.starts_with("--server=") => {
+            other if takes_server && other.starts_with("--server=") => {
                 server = Some(other["--server=".len()..].to_string());
                 continue;
             }
             other if other == "-S" || other == "--server" || other.starts_with("--server=") => {
-                return Err("-S/--server works only with `tyba session|tab|pane ls`".into());
+                return Err(SERVER_ONLY.into());
             }
             other if takes_session && other.starts_with("--session=") => {
                 session = Some(other["--session=".len()..].to_string());
@@ -1697,7 +1713,13 @@ pub fn run_styled(
         }
     }
     if invocation.request.op == "events" {
-        return events::watch(socket, invocation.json, out, err);
+        return events::watch(
+            socket,
+            invocation.json,
+            invocation.request.server.as_deref(),
+            out,
+            err,
+        );
     }
     let response = match exchange(socket, &invocation.request) {
         Ok(r) => r,
@@ -1748,6 +1770,18 @@ pub fn run_styled(
                 EXIT_FAILURE
             }
         };
+    }
+    // `capture`/`wait` com `-S` (S6b): como no `ls -S`, a resposta tem de
+    // dizer de que aparelho veio. Sem isso, quem respondeu é um app anterior
+    // que ignorou o `server` e olhou um pane DESTA máquina.
+    if invocation.request.server.is_some()
+        && result
+            .get("host")
+            .and_then(|h| serde_json::from_value::<HostRef>(h.clone()).ok())
+            .is_none()
+    {
+        let _ = writeln!(err, "tyba: {SERVER_UNSUPPORTED}");
+        return EXIT_FAILURE;
     }
     let exit = command_exit_code(&invocation, &result);
     if invocation.request.op == "whoami" && exit == EXIT_TARGET {

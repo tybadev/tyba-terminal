@@ -523,6 +523,16 @@ mod daemon_tests {
         );
         assert_eq!(code, EXIT_NOT_RUNNING, "{err}");
         assert!(out.is_empty(), "{out}");
+        // Nem os de pane com `-S` (S6b): sem app, sai 4 e nada daqui.
+        for args in [
+            &["capture", "1", "-S", "tyba-a1b2c3"][..],
+            &["wait", "1", "-S", "tyba-a1b2c3"],
+            &["events", "-S", "tyba-a1b2c3"],
+        ] {
+            let (code, out, err) = cli(args, &daemon.socket, app_dir.path());
+            assert_eq!(code, EXIT_NOT_RUNNING, "{args:?}: {err}");
+            assert!(out.is_empty(), "{args:?}: {out}");
+        }
         let _ = client.kill(alive);
     }
 

@@ -34,6 +34,8 @@ use crate::session::{Session, SessionId};
 /// Quanto cabe na fila de UMA conexão antes de fechá-la: o cliente que não
 /// lê não segura memória do app.
 pub const BACKLOG_BYTES: usize = 1024 * 1024;
+/// O `reason` do `closed` quando o aparelho do `events -S` some (S6b).
+pub const REMOTE_LOST: &str = "host_lost";
 /// Quantos `tyba events` ao mesmo tempo. Cada um prende uma das vagas do
 /// socket ([`super::server`]); sobram vagas para `ls`, `run` e companhia.
 pub const MAX_SUBSCRIBERS: usize = 8;
@@ -276,7 +278,7 @@ pub fn apply(listing: &mut Listing, event: &Event) {
     }
 }
 
-fn event_type(event: &Event) -> &'static str {
+pub fn event_type(event: &Event) -> &'static str {
     match event {
         Event::PaneOpened { .. } => "pane_opened",
         Event::PaneClosed { .. } => "pane_closed",
@@ -356,6 +358,11 @@ pub struct Snapshot {
     /// O último `seq` que o snapshot já inclui (0: é o primeiro quadro).
     pub through_seq: u64,
     pub listing: Listing,
+    /// Com `-S` (S6b): o aparelho de onde vêm os eventos, como o app o
+    /// resolveu. A CLI só aceita o `events -S` com ele: um app anterior
+    /// ignora o `server` e mandaria os eventos desta máquina.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<super::HostRef>,
 }
 
 fn layout_sessions(layout: &LayoutState) -> HashSet<SessionId> {
@@ -581,6 +588,7 @@ impl Hub {
         let snapshot = Snapshot {
             through_seq: 0,
             listing: inner.listing.clone(),
+            host: None,
         };
         Ok((sub, inner.revision, snapshot))
     }
@@ -638,10 +646,18 @@ enum Ended {
 }
 
 /// Roda até o app fechar (sai com 4) ou a saída fechar (`| head`: sai com 0).
-pub fn watch(socket: &Path, json: bool, out: &mut impl Write, err: &mut impl Write) -> i32 {
+/// Com `server` (`-S`, S6b), os eventos são os do aparelho pareado, que o
+/// app relê pelo tailnet; o primeiro quadro tem de dizer de que aparelho.
+pub fn watch(
+    socket: &Path,
+    json: bool,
+    server: Option<&str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
     let mut known: Option<Listing> = None;
     loop {
-        match watch_once(socket, json, &mut known, out, err) {
+        match watch_once(socket, json, server, &mut known, out, err) {
             Ended::Reread => {
                 let _ = writeln!(err, "tyba: the event queue filled up; rereading the state");
             }
@@ -659,6 +675,7 @@ fn fail(err: &mut impl Write, code: i32, message: &str) -> Ended {
 fn watch_once(
     socket: &Path,
     json: bool,
+    server: Option<&str>,
     known: &mut Option<Listing>,
     out: &mut impl Write,
     err: &mut impl Write,
@@ -668,6 +685,7 @@ fn watch_once(
     let request = super::ControlRequest {
         v: super::PROTOCOL_VERSION,
         op: "events".into(),
+        server: server.map(String::from),
         ..Default::default()
     };
     let stream = match super::open_request(socket, &request, None) {
@@ -733,6 +751,12 @@ fn watch_once(
         }
         _ => return fail(err, EXIT_FAILURE, "TYBA did not start with the state"),
     };
+    // Com `-S`, a origem vem do primeiro quadro: sem ela, quem respondeu é
+    // um app anterior à S6b, e os eventos seriam os desta máquina.
+    let host = match (server, &snapshot.host) {
+        (Some(_), None) => return fail(err, EXIT_FAILURE, super::SERVER_UNSUPPORTED),
+        (_, host) => host.clone(),
+    };
     let write = |out: &mut dyn Write, event: &Event, seq: Option<u64>, revision: u64| {
         writeln!(out, "{}", line_of(event, json, seq, revision)).and_then(|_| out.flush())
     };
@@ -768,6 +792,18 @@ fn watch_once(
         if frame.kind == "closed" {
             return match frame.payload.get("reason").and_then(|r| r.as_str()) {
                 Some("backlog") => Ended::Reread,
+                // O aparelho do `-S` parou de responder (S6b).
+                Some(REMOTE_LOST) => {
+                    let name = host
+                        .as_ref()
+                        .map(|h| h.name.clone().unwrap_or_else(|| h.id.clone()))
+                        .unwrap_or_default();
+                    fail(
+                        err,
+                        EXIT_FAILURE,
+                        &format!("lost the connection to {}", super::printable(&name)),
+                    )
+                }
                 _ => fail(err, super::EXIT_NOT_RUNNING, "TYBA closed"),
             };
         }
@@ -786,6 +822,7 @@ fn watch_once(
 fn watch_once(
     _socket: &Path,
     _json: bool,
+    _server: Option<&str>,
     _known: &mut Option<Listing>,
     _out: &mut impl Write,
     err: &mut impl Write,
