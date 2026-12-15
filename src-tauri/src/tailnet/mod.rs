@@ -162,14 +162,16 @@ type Opener =
 #[cfg(unix)]
 const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Teto do `dial` deste lado. **Maior** que o do auxiliar (`dialTimeout` de
-/// 15 s mais o WhoIs de 5 s, `tailnet/server.go`), com 5 s de folga para o
-/// canal (T8): quem faz o trabalho desiste primeiro. Assim o motivo chega
-/// (`dial_failed`/`whois_failed`, não um `timeout` mudo), o auxiliar solta a
-/// vaga dele, e nenhum fd chega depois de ninguém esperar. Este prazo só vale
-/// para um auxiliar travado. Um teste lê o Go e confere a folga.
+/// Teto do `dial` deste lado. **Maior** que o pior caso do auxiliar
+/// (`tailnet/server.go`: o `Status` de antes da vaga, `statusTimeout` 5 s,
+/// mais `dialTimeout` 15 s e o WhoIs, `whoisTimeout` 5 s: 25 s), com 5 s de
+/// folga para o canal (T8): quem faz o trabalho desiste primeiro. Assim o
+/// motivo chega (`status_failed`/`dial_failed`/`whois_failed`, não um
+/// `timeout` mudo), o auxiliar solta a vaga dele, e nenhum fd chega depois de
+/// ninguém esperar. Este prazo só vale para um auxiliar travado. Um teste lê
+/// o Go e confere a folga.
 #[cfg(unix)]
-const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// O auxiliar dá 15 s ao `Logout` no coordenador; folga para o canal.
 #[cfg(unix)]

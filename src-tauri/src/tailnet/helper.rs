@@ -153,10 +153,77 @@ pub fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<Verified, &'sta
 }
 
 /// Dono eu ou root e sem escrita de grupo/outros.
-fn owner_ok(uid: u32, mode: u32) -> bool {
-    // SAFETY: geteuid não tem pré-condição nem falha.
-    let me = unsafe { libc::geteuid() };
-    (uid == me || uid == 0) && mode & 0o022 == 0
+/// Quem roda o app: o uid efetivo e o grupo privado dele, se houver.
+#[derive(Debug, Clone, Copy)]
+struct Me {
+    uid: u32,
+    /// O grupo privado do usuário (`USERGROUPS_ENAB` do Debian/Ubuntu): o gid
+    /// primário, com o nome do usuário e sem outros membros. Escrita de grupo
+    /// nele é só do próprio usuário (com umask `0002`, `~/.local` fica 775).
+    private_gid: Option<u32>,
+}
+
+impl Me {
+    fn current() -> Me {
+        // SAFETY: geteuid não tem pré-condição nem falha.
+        let uid = unsafe { libc::geteuid() };
+        Me {
+            uid,
+            private_gid: private_group(uid),
+        }
+    }
+}
+
+/// O gid primário de `uid` se for o grupo privado dele: mesmo nome do
+/// usuário e nenhum membro listado. Qualquer falha de leitura é `None` (o
+/// lado seguro: escrita de grupo recusa).
+fn private_group(uid: u32) -> Option<u32> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut pbuf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `pwd`, `pbuf` e `found` vivem até o fim; o `getpwuid_r` só
+    // escreve dentro de `pbuf` (tamanho passado).
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, pbuf.as_mut_ptr(), pbuf.len(), &mut found) };
+    if rc != 0 || found.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: ponteiro não nulo para string C dentro de `pbuf`.
+    let user = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_owned();
+    let gid = pwd.pw_gid;
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut gbuf = vec![0 as libc::c_char; 64 * 1024];
+    let mut gfound: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: como acima, com `grp`/`gbuf`/`gfound`.
+    let rc = unsafe { libc::getgrgid_r(gid, &mut grp, gbuf.as_mut_ptr(), gbuf.len(), &mut gfound) };
+    if rc != 0 || gfound.is_null() || grp.gr_name.is_null() {
+        return None;
+    }
+    // SAFETY: ponteiros dentro de `gbuf`; `gr_mem` é uma lista terminada em
+    // nulo (ou nulo).
+    let (name, no_members) = unsafe {
+        let name = std::ffi::CStr::from_ptr(grp.gr_name).to_owned();
+        let no_members = grp.gr_mem.is_null() || (*grp.gr_mem).is_null();
+        (name, no_members)
+    };
+    is_private_group(&user, &name, no_members).then_some(gid)
+}
+
+fn is_private_group(user: &std::ffi::CStr, group: &std::ffi::CStr, no_members: bool) -> bool {
+    !user.to_bytes().is_empty() && user == group && no_members
+}
+
+/// Grupos de root cuja escrita não abre fronteira: `wheel`/`root` (0) e, no
+/// macOS, `admin` (80), que já vira root por `sudo`. Qualquer outro grupo
+/// (`/usr/local` `root:staff 2775` no Debian) recusa.
+fn root_group_ok(gid: u32) -> bool {
+    gid == 0 || (cfg!(target_os = "macos") && gid == 80)
+}
+
+/// O arquivo e a pasta dele: dono eu ou root, sem escrita de outros, e
+/// escrita de grupo só no meu grupo privado.
+fn owner_ok(me: &Me, uid: u32, gid: u32, mode: u32) -> bool {
+    let group_ok = mode & 0o020 == 0 || (uid == me.uid && me.private_gid == Some(gid));
+    (uid == me.uid || uid == 0) && mode & 0o002 == 0 && group_ok
 }
 
 /// O fd aberto é o mesmo arquivo do caminho conferido, comum e com dono e
@@ -167,7 +234,7 @@ fn check_open(file: &std::fs::File, path: &Path) -> Result<(), &'static str> {
     let open = file.metadata().map_err(|_| "binary_perms")?;
     let named = std::fs::symlink_metadata(path).map_err(|_| "binary_perms")?;
     if !open.file_type().is_file()
-        || !owner_ok(open.uid(), open.mode())
+        || !owner_ok(&Me::current(), open.uid(), open.gid(), open.mode())
         || (open.dev(), open.ino()) != (named.dev(), named.ino())
     {
         return Err("binary_perms");
@@ -181,13 +248,14 @@ fn check_open(file: &std::fs::File, path: &Path) -> Result<(), &'static str> {
 pub fn check_owner(path: &Path) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt;
 
+    let me = Me::current();
     let meta = std::fs::symlink_metadata(path).map_err(|_| "missing")?;
-    if !meta.file_type().is_file() || !owner_ok(meta.uid(), meta.mode()) {
+    if !meta.file_type().is_file() || !owner_ok(&me, meta.uid(), meta.gid(), meta.mode()) {
         return Err("binary_perms");
     }
     let parent = path.parent().ok_or("binary_perms")?;
     let pmeta = std::fs::symlink_metadata(parent).map_err(|_| "binary_perms")?;
-    if !pmeta.is_dir() || !owner_ok(pmeta.uid(), pmeta.mode()) {
+    if !pmeta.is_dir() || !owner_ok(&me, pmeta.uid(), pmeta.gid(), pmeta.mode()) {
         return Err("binary_perms");
     }
     Ok(())
@@ -197,30 +265,33 @@ pub fn check_owner(path: &Path) -> Result<(), &'static str> {
 /// cada um é pasta, do usuário ou de root, e ninguém de fora troca o que tem
 /// dentro. Escrita de outros só com o sticky bit (`/tmp`: ninguém renomeia o
 /// que não é dele, e o próximo componente já é meu ou de root). Escrita de
-/// grupo só em pasta de root (`/Applications`, `root:admin 0775`: o grupo
-/// `admin` já é root por `sudo`).
+/// grupo só em pasta de root com grupo 0 ou, no macOS, `admin` 80
+/// (`/Applications`, `root:admin 0775`: o grupo `admin` já é root por
+/// `sudo`), ou em pasta minha com o meu grupo privado (`~/.local` 775 com
+/// umask `0002` no Debian/Ubuntu).
 pub fn check_ancestors(dir: &Path) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt;
 
-    // SAFETY: geteuid não tem pré-condição nem falha.
-    let me = unsafe { libc::geteuid() };
+    let me = Me::current();
     // O kernel segue os links do caminho (`/var` → `/private/var` no macOS):
     // confere o que ele de fato atravessa.
     let canonical = std::fs::canonicalize(dir).map_err(|_| "binary_perms")?;
     for a in canonical.ancestors() {
         let m = std::fs::symlink_metadata(a).map_err(|_| "binary_perms")?;
-        if !m.is_dir() || !ancestor_ok(me, m.uid(), m.mode()) {
+        if !m.is_dir() || !ancestor_ok(&me, m.uid(), m.gid(), m.mode()) {
             return Err("binary_perms");
         }
     }
     Ok(())
 }
 
-fn ancestor_ok(me: u32, uid: u32, mode: u32) -> bool {
+fn ancestor_ok(me: &Me, uid: u32, gid: u32, mode: u32) -> bool {
     let root = uid == 0;
     let world_ok = mode & 0o002 == 0 || mode & 0o1000 != 0;
-    let group_ok = mode & 0o020 == 0 || root;
-    (root || uid == me) && world_ok && group_ok
+    let group_ok = mode & 0o020 == 0
+        || (root && root_group_ok(gid))
+        || (uid == me.uid && me.private_gid == Some(gid));
+    (root || uid == me.uid) && world_ok && group_ok
 }
 
 /// Recusa nome de env que o auxiliar recusaria (e que nunca deve sair daqui).
@@ -482,7 +553,7 @@ mod tests {
         assert_eq!(v(&bin, None), Err("no_hash"));
         assert_eq!(v(&bin, Some(good)), Ok(()));
         assert_eq!(v(&bin, Some([0; 32])), Err("integrity"));
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o757)).unwrap();
         assert_eq!(v(&bin, Some(good)), Err("binary_perms"));
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -508,13 +579,20 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let good: [u8; 32] = Sha256::digest(b"binary").into();
         let v = |h| verify(&bin, h).map(|_| ());
+        // Escrita de grupo numa pasta minha só passa no meu grupo privado.
+        let gid = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(&mid).unwrap());
+        let group_write = if Me::current().private_gid == Some(gid) {
+            Ok(())
+        } else {
+            Err("binary_perms")
+        };
         for (mode, want) in [
             (0o755, Ok(())),
-            (0o775, Err("binary_perms")),
+            (0o775, group_write),
             (0o777, Err("binary_perms")),
-            // Sticky com escrita de outros só vale em pasta de root (`/tmp`,
-            // em `ancestor_rule`); numa minha, a escrita de grupo recusa.
-            (0o1777, Err("binary_perms")),
+            // Sticky aceita a escrita de outros; a de grupo segue a regra
+            // do grupo privado.
+            (0o1777, group_write),
             (0o1757, Ok(())),
         ] {
             std::fs::set_permissions(&mid, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -525,15 +603,68 @@ mod tests {
 
     #[test]
     fn ancestor_rule() {
-        let me = 501;
-        assert!(ancestor_ok(me, me, 0o755));
-        assert!(ancestor_ok(me, 0, 0o755));
-        // `/Applications`: root:admin 0775.
-        assert!(ancestor_ok(me, 0, 0o775));
-        assert!(ancestor_ok(me, 0, 0o1777));
-        assert!(!ancestor_ok(me, me, 0o775));
-        assert!(!ancestor_ok(me, 0, 0o777));
-        assert!(!ancestor_ok(me, 502, 0o755));
+        let me = Me {
+            uid: 501,
+            private_gid: Some(1501),
+        };
+        let ok = |uid, gid, mode| ancestor_ok(&me, uid, gid, mode);
+        assert!(ok(501, 20, 0o755));
+        assert!(ok(0, 0, 0o755));
+        assert!(ok(0, 0, 0o1777), "/tmp");
+        assert!(ok(0, 0, 0o775));
+        // `/Applications`: root:admin 0775, só no macOS.
+        assert_eq!(ok(0, 80, 0o775), cfg!(target_os = "macos"));
+        // `/usr/local` root:staff 2775 (Debian): grupo qualquer de root recusa.
+        assert!(!ok(0, 50, 0o2775));
+        // `~/.local` 775 com o meu grupo privado passa; com outro grupo, não.
+        assert!(ok(501, 1501, 0o775));
+        assert!(!ok(501, 20, 0o775));
+        assert!(!ok(0, 0, 0o777));
+        assert!(!ok(502, 1501, 0o755));
+        // Sem grupo privado (macOS: `staff`), escrita de grupo minha recusa.
+        let mac = Me {
+            uid: 501,
+            private_gid: None,
+        };
+        assert!(!ancestor_ok(&mac, 501, 20, 0o775));
+        // A pasta e o arquivo: mesma exceção do grupo privado, nada de root.
+        assert!(owner_ok(&me, 501, 1501, 0o775));
+        assert!(!owner_ok(&me, 501, 20, 0o775));
+        assert!(!owner_ok(&me, 0, 0, 0o775));
+        assert!(!owner_ok(&me, 501, 1501, 0o777));
+    }
+
+    #[test]
+    fn private_group_needs_same_name_and_no_members() {
+        let (alice, users, empty) = (c"alice", c"users", c"");
+        assert!(is_private_group(alice, alice, true));
+        assert!(!is_private_group(alice, alice, false), "com membros");
+        assert!(!is_private_group(alice, users, true), "outro nome");
+        assert!(!is_private_group(empty, empty, true));
+    }
+
+    /// Fim a fim no disco: uma pasta minha com escrita de grupo passa só se o
+    /// grupo é o meu privado (no macOS, sem grupo privado, sempre recusa).
+    #[test]
+    fn verify_follows_the_private_group_rule() {
+        use std::os::unix::fs::MetadataExt;
+        let d = private_dir();
+        let mid = d.path().join("mid");
+        let dir = mid.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.join(BINARY);
+        std::fs::write(&bin, b"binary").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&mid, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let good: [u8; 32] = Sha256::digest(b"binary").into();
+        let gid = std::fs::metadata(&mid).unwrap().gid();
+        let want = if Me::current().private_gid == Some(gid) {
+            Ok(())
+        } else {
+            Err("binary_perms")
+        };
+        assert_eq!(verify(&bin, Some(good)).map(|_| ()), want);
     }
 
     /// No Linux o `exec` é pelo fd conferido: trocar o arquivo depois do

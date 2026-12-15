@@ -97,7 +97,7 @@ Erros não fatais: `unknown_op`, `bad_args`, `not_up`, `already_up`, `already_li
 
 ## Build e testes
 
-Go `1.27.4`, fixado pela linha `go` do `go.mod`: o `tailscale.com v1.106.5` exige essa versão. Uma diretiva `toolchain go1.27.4` igual seria redundante, e o Go a recusa ("updates to go.mod needed"). O release e o job `tailnet` do CI instalam esse Go do tarball oficial conferido contra o sha256 fixado em `go-toolchain.sha256` (`scripts/install-go.sh`) e rodam com `GOTOOLCHAIN=local`. Subir o Go é mudar o `go.mod` e o `go-toolchain.sha256` no mesmo PR (as linhas saem de `https://go.dev/dl/?mode=json`).
+Go `1.27.5`, fixado pela linha `go` do `go.mod` (o `tailscale.com v1.106.5` exige no mínimo 1.27.4; o 1.27.5 traz correções de segurança em `net/http`, `encoding/json` e `mime`). Uma diretiva `toolchain go1.27.5` igual seria redundante, e o Go a recusa ("updates to go.mod needed"). O release e o job `tailnet` do CI instalam esse Go do tarball oficial conferido contra o sha256 fixado em `go-toolchain.sha256` (`scripts/install-go.sh`) e rodam com `GOTOOLCHAIN=local`. Subir o Go é mudar o `go.mod` e o `go-toolchain.sha256` no mesmo PR (as linhas saem de `https://go.dev/dl/?mode=json`).
 
 O build que vai no app é o de `scripts/build-tailnet.sh` (a única definição das flags): `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false`, `-ldflags="-s -w -buildid="`, `-mod=readonly`, `go mod verify` antes, e recusa Go diferente do `go.mod`. É **reprodutível**: de outra pasta e com cache vazio sai byte a byte igual (o CI confere para linux e darwin, amd64 e arm64). O release compila, assina no macOS, calcula o sha256 e compila esse hash no app (`TYBA_TAILNET_SHA256`, `scripts/sidecars.sh`); o app só executa o binário da pasta do próprio executável cujo hash bate.
 
@@ -109,5 +109,19 @@ GOOS=darwin GOARCH=arm64 ../../scripts/build-tailnet.sh tyba-tailnet
 ```
 
 Tamanho com as tags (`-s -w`, sem cgo): darwin/arm64 19,2 MB, darwin/amd64 20,6 MB, linux/amd64 20,8 MB, linux/arm64 19,3 MB.
+
+### TYBA Dev com o tailnet
+
+O app só executa o `tyba-tailnet` e o `tyba-ptyd` local cujo sha256 está compilado nele; build sem os hashes recusa (`no_hash`, e o portão dá `SPAWN_REFUSED`). Para o Dev, da raiz do repo (macOS Apple Silicon; no Intel troque o triplo por `x86_64-apple-darwin`; no Linux, `x86_64-unknown-linux-gnu`, que pede `rustup target add x86_64-unknown-linux-musl`):
+
+```
+scripts/sidecars.sh aarch64-apple-darwin                 # compila os dois, grava hashes e o --config
+set -a; . src-tauri/sidecars/sidecars.env; set +a        # TYBA_TAILNET_SHA256 e TYBA_LOCAL_PTYD_SHA256 para o cargo
+bunx tauri build --bundles app \
+  --config src-tauri/tauri.dev.conf.json \
+  --config src-tauri/tauri.sidecars.conf.json
+```
+
+As variáveis têm de estar no env do **mesmo** shell do `tauri build` (o `build.rs` recompila quando mudam). Confira antes de instalar: `Contents/MacOS/` do `TYBA Dev.app` leva `tyba-tailnet` e `tyba-ptyd` com os hashes de `src-tauri/sidecars/sidecars.sha256`, e `grep -c -a <hash> "…/Contents/MacOS/tyba"` dá 1 para cada um. Rodar o `sidecars.sh` de novo muda o `tyba-ptyd` (build novo) e pede rebuild do app.
 
 Os testes não usam rede nem login: o nó é um falso atrás da interface `node`. O teste de integração com tailnet de verdade só roda à mão (`live_test.go`, tags `tailnet_live` mais `$TAILNET_TAGS`).

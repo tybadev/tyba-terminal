@@ -5,6 +5,16 @@
 #
 #   scripts/sidecars.sh <triplo Rust>      ex.: aarch64-apple-darwin
 #
+# No Linux o `tyba-ptyd` local é o MUSL ESTÁTICO, o mesmo binário (e o mesmo
+# hash) do daemon remoto do job `ptyd-musl`: o linuxdeploy do AppImage grava
+# `RUNPATH $ORIGIN/../lib` em todo ELF dinâmico de `usr/bin`, e um build gnu
+# mudaria de bytes depois do hash. Estático, ele passa intacto. O release
+# passa o arquivo já conferido em SIDECAR_LOCAL_PTYD; sem a variável, o
+# script compila o musl aqui (precisa do alvo `*-unknown-linux-musl` no
+# rustup). A conta (passwd) da sessão não depende dele: quem a resolve é o
+# app (gnu, com NSS/sssd/LDAP), em `tailnet::commands::account`; o
+# `tyba-ptyd` local só roda `_jail`/`_codex`/`_hook`, que leem o env.
+#
 # Saída (src-tauri/, nada versionado):
 #   sidecars/tyba-tailnet-<triplo>, sidecars/tyba-ptyd-<triplo>
 #   sidecars/sidecars.sha256     formato sha256sum; conferência de build, o app
@@ -44,8 +54,19 @@ ptyd="$out/tyba-ptyd-$target"
 
 GOOS=$goos GOARCH=$goarch "$root/scripts/build-tailnet.sh" "$tailnet"
 
-(cd "$tauri" && cargo build -p tyba-ptyd --bin tyba-ptyd --release --locked --target "$target")
-install -m 0755 "$tauri/target/$target/release/tyba-ptyd" "$ptyd"
+if [ "$goos" = linux ]; then
+  musl="${target%%-*}-unknown-linux-musl"
+  if [ -n "${SIDECAR_LOCAL_PTYD:-}" ]; then
+    install -m 0755 "$SIDECAR_LOCAL_PTYD" "$ptyd"
+  else
+    (cd "$tauri" && cargo build -p tyba-ptyd --bin tyba-ptyd --release --locked --target "$musl")
+    install -m 0755 "$tauri/target/$musl/release/tyba-ptyd" "$ptyd"
+    strip "$ptyd"
+  fi
+else
+  (cd "$tauri" && cargo build -p tyba-ptyd --bin tyba-ptyd --release --locked --target "$target")
+  install -m 0755 "$tauri/target/$target/release/tyba-ptyd" "$ptyd"
+fi
 chmod 0755 "$tailnet"
 
 if [ -n "${SIDECAR_SIGN_IDENTITY:-}" ]; then

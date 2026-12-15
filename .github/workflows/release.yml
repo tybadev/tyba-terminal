@@ -413,11 +413,21 @@ jobs:
       # Linux (nada a assinar) e o ensaio do macOS (o app também sai sem
       # assinatura e nunca é publicado assim: o publish só roda em tag, e na tag
       # o passo de cima assina).
+      #
+      # No Linux o `tyba-ptyd` local é o musl estático do `ptyd-musl`, já
+      # conferido acima em remote-server/: um hash só, e o AppImage não mexe
+      # nele (o linuxdeploy grava RUNPATH em ELF dinâmico; estático passa).
       - name: Sidecars do tailnet (sem assinatura)
         if: startsWith(matrix.os, 'ubuntu') || (startsWith(matrix.os, 'macos') && !startsWith(github.ref, 'refs/tags/v'))
         env:
           TARGET: ${{ matrix.target }}
-        run: scripts/sidecars.sh "$TARGET"
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            ver=$(jq -r .version src-tauri/tauri.conf.json)
+            export SIDECAR_LOCAL_PTYD="src-tauri/remote-server/tyba-ptyd-$ver-${TARGET%%-*}-unknown-linux-musl"
+          fi
+          scripts/sidecars.sh "$TARGET"
 
       # Só passa adiante o que tem o formato certo e bate com os bytes.
       - name: Hashes dos sidecars para o build do app
@@ -431,6 +441,13 @@ jobs:
             echo "::error::sidecars.env fora do formato"; cat "$env_file"; exit 1
           fi
           (cd src-tauri/sidecars && shasum -a 256 -c sidecars.sha256)
+          # Linux: o local é o mesmo musl do remoto, byte a byte.
+          if [ "$RUNNER_OS" = Linux ]; then
+            local_sha=$(sed -n 's/^TYBA_LOCAL_PTYD_SHA256=//p' "$env_file")
+            if [ "$local_sha" != "$TYBA_PTYD_SHA256_X86_64_UNKNOWN_LINUX_MUSL" ]; then
+              echo "::error::tyba-ptyd local ($local_sha) não é o musl do ptyd-musl"; exit 1
+            fi
+          fi
           cat "$env_file" >> "$GITHUB_ENV"
 
       # Signed build — tags only, because tags are the only path that publishes.
@@ -568,8 +585,9 @@ jobs:
 
       # Os sidecars que foram parar em CADA instalador batem com o hash
       # compilado no app — o app recusa executar se não baterem, então um
-      # bundler que mexa nos bytes (strip, reassinatura) tem de falhar aqui, não
-      # na máquina de quem instalou.
+      # bundler que mexa nos bytes (strip, RUNPATH, reassinatura) tem de falhar
+      # aqui, não na máquina de quem instalou. E o próprio `tyba` de cada
+      # formato tem de levar os dois hashes.
       - name: Conferir os sidecars do tailnet dentro do bundle
         if: "!startsWith(matrix.os, 'windows')"
         run: |
@@ -588,6 +606,15 @@ jobs:
               fi
               echo "ok: $what $name $got"
             done
+            # E o hash está mesmo compilado no `tyba` deste formato: um env que
+            # não chegou ao cargo do tauri-action daria um app sem hash, que
+            # recusa tudo (`no_hash`) em silêncio na máquina de quem instalou.
+            for want in "$TYBA_TAILNET_SHA256" "$TYBA_LOCAL_PTYD_SHA256"; do
+              if ! grep -qaF "$want" "$dir/tyba"; then
+                echo "::error::o tyba de $what não tem o hash $want compilado"; exit 1
+              fi
+            done
+            echo "ok: $what tyba leva os dois hashes"
           }
           if [ "$RUNNER_OS" = macOS ]; then
             app=$(find "$bundle/macos" -name '*.app' -maxdepth 1 | head -1)

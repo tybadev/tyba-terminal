@@ -813,7 +813,8 @@ fn reasons_after_the_fact() {
     assert_eq!(reason(None, None, true, "status:closed"), "status:closed");
 }
 
-/// O prazo do `dial` no core é maior que o do auxiliar inteiro (dial + WhoIs)
+/// O prazo do `dial` no core é maior que o do auxiliar inteiro (status +
+/// dial + WhoIs)
 /// com folga: quem faz o trabalho desiste primeiro (T8). Lê as constantes do
 /// Go, para os dois lados não se desalinharem de novo.
 #[test]
@@ -830,7 +831,10 @@ fn dial_deadline_outlasts_the_helper() {
         let n = line.split('=').nth(1).unwrap().split('*').next().unwrap();
         n.trim().parse().unwrap()
     };
-    let helper = Duration::from_secs(secs("dialTimeout") + secs("whoisTimeout"));
+    // O `case "dial"` faz o `Status` (statusTimeout) antes da vaga, depois o
+    // dial e o WhoIs.
+    let helper =
+        Duration::from_secs(secs("statusTimeout") + secs("dialTimeout") + secs("whoisTimeout"));
     assert!(
         DIAL_TIMEOUT >= helper + Duration::from_secs(5),
         "core {DIAL_TIMEOUT:?} × auxiliar {helper:?}"

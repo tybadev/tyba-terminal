@@ -489,7 +489,7 @@ mod tests {
 
     /// O `tyba-ptyd` local passa pelo mesmo `verify` do auxiliar: sem o hash
     /// compilado, hash diferente, symlink, arquivo ou pasta com escrita de
-    /// grupo são recusados.
+    /// outros são recusados.
     #[test]
     fn local_ptyd_is_checked_like_the_helper() {
         use sha2::{Digest, Sha256};
@@ -507,11 +507,13 @@ mod tests {
         assert!(check(None).is_err(), "build sem o hash");
         assert!(check(Some([7; 32])).is_err(), "hash diferente");
 
-        mode(&bin, 0o775);
-        assert!(check(Some(good)).is_err(), "arquivo com escrita de grupo");
+        // Escrita de outros (a de grupo depende do grupo privado: testada em
+        // `helper::tests`).
+        mode(&bin, 0o757);
+        assert!(check(Some(good)).is_err(), "arquivo com escrita de outros");
         mode(&bin, 0o755);
-        mode(d.path(), 0o770);
-        assert!(check(Some(good)).is_err(), "pasta com escrita de grupo");
+        mode(d.path(), 0o707);
+        assert!(check(Some(good)).is_err(), "pasta com escrita de outros");
         mode(d.path(), 0o700);
 
         // Um symlink no lugar do binário, mesmo apontando para um bom.
