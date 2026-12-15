@@ -1,6 +1,6 @@
 [package]
 name = "tyba"
-version = "2.0.0"
+version = "2.1.0"
 description = "TYBA — seu ambiente, tudo conectado. Terminal orientado a agentes."
 authors = ["TYBA contributors"]
 license = "Apache-2.0"
