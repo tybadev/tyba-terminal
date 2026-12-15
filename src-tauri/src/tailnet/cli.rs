@@ -790,6 +790,7 @@ mod tests {
         DeviceView {
             id: id.into(),
             name: name.map(String::from),
+            label: None,
             stable_node_id: "nX".into(),
             login: "dono@example.com".into(),
             created_at: 1,

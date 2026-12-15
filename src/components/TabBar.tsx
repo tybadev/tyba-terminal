@@ -3,9 +3,11 @@ import { useTranslation } from "react-i18next";
 import {
   CaretDown,
   CornersOut,
+  Desktop,
   Eject,
   GitPullRequest,
   HardDrive,
+  Laptop,
   Plus,
   X,
 } from "@phosphor-icons/react";
@@ -40,6 +42,7 @@ import { firstProfile, loginAccountKey } from "../lib/accountProfileView";
 import { ProfileDot } from "./ProfileChip";
 import { tabAttention } from "../lib/sessionStatus";
 import { remoteTabGlyph } from "../lib/remoteTab";
+import { isTailnetHost } from "../lib/tailnet";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -82,6 +85,10 @@ interface Props {
   zoomCombo?: string;
   /** O agente que roda numa sessão (`claude`, `codex`…), para o glifo do pane. */
   agentOf?: (session: SessionId) => string | null;
+  /** Sessões deste lado com um aparelho do tailnet nelas agora (T4g). */
+  visited?: ReadonlySet<SessionId>;
+  /** Depois do "+": a pílula "X aqui" (T4g). */
+  trailing?: React.ReactNode;
 }
 
 /** A sessão no daemon de um host (R2) que a aba mostra, se for o caso. */
@@ -112,10 +119,21 @@ export function tabIcon(
   sessions: Map<SessionId, Session>,
   hostColors: Record<string, string | null>,
   agentOf?: (session: SessionId) => string | null,
+  visited?: ReadonlySet<SessionId>,
 ): React.ReactNode {
+  // Um aparelho do tailnet está numa sessão desta aba (quadro T4g): o laptop
+  // azul enquanto ele estiver ali.
+  if (visited && visited.size > 0 && tab.root && leafSessions(tab.root).some((s) => visited.has(s))) {
+    return <Laptop size={13} className="text-tyba-blue" />;
+  }
   // Sessão no daemon de um host (escolhas 1 e 2 do RemotoR2): o glifo de
   // servidor na cor do Host ao vivo, apagado fora do ar.
   const glyph = remoteTabGlyph(hostDaemonSession(tab, sessions));
+  // Aparelho do tailnet (quadro T4, escolha 16): o computador azul, apagado
+  // sem conexão; o SSH segue com o servidor na cor do Host.
+  if (glyph && isTailnetHost(glyph.hostId)) {
+    return <Desktop size={13} className={glyph.live ? "text-tyba-blue" : "text-tyba-text-faint"} />;
+  }
   if (glyph) {
     const color = hostColors[glyph.hostId];
     return (
@@ -265,6 +283,8 @@ export function TabBar({
   onRestoreZoom,
   zoomCombo,
   agentOf,
+  visited,
+  trailing,
 }: Props) {
   const { t } = useTranslation();
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -394,7 +414,7 @@ export function TabBar({
         // Selo de "parou por sua causa" — decidido em `tabAttention` (testado);
         // aqui só se pinta, no mesmo desenho do ponto da barra lateral.
         const attention = attentionOf(tab);
-        const icon = tabIcon(tab, byId, hostColors, agentOf);
+        const icon = tabIcon(tab, byId, hostColors, agentOf, visited);
         const profile = tabProfile(tab, byId);
         const onHost = onDetach ? hostDaemonSession(tab, byId) : null;
         const pill = (
@@ -516,7 +536,7 @@ export function TabBar({
               {hidden.slice(0, MAX_GLYPHS).map((tab) => {
                 const icon = tab.root && !tab.view
                   ? paneGlyphs(tab.root, agentOf, tab.active_pane)[0]
-                  : tabIcon(tab, byId, hostColors, agentOf);
+                  : tabIcon(tab, byId, hostColors, agentOf, visited);
                 return icon ? (
                   <span key={tab.id} className="flex">
                     {icon}
@@ -534,7 +554,7 @@ export function TabBar({
             {hidden.map((tab) => {
               const attention = attentionOf(tab);
               const cwd = tabCwd(tab, cwds);
-              const icon = tabIcon(tab, byId, hostColors, agentOf);
+              const icon = tabIcon(tab, byId, hostColors, agentOf, visited);
               return (
                 <DropdownMenuItem
                   key={tab.id}
@@ -594,6 +614,7 @@ export function TabBar({
       >
         <Plus size={16} />
       </button>
+      {trailing}
     </div>
   );
 }

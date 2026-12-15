@@ -173,6 +173,36 @@ pub type OnSessions = Arc<dyn Fn() + Send + Sync>;
 /// compartilhado) com a janela de pareamento aberta.
 pub type PairRefused = Arc<dyn Fn(Refusal) + Send + Sync>;
 
+/// Avisado quando um aparelho entra numa sessão (a primeira conexão dele
+/// ligada a ela): o aviso do SO "X entrou em …" da T7b (escolha 25).
+pub type OnEnter = Arc<dyn Fn(PublicKey, uuid::Uuid) + Send + Sync>;
+
+/// Um aparelho ligado a uma sessão agora (T7b, "aparelho X nesta sessão"):
+/// um `Attached` que o portão entregou a uma ponte viva. Sai no `Detach`, no
+/// `Exit` da sessão e no fim da ponte. Sessão é do daemon deste lado, aberta
+/// por ele ou não.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presence {
+    pub session: uuid::Uuid,
+    pub device: PublicKey,
+    /// Segundos Unix da primeira conexão dele ligada à sessão.
+    pub since: i64,
+}
+
+struct Attachment {
+    conn: u64,
+    session: uuid::Uuid,
+    device: PublicKey,
+    since: i64,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Abre uma conexão nova com o `tyba-ptyd` local.
 pub type DaemonDial = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
 /// A pasta de hooks do guarda-corpo, conferida (e regravada) agora.
@@ -287,7 +317,16 @@ pub struct Gate {
     pair_refused: Mutex<Option<PairRefused>>,
     on_sessions: Mutex<Option<OnSessions>>,
     on_conns: Mutex<Option<OnSessions>>,
+    /// Quem está ligado a que sessão agora ([`Gate::presence`]).
+    attached: Mutex<Vec<Attachment>>,
+    next_conn: std::sync::atomic::AtomicU64,
+    on_enter: Mutex<Option<OnEnter>>,
+    /// A escrita ao par de cada ponte viva, para o "Derrubar" dizer o motivo
+    /// antes de fechar ([`Gate::drop_device`]).
+    peers: Mutex<Vec<(u64, PublicKey, PeerWriter)>>,
 }
+
+type PeerWriter = Arc<Mutex<NoiseWrite<UnixStream>>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -321,6 +360,10 @@ impl Gate {
             pair_refused: Mutex::new(None),
             on_sessions: Mutex::new(None),
             on_conns: Mutex::new(None),
+            attached: Mutex::new(Vec::new()),
+            next_conn: Default::default(),
+            on_enter: Mutex::new(None),
+            peers: Mutex::new(Vec::new()),
         };
         // As de antes que o daemon não tem mais saem. Sem daemon agora,
         // ficam: matar um id que já não existe não faz mal.
@@ -371,12 +414,136 @@ impl Gate {
         self.sessions.open()
     }
 
-    /// "Derrubar" (T7): sem revogar, as conexões que o aparelho abriu aqui
-    /// caem e as sessões que ele abriu morrem no daemon. Ele segue pareado e
-    /// pode abrir outras.
+    /// "Derrubar" (T7b, quadro T4g, escolha 24): sem revogar, as conexões
+    /// que o aparelho tem aqui caem **e as sessões ficam abertas** — as que
+    /// ele abriu seguem na tabela dele (contam no teto e morrem se ele for
+    /// revogado). Ele segue pareado e pode voltar. Quem tira a chave e fecha
+    /// as sessões é o [`Gate::revoke`].
+    ///
+    /// Antes de fechar, cada ponte dele recebe o motivo
+    /// ([`crate::daemon::client::DROPPED_BY_OWNER`], gate do T7b, C1): o
+    /// cliente de lá trata como fim e não religa sozinho (só no "Reconectar"
+    /// do dono de lá). A revogação não manda: o par não volta de jeito nenhum.
     pub fn drop_device(&self, key: &PublicKey) {
+        let writers: Vec<PeerWriter> = lock(&self.peers)
+            .iter()
+            .filter(|(_, k, _)| k == key)
+            .map(|(_, _, w)| w.clone())
+            .collect();
+        let notice = Frame::new(Reply::Error {
+            seq: 0,
+            message: crate::daemon::client::DROPPED_BY_OWNER.into(),
+        });
+        for w in writers {
+            // Par lento ou já fora: o fechamento abaixo segue igual.
+            let _ = write_frame(&mut *lock(&w), &notice);
+        }
         self.cfg.pairings.disconnect(key, Direction::In);
-        self.end_sessions(self.sessions.take(Some(key)));
+    }
+
+    /// Quem está ligado a que sessão agora, um por (sessão, aparelho), com a
+    /// hora da primeira conexão dele ali.
+    pub fn presence(&self) -> Vec<Presence> {
+        let mut out: Vec<Presence> = Vec::new();
+        for a in lock(&self.attached).iter() {
+            match out
+                .iter_mut()
+                .find(|p| p.session == a.session && p.device == a.device)
+            {
+                Some(p) => p.since = p.since.min(a.since),
+                None => out.push(Presence {
+                    session: a.session,
+                    device: a.device,
+                    since: a.since,
+                }),
+            }
+        }
+        out
+    }
+
+    /// Quem é avisado quando um aparelho entra numa sessão.
+    pub fn on_enter(&self, f: Option<OnEnter>) {
+        *lock(&self.on_enter) = f;
+    }
+
+    /// A ponte `conn` do aparelho entregou um `Attached` da sessão.
+    fn attach(&self, conn: u64, device: PublicKey, session: uuid::Uuid) {
+        let first = {
+            let mut all = lock(&self.attached);
+            if all.iter().any(|a| a.conn == conn && a.session == session) {
+                return;
+            }
+            let first = !all
+                .iter()
+                .any(|a| a.device == device && a.session == session);
+            all.push(Attachment {
+                conn,
+                session,
+                device,
+                since: unix_now(),
+            });
+            first
+        };
+        self.sessions_changed();
+        if first {
+            let f = lock(&self.on_enter).clone();
+            if let Some(f) = f {
+                f(device, session);
+            }
+        }
+    }
+
+    /// A ponte `conn` saiu da sessão (`Some`) ou acabou (`None`).
+    fn detach(&self, conn: u64, session: Option<uuid::Uuid>) {
+        let changed = {
+            let mut all = lock(&self.attached);
+            let before = all.len();
+            all.retain(|a| a.conn != conn || session.is_some_and(|s| s != a.session));
+            all.len() != before
+        };
+        if changed {
+            self.sessions_changed();
+        }
+    }
+
+    /// O nome de cada sessão `ids` no daemon (o `label` do `List`), para a
+    /// tela dizer quais caem na revogação e onde o aparelho está. Texto que
+    /// pode ter vindo do par (o `Spawn` dele leva o nome): o daemon já o
+    /// passou pelo `clean_label`, e aqui ainda vai a redação. Sem daemon,
+    /// vazio (a tela mostra só a contagem).
+    pub fn labels(&self, ids: &[uuid::Uuid]) -> HashMap<uuid::Uuid, String> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let Some((mut input, mut out_conn)) = self.daemon_conn() else {
+            return out;
+        };
+        if write_frame(&mut out_conn, &Frame::new(Request::List { seq: 1 })).is_err() {
+            return out;
+        }
+        loop {
+            match read_frame::<Reply>(&mut input) {
+                Ok(Some(Frame {
+                    header: Reply::Ptys { ptys, .. },
+                    ..
+                })) => {
+                    for p in ptys {
+                        if !ids.contains(&p.id) {
+                            continue;
+                        }
+                        let label = tyba_ptyd::protocol::clean_label(p.label)
+                            .map(|l| crate::session::redact::redact(&l).into_owned());
+                        if let Some(l) = label {
+                            out.insert(p.id, l);
+                        }
+                    }
+                    return out;
+                }
+                Ok(Some(_)) => {}
+                _ => return out,
+            }
+        }
     }
 
     /// Liga (ou solta, com `None`) a janela de pareamento aberta à mão.
@@ -558,6 +725,9 @@ impl Gate {
         device: PublicKey,
     ) -> End {
         let lim = &self.cfg.limits;
+        let conn = self
+            .next_conn
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (Ok(rx_io), Ok(tx_io), Ok(peer_closer)) =
             (stream.try_clone(), stream.try_clone(), stream.try_clone())
         else {
@@ -567,6 +737,8 @@ impl Gate {
         let (rx, tx) = transport.split(rx_io, tx_io);
         let mut from_peer = NoiseRead::new(rx);
         let to_peer = Arc::new(Mutex::new(NoiseWrite(tx)));
+        lock(&self.peers).push((conn, device, to_peer.clone()));
+        let _unlisted = Unlist { gate: self, conn };
 
         let _ = stream.set_read_timeout(Some(lim.hello_timeout));
         let hello = match read_frame_within::<Request>(&mut from_peer, lim.max_header, lim.max_body)
@@ -617,12 +789,27 @@ impl Gate {
                         let Some(f) = filter::reply(f, &gate.known, &pending, mask, spawned) else {
                             continue;
                         };
+                        // Quem está nesta sessão (T7b): o `Attached` vivo entra
+                        // antes de chegar ao par, para quem o recebe já ver a
+                        // presença; se a escrita falhar, o fim da ponte o tira.
+                        if let Reply::Attached {
+                            id, exited: None, ..
+                        } = &f.header
+                        {
+                            if !peer_gone {
+                                gate.attach(conn, device, *id);
+                            }
+                        }
                         if !peer_gone && write_frame(&mut *lock(&to_peer), &f).is_err() {
                             peer_gone = true;
                             let _ = peer_closer.shutdown(Shutdown::Both);
                         }
                         if peer_gone {
                             lock(&undelivered).extend(born);
+                        }
+                        // O `Exit` dela sai.
+                        if let Reply::Exit { id, .. } = &f.header {
+                            gate.detach(conn, Some(*id));
                         }
                     }
                     let _ = peer_closer.shutdown(Shutdown::Both);
@@ -638,7 +825,19 @@ impl Gate {
             read_frame_within::<Request>(&mut from_peer, lim.max_header, lim.max_body)
         {
             let sent = match filter::request(frame, &self.known, &pending) {
-                Verdict::Forward(f) => write_frame(&mut daemon_out, &f),
+                Verdict::Forward(f) => {
+                    match &f.header {
+                        Request::Detach { id, .. } => self.detach(conn, Some(*id)),
+                        // Digitar, redimensionar ou matar sem `Attach` também
+                        // é estar na sessão (gate do T7b, S2): aparece na
+                        // faixa, na pílula e no aviso, e sai no fim da ponte.
+                        Request::Write { id, .. }
+                        | Request::Resize { id, .. }
+                        | Request::Kill { id, .. } => self.attach(conn, device, *id),
+                        _ => {}
+                    }
+                    write_frame(&mut daemon_out, &f)
+                }
                 Verdict::Refuse(r) => write_frame(&mut *lock(&to_peer), &r),
                 Verdict::Registry(seq) => {
                     let r = self.registry_reply(seq);
@@ -662,6 +861,7 @@ impl Gate {
             }
         }
         let _ = stream.shutdown(Shutdown::Both);
+        self.detach(conn, None);
         // `Spawn` em voo: o daemon pode criar a sessão depois de o par cair
         // (`Sweep::Never`, sem dono). Espera a resposta dele pela mesma
         // conexão (o daemon atende cada conexão em ordem) e mata a que
@@ -674,6 +874,8 @@ impl Gate {
         }
         let _ = daemon.shutdown(Shutdown::Both);
         let _ = replies.join();
+        // Um `Attached` que entrou entre o fim da ponte e o fim das respostas.
+        self.detach(conn, None);
         let orphans = std::mem::take(&mut *lock(&undelivered));
         self.kill(orphans.clone());
         let forgot = !orphans.is_empty();
@@ -914,6 +1116,19 @@ impl<R: Read> Read for NoiseRead<R> {
 }
 
 /// O outro lado do [`NoiseRead`]: cada escrita vira uma ou mais mensagens.
+/// Tira a ponte `conn` da lista do "Derrubar" quando ela acaba, por
+/// qualquer saída.
+struct Unlist<'a> {
+    gate: &'a Gate,
+    conn: u64,
+}
+
+impl Drop for Unlist<'_> {
+    fn drop(&mut self) {
+        lock(&self.gate.peers).retain(|(c, _, _)| *c != self.conn);
+    }
+}
+
 pub struct NoiseWrite<W>(pub Sender<W>);
 
 impl<W: Write> Write for NoiseWrite<W> {

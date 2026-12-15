@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::{lock, parse_device_id, Event, Pairings, Service};
+use crate::tailnet::pairing::device_label;
 
 impl Service {
     /// A flag `[experimental] tailnet` mudou no `config.toml`. Desligar
@@ -65,16 +66,21 @@ impl Service {
         // Primeiro o portão: todos em "parear de novo" e nenhuma conexão
         // entra nos segundos em que o coordenador responde o logout.
         let local = core.gate.logout();
-        let remote = {
+        let (remote, wiped) = {
             let _cycle = lock(&self.cycle);
             *lock(&self.dialer) = None;
             let node = lock(&self.node).take();
-            match node {
+            // A tela já vê o nó fora (o `status` lê `self.node`) enquanto o
+            // coordenador responde, que pode levar até o prazo do `Logout`.
+            self.emit_state();
+            let remote = match node {
                 Some(n) => n.logout(),
                 None => Err("not_running".to_string()),
-            }
+            };
+            // Ainda sob `cycle`: um `start` que esperava não sobe um nó na
+            // pasta que está sendo apagada.
+            (remote, super::super::statedir::wipe(&self.base))
         };
-        let wiped = super::super::statedir::wipe(&self.base);
         self.emit_state();
         self.emit(Event::Devices);
         self.emit(Event::Here);
@@ -118,8 +124,8 @@ impl Service {
     }
 
     /// O nome de um aparelho pareado (`tailnet:<chave>`), para quem procura
-    /// o Host de uma sessão (aviso do SO, rótulo). Não abre o núcleo: sem
-    /// ele, `None`.
+    /// o Host de uma sessão (aviso do SO, rótulo): o que o dono deu lá (T7b)
+    /// ou, sem ele, o do nó. Não abre o núcleo: sem ele, `None`.
     pub fn device_name(&self, id: &str) -> Option<String> {
         let key = parse_device_id(id)?;
         let core = lock(&self.core).clone()?;
@@ -127,6 +133,17 @@ impl Service {
             .list()
             .into_iter()
             .find(|d| d.device_pubkey == key)
-            .and_then(|d| d.name)
+            .and_then(|d| d.label.or(d.name))
+    }
+
+    /// O nome deste aparelho que vai ao outro lado no próximo pareamento
+    /// (T7b). Só o que passa pelo [`device_label`]; o resto vira "sem nome".
+    pub fn set_label(&self, label: Option<String>) {
+        let clean = label.and_then(|l| device_label(&l).ok().flatten());
+        *lock(&self.label) = clean;
+    }
+
+    pub(super) fn label(&self) -> Option<String> {
+        lock(&self.label).clone()
     }
 }

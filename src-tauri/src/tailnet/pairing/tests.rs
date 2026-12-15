@@ -210,7 +210,7 @@ fn corrupt_file_is_a_clear_error_and_is_never_overwritten() {
     let good = std::fs::read_to_string(file(b.path())).unwrap();
     let cases = [
         "{".to_string(),
-        good.replace("\"version\": 1", "\"version\": 1, \"extra\": 1"),
+        good.replace("\"version\": 2", "\"version\": 2, \"extra\": 1"),
         good.replace(&key(1).to_hex(), "zz"),
         good.replace("tyba-abc123", "tyba\\u202eabc"),
         good.replace("\"nPEER\"", "\"n PEER\""),
@@ -232,7 +232,7 @@ fn corrupt_file_is_a_clear_error_and_is_never_overwritten() {
     }
     std::fs::write(
         file(b.path()),
-        good.replace("\"version\": 1", "\"version\": 9"),
+        good.replace("\"version\": 2", "\"version\": 9"),
     )
     .unwrap();
     assert_eq!(
@@ -697,4 +697,80 @@ fn only_a_content_error_can_reset_the_list() {
     assert!(content_error("pairings_version"));
     assert!(!content_error("pairings_file"));
     assert!(!content_error("pairings_full"));
+}
+
+// --- nome do aparelho (T7b) --------------------------------------------------
+
+/// O nome conta em `char` (o mesmo que a tela) e aceita emoji composto
+/// (ZWJ e seletor de variação), mas não bidi nem largura zero solta.
+#[test]
+fn device_label_counts_chars_and_keeps_composed_emoji() {
+    assert_eq!(device_label("  studio-mac "), Ok(Some("studio-mac".into())));
+    assert_eq!(device_label("   "), Ok(None));
+    assert_eq!(device_label("⚙️ infra"), Ok(Some("⚙️ infra".into())));
+    assert_eq!(device_label("👩‍💻 api"), Ok(Some("👩‍💻 api".into())));
+    // 40 `char`s passam mesmo com mais de 40 unidades UTF-16 ou bytes.
+    let forty = "é".repeat(39) + "😀";
+    assert_eq!(forty.chars().count(), 40);
+    assert!(forty.encode_utf16().count() > 40);
+    assert_eq!(device_label(&forty), Ok(Some(forty.clone())));
+    assert!(device_label(&"x".repeat(41)).is_err());
+    for bad in [
+        "a\u{7}b",
+        "a\nb",
+        "\u{202e}evil",
+        "a\u{200b}b",
+        "a\u{2066}b",
+        "\u{feff}x",
+    ] {
+        assert_eq!(device_label(bad), Err("bad_label".into()), "{bad:?}");
+    }
+}
+
+/// O nome do par vai ao arquivo (versão 2) e volta; a versão 1 (sem nomes)
+/// ainda se lê; um nome fora do formato no arquivo é conteúdo estragado.
+#[test]
+fn label_is_saved_and_version_one_still_reads() {
+    let b = base();
+    let p = open(b.path());
+    let d = p
+        .pair_labeled(&key(1), &verified("nPEER"), Some("⚙️ studio".into()))
+        .unwrap();
+    assert_eq!(d.label.as_deref(), Some("⚙️ studio"));
+    drop(p);
+    let good = std::fs::read_to_string(file(b.path())).unwrap();
+    assert!(good.contains("\"version\": 2"), "{good}");
+    let p = Pairings::open(true, b.path()).unwrap();
+    assert_eq!(p.list()[0].label.as_deref(), Some("⚙️ studio"));
+    drop(p);
+
+    // Um arquivo da versão 1 (antes do T7b): sem `label`.
+    let v1 = good
+        .replace("\"version\": 2", "\"version\": 1")
+        .replace(",\n      \"label\": \"⚙️ studio\"", "");
+    assert!(!v1.contains("label"), "{v1}");
+    std::fs::write(file(b.path()), &v1).unwrap();
+    let p = Pairings::open(true, b.path()).unwrap();
+    assert_eq!(p.list()[0].label, None);
+    drop(p);
+
+    let bad = good.replace("⚙️ studio", "studio\\u202e");
+    std::fs::write(file(b.path()), &bad).unwrap();
+    assert_eq!(
+        Pairings::open(true, b.path()).err().unwrap(),
+        "pairings_corrupt"
+    );
+}
+
+/// `pair_labeled` recusa o nome que a leitura recusaria.
+#[test]
+fn pair_refuses_a_label_the_reader_would_refuse() {
+    let b = base();
+    let p = open(b.path());
+    assert_eq!(
+        p.pair_labeled(&key(1), &verified("nPEER"), Some("a\u{202e}b".into()))
+            .err(),
+        Some("pairing_invalid".into())
+    );
+    assert!(p.list().is_empty());
 }

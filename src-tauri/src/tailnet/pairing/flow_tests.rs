@@ -101,7 +101,9 @@ impl Side {
             peer: &self.peer,
             store: &self.store,
             confirm_timeout: timeout,
+            hello_timeout: HELLO_TIMEOUT,
             on_peer_confirm: None,
+            label: None,
         }
     }
 }
@@ -618,4 +620,208 @@ fn confirm_through_the_helper_pump_after_cancel_shows_remote_cancelled() {
     assert_eq!(rb.unwrap_err(), Failure::Cancelled);
     assert_eq!(ra.unwrap_err(), Failure::RemoteCancelled);
     assert!(a.store.list().is_empty() && b.store.list().is_empty());
+}
+
+// --- versão do pareamento e nome do aparelho (T7b) ---------------------------------
+
+/// O lado da versão 1 (T4), como era: depois do XX, a confirmação direto
+/// (sem `HELLO`). O dono de lá confirma na hora — o pior caso, em que ele
+/// gravaria se recebesse um `CONFIRM`. `Ok` = teria gravado.
+fn old_v1_confirm(conn: UnixStream, paired: Paired) -> Result<(), Failure> {
+    let reader = conn.try_clone().unwrap();
+    let (mut rx, mut tx) = paired.transport.split(reader, conn);
+    let mut c = Confirmation::default();
+    let mut step = c.step(Input::Local(Decision::Confirm));
+    loop {
+        if let Some(b) = step.send {
+            let _ = tx.send(&[b]);
+        }
+        if let Some(end) = step.end {
+            return end;
+        }
+        step = c.step(Input::Remote(rx.recv()));
+    }
+}
+
+fn binding() -> Binding<'static> {
+    Binding {
+        initiator: "nA",
+        responder: "nB",
+    }
+}
+
+/// Lado novo disca, lado antigo (v1) atende: os dois falham fechados, sem
+/// código na tela nova e sem gravar em nenhum dos dois.
+#[test]
+fn a_v1_responder_and_a_new_initiator_both_fail_closed() {
+    let (a, old) = (side("nA", "nB"), side("nB", "nA"));
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let window = PairingWindow::open();
+    let (ra, rold) = thread::scope(|s| {
+        let ha = s.spawn(|| {
+            initiate(&a.ctx(Duration::from_secs(5)), ta, |_, _, c| {
+                c.confirm();
+                panic!("sem código com um lado de outra versão")
+            })
+        });
+        let hold = s.spawn(|| {
+            let mut tb = tb;
+            let paired = noise::pair_respond(&window, &old.key, &binding(), &mut tb).unwrap();
+            old_v1_confirm(tb, paired)
+        });
+        (ha.join().unwrap(), hold.join().unwrap())
+    });
+    assert_eq!(ra.unwrap_err(), Failure::PeerVersion);
+    assert_eq!(rold, Err(Failure::Protocol), "o lado antigo não aceita");
+    assert!(a.store.list().is_empty() && old.store.list().is_empty());
+}
+
+/// Lado antigo (v1) disca, lado novo atende: o mesmo, no outro sentido.
+#[test]
+fn a_v1_initiator_and_a_new_responder_both_fail_closed() {
+    let (old, b) = (side("nA", "nB"), side("nB", "nA"));
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let w = Window::open();
+    let (rold, rb) = thread::scope(|s| {
+        let hold = s.spawn(|| {
+            let mut ta = ta;
+            let paired = noise::pair_initiate(&old.key, &binding(), &mut ta).unwrap();
+            old_v1_confirm(ta, paired)
+        });
+        let hb = s.spawn(|| {
+            respond(&w, &b.ctx(Duration::from_secs(5)), tb, |_, _, c| {
+                c.confirm();
+                panic!("sem código com um lado de outra versão")
+            })
+        });
+        (hold.join().unwrap(), hb.join().unwrap())
+    });
+    assert_eq!(rb.unwrap_err(), Failure::PeerVersion);
+    assert_eq!(rold, Err(Failure::Protocol), "o lado antigo não aceita");
+    assert!(old.store.list().is_empty() && b.store.list().is_empty());
+}
+
+/// Um `HELLO` de outra versão (uma futura) também acaba sem código e sem
+/// gravar; o lado novo avisa com `CANCEL`.
+#[test]
+fn a_hello_of_another_version_fails_closed() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let window = PairingWindow::open();
+    let (ra, seen) = thread::scope(|s| {
+        let ha = s.spawn(|| {
+            initiate(&a.ctx(Duration::from_secs(5)), ta, |_, _, _| {
+                panic!("sem código")
+            })
+        });
+        let hb = s.spawn(|| {
+            let mut tb = tb;
+            let paired = noise::pair_respond(&window, &b.key, &binding(), &mut tb).unwrap();
+            let reader = tb.try_clone().unwrap();
+            let (mut rx, mut tx) = paired.transport.split(reader, tb);
+            tx.send(&[HELLO, PAIR_VERSION + 1, b'x']).unwrap();
+            let first = rx.recv().unwrap();
+            let second = rx.recv().unwrap();
+            (first, second)
+        });
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    assert_eq!(ra.unwrap_err(), Failure::PeerVersion);
+    assert_eq!(seen.0[..2], [HELLO, PAIR_VERSION], "o HELLO deste lado");
+    assert_eq!(seen.1, vec![CANCEL], "e o aviso de que acabou");
+    assert!(a.store.list().is_empty());
+}
+
+#[test]
+fn hello_carries_a_clean_label_or_nothing() {
+    assert_eq!(parse_hello(&[HELLO, PAIR_VERSION]), Ok(None));
+    let mut m = vec![HELLO, PAIR_VERSION];
+    m.extend_from_slice("👩‍💻 api".as_bytes());
+    assert_eq!(parse_hello(&m), Ok(Some("👩‍💻 api".into())));
+    // Texto do par fora do formato: o pareamento acaba (nada é cortado).
+    for bad in ["a\u{202e}b", " pad ", "\u{7}", &"x".repeat(41)] {
+        let mut m = vec![HELLO, PAIR_VERSION];
+        m.extend_from_slice(bad.as_bytes());
+        assert_eq!(parse_hello(&m), Err(Failure::Protocol), "{bad:?}");
+    }
+    assert_eq!(
+        parse_hello(&[HELLO, PAIR_VERSION, 0xff, 0xfe]),
+        Err(Failure::Protocol)
+    );
+    // O primeiro byte da versão 1 é a confirmação.
+    assert_eq!(parse_hello(&[CONFIRM]), Err(Failure::PeerVersion));
+    assert_eq!(parse_hello(&[CANCEL]), Err(Failure::PeerVersion));
+    assert_eq!(parse_hello(&[]), Err(Failure::PeerVersion));
+    assert_eq!(parse_hello(&[HELLO]), Err(Failure::PeerVersion));
+    // Este lado não manda nome fora do formato.
+    assert_eq!(hello_message(Some("a\u{202e}b")), vec![HELLO, PAIR_VERSION]);
+    assert_eq!(Failure::PeerVersion.code(), "peer_version");
+}
+
+/// Os dois nomes cruzam no pareamento: cada lado vê o do outro no SAS e o
+/// grava junto da chave.
+#[test]
+fn labels_cross_in_the_pairing_and_are_saved() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let w = Window::open();
+    let (ra, rb) = thread::scope(|s| {
+        let ha = s.spawn(|| {
+            let mut ctx = a.ctx(Duration::from_secs(5));
+            ctx.label = Some("work-laptop");
+            let mut seen = None;
+            let r = initiate(&ctx, ta, |_, p, c| {
+                seen = p.label.map(str::to_string);
+                c.confirm();
+            });
+            (r, seen)
+        });
+        let hb = s.spawn(|| {
+            let mut ctx = b.ctx(Duration::from_secs(5));
+            ctx.label = Some("⚙️ studio");
+            let mut seen = None;
+            let r = respond(&w, &ctx, tb, |_, p, c| {
+                seen = p.label.map(str::to_string);
+                c.confirm();
+            });
+            (r, seen)
+        });
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    assert_eq!(ra.1.as_deref(), Some("⚙️ studio"));
+    assert_eq!(rb.1.as_deref(), Some("work-laptop"));
+    assert_eq!(ra.0.unwrap().label.as_deref(), Some("⚙️ studio"));
+    assert_eq!(rb.0.unwrap().label.as_deref(), Some("work-laptop"));
+}
+
+/// O probe do gate do T7b (S1): depois do XX, o par solta um byte do
+/// `HELLO` por vez, cada um antes do prazo de leitura. O prazo do `HELLO` é
+/// absoluto: a tentativa acaba logo depois dele, sem SAS e sem gravar.
+#[test]
+fn a_slow_hello_cannot_stretch_the_attempt() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let window = PairingWindow::open();
+    let mut ctx = a.ctx(Duration::from_secs(5));
+    ctx.hello_timeout = Duration::from_millis(400);
+    let started = Instant::now();
+    let r = thread::scope(|s| {
+        s.spawn(|| {
+            let mut tb = tb;
+            noise::pair_respond(&window, &b.key, &binding(), &mut tb).unwrap();
+            // Um quadro de 200 bytes anunciado e o corpo, um byte a cada 100 ms.
+            let _ = tb.write_all(&[0, 200]);
+            for _ in 0..40 {
+                if tb.write_all(&[0]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        initiate(&ctx, ta, |_, _, _| panic!("sem SAS"))
+    });
+    let took = started.elapsed();
+    assert!(matches!(r, Err(Failure::Channel(_))), "{r:?}");
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    assert!(a.store.list().is_empty());
 }

@@ -67,11 +67,9 @@ fn local_agent() -> Result<LocalAgent, String> {
 /// `on`/`off` nas configurações do banco. Ausente = desligado.
 pub const KEY_UP: &str = "tailnet.up";
 /// O nome deste aparelho na tela ("Este aparelho", T7). O nó segue
-/// `tyba-<hex>`; a escolha 4 do quadro pede também que o outro lado veja
-/// este nome no pareamento, o que muda o protocolo e ficou para o T7b: por
-/// ora o nome é só local.
+/// `tyba-<hex>`; o outro lado recebe este nome no pareamento (T7b, escolha
+/// 4: o `HELLO` do [`super::pairing::flow`]).
 pub const KEY_LABEL: &str = "tailnet.label";
-const LABEL_MAX: usize = 40;
 
 /// O boot sobe o nó só com a flag **e** o interruptor ligados: desligar na
 /// tela vale também para a próxima abertura.
@@ -79,20 +77,11 @@ pub fn boot_up(flag: bool, switch: Option<&str>) -> bool {
     flag && switch == Some("on")
 }
 
-/// O nome que a pessoa deu a este aparelho, limpo: sem controle nem
-/// espaço nas pontas, até [`LABEL_MAX`] caracteres. Vazio = sem nome (a tela
-/// mostra o do nó). Inválido → `bad_label`.
+/// O nome que a pessoa deu a este aparelho
+/// ([`super::pairing::device_label`]: contado em `char`, emoji composto
+/// aceito). Vazio = sem nome (a tela mostra o do nó). Inválido → `bad_label`.
 pub fn clean_device_label(raw: &str) -> Result<Option<String>, String> {
-    let t = raw.trim();
-    if t.is_empty() {
-        return Ok(None);
-    }
-    if t.chars().count() > LABEL_MAX || t.chars().any(|c| c.is_control()) {
-        return Err("bad_label".into());
-    }
-    tyba_ptyd::protocol::clean_label(Some(t.to_string()))
-        .map(Some)
-        .ok_or_else(|| "bad_label".into())
+    super::pairing::device_label(raw)
 }
 
 fn remember(app: &AppHandle, key: &str, value: &str) {
@@ -173,8 +162,13 @@ pub fn install(app: &AppHandle, enabled: bool) {
             Event::Pairing(p) => handle.emit(name, p),
             Event::Devices => handle.emit(EVENT_DEVICES, ()),
             Event::Here => handle.emit(EVENT_HERE, ()),
+            Event::Entered(e) => {
+                entered_notice(&handle, &e);
+                handle.emit(name, e)
+            }
         };
     });
+    service.set_label(recall(app, KEY_LABEL));
     app.manage(Tailnet(service.clone()));
     if up {
         let _ = std::thread::Builder::new()
@@ -184,6 +178,31 @@ pub fn install(app: &AppHandle, enabled: bool) {
                     eprintln!("[tyba] tailnet: o nó não subiu ({})", redact(&e));
                 }
             });
+    }
+}
+
+/// O texto do aviso do SO quando um aparelho entra numa sessão (escolha
+/// 25, quadro T4g): "work-laptop entrou em claude · tyba-service". Os nomes
+/// vêm do par (o do aparelho, no pareamento; o da sessão, às vezes do
+/// `Spawn` dele): redigidos.
+pub fn entered_text(e: &super::service::Entered) -> String {
+    let text = match &e.label {
+        Some(l) => format!("{} entrou em {l}", e.device),
+        None => format!("{} entrou numa sessão deste computador", e.device),
+    };
+    redact(&text)
+}
+
+fn entered_notice(app: &AppHandle, e: &super::service::Entered) {
+    use tauri_plugin_notification::NotificationExt;
+    let shown = app
+        .notification()
+        .builder()
+        .title("Tyba — tailnet")
+        .body(entered_text(e))
+        .show();
+    if let Err(err) = shown {
+        eprintln!("[tyba] tailnet: aviso de entrada falhou ({err})");
     }
 }
 
@@ -294,9 +313,10 @@ pub async fn tailnet_label(app: AppHandle) -> Result<Option<String>, AppError> {
 /// "Renomear": grava o nome limpo (vazio apaga).
 #[tauri::command]
 pub async fn tailnet_set_label(app: AppHandle, label: String) -> Result<Option<String>, AppError> {
-    service(&app)?;
+    let s = service(&app)?;
     let clean = clean_device_label(&label).map_err(app_error)?;
     remember(&app, KEY_LABEL, clean.as_deref().unwrap_or(""));
+    s.set_label(clean.clone());
     Ok(clean)
 }
 
@@ -401,6 +421,25 @@ mod tests {
     }
 
     #[test]
+    fn entered_text_names_device_and_session_and_redacts() {
+        let e = |label: Option<&str>| super::super::service::Entered {
+            session_id: uuid::Uuid::nil(),
+            device: "work-laptop".into(),
+            label: label.map(String::from),
+        };
+        assert_eq!(
+            entered_text(&e(Some("claude · tyba-service"))),
+            "work-laptop entrou em claude · tyba-service"
+        );
+        assert_eq!(
+            entered_text(&e(None)),
+            "work-laptop entrou numa sessão deste computador"
+        );
+        let leaked = entered_text(&e(Some("AKIAABCDEFGHIJKLMNOP")));
+        assert!(!leaked.contains("AKIAABCDEFGHIJKLMNOP"), "{leaked}");
+    }
+
+    #[test]
     fn device_label_is_trimmed_bounded_and_clean() {
         assert_eq!(
             clean_device_label("  studio-mac "),
@@ -415,6 +454,9 @@ mod tests {
         assert!(clean_device_label("a\nb").is_err());
         assert!(clean_device_label(&"x".repeat(41)).is_err());
         assert!(clean_device_label("\u{202e}evil").is_err(), "bidi");
+        // Gate do T7a: emoji composto (FE0F/ZWJ) passa, como na S6a.
+        assert_eq!(clean_device_label("⚙️ infra"), Ok(Some("⚙️ infra".into())));
+        assert_eq!(clean_device_label("👩‍💻"), Ok(Some("👩‍💻".into())));
     }
 
     /// S6: o boot que morre entre religar o registro e o `restore_on_boot`

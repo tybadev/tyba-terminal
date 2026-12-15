@@ -384,6 +384,8 @@ interface Props {
   remoteHost?: string | null;
   /** Decisão 3: também aberta em outro TYBA (faixa âmbar, sem ação). */
   remoteElsewhere?: boolean;
+  /** Um aparelho do tailnet nesta sessão agora (quadro T4g): faixa azul fixa com "Derrubar". */
+  tailnetPresence?: { message: string; onDrop: () => void } | null;
   /** Quadro 2f: a sessão de lá acabou; `code` nulo quando não se sabe. */
   remoteEnded?: { code: number | null; onReopen: () => void } | null;
   /** A faixa do guarda-corpo na aba de host (quadro SshAgenteRemoto, S1):
@@ -532,6 +534,7 @@ export function TerminalView({
   elsewhere = false,
   remoteHost = null,
   remoteElsewhere = false,
+  tailnetPresence = null,
   remoteEnded = null,
   remoteGuard = null,
   remoteAgentWait = null,
@@ -1483,6 +1486,16 @@ export function TerminalView({
         rect={rect}
         tone={remoteNotice.tone}
         message={i18n.t(remoteNotice.messageKey, remoteNotice.params)}
+      />
+    )}
+    {tailnetPresence && rect && visible && !exited && (
+      // Aviso de acesso, não dica: sem "Entendi", fica enquanto ele estiver ali.
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        message={tailnetPresence.message}
+        actionLabel={i18n.t("tailnetDrop")}
+        onAction={tailnetPresence.onDrop}
       />
     )}
     {profileLogin && rect && visible && !exited && (

@@ -698,6 +698,15 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
                 client::Closed::Eof => failed(session, "exited"),
             };
         }
+        // "Sair do tailnet" em curso: o `Logout` espera o coordenador (até
+        // `LOGOUT_TIMEOUT`) e o auxiliar pode demorar a responder o
+        // `status` nesse meio. Sondar ali faria um `status_failed` (ou o
+        // prazo dele) derrubar o auxiliar no meio do `Logout` (gate do
+        // T7a). Só espera: o fim é o auxiliar sair (EOF, acima) ou o `stop`.
+        if shared.logging_out.load(std::sync::atomic::Ordering::SeqCst) {
+            shared.sleep(poll);
+            continue;
+        }
         let step = session.status().and_then(|st| {
             let url = if st.state == "NeedsLogin" {
                 Some(session.login_url_raw()?)
@@ -706,6 +715,11 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
             };
             Ok(tracker.step(&st, url.as_deref()))
         });
+        // Um `status` que já estava em voo quando o `Logout` começou: a
+        // resposta (ou o erro, ou o prazo) não derruba nada.
+        if shared.logging_out.load(std::sync::atomic::Ordering::SeqCst) {
+            continue;
+        }
         let step = match step {
             Ok(s) => {
                 status_fails = 0;
