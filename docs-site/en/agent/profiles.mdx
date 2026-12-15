@@ -25,11 +25,15 @@ A profile separates the **account**, not the way you work. Every session in the 
 
 | | Shared with the profile | Profile only |
 | --- | --- | --- |
-| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins`, `projects` (linked) | Sign-in (`.claude.json`, `.credentials.json`) |
-| **Claude `settings.json`** | Your keys, copied into the profile's file | `env` and the sign-in keys (`apiKeyHelper` and the like): the profile keeps its own, yours never go in |
-| **Codex** | `AGENTS.md`, `prompts`, `skills` (linked) | `auth.json`, `config.toml`, `hooks.json` |
+| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins` (linked; includes `plugins/data`) | Sign-in (`.claude.json`, `.credentials.json`) and conversations (`projects/`) |
+| **Claude `settings.json`** | Your keys, carried into the profile's file | The account keys, which never go in: `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `proxyAuthHelper`, `forceLoginMethod`, `forceLoginOrgUUID`, `forceLoginGatewayUrl`, `gatewayInternalNetworks`, `inferenceIdpOidc`, `allowNestedModelAccessUnderForceLogin` |
+| **Codex** | `AGENTS.md`, `prompts`, `skills`, `rules` (linked) | `auth.json`, `config.toml`, `hooks.json` |
+
+The profile's `settings.json` is not a blind copy: what you change inside the profile (`/model`, the theme, a plugin you turned on) stays, and what you change in your own config reaches the profile on the next session. A key you remove from your config is removed from the profile too.
 
 If the profile already had a folder with one of these names (say, a `plugins/` Claude created inside the profile), TYBA doesn't delete it: it renames it to `plugins.perfil-<date>` and puts the link in its place.
+
+**What doesn't reach the profile yet:** Claude's user MCP servers live in `.claude.json`, next to the sign-in, so they aren't shared; add the ones you want again inside the profile. Codex's `config.toml` (MCP, plugins, model) also stays separate, because it can hold a token.
 
 ## Create a profile
 

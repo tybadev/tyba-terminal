@@ -10,12 +10,13 @@
 //!   dono viram link simbólico na pasta do perfil, com alvo no caminho
 //!   canônico da base. Item de mesmo nome que não é link é movido para
 //!   `<nome>.perfil-<timestamp>`, nunca apagado;
-//! - o `settings.json` do Claude é gerado (nunca link): as chaves de topo do
-//!   dono, menos as de conta ([`ACCOUNT_KEYS`], `env` incluso), por cima das
-//!   do perfil. O `env` que fica é só o do perfil.
+//! - o `settings.json` do Claude (nunca link) recebe as chaves de topo do
+//!   dono, menos as de conta ([`ACCOUNT_KEYS`], `env` incluso), por merge de
+//!   três vias contra a última cópia do dono ([`OWNER_SNAPSHOT`]): o que o
+//!   perfil mudou fica, o que o dono mudou chega.
 //!
-//! Login nunca é tocado: `.claude.json`, `.credentials.json`, e no Codex
-//! `config.toml`, `hooks.json` e `auth.json` ficam só no perfil.
+//! Fica só no perfil: o login (`.claude.json`, `.credentials.json`; no Codex
+//! `config.toml`, `hooks.json` e `auth.json`) e as conversas (`projects/`).
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,8 @@ use serde_json::{Map, Value};
 use super::AccountProfile;
 
 /// Do `CLAUDE_CONFIG_DIR` do dono (ou `~/.claude`) para o do perfil.
+/// `projects/` não entra: conversa é da conta, e o `--resume` do TYBA lê a do
+/// perfil ([`super::claude_dir`]).
 pub const CLAUDE_LINKS: &[&str] = &[
     "CLAUDE.md",
     "rules",
@@ -35,13 +38,19 @@ pub const CLAUDE_LINKS: &[&str] = &[
     "keybindings.json",
     "statusline-command.sh",
     "plugins",
-    "projects",
 ];
 
+/// Ligados por uma versão anterior e que voltam a ser do perfil.
+const UNLINKED: &[&str] = &["projects"];
+
 /// Do `CODEX_HOME` do dono (ou `~/.codex`) para o do perfil.
-pub const CODEX_LINKS: &[&str] = &["AGENTS.md", "prompts", "skills"];
+pub const CODEX_LINKS: &[&str] = &["AGENTS.md", "prompts", "skills", "rules"];
 
 const SETTINGS: &str = "settings.json";
+
+/// A última cópia do `settings.json` do dono, já sem [`ACCOUNT_KEYS`]: a base
+/// do merge de três vias.
+pub const OWNER_SNAPSHOT: &str = ".tyba-owner-settings.json";
 
 /// Chaves do `settings.json` do dono que nunca vão para o perfil: o `env`
 /// (pode ter `ANTHROPIC_API_KEY`) e as que escolhem ou fornecem a conta.
@@ -50,8 +59,15 @@ pub const ACCOUNT_KEYS: &[&str] = &[
     "apiKeyHelper",
     "awsAuthRefresh",
     "awsCredentialExport",
+    "gcpAuthRefresh",
+    "otelHeadersHelper",
+    "proxyAuthHelper",
     "forceLoginMethod",
     "forceLoginOrgUUID",
+    "forceLoginGatewayUrl",
+    "gatewayInternalNetworks",
+    "inferenceIdpOidc",
+    "allowNestedModelAccessUnderForceLogin",
 ];
 
 /// Prepara as pastas do perfil para o spawn. Nunca falha o spawn: o que não
@@ -143,6 +159,11 @@ pub fn sync(
         return Ok(());
     };
     check_profile_dir(profile)?;
+    for name in UNLINKED {
+        if let Err(e) = unlink_one(&base, profile, name, notes) {
+            notes.push(format!("{name}: link antigo não desfeito ({e})"));
+        }
+    }
     for name in names {
         if let Err(e) = link_one(&base, profile, name, notes) {
             notes.push(format!("{name}: link não criado ({e})"));
@@ -151,12 +172,67 @@ pub fn sync(
     Ok(())
 }
 
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Desfaz o link de uma versão anterior (para a base, ou quebrado) e devolve
+/// o que ela tinha movido para `<nome>.perfil-<ts>` (o mais recente).
+fn unlink_one(
+    base: &Path,
+    profile: &Path,
+    name: &str,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let entry = profile.join(name);
+    if !is_symlink(&entry) {
+        return Ok(());
+    }
+    let target = std::fs::read_link(&entry)?;
+    if target != base.join(name) && entry.exists() {
+        return Ok(());
+    }
+    remove_link(&entry)?;
+    let prefix = format!("{name}.perfil-");
+    let mut asides: Vec<PathBuf> = std::fs::read_dir(profile)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        .collect();
+    asides.sort_by_key(|p| aside_stamp(p, &prefix));
+    match asides.pop() {
+        Some(aside) => {
+            std::fs::rename(&aside, &entry)?;
+            notes.push(format!(
+                "{name}: link desfeito, {} devolvido",
+                aside.display()
+            ));
+        }
+        None => notes.push(format!("{name}: link desfeito")),
+    }
+    Ok(())
+}
+
+/// `(timestamp, sufixo)` de `<nome>.perfil-<ts>[-<n>]`, para achar o último.
+fn aside_stamp(path: &Path, prefix: &str) -> (u64, u64) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let rest = name.strip_prefix(prefix).unwrap_or("");
+    let mut parts = rest.splitn(2, '-');
+    let ts = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let n = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (ts, n)
+}
+
 fn link_one(
     base: &Path,
     profile: &Path,
     name: &str,
     notes: &mut Vec<String>,
 ) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
     let target = base.join(name);
     let entry = profile.join(name);
     let current = std::fs::symlink_metadata(&entry).ok();
@@ -173,29 +249,53 @@ fn link_one(
     if is_link && std::fs::read_link(&entry)? == target {
         return Ok(());
     }
-    // O link nasce num nome temporário: se o SO recusar (Windows sem modo
-    // de desenvolvedor), nada do perfil foi mexido.
-    let tmp = profile.join(format!(".{name}.tyba-link"));
-    if std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_symlink()) {
-        remove_link(&tmp)?;
-    }
-    symlink(&target, &tmp)?;
-    match current {
-        Some(_) if is_link => remove_link(&entry)?,
-        Some(_) => {
-            // `rename` move a entrada em si, sem seguir nada.
-            let aside = aside_path(profile, name);
-            std::fs::rename(&entry, &aside)?;
-            notes.push(format!(
-                "{name}: o que havia no perfil foi movido para {}",
-                aside.display()
-            ));
+    // O link nasce num nome temporário, um por spawn (pid + contador, como o
+    // `write_private`): se o SO recusar (Windows sem modo de desenvolvedor),
+    // nada do perfil foi mexido, e dois spawns não pisam um no outro.
+    let tmp = loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = profile.join(format!(".{name}.{}.{seq}.tyba-link", std::process::id()));
+        match symlink(&target, &tmp) {
+            Ok(()) => break tmp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
-        None => {}
+    };
+    let mut aside = None;
+    if current.is_some() && !is_link {
+        // `rename` move a entrada em si, sem seguir nada.
+        let path = aside_path(profile, name);
+        match std::fs::rename(&entry, &path) {
+            // Outro spawn pode ter trocado a pasta por link entre a leitura e
+            // aqui: o que foi movido é esse link, que sai.
+            Ok(()) if is_symlink(&path) => remove_link(&path)?,
+            Ok(()) => aside = Some(path),
+            // Outro spawn já moveu: segue para o link.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = remove_link(&tmp);
+                return Err(e);
+            }
+        }
+    } else if is_link && cfg!(windows) {
+        // No unix o `rename` troca o link antigo de uma vez; no Windows não.
+        remove_link(&entry)?;
     }
     if let Err(e) = std::fs::rename(&tmp, &entry) {
         let _ = remove_link(&tmp);
+        // O perfil não fica sem o item: o que foi movido volta.
+        if let Some(path) = &aside {
+            if std::fs::symlink_metadata(&entry).is_err() {
+                let _ = std::fs::rename(path, &entry);
+            }
+        }
         return Err(e);
+    }
+    if let Some(path) = aside {
+        notes.push(format!(
+            "{name}: o que havia no perfil foi movido para {}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -234,9 +334,64 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Gera o `settings.json` do perfil: as chaves do dono, menos
-/// [`ACCOUNT_KEYS`], por cima das do perfil. Sem arquivo do dono, nada muda.
-/// JSON inválido (de qualquer lado): o do perfil fica como está.
+/// Um arquivo do perfil lido sem seguir link.
+enum Own {
+    Missing,
+    Link,
+    Text(String),
+}
+
+/// Lê sem seguir link (`O_NOFOLLOW` no unix): um link no lugar do arquivo do
+/// perfil nunca é lido, nem numa corrida entre checar e abrir.
+fn read_own(path: &Path) -> std::io::Result<Own> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    if is_symlink(path) {
+        return Ok(Own::Link);
+    }
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Own::Missing),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Own::Link),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Own::Text(text))
+}
+
+fn parse_object(text: &str) -> Option<Map<String, Value>> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+fn pretty(map: &Map<String, Value>) -> String {
+    let mut body = serde_json::to_string_pretty(map).unwrap_or_else(|_| "{}".into());
+    body.push('\n');
+    body
+}
+
+/// O `settings.json` do perfil por merge de três vias, chave de topo a
+/// chave, com a cópia do dono ([`OWNER_SNAPSHOT`]) como base:
+/// - mudou no dono desde a cópia: o valor do dono vai para o perfil;
+/// - não mudou: fica o do perfil (`/model`, tema, plugins ligados nele);
+/// - o dono tirou uma chave que estava na cópia: sai do perfil;
+/// - só do perfil: fica.
+///
+/// Sem cópia (primeira vez), a chave do dono só preenche o que o perfil não
+/// tem. [`ACCOUNT_KEYS`] nunca entram, e a que já estiver no perfil vinda do
+/// dono (igual à cópia ou ao dono) sai. JSON inválido de qualquer lado: o do
+/// perfil fica como está. Sem `settings.json` do dono, ele conta como vazio.
 pub fn sync_settings(
     base: &Path,
     profile: &Path,
@@ -247,52 +402,95 @@ pub fn sync_settings(
         return Ok(());
     };
     check_profile_dir(profile)?;
-    let user = match std::fs::read_to_string(base.join(SETTINGS)) {
+    let owner = match std::fs::read_to_string(base.join(SETTINGS)) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
         Err(e) => return Err(format!("{SETTINGS} do dono ilegível ({})", e.kind())),
     };
     // Sem o texto do erro: o serde pode citar trecho do arquivo.
-    let Ok(Value::Object(user)) = serde_json::from_str::<Value>(&user) else {
+    let Some(owner) = parse_object(&owner) else {
         return Err(format!(
             "{SETTINGS} do dono não é um objeto JSON válido; o do perfil ficou como estava"
         ));
     };
-    let path = profile.join(SETTINGS);
-    let (mut merged, previous) = match std::fs::symlink_metadata(&path) {
+    let (mut merged, previous) = match read_own(&profile.join(SETTINGS))
+        .map_err(|e| format!("{SETTINGS} do perfil ilegível ({})", e.kind()))?
+    {
+        Own::Missing => (Map::new(), None),
         // Link (de uma versão antiga ou feito à mão) nunca é lido: levaria o
         // `env` do dono para o perfil. A escrita troca o link por arquivo.
-        Ok(m) if m.file_type().is_symlink() => {
+        Own::Link => {
             notes.push(format!("{SETTINGS}: link trocado por arquivo do perfil"));
-            (Map::new(), None)
+            (Map::new(), Some(String::new()))
         }
-        Ok(_) => {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("{SETTINGS} do perfil ilegível ({})", e.kind()))?;
-            match serde_json::from_str::<Value>(&text) {
-                Ok(Value::Object(map)) => (map, Some(text)),
-                _ => {
-                    return Err(format!(
-                        "{SETTINGS} do perfil não é um objeto JSON válido; ficou como estava"
-                    ))
+        Own::Text(text) => match parse_object(&text) {
+            Some(map) => (map, Some(text)),
+            None => {
+                return Err(format!(
+                    "{SETTINGS} do perfil não é um objeto JSON válido; ficou como estava"
+                ))
+            }
+        },
+    };
+    let snapshot = match read_own(&profile.join(OWNER_SNAPSHOT)) {
+        Ok(Own::Text(text)) => parse_object(&text),
+        _ => None,
+    };
+
+    for key in ACCOUNT_KEYS {
+        let Some(value) = merged.get(*key) else {
+            continue;
+        };
+        let from_owner = owner.get(*key) == Some(value)
+            || snapshot.as_ref().and_then(|s| s.get(*key)) == Some(value);
+        if from_owner {
+            merged.remove(*key);
+            notes.push(format!("{SETTINGS}: {key} que veio do dono saiu do perfil"));
+        }
+    }
+    let owner: Map<String, Value> = owner
+        .into_iter()
+        .filter(|(k, _)| !ACCOUNT_KEYS.contains(&k.as_str()))
+        .collect();
+    match &snapshot {
+        Some(snap) => {
+            for (key, value) in &owner {
+                if snap.get(key) != Some(value) {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            for key in snap.keys() {
+                if !owner.contains_key(key) && !ACCOUNT_KEYS.contains(&key.as_str()) {
+                    merged.remove(key);
                 }
             }
         }
-        Err(_) => (Map::new(), None),
-    };
-    for (key, value) in user {
-        if !ACCOUNT_KEYS.contains(&key.as_str()) {
-            merged.insert(key, value);
+        None => {
+            for (key, value) in &owner {
+                if !merged.contains_key(key) {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
         }
     }
-    let mut body = serde_json::to_string_pretty(&Value::Object(merged))
-        .map_err(|e| format!("{SETTINGS}: {e}"))?;
-    body.push('\n');
-    if previous.as_deref() == Some(body.as_str()) {
-        return Ok(());
+
+    let body = pretty(&merged);
+    let unchanged = match &previous {
+        Some(text) => text == &body,
+        None => merged.is_empty(),
+    };
+    if !unchanged {
+        crate::session::write_private(profile, SETTINGS, &body)
+            .map_err(|e| format!("{SETTINGS} do perfil não gravado ({})", e.kind()))?;
     }
-    crate::session::write_private(profile, SETTINGS, &body)
-        .map_err(|e| format!("{SETTINGS} do perfil não gravado ({})", e.kind()))
+    // A cópia vai depois: se a escrita acima falhar, o próximo spawn ainda
+    // vê a mudança do dono.
+    let copy = pretty(&owner);
+    if snapshot.as_ref().map(pretty).as_deref() != Some(copy.as_str()) {
+        crate::session::write_private(profile, OWNER_SNAPSHOT, &copy)
+            .map_err(|e| format!("{OWNER_SNAPSHOT} não gravado ({})", e.kind()))?;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -361,6 +559,7 @@ mod tests {
         let f = fixture();
         populate(&f.base);
         run(&f);
+        assert!(link_of(&f.profile.join("projects")).is_none());
         for name in CLAUDE_LINKS {
             assert_eq!(
                 link_of(&f.profile.join(name)),
@@ -412,12 +611,12 @@ mod tests {
     fn moves_an_existing_dir_without_losing_it() {
         let f = fixture();
         populate(&f.base);
-        fs::create_dir_all(f.profile.join("projects/-tmp-x")).unwrap();
-        fs::write(f.profile.join("projects/-tmp-x/s.jsonl"), "linha\n").unwrap();
+        fs::create_dir_all(f.profile.join("plugins/-tmp-x")).unwrap();
+        fs::write(f.profile.join("plugins/-tmp-x/s.jsonl"), "linha\n").unwrap();
         let notes = run(&f);
         assert_eq!(
-            link_of(&f.profile.join("projects")),
-            Some(f.base.join("projects"))
+            link_of(&f.profile.join("plugins")),
+            Some(f.base.join("plugins"))
         );
         let aside: Vec<_> = fs::read_dir(&f.profile)
             .unwrap()
@@ -426,7 +625,7 @@ mod tests {
                 p.file_name()
                     .unwrap()
                     .to_string_lossy()
-                    .starts_with("projects.perfil-")
+                    .starts_with("plugins.perfil-")
             })
             .collect();
         assert_eq!(aside.len(), 1);
@@ -435,11 +634,11 @@ mod tests {
             "linha\n"
         );
         assert!(
-            notes.iter().any(|n| n.starts_with("projects: ")),
+            notes.iter().any(|n| n.starts_with("plugins: ")),
             "{notes:?}"
         );
         // Nada vazou para a base.
-        assert!(!f.base.join("projects/-tmp-x").exists());
+        assert!(!f.base.join("plugins/-tmp-x").exists());
     }
 
     #[test]
@@ -507,7 +706,8 @@ mod tests {
         assert!(!text.contains("/bin/fake"));
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["env"], serde_json::json!({"PROFILE_ONLY": "1"}));
-        assert_eq!(v["model"], "opus");
+        // Primeira vez, sem cópia: o dono só preenche o que falta.
+        assert_eq!(v["model"], "sonnet");
         assert_eq!(v["theme"], "dark");
         assert_eq!(v["hooks"], serde_json::json!({"Stop": []}));
         assert!(link_of(&f.profile.join(SETTINGS)).is_none());
@@ -661,5 +861,197 @@ mod tests {
             Some(user.join("CLAUDE.md"))
         );
         assert_eq!(link_of(&dir.join("skills")), Some(user.join("skills")));
+    }
+
+    fn settings_of(f: &Fixture) -> Value {
+        serde_json::from_str(&fs::read_to_string(f.profile.join(SETTINGS)).unwrap()).unwrap()
+    }
+
+    fn write_owner(f: &Fixture, json: &str) {
+        fs::write(f.base.join(SETTINGS), json).unwrap();
+    }
+
+    #[test]
+    fn three_way_merge_keeps_profile_changes_and_brings_owner_changes() {
+        let f = fixture();
+        write_owner(
+            &f,
+            r#"{"model":"opus","theme":"dark","enabledPlugins":{"a":true},"old":1}"#,
+        );
+        run(&f);
+        let snap = fs::read_to_string(f.profile.join(OWNER_SNAPSHOT)).unwrap();
+        assert!(snap.contains("opus"));
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(f.profile.join(OWNER_SNAPSHOT))
+                .unwrap()
+                .permissions()
+                .mode()
+        };
+        assert_eq!(mode & 0o777, 0o600);
+        // O perfil muda o modelo e os plugins, e ganha uma chave só dele.
+        let mut p = settings_of(&f);
+        p["model"] = "sonnet".into();
+        p["enabledPlugins"] = serde_json::json!({"b": true});
+        p["onlyProfile"] = true.into();
+        fs::write(f.profile.join(SETTINGS), p.to_string()).unwrap();
+        // O dono muda o tema e tira `old`; modelo e plugins não mudam nele.
+        write_owner(
+            &f,
+            r#"{"model":"opus","theme":"light","enabledPlugins":{"a":true}}"#,
+        );
+        run(&f);
+        let v = settings_of(&f);
+        assert_eq!(v["model"], "sonnet");
+        assert_eq!(v["enabledPlugins"], serde_json::json!({"b": true}));
+        assert_eq!(v["theme"], "light");
+        assert_eq!(v["onlyProfile"], true);
+        assert!(v.get("old").is_none());
+        // Agora o dono muda o modelo: chega ao perfil.
+        write_owner(
+            &f,
+            r#"{"model":"haiku","theme":"light","enabledPlugins":{"a":true}}"#,
+        );
+        run(&f);
+        assert_eq!(settings_of(&f)["model"], "haiku");
+    }
+
+    #[test]
+    fn first_time_fills_only_what_is_missing() {
+        let f = fixture();
+        fs::write(f.profile.join(SETTINGS), r#"{"model":"sonnet"}"#).unwrap();
+        write_owner(&f, r#"{"model":"opus","theme":"dark"}"#);
+        run(&f);
+        let v = settings_of(&f);
+        assert_eq!(v["model"], "sonnet");
+        assert_eq!(v["theme"], "dark");
+    }
+
+    #[test]
+    fn account_keys_from_the_owner_leave_the_profile() {
+        let f = fixture();
+        let owner = r#"{"apiKeyHelper":"/bin/fake-helper","gcpAuthRefresh":"fake-gcp",
+            "otelHeadersHelper":"/bin/fake-otel","proxyAuthHelper":"/bin/fake-proxy",
+            "forceLoginGatewayUrl":"https://fake.invalid","gatewayInternalNetworks":["10.0.0.0/8"],
+            "inferenceIdpOidc":{"issuer":"https://fake.invalid"},
+            "allowNestedModelAccessUnderForceLogin":true,"model":"opus"}"#;
+        write_owner(&f, owner);
+        // O que a versão anterior deixou passar: valores iguais aos do dono,
+        // e um `apiKeyHelper` próprio do perfil.
+        let mut leaked: Map<String, Value> = serde_json::from_str(owner).unwrap();
+        leaked.insert("awsAuthRefresh".into(), "proprio-do-perfil".into());
+        fs::write(f.profile.join(SETTINGS), Value::Object(leaked).to_string()).unwrap();
+        run(&f);
+        let text = fs::read_to_string(f.profile.join(SETTINGS)).unwrap();
+        for fake in [
+            "fake-helper",
+            "fake-gcp",
+            "fake-otel",
+            "fake-proxy",
+            "fake.invalid",
+            "10.0.0.0",
+        ] {
+            assert!(!text.contains(fake), "{fake}: {text}");
+        }
+        let v = settings_of(&f);
+        assert!(v.get("allowNestedModelAccessUnderForceLogin").is_none());
+        assert_eq!(v["awsAuthRefresh"], "proprio-do-perfil");
+        assert_eq!(v["model"], "opus");
+        let snap = fs::read_to_string(f.profile.join(OWNER_SNAPSHOT)).unwrap();
+        assert!(!snap.contains("fake"), "{snap}");
+        // Cópia antiga com chave de conta (lista que cresceu): sai também.
+        fs::write(
+            f.profile.join(OWNER_SNAPSHOT),
+            r#"{"inferenceIdpOidc":"velho"}"#,
+        )
+        .unwrap();
+        let mut p = settings_of(&f);
+        p["inferenceIdpOidc"] = "velho".into();
+        fs::write(f.profile.join(SETTINGS), p.to_string()).unwrap();
+        run(&f);
+        assert!(settings_of(&f).get("inferenceIdpOidc").is_none());
+    }
+
+    #[test]
+    fn undoes_an_old_projects_link_and_restores_the_moved_dir() {
+        let f = fixture();
+        fs::create_dir_all(f.base.join("projects/-dono")).unwrap();
+        // Estado da versão anterior: `projects` ligado à base, o do perfil
+        // movido (duas vezes; volta o mais recente).
+        fs::create_dir_all(f.profile.join("projects.perfil-100/-velho")).unwrap();
+        fs::create_dir_all(f.profile.join("projects.perfil-200/-perfil")).unwrap();
+        fs::write(
+            f.profile.join("projects.perfil-200/-perfil/s.jsonl"),
+            "linha\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(f.base.join("projects"), f.profile.join("projects")).unwrap();
+        let notes = run(&f);
+        assert!(link_of(&f.profile.join("projects")).is_none());
+        assert_eq!(
+            fs::read_to_string(f.profile.join("projects/-perfil/s.jsonl")).unwrap(),
+            "linha\n"
+        );
+        assert!(f.profile.join("projects.perfil-100").is_dir());
+        assert!(f.base.join("projects/-dono").is_dir());
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("projects: link desfeito")),
+            "{notes:?}"
+        );
+        // Idempotente.
+        assert!(run(&f).is_empty());
+    }
+
+    #[test]
+    fn concurrent_spawns_keep_the_profile_whole() {
+        for _ in 0..20 {
+            let f = fixture();
+            populate(&f.base);
+            fs::create_dir_all(f.profile.join("plugins/cache")).unwrap();
+            fs::write(f.profile.join("plugins/cache/x"), "dado\n").unwrap();
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        let mut notes = Vec::new();
+                        let _ = sync(&f.base, &f.profile, &f.guard, CLAUDE_LINKS, &mut notes);
+                    });
+                }
+            });
+            for name in CLAUDE_LINKS {
+                assert_eq!(
+                    link_of(&f.profile.join(name)),
+                    Some(f.base.join(name)),
+                    "{name}"
+                );
+            }
+            let names: Vec<PathBuf> = fs::read_dir(&f.profile)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert!(
+                names
+                    .iter()
+                    .all(|p| !p.to_string_lossy().contains("tyba-link")),
+                "{names:?}"
+            );
+            // O conteúdo movido existe uma vez, em pasta de verdade, e não
+            // sobra cópia que seja link.
+            let asides: Vec<&PathBuf> = names
+                .iter()
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("plugins.perfil-")
+                })
+                .collect();
+            assert_eq!(asides.len(), 1, "{names:?}");
+            assert_eq!(
+                fs::read_to_string(asides[0].join("cache/x")).unwrap(),
+                "dado\n"
+            );
+        }
     }
 }

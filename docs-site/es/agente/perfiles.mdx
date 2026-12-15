@@ -25,11 +25,15 @@ El perfil separa la **cuenta**, no tu forma de trabajar. Toda sesión del perfil
 
 | | Compartido con el perfil | Solo del perfil |
 | --- | --- | --- |
-| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins`, `projects` (enlace) | Sesión (`.claude.json`, `.credentials.json`) |
-| **`settings.json` de Claude** | Tus claves, copiadas al del perfil | El `env` y las claves de sesión (`apiKeyHelper` y similares): quedan las del perfil, las tuyas nunca entran |
-| **Codex** | `AGENTS.md`, `prompts`, `skills` (enlace) | `auth.json`, `config.toml`, `hooks.json` |
+| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins` (enlace; incluye `plugins/data`) | Sesión (`.claude.json`, `.credentials.json`) y las conversaciones (`projects/`) |
+| **`settings.json` de Claude** | Tus claves, llevadas al del perfil | Las claves de cuenta, que nunca entran: `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `proxyAuthHelper`, `forceLoginMethod`, `forceLoginOrgUUID`, `forceLoginGatewayUrl`, `gatewayInternalNetworks`, `inferenceIdpOidc`, `allowNestedModelAccessUnderForceLogin` |
+| **Codex** | `AGENTS.md`, `prompts`, `skills`, `rules` (enlace) | `auth.json`, `config.toml`, `hooks.json` |
+
+El `settings.json` del perfil no es una copia ciega: lo que cambies dentro del perfil (el `/model`, el tema, un plugin activado) se queda, y lo que cambies en tu config llega al perfil en la siguiente sesión. Una clave que quitas de tu config también sale del perfil.
 
 Si el perfil ya tenía una carpeta con uno de esos nombres (por ejemplo un `plugins/` que Claude creó dentro del perfil), TYBA no la borra: la renombra a `plugins.perfil-<fecha>` y pone el enlace en su lugar.
+
+**Lo que todavía no entra en el perfil:** los servidores MCP de usuario de Claude viven en `.claude.json`, junto con la sesión, así que no se comparten; agrega de nuevo dentro del perfil los que quieras ahí. El `config.toml` de Codex (MCP, plugins, modelo) también sigue separado, porque puede tener un token.
 
 ## Crear un perfil
 
