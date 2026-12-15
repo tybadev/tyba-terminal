@@ -168,7 +168,7 @@ jobs:
       # src-tauri/.cargo/audit.toml — each one dated and justified, never a blanket
       # ignore. Anything not listed there fails.
       # Prebuilt binary: compiling cargo-audit from source cost ~2–3 min per run.
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         if: env.RUST == 'true' && matrix.os == 'ubuntu-latest'
         with:
           tool: cargo-audit
