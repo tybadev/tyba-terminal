@@ -16,7 +16,13 @@ import (
 const (
 	statusTimeout = 5 * time.Second
 	whoisTimeout  = 5 * time.Second
-	dialTimeout   = 30 * time.Second
+	// A dial takes at most statusTimeout (the Running check before the
+	// slot) + dialTimeout + whoisTimeout = 25 s here. The core waits longer
+	// (DIAL_TIMEOUT, 30 s, src/tailnet/mod.rs), so the helper gives up first:
+	// the core gets the reason (status_failed, dial_failed or whois_failed)
+	// and the slot is released here, never an fd nobody waits for. A Rust
+	// test reads these three lines and checks the 5 s margin.
+	dialTimeout   = 15 * time.Second
 	logoutTimeout = 15 * time.Second
 	// defaultMaxConns caps live tailnet connections (incoming + dialed).
 	// Past it, an incoming connection is closed before WhoIs.

@@ -19,10 +19,15 @@ use crate::error::AppError;
 /// O serviço no estado do Tauri.
 pub struct Tailnet(pub Arc<Service>);
 
-/// O `tyba-ptyd` local, ao lado do executável do app (`externalBin`, como o
-/// `tyba-tailnet`). Entra no bundle no T8; até lá, sem ele, o portão recusa
-/// sessão nova (sem o agente não há sessão, como sem o `pre-push`).
-pub const LOCAL_PTYD: &str = "tyba-ptyd";
+/// O `tyba-ptyd` local, ao lado do executável do app (o bundle do release o
+/// põe ali com o `tyba-tailnet`, T8). Sem ele, ou sem o hash compilado (build
+/// de dev), o portão recusa sessão nova (sem o agente não há sessão, como sem
+/// o `pre-push`).
+///
+/// O nome não é `tyba-ptyd` porque nenhum sidecar pode ter nome de pacote do
+/// workspace: o `tauri-build` copia o `externalBin` para uma pasta onde o
+/// Cargo novo guarda `build/<pacote>/` (ver `scripts/sidecars.sh`).
+pub const LOCAL_PTYD: &str = "tyba-ptyd-local";
 
 /// A pasta de dados privada: a da instância (`TYBA_DATA_DIR`) ou a do
 /// perfil.
@@ -42,19 +47,25 @@ fn account() -> Option<crate::remote::spawn::RemotePasswd> {
     })
 }
 
-/// O `tyba-ptyd` em `dir`, com as conferências do auxiliar
-/// ([`helper::check_owner`](super::helper::check_owner): sem symlink, dono
-/// eu ou root, sem escrita de grupo/outros no arquivo e na pasta). O hash
-/// entra no T8, com o binário no bundle.
-fn local_ptyd(dir: &std::path::Path) -> Result<PathBuf, String> {
+/// O `tyba-ptyd` em `dir`, com o [`helper::verify`](super::helper::verify)
+/// inteiro do auxiliar: sem symlink, dono eu ou root, sem escrita de
+/// grupo/outros no arquivo, na pasta e nos ancestrais, e o sha256 compilado
+/// no app (`TYBA_LOCAL_PTYD_SHA256`). Conferido a cada sessão nova. Quem
+/// executa é o shell da sessão, pelo caminho (`TYBA_BIN`), não este
+/// processo: o fd conferido não vale aqui, e o que fecha a janela até lá é a
+/// regra dos ancestrais.
+fn local_ptyd(dir: &std::path::Path, expected: Option<[u8; 32]>) -> Result<PathBuf, String> {
     let bin = dir.join(LOCAL_PTYD);
-    super::helper::check_owner(&bin).map_err(|e| format!("tyba-ptyd local: {e}"))?;
+    super::helper::verify(&bin, expected).map_err(|e| format!("tyba-ptyd local: {e}"))?;
     Ok(bin)
 }
 
 fn local_agent() -> Result<LocalAgent, String> {
     let exe = std::env::current_exe().map_err(|_| "sem o executável")?;
-    let bin = local_ptyd(exe.parent().ok_or("sem a pasta do executável")?)?;
+    let bin = local_ptyd(
+        exe.parent().ok_or("sem a pasta do executável")?,
+        super::helper::expected_local_ptyd(),
+    )?;
     let home = account().ok_or("account")?.home;
     Ok(LocalAgent {
         bin,
@@ -480,26 +491,33 @@ mod tests {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
     }
 
-    /// O `tyba-ptyd` local passa pelas mesmas conferências do auxiliar:
-    /// symlink, arquivo ou pasta com escrita de grupo são recusados.
+    /// O `tyba-ptyd` local passa pelo mesmo `verify` do auxiliar: sem o hash
+    /// compilado, hash diferente, symlink, arquivo ou pasta com escrita de
+    /// outros são recusados.
     #[test]
     fn local_ptyd_is_checked_like_the_helper() {
+        use sha2::{Digest, Sha256};
+
         let d = tempfile::tempdir().unwrap();
         mode(d.path(), 0o700);
         let bin = d.path().join(LOCAL_PTYD);
-        assert!(local_ptyd(d.path()).is_err(), "sem o arquivo");
-        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let body = b"#!/bin/sh\n";
+        let good: [u8; 32] = Sha256::digest(body).into();
+        let check = |h| local_ptyd(d.path(), h);
+        assert!(check(Some(good)).is_err(), "sem o arquivo");
+        std::fs::write(&bin, body).unwrap();
         mode(&bin, 0o755);
-        assert_eq!(local_ptyd(d.path()), Ok(bin.clone()));
+        assert_eq!(check(Some(good)), Ok(bin.clone()));
+        assert!(check(None).is_err(), "build sem o hash");
+        assert!(check(Some([7; 32])).is_err(), "hash diferente");
 
-        mode(&bin, 0o775);
-        assert!(
-            local_ptyd(d.path()).is_err(),
-            "arquivo com escrita de grupo"
-        );
+        // Escrita de outros (a de grupo depende do grupo privado: testada em
+        // `helper::tests`).
+        mode(&bin, 0o757);
+        assert!(check(Some(good)).is_err(), "arquivo com escrita de outros");
         mode(&bin, 0o755);
-        mode(d.path(), 0o770);
-        assert!(local_ptyd(d.path()).is_err(), "pasta com escrita de grupo");
+        mode(d.path(), 0o707);
+        assert!(check(Some(good)).is_err(), "pasta com escrita de outros");
         mode(d.path(), 0o700);
 
         // Um symlink no lugar do binário, mesmo apontando para um bom.
@@ -507,6 +525,48 @@ mod tests {
         mode(other.path(), 0o700);
         std::fs::rename(&bin, other.path().join("real")).unwrap();
         std::os::unix::fs::symlink(other.path().join("real"), &bin).unwrap();
-        assert!(local_ptyd(d.path()).is_err(), "symlink");
+        assert!(check(Some(good)).is_err(), "symlink");
+    }
+
+    /// Nenhum sidecar tem nome de pacote do workspace (o `tauri-build` morre
+    /// com `IsADirectory` no layout novo do Cargo, ensaio dry-v2.0.0-4), e os
+    /// nomes que o app procura são os que `scripts/sidecars.sh` põe no bundle.
+    #[test]
+    fn sidecar_names_never_collide_with_workspace_packages() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut manifests = vec![root.join("Cargo.toml")];
+        for e in std::fs::read_dir(root.join("crates")).unwrap() {
+            let m = e.unwrap().path().join("Cargo.toml");
+            if m.exists() {
+                manifests.push(m);
+            }
+        }
+        let packages: Vec<String> = manifests
+            .iter()
+            .filter_map(|m| {
+                let text = std::fs::read_to_string(m).unwrap();
+                let pkg = text.split("[package]").nth(1)?;
+                let line = pkg.lines().find(|l| l.trim_start().starts_with("name"))?;
+                Some(line.split('"').nth(1)?.to_string())
+            })
+            .collect();
+        assert!(packages.contains(&"tyba-ptyd".to_string()), "{packages:?}");
+        for sidecar in [LOCAL_PTYD, super::super::helper::BINARY] {
+            assert!(
+                !packages.iter().any(|p| p == sidecar),
+                "{sidecar} × {packages:?}"
+            );
+        }
+        let script = std::fs::read_to_string(root.join("../scripts/sidecars.sh")).unwrap();
+        for sidecar in [LOCAL_PTYD, super::super::helper::BINARY] {
+            assert!(
+                script.contains(&format!("\"MacOS/{sidecar}\"")),
+                "{sidecar} no macOS"
+            );
+            assert!(
+                script.contains(&format!("\"sidecars/{sidecar}\"")),
+                "{sidecar} no Linux"
+            );
+        }
     }
 }
