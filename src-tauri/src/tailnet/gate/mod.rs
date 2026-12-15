@@ -117,10 +117,28 @@ pub struct Limits {
     pub max_handshaking: usize,
     /// Conexões em handshake ao mesmo tempo de um mesmo nó.
     pub max_handshaking_per_node: usize,
-    /// Conexões no total (em handshake e vivas).
+    /// Conexões no total (em handshake e vivas). Cada ponte viva é uma
+    /// conexão com o `tyba-ptyd` local, que tem 256 no total para o app
+    /// daqui também (T8): o portão fica com no máximo um quarto.
     pub max_total: usize,
-    /// Conexões vivas por aparelho (uma de controle e uma por PTY).
+    /// Conexões vivas por aparelho (uma de controle, uma por PTY e uma por
+    /// `capture|wait -S`).
     pub max_per_device: usize,
+    /// Leituras do daemon que o par dispara sem ponte própria (o
+    /// `RegistryGet`, a poda de um `Spawn` no teto): taxa por aparelho e
+    /// global, e conexões ao daemon ao mesmo tempo por aparelho e no total
+    /// (T8; cada uma abre uma conexão própria, com prazo de 5 s).
+    pub read_rate: Rate,
+    pub global_read_rate: Rate,
+    pub max_reads_per_device: usize,
+    pub max_reads: usize,
+    /// Intervalo mínimo entre dois avisos "X entrou" do mesmo aparelho na
+    /// mesma sessão (T8: o laço `Attach`/`Detach`).
+    pub enter_every: Duration,
+    /// Bytes à espera de um par lento. Passou, a ponte cai (o par religa e
+    /// recebe o anel): o par lento nunca segura a leitura do daemon, e com
+    /// ela o PTY daqui (T8, princípio 4).
+    pub peer_backlog: usize,
     /// Sessões abertas pelo portão, no total e por aparelho.
     pub max_sessions: usize,
     pub max_sessions_per_device: usize,
@@ -140,8 +158,22 @@ impl Default for Limits {
             write_timeout: Duration::from_secs(30),
             max_handshaking: 16,
             max_handshaking_per_node: 2,
-            max_total: 256,
-            max_per_device: 128,
+            max_total: 64,
+            max_per_device: 32,
+            // O `events -S` relê a cada 2 s, até 4 por app: 2 por segundo.
+            read_rate: Rate {
+                burst: 16.0,
+                per_sec: 4.0,
+            },
+            global_read_rate: Rate {
+                burst: 32.0,
+                per_sec: 8.0,
+            },
+            // Os 4 `events -S` de um app relendo juntos.
+            max_reads_per_device: 4,
+            max_reads: 8,
+            enter_every: Duration::from_secs(60),
+            peer_backlog: 4 << 20,
             max_sessions: 16,
             max_sessions_per_device: 8,
             node_rate: Rate {
@@ -321,6 +353,12 @@ pub struct Gate {
     attached: Mutex<Vec<Attachment>>,
     next_conn: std::sync::atomic::AtomicU64,
     on_enter: Mutex<Option<OnEnter>>,
+    /// O último aviso "X entrou" de cada (aparelho, sessão) ([`Gate::attach`]).
+    entered: Mutex<HashMap<(PublicKey, uuid::Uuid), Instant>>,
+    /// As leituras do daemon que o par dispara ([`Gate::side_read`]).
+    read_rate: RateLimit,
+    reads: Arc<AtomicUsize>,
+    device_reads: Arc<KeySlots>,
     /// A escrita ao par de cada ponte viva, para o "Derrubar" dizer o motivo
     /// antes de fechar ([`Gate::drop_device`]).
     peers: Mutex<Vec<(u64, PublicKey, PeerWriter)>>,
@@ -338,6 +376,7 @@ impl Gate {
             return Err("disabled".into());
         }
         let rate = RateLimit::new(cfg.limits.node_rate, cfg.limits.global_rate);
+        let read_rate = RateLimit::new(cfg.limits.read_rate, cfg.limits.global_read_rate);
         let store = owners::Owners::open(&cfg.base)?;
         let loaded = store.load()?;
         let checked = !loaded.is_empty();
@@ -363,6 +402,10 @@ impl Gate {
             attached: Mutex::new(Vec::new()),
             next_conn: Default::default(),
             on_enter: Mutex::new(None),
+            entered: Mutex::new(HashMap::new()),
+            read_rate,
+            reads: Default::default(),
+            device_reads: Default::default(),
             peers: Mutex::new(Vec::new()),
         };
         // As de antes que o daemon não tem mais saem. Sem daemon agora,
@@ -466,7 +509,11 @@ impl Gate {
         *lock(&self.on_enter) = f;
     }
 
-    /// A ponte `conn` do aparelho entregou um `Attached` da sessão.
+    /// A ponte `conn` do aparelho entregou um `Attached` da sessão. O aviso
+    /// "X entrou" sai na primeira conexão dele ali, e no máximo uma vez a
+    /// cada [`Limits::enter_every`] por (aparelho, sessão): o laço
+    /// `Attach`/`Detach` não vira um aviso (e uma leitura do daemon) por
+    /// volta (T8).
     fn attach(&self, conn: u64, device: PublicKey, session: uuid::Uuid) {
         let first = {
             let mut all = lock(&self.attached);
@@ -485,12 +532,41 @@ impl Gate {
             first
         };
         self.sessions_changed();
-        if first {
+        if first && self.enter_due(device, session, Instant::now()) {
             let f = lock(&self.on_enter).clone();
             if let Some(f) = f {
                 f(device, session);
             }
         }
+    }
+
+    /// O aviso de (`device`, `session`) pode sair agora? Marca a hora se
+    /// sim. O mapa só guarda os da janela: os mais velhos saem a cada aviso.
+    fn enter_due(&self, device: PublicKey, session: uuid::Uuid, now: Instant) -> bool {
+        let every = self.cfg.limits.enter_every;
+        let mut m = lock(&self.entered);
+        if m.get(&(device, session))
+            .is_some_and(|t| now.saturating_duration_since(*t) < every)
+        {
+            return false;
+        }
+        m.retain(|_, t| now.saturating_duration_since(*t) < every);
+        m.insert((device, session), now);
+        true
+    }
+
+    /// Uma leitura do daemon disparada pelo par `device` (o `RegistryGet`, a
+    /// poda do `Spawn` no teto), que abre uma conexão própria: só dentro da
+    /// taxa e das vagas ([`Limits::read_rate`]). `None`: recusada; a vaga
+    /// solta no `drop`.
+    fn side_read(&self, device: &PublicKey) -> Option<(Slot, limit::KeySlot)> {
+        let lim = &self.cfg.limits;
+        let key = device.to_hex();
+        let mine = KeySlots::take(&self.device_reads, &key, lim.max_reads_per_device)?;
+        let all = Slot::take(&self.reads, lim.max_reads)?;
+        self.read_rate
+            .take(&key, Instant::now())
+            .then_some((all, mine))
     }
 
     /// A ponte `conn` saiu da sessão (`Some`) ou acabou (`None`).
@@ -767,14 +843,43 @@ impl Gate {
         let pending = Arc::new(Pending::default());
         // Sessões que nasceram no daemon sem que o `Spawned` chegasse ao par.
         let undelivered: Arc<Mutex<Vec<uuid::Uuid>>> = Arc::default();
+        // Do daemon ao par por uma fila com teto e uma thread que escreve
+        // (T8): a leitura do daemon nunca espera o par. Par lento demais = a
+        // ponte cai (ver [`Limits::peer_backlog`]).
+        let queue = Arc::new(PeerQueue::new(lim.peer_backlog));
+        let writer = {
+            let (queue, to_peer, undelivered) =
+                (queue.clone(), to_peer.clone(), undelivered.clone());
+            let Ok(closer) = stream.try_clone() else {
+                let _ = daemon.shutdown(Shutdown::Both);
+                return End::Dropped;
+            };
+            std::thread::Builder::new()
+                .name("tailnet-gate-writer".into())
+                .spawn(move || {
+                    while let Some((f, born)) = queue.pop() {
+                        if write_frame(&mut *lock(&to_peer), &f).is_err() {
+                            let mut lost = born;
+                            lost.extend(queue.fail());
+                            lock(&undelivered).extend(lost);
+                            let _ = closer.shutdown(Shutdown::Both);
+                            return;
+                        }
+                    }
+                })
+        };
+        let Ok(writer) = writer else {
+            let _ = daemon.shutdown(Shutdown::Both);
+            let _ = stream.shutdown(Shutdown::Both);
+            return End::Dropped;
+        };
         let replies = {
-            let (gate, pending, to_peer) = (self.clone(), pending.clone(), to_peer.clone());
+            let (gate, pending, queue) = (self.clone(), pending.clone(), queue.clone());
             let undelivered = undelivered.clone();
             std::thread::Builder::new()
                 .name("tailnet-gate-replies".into())
                 .spawn(move || {
                     let mut input = BufReader::new(daemon_in);
-                    let mut peer_gone = false;
                     // Segue lendo depois de o par cair: o `Spawned` de um
                     // `Spawn` em voo ainda tem de chegar (ver o fim da ponte).
                     while let Ok(Some(f)) = read_frame::<Reply>(&mut input) {
@@ -796,20 +901,21 @@ impl Gate {
                             id, exited: None, ..
                         } = &f.header
                         {
-                            if !peer_gone {
+                            if !queue.is_gone() {
                                 gate.attach(conn, device, *id);
                             }
                         }
-                        if !peer_gone && write_frame(&mut *lock(&to_peer), &f).is_err() {
-                            peer_gone = true;
+                        let exit = match &f.header {
+                            Reply::Exit { id, .. } => Some(*id),
+                            _ => None,
+                        };
+                        if let Err(lost) = queue.push(f, born) {
+                            lock(&undelivered).extend(lost);
                             let _ = peer_closer.shutdown(Shutdown::Both);
                         }
-                        if peer_gone {
-                            lock(&undelivered).extend(born);
-                        }
                         // O `Exit` dela sai.
-                        if let Reply::Exit { id, .. } = &f.header {
-                            gate.detach(conn, Some(*id));
+                        if let Some(id) = exit {
+                            gate.detach(conn, Some(id));
                         }
                     }
                     let _ = peer_closer.shutdown(Shutdown::Both);
@@ -818,6 +924,8 @@ impl Gate {
         let Ok(replies) = replies else {
             let _ = daemon.shutdown(Shutdown::Both);
             let _ = stream.shutdown(Shutdown::Both);
+            queue.close();
+            let _ = writer.join();
             return End::Dropped;
         };
 
@@ -840,7 +948,7 @@ impl Gate {
                 }
                 Verdict::Refuse(r) => write_frame(&mut *lock(&to_peer), &r),
                 Verdict::Registry(seq) => {
-                    let r = self.registry_reply(seq);
+                    let r = self.registry_reply(seq, &device);
                     write_frame(&mut *lock(&to_peer), &r)
                 }
                 Verdict::Open(s) => match self.open(&s, &device) {
@@ -874,6 +982,11 @@ impl Gate {
         }
         let _ = daemon.shutdown(Shutdown::Both);
         let _ = replies.join();
+        // O par já fechou: o que sobrou na fila não chega (e conta no
+        // `undelivered`).
+        lock(&undelivered).extend(queue.fail());
+        queue.close();
+        let _ = writer.join();
         // Um `Attached` que entrou entre o fim da ponte e o fim das respostas.
         self.detach(conn, None);
         let orphans = std::mem::take(&mut *lock(&undelivered));
@@ -914,10 +1027,15 @@ impl Gate {
         let spawn = self.build(s).ok_or(SPAWN_REFUSED)?;
         let reserved = match self.sessions.reserve(s.id, device) {
             // Cheio: talvez com sessões que já acabaram; o daemon diz quais.
-            Err(Full::Cap) => {
-                self.prune();
-                self.sessions.reserve(s.id, device)
-            }
+            // A releitura conta na taxa do par (T8): `Spawn` no teto em laço
+            // não vira um `List` por pedido.
+            Err(Full::Cap) => match self.side_read(device) {
+                Some(_read) => {
+                    self.prune();
+                    self.sessions.reserve(s.id, device)
+                }
+                None => Err(Full::Cap),
+            },
             r => r,
         };
         match reserved {
@@ -1074,6 +1192,104 @@ fn mask(salt: &[u8; salt::LEN], pid: u32) -> u32 {
         .chain_update(pid.to_be_bytes())
         .finalize();
     u32::from_be_bytes([h[0], h[1], h[2], h[3]])
+}
+
+/// A fila do daemon para o par de uma ponte (T8): quem lê o daemon põe, a
+/// thread que escreve ao par tira. Com o par lento, a fila cresce até
+/// `cap` bytes e, passando disso, o par é dado por perdido (a ponte cai):
+/// a leitura do daemon nunca espera o par, e com ela a saída do PTY daqui
+/// para todo mundo (princípio 4). Um quadro sozinho sempre entra (o anel de
+/// um `Attached` pode passar do teto). Cada quadro leva os ids das sessões
+/// que ele confirma (`Spawned`): os que não chegam ao par voltam de
+/// [`PeerQueue::push`] e [`PeerQueue::fail`] para o fim da ponte matar.
+struct PeerQueue {
+    cap: usize,
+    state: Mutex<QueueState>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    frames: std::collections::VecDeque<(Frame<Reply>, Vec<uuid::Uuid>)>,
+    bytes: usize,
+    /// O par caiu ou ficou para trás: nada mais entra nem sai.
+    gone: bool,
+    /// A ponte acabou: o escritor esvazia a fila e sai.
+    closed: bool,
+}
+
+/// O peso de um quadro na fila: o corpo e uma folga para o cabeçalho.
+fn queued_size(f: &Frame<Reply>) -> usize {
+    f.body.len() + 256
+}
+
+impl PeerQueue {
+    fn new(cap: usize) -> PeerQueue {
+        PeerQueue {
+            cap,
+            state: Mutex::default(),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Põe `f` na fila. `Err`: o par já tinha caído ou passou do teto agora
+    /// (e caiu), com os ids que não chegam a ele.
+    fn push(&self, f: Frame<Reply>, born: Vec<uuid::Uuid>) -> Result<(), Vec<uuid::Uuid>> {
+        let size = queued_size(&f);
+        let mut s = lock(&self.state);
+        if s.gone {
+            return Err(born);
+        }
+        if !s.frames.is_empty() && s.bytes.saturating_add(size) > self.cap {
+            drop(s);
+            let mut lost = born;
+            lost.extend(self.fail());
+            return Err(lost);
+        }
+        s.bytes += size;
+        s.frames.push_back((f, born));
+        self.ready.notify_all();
+        Ok(())
+    }
+
+    /// O próximo quadro, esperando um. `None`: o par caiu, ou a ponte
+    /// acabou e a fila esvaziou.
+    fn pop(&self) -> Option<(Frame<Reply>, Vec<uuid::Uuid>)> {
+        let mut s = lock(&self.state);
+        loop {
+            if s.gone {
+                return None;
+            }
+            if let Some((f, born)) = s.frames.pop_front() {
+                s.bytes -= queued_size(&f);
+                return Some((f, born));
+            }
+            if s.closed {
+                return None;
+            }
+            s = self.ready.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// O par caiu: a fila se esvazia sem sair, e os ids que ela levava
+    /// voltam.
+    fn fail(&self) -> Vec<uuid::Uuid> {
+        let mut s = lock(&self.state);
+        s.gone = true;
+        s.bytes = 0;
+        let lost = s.frames.drain(..).flat_map(|(_, born)| born).collect();
+        self.ready.notify_all();
+        lost
+    }
+
+    fn is_gone(&self) -> bool {
+        lock(&self.state).gone
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.ready.notify_all();
+    }
 }
 
 /// As mensagens do Noise como um fluxo de bytes (os quadros do daemon

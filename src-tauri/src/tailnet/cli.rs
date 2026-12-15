@@ -1081,12 +1081,12 @@ mod tests {
                     let frames = match f.header {
                         Request::List { .. }
                         | Request::RegistryGet { .. }
-                        | Request::Attach { .. }
+                        | Request::Observe { .. }
                             if muted =>
                         {
                             continue
                         }
-                        Request::Attach { seq, .. } if me.refuse_attach => {
+                        Request::Observe { seq, .. } if me.refuse_attach => {
                             vec![Frame::new(Reply::Error {
                                 seq,
                                 message: "portão fora".into(),
@@ -1117,7 +1117,7 @@ mod tests {
                             },
                             serde_json::to_vec(&me.layout()).unwrap(),
                         )],
-                        Request::Attach { seq, id } if id == me.pty => {
+                        Request::Observe { seq, id } if id == me.pty => {
                             let mut frames = vec![Frame::with_body(
                                 Reply::Attached {
                                     seq,
@@ -1137,7 +1137,7 @@ mod tests {
                             }
                             frames
                         }
-                        Request::Attach { seq, .. } => vec![Frame::new(Reply::Error {
+                        Request::Observe { seq, .. } => vec![Frame::new(Reply::Error {
                             seq,
                             message: "id fora".into(),
                         })],
@@ -1188,7 +1188,7 @@ mod tests {
                     Request::Hello { .. }
                         | Request::List { .. }
                         | Request::RegistryGet { .. }
-                        | Request::Attach { .. }
+                        | Request::Observe { .. }
                         | Request::Detach { .. }
                 ),
                 "pedido fora da leitura: {r:?}"
@@ -1254,7 +1254,7 @@ mod tests {
         assert!(!device
             .requests()
             .iter()
-            .any(|r| matches!(r, tyba_ptyd::protocol::Request::Attach { .. })));
+            .any(|r| matches!(r, tyba_ptyd::protocol::Request::Observe { .. })));
     }
 
     #[test]

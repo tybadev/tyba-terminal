@@ -196,6 +196,13 @@ pub enum Request {
         seq: u64,
         id: Uuid,
     },
+    /// O `Attach` só de leitura (T8; `tyba capture|wait -S`): o mesmo anel e
+    /// a mesma saída, mas nada do que vai para a fila dele conta como visto
+    /// (o `seen` do `Attached`): nem no `Detach`, nem na queda da conexão.
+    Observe {
+        seq: u64,
+        id: Uuid,
+    },
     /// `processed`: até onde (na posição absoluta do `start` do `Attached`) o
     /// app processou a saída — o resto volta como não visto no próximo
     /// `attach`. Sem ele, conta como visto tudo o que entrou na fila.

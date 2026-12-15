@@ -727,6 +727,26 @@ fn device_label_counts_chars_and_keeps_composed_emoji() {
     }
 }
 
+/// T8: tags (texto escondido), braille em branco, formatação musical e
+/// pilha de marcas combinantes não passam no nome; o acento real passa.
+#[test]
+fn device_label_refuses_tag_chars_and_stacked_marks() {
+    let zalgo = format!("mac{}", "\u{0301}".repeat(tyba_redact::MAX_MARKS + 1));
+    for bad in [
+        "mac\u{E0072}\u{E006D}",
+        "\u{E0001}mac",
+        "mac\u{2800}",
+        "a\u{1D173}b",
+        zalgo.as_str(),
+    ] {
+        assert_eq!(device_label(bad), Err("bad_label".into()), "{bad:?}");
+    }
+    assert_eq!(
+        device_label("Mac do estu\u{0301}dio"),
+        Ok(Some("Mac do estu\u{0301}dio".into()))
+    );
+}
+
 /// O nome do par vai ao arquivo (versão 2) e volta; a versão 1 (sem nomes)
 /// ainda se lê; um nome fora do formato no arquivo é conteúdo estragado.
 #[test]

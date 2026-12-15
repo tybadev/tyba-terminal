@@ -101,7 +101,8 @@ pub const LAST_USED_EVERY: i64 = 300;
 /// outro lado recebe no pareamento (T7b): sem espaço nas pontas, até
 /// [`LABEL_MAX`] `char`s, sem controle e sem formatação invisível (bidi,
 /// largura zero), **menos** o ZWJ e os seletores de variação que montam
-/// emoji (`⚙️`, `👩‍💻`, [`tyba_redact::composes`], como a S6a). Vazio = sem
+/// emoji (`⚙️`, `👩‍💻`, [`tyba_redact::composes`], como a S6a), e sem
+/// pilha de marcas combinantes acima de [`tyba_redact::MAX_MARKS`]. Vazio = sem
 /// nome. Fora disso → `bad_label` (nada é cortado nem trocado: o texto
 /// inteiro passa ou não passa).
 pub fn device_label(raw: &str) -> Result<Option<String>, String> {
@@ -110,7 +111,7 @@ pub fn device_label(raw: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let bad = |c: char| c.is_control() || (tyba_redact::invisible(c) && !tyba_redact::composes(c));
-    if t.chars().count() > LABEL_MAX || t.chars().any(bad) {
+    if t.chars().count() > LABEL_MAX || t.chars().any(bad) || tyba_redact::stacked_marks(t) {
         return Err("bad_label".into());
     }
     Ok(Some(t.to_string()))

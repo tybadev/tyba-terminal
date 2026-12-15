@@ -1735,3 +1735,287 @@ fn writing_without_attach_counts_as_here() {
     join(h);
     assert!(r.gate.presence().is_empty(), "a ponte acabou");
 }
+
+// --- T8: tetos por aparelho ----------------------------------------------------
+
+/// T8: o portão inteiro (pontes vivas e leituras próprias) cabe com folga
+/// nas conexões do `tyba-ptyd` local, que o app daqui também usa; um
+/// aparelho sozinho fica com uma fração delas.
+#[test]
+fn the_gate_leaves_most_daemon_connections_to_this_app() {
+    let l = Limits::default();
+    let daemon = tyba_ptyd::server::MAX_CONNECTIONS;
+    // + 3: a poda, o `kill` e os nomes da tela, um de cada por vez.
+    assert!(l.max_total + l.max_reads + 3 <= daemon / 3, "{l:?}");
+    assert!(
+        l.max_per_device + l.max_reads_per_device <= daemon / 6,
+        "{l:?}"
+    );
+    assert!(l.max_per_device < l.max_total);
+}
+
+/// T8: a taxa de leituras deixa passar o uso real (4 `events -S` relendo a
+/// cada 2 s, por 10 minutos, mais um `ls -S` a cada 10 s) e recusa a
+/// rajada.
+#[test]
+fn the_read_rate_lets_four_event_streams_through_and_stops_a_flood() {
+    let l = Limits::default();
+    let rate = RateLimit::new(l.read_rate, l.global_read_rate);
+    let t0 = Instant::now();
+    for tick in 0..300u64 {
+        let now = t0 + Duration::from_secs(tick * 2);
+        for _ in 0..4 {
+            assert!(rate.take("dev", now), "events no tick {tick}");
+        }
+        if tick % 5 == 0 {
+            assert!(rate.take("dev", now), "ls no tick {tick}");
+        }
+    }
+    let flood = RateLimit::new(l.read_rate, l.global_read_rate);
+    let passed = (0..1000).filter(|_| flood.take("dev", t0)).count();
+    assert_eq!(passed, l.read_rate.burst as usize);
+}
+
+/// T8: as leituras próprias do daemon que um aparelho dispara têm vagas por
+/// aparelho e no total; a vaga volta no `drop`.
+#[test]
+fn side_reads_are_capped_per_device_and_in_total() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (a, b) = (r.peer_key.public(), DeviceKey::generate().unwrap().public());
+    let lim = Limits::default();
+    let mine: Vec<_> = (0..lim.max_reads_per_device)
+        .map(|_| r.gate.side_read(&a).expect("vaga"))
+        .collect();
+    assert!(r.gate.side_read(&a).is_none(), "teto do aparelho");
+    let theirs: Vec<_> = (0..lim.max_reads - lim.max_reads_per_device)
+        .map(|_| r.gate.side_read(&b).expect("vaga"))
+        .collect();
+    let c = DeviceKey::generate().unwrap().public();
+    assert!(r.gate.side_read(&c).is_none(), "teto do total");
+    drop(theirs);
+    assert!(r.gate.side_read(&c).is_some());
+    drop(mine);
+    assert!(r.gate.side_read(&a).is_some());
+}
+
+/// T8 (adiado da S6a): o `RegistryGet` acima da taxa do aparelho é recusado
+/// sem abrir conexão com o daemon.
+#[test]
+fn registry_reads_above_the_rate_never_reach_the_daemon() {
+    let d = FakeDaemon::start();
+    let limits = Limits {
+        read_rate: Rate {
+            burst: 3.0,
+            per_sec: 0.001,
+        },
+        ..Limits::default()
+    };
+    let r = rig_with(d.dial(), limits);
+    r.serve_registry.store(true, Ordering::SeqCst);
+    let (mut p, h) = dial(&r);
+    p.hello();
+    for seq in 1..=3 {
+        p.send(Request::RegistryGet { seq });
+        assert!(
+            matches!(p.recv(), Some(Reply::Registry { .. })),
+            "dentro da taxa"
+        );
+    }
+    let dials = d.dials.load(Ordering::SeqCst);
+    for seq in 4..=20 {
+        p.send(Request::RegistryGet { seq });
+        assert_eq!(
+            p.recv(),
+            Some(Reply::Error {
+                seq,
+                message: registry::REGISTRY_BUSY.into()
+            })
+        );
+    }
+    assert_eq!(
+        d.dials.load(Ordering::SeqCst),
+        dials,
+        "nenhuma conexão nova"
+    );
+    p.sock.shutdown(Shutdown::Both).unwrap();
+    join(h);
+}
+
+/// T8: `Spawn` no teto de sessões em laço não vira um `List` por pedido: a
+/// poda conta na mesma taxa das leituras.
+#[test]
+fn a_spawn_loop_at_the_session_cap_does_not_reread_the_daemon_each_time() {
+    let d = FakeDaemon::start();
+    let limits = Limits {
+        max_sessions_per_device: 1,
+        read_rate: Rate {
+            burst: 2.0,
+            per_sec: 0.001,
+        },
+        ..Limits::default()
+    };
+    let r = rig_with(d.dial(), limits);
+    let (mut p, h) = dial(&r);
+    p.hello();
+    assert!(matches!(
+        p.new_session(Uuid::new_v4()),
+        Some(Reply::Spawned { .. })
+    ));
+    let lists = |d: &FakeDaemon| {
+        d.seen()
+            .iter()
+            .filter(|r| matches!(r, Request::List { .. }))
+            .count()
+    };
+    let before = lists(&d);
+    for _ in 0..20 {
+        assert_eq!(
+            p.new_session(Uuid::new_v4()),
+            Some(Reply::Error {
+                seq: p.seq,
+                message: SESSIONS_FULL.into()
+            })
+        );
+    }
+    assert_eq!(lists(&d) - before, 2, "só as da taxa");
+    p.sock.shutdown(Shutdown::Both).unwrap();
+    join(h);
+}
+
+/// T8: o laço `Attach`/`Detach` na mesma sessão dá um aviso "X entrou" só
+/// (por [`Limits::enter_every`]); passado o intervalo, a volta avisa de novo.
+#[test]
+fn an_attach_detach_loop_gives_one_enter_notice() {
+    let d = FakeDaemon::start();
+    let limits = Limits {
+        enter_every: Duration::from_millis(400),
+        ..Limits::default()
+    };
+    let r = rig_with(d.dial(), limits);
+    let entered: Arc<Mutex<Vec<(PublicKey, Uuid)>>> = Arc::default();
+    let seen = entered.clone();
+    r.gate
+        .on_enter(Some(Arc::new(move |k, id| lock(&seen).push((k, id)))));
+    let (mut p, h) = dial(&r);
+    p.hello();
+    p.send(Request::List { seq: 1 });
+    assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
+    let cycle = |p: &mut Peer| {
+        let seq = p.seq();
+        p.send(Request::Attach { seq, id: GRID });
+        assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
+        let seq = p.seq();
+        p.send(Request::Detach {
+            seq,
+            id: GRID,
+            processed: None,
+        });
+        assert_eq!(p.recv(), Some(Reply::Ok { seq }));
+    };
+    let t = Instant::now();
+    for _ in 0..30 {
+        cycle(&mut p);
+    }
+    assert!(t.elapsed() < Duration::from_millis(400));
+    assert_eq!(lock(&entered).len(), 1);
+    std::thread::sleep(Duration::from_millis(450));
+    cycle(&mut p);
+    assert_eq!(
+        lock(&entered).len(),
+        2,
+        "passado o intervalo, avisa de novo"
+    );
+    p.sock.shutdown(Shutdown::Both).unwrap();
+    join(h);
+}
+
+/// Um daemon que, no `Attach`, manda saída sem parar até a conexão cair, e
+/// diz quantos bytes conseguiu mandar.
+fn flooding_daemon() -> (
+    tempfile::TempDir,
+    DaemonDial,
+    std::sync::mpsc::Receiver<usize>,
+) {
+    let dir = tmp();
+    let path = dir.path().join("f.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { return };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut out = conn.try_clone().unwrap();
+                let mut input = BufReader::new(conn);
+                while let Ok(Some(f)) = read_frame::<Request>(&mut input) {
+                    let reply = match f.header {
+                        Request::Hello { v } => Reply::HelloOk { v, pid: 1 },
+                        Request::List { seq } => Reply::Ptys {
+                            seq,
+                            ptys: listed(),
+                        },
+                        Request::Attach { seq, id } => {
+                            let attached = Reply::Attached {
+                                seq,
+                                id,
+                                exited: None,
+                                seen: 0,
+                                lost: 0,
+                                start: None,
+                            };
+                            if write_frame(&mut out, &Frame::new(attached)).is_err() {
+                                return;
+                            }
+                            let chunk = vec![b'x'; 16 << 10];
+                            let mut sent = 0usize;
+                            while write_frame(
+                                &mut out,
+                                &Frame::with_body(Reply::Output { id }, chunk.clone()),
+                            )
+                            .is_ok()
+                            {
+                                sent += chunk.len();
+                            }
+                            let _ = tx.send(sent);
+                            return;
+                        }
+                        _ => continue,
+                    };
+                    if write_frame(&mut out, &Frame::new(reply)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let dial: DaemonDial = Arc::new(move || UnixStream::connect(&path));
+    (dir, dial, rx)
+}
+
+/// T8 (adiado da S6b): um par que não lê (link lento) não segura a leitura
+/// do daemon, e com ela o PTY daqui: a fila dele passa do teto e a ponte
+/// cai. O daemon nunca fica parado esperando o par.
+#[test]
+fn a_slow_peer_is_cut_instead_of_holding_the_daemon() {
+    let (_dir, daemon, sent) = flooding_daemon();
+    let limits = Limits {
+        peer_backlog: 256 << 10,
+        ..Limits::default()
+    };
+    let r = rig_with(daemon, limits);
+    let (mut p, h) = dial(&r);
+    p.hello();
+    p.send(Request::List { seq: 1 });
+    assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
+    p.send(Request::Attach { seq: 2, id: GRID });
+    // O par para de ler: a ponte cai sozinha, e a conexão com o daemon
+    // fecha (o falso para de mandar e diz quanto foi).
+    assert_eq!(join(h), End::Dropped);
+    let bytes = sent
+        .recv_timeout(WAIT)
+        .expect("o daemon ficou preso no par");
+    assert!(bytes > 256 << 10, "{bytes}");
+    assert!(r.gate.presence().is_empty());
+    drop(p);
+}
