@@ -36,6 +36,12 @@ pub const EVENT_CWD_CHANGED: &str = "session://cwd-changed";
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const READ_BUF_SIZE: usize = 8 * 1024;
 const SCROLLBACK_LINES: usize = 1000;
+/// Teto do tamanho de PTY que vem de outro aparelho (S6b): o `capture -S`
+/// interpreta o anel de lá nesse tamanho, e o portão recusa `Resize` acima
+/// dele. O app não põe teto nos PTYs locais (o tamanho vem da janela);
+/// 1000×500 cobre com folga uma tela 8K em fonte pequena (~600×200).
+pub const MAX_PEER_COLS: u16 = 1000;
+pub const MAX_PEER_ROWS: u16 = 500;
 const CHANNEL_CAPACITY: usize = 128;
 
 pub type PtyId = Uuid;
@@ -1259,9 +1265,39 @@ fn scrollback_rows<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>) -> Vec<
     rows
 }
 
+/// O histórico que `bytes` (a saída crua de um PTY, como o anel do daemon)
+/// deixa num terminal de `rows`×`cols` com o mesmo scrollback das abas, em
+/// linhas físicas ([`ScreenRow`]). Texto CRU, como o
+/// [`PtyPool::scrollback_rows`]: é o `tyba capture -S` (S6b), que não tem a
+/// tela do pane de outro aparelho, só o anel dele.
+pub fn rows_of_output(bytes: &[u8], rows: u16, cols: u16) -> Vec<ScreenRow> {
+    // O tamanho vem do outro aparelho: no teto (um par que diz 65535×65535
+    // faria o vt100 alocar ~137 GB; gate da S6b).
+    let (rows, cols) = (rows.clamp(1, MAX_PEER_ROWS), cols.clamp(1, MAX_PEER_COLS));
+    let mut parser = crate::status::screen::new_parser(rows, cols, SCROLLBACK_LINES);
+    parser.process(bytes);
+    scrollback_rows(&mut parser)
+}
+
 #[cfg(test)]
 mod scrollback_tests {
     use super::{scrollback_rows, ScreenRow};
+
+    #[test]
+    fn the_output_of_another_device_becomes_rows_at_its_size() {
+        let rows = super::rows_of_output(b"abcdefghijKLMNOPQRST\r\nfim\r\n", 4, 10);
+        assert_eq!(texts(&rows), ["abcdefghij", "KLMNOPQRST", "fim"]);
+        assert!(rows[0].wrapped);
+        // Tamanho zero (PTY que não disse) não derruba o parser.
+        assert!(!super::rows_of_output(b"x", 0, 0).is_empty());
+        // Gate da S6b: o tamanho que o par diz fica no teto (65535×65535
+        // alocaria ~137 GB). A tela tem no máximo o teto de linhas.
+        let huge = super::rows_of_output(b"x", u16::MAX, u16::MAX);
+        assert_eq!(huge.len(), usize::from(super::MAX_PEER_ROWS));
+        assert!(huge
+            .iter()
+            .all(|r| r.text.chars().count() <= usize::from(super::MAX_PEER_COLS)));
+    }
 
     fn texts(rows: &[ScreenRow]) -> Vec<&str> {
         rows.iter()

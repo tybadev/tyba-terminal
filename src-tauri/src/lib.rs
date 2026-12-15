@@ -1651,6 +1651,7 @@ fn cli_wait(
                 pane,
                 exit_code: state.pty_pool.last_exit_code(id),
                 waited: false,
+                host: None,
             });
         }
         Some(false) if state.pty_pool.hook_expected(id) != Some(false) => {}
@@ -1680,6 +1681,7 @@ fn cli_wait(
                     pane,
                     exit_code: done.exit_code,
                     waited: true,
+                    host: None,
                 })
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -16339,12 +16341,12 @@ pub fn run() {
                 let control_app = app.handle().clone();
                 let control_handler: cli::server::ControlHandler =
                     Arc::new(move |request, connected| {
-                        // S6: a lista de um aparelho pareado (`-S`) e os
-                        // aparelhos (`tyba hosts`), pelo tailnet. Antes de
-                        // tudo: um pedido com `-S` nunca age aqui (só o
-                        // `ls` vale, e só lê o outro lado).
+                        // S6: um aparelho pareado (`-S`) e os aparelhos
+                        // (`tyba hosts`), pelo tailnet. Antes de tudo: um
+                        // pedido com `-S` nunca age aqui (só `ls`, `capture`
+                        // e `wait`, e só leem o outro lado).
                         if let Some(server) = request.server.as_deref() {
-                            return tailnet::cli::listing(&control_app, &request.op, server);
+                            return tailnet::cli::serve(&control_app, &request, server, connected);
                         }
                         if request.op == "hosts" {
                             return tailnet::cli::hosts(&control_app);
@@ -16382,7 +16384,13 @@ pub fn run() {
                         })
                     });
                 let events_app = app.handle().clone();
+                let remote_app = app.handle().clone();
                 let events = cli::server::EventsFeed {
+                    // `tyba events -S` (S6b): os eventos de um aparelho
+                    // pareado, relidos pelo tailnet.
+                    remote: Some(Arc::new(move |server, emit, alive| {
+                        tailnet::cli::events(&remote_app, server, emit, alive)
+                    })),
                     hub: cli::events::hub().clone(),
                     state: Arc::new(move || {
                         let state = events_app.state::<AppState>();
