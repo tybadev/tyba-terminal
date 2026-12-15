@@ -922,3 +922,126 @@ fn a_paired_device_lists_the_sessions_of_the_other_one() {
     let _ = local.kill(grid);
     let _ = local.kill(orbit);
 }
+
+/// S6b, ponta a ponta (daemon real com registro, portão real, cliente pelo
+/// tailnet): `capture -S` e `wait -S` num pane da grade do outro aparelho.
+/// A tela chega redigida deste lado; o `wait` vê o comando de lá fechar
+/// pelo OSC 133; o pane do Orbit não se alcança (nem pela lista, nem por
+/// `Attach` direto, que o portão recusa); e nada muda lá: o registro segue
+/// na mesma versão e o PTY segue vivo.
+#[test]
+fn a_paired_device_captures_and_waits_on_a_pane_of_the_other_one() {
+    use crate::cli::{CaptureResult, ControlRequest, HostRef, WaitResult, EXIT_TARGET};
+    use crate::daemon::client::{Connector, RegistryBase};
+    use crate::tailnet::cli::{capture_on, wait_on};
+    use portable_pty::CommandBuilder;
+    use tyba_ptyd::protocol::Sweep;
+    use tyba_registry::{Layout, Session, Tab};
+
+    let r = Rig::with(Daemon::start_with(true));
+    let local = DaemonClient::connect(&r.daemon.socket).unwrap();
+    let shell = |script: &str| {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin");
+        cmd
+    };
+    let (grid, orbit) = (Uuid::new_v4(), Uuid::new_v4());
+    // Um "shell integrado" de mentira: prompt, um comando que imprime uma
+    // chave inventada e só fecha (`D;5`) dali a 3 s.
+    local
+        .spawn(
+            grid,
+            &shell(
+                "printf '\\033]133;A\\007$ \\033]133;C\\007key AKIAZZZZEXAMPLE00000\\r\\n'; \
+                 sleep 3; printf '\\033]133;D;5\\007\\033]133;A\\007$ '; sleep 30",
+            ),
+            size(24, 80),
+            Sweep::Never,
+            None,
+        )
+        .unwrap();
+    local
+        .spawn(
+            orbit,
+            &shell("printf 'orbit screen\\r\\n'; sleep 30"),
+            size(24, 80),
+            Sweep::OnKill,
+            None,
+        )
+        .unwrap();
+    let mut session = Session::new("api", None, Tab::from_pty(grid), Default::default());
+    session.tabs.push(Tab::from_pty(orbit));
+    let layout = Layout {
+        active_session: Some(session.id),
+        sessions: vec![session],
+    };
+    let written = local
+        .registry_replace(&layout, RegistryBase::Migrate)
+        .unwrap();
+    let host = HostRef {
+        id: HOST_ID.into(),
+        name: Some(SERVER_HOST.into()),
+    };
+    let request = |op: &str, target: &str| ControlRequest {
+        v: crate::cli::PROTOCOL_VERSION,
+        op: op.into(),
+        target: Some(target.into()),
+        server: Some(SERVER_HOST.into()),
+        ..Default::default()
+    };
+    let tailnet = || Connector::Tailnet(r.dial());
+    // A saída do printf chega ao anel.
+    let deadline = std::time::Instant::now() + WAIT;
+    let captured = loop {
+        let response = capture_on(
+            tailnet(),
+            host.clone(),
+            &request("capture", &grid.to_string()),
+        );
+        let result: CaptureResult =
+            serde_json::from_value(response.result.clone().expect("capture")).unwrap();
+        if result.lines.iter().any(|l| l.contains("key")) {
+            break result;
+        }
+        assert!(std::time::Instant::now() < deadline, "{result:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(captured.host, Some(host.clone()));
+    let text = captured.lines.join("\n");
+    assert!(text.contains("key "), "{text:?}");
+    assert!(!text.contains("AKIAZZZZ"), "sem redação: {text:?}");
+
+    // O comando ainda roda: o `wait` espera o `D;5` ao vivo.
+    let connected = || true;
+    let response = wait_on(tailnet(), host.clone(), &request("wait", "1"), &connected);
+    let waited: WaitResult = serde_json::from_value(response.result.expect("wait")).unwrap();
+    assert_eq!((waited.exit_code, waited.waited), (Some(5), true));
+    assert_eq!(waited.pane, grid.to_string());
+    // De novo: já no prompt, responde na hora com o último código.
+    let response = wait_on(tailnet(), host.clone(), &request("wait", "1"), &connected);
+    let again: WaitResult = serde_json::from_value(response.result.expect("wait")).unwrap();
+    assert_eq!((again.exit_code, again.waited), (Some(5), false));
+
+    // O Orbit: fora da lista de lá, e o `Attach` direto é recusado no
+    // portão (o id não foi listado ao par).
+    let refused = capture_on(
+        tailnet(),
+        host.clone(),
+        &request("capture", &orbit.to_string()),
+    );
+    assert_eq!(refused.code, Some(EXIT_TARGET), "{refused:?}");
+    let client = DaemonClient::connect_via(tailnet(), Duration::from_secs(5)).unwrap();
+    client.list().unwrap();
+    let direct = client.observe(orbit, &mut |_| false);
+    assert!(direct.is_err(), "o portão deixou ler o Orbit");
+
+    // Nada mudou lá.
+    let (now, _) = local.registry_get().unwrap();
+    assert_eq!(now, written);
+    let alive = local.list().unwrap();
+    assert!(alive.iter().any(|p| p.id == grid && p.exited.is_none()));
+    let _ = local.kill(grid);
+    let _ = local.kill(orbit);
+}

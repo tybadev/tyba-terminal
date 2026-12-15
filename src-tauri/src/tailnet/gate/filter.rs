@@ -181,6 +181,8 @@ pub const UNKNOWN_ID: &str = crate::daemon::client::GATE_UNKNOWN_ID;
 pub const SPAWN_FROM_PEER: &str = "o par não monta o spawn";
 pub const OUTSIDE: &str = "pedido fora do protocolo do tailnet";
 pub const IN_FLIGHT: &str = "seq ainda em voo";
+/// `Resize` acima do teto de tamanho ([`crate::pty::MAX_PEER_COLS`]).
+pub const TOO_BIG: &str = "tamanho de terminal acima do teto";
 /// O par só lê o registro deste aparelho.
 pub const READ_ONLY: &str = "o registro pelo tailnet é só leitura";
 
@@ -274,6 +276,14 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
         }
         Request::Write { seq, id } => {
             touch(seq, id, InFlight::Ack, Request::Write { seq, id }, body)
+        }
+        // Tamanho no teto (gate da S6b): um aparelho não põe o PTY de quem
+        // serve em 65535×65535 (a tela daqui e o `capture -S` de um terceiro
+        // alocariam isso).
+        Request::Resize {
+            seq, cols, rows, ..
+        } if cols > crate::pty::MAX_PEER_COLS || rows > crate::pty::MAX_PEER_ROWS => {
+            refuse(seq, TOO_BIG)
         }
         Request::Resize {
             seq,
@@ -561,6 +571,43 @@ mod tests {
         let (_, spawns) = rep(Reply::Spawned { seq: 5, pid: None }, &known, &pending);
         assert!(spawns.is_empty());
         assert!(!known.contains(&ORBIT) && !known.contains(&NOVO));
+    }
+
+    /// Gate da S6b: `Resize` acima do teto é recusado sem ir ao daemon; no
+    /// teto, passa.
+    #[test]
+    fn a_resize_above_the_cap_never_reaches_the_daemon() {
+        use crate::pty::{MAX_PEER_COLS, MAX_PEER_ROWS};
+        let known = known_with(&[S]);
+        let pending = Pending::default();
+        for (seq, cols, rows) in [
+            (1, u16::MAX, u16::MAX),
+            (2, MAX_PEER_COLS + 1, 24),
+            (3, 80, MAX_PEER_ROWS + 1),
+        ] {
+            let v = req(
+                Request::Resize {
+                    seq,
+                    id: S,
+                    cols,
+                    rows,
+                },
+                &known,
+                &pending,
+            );
+            let refused = matches!(
+                &v,
+                Verdict::Refuse(f) if matches!(&f.header, Reply::Error { message, .. } if message == TOO_BIG)
+            );
+            assert!(refused, "{v:?}");
+        }
+        let at_cap = Request::Resize {
+            seq: 4,
+            id: S,
+            cols: MAX_PEER_COLS,
+            rows: MAX_PEER_ROWS,
+        };
+        assert!(matches!(req(at_cap, &known, &pending), Verdict::Forward(_)));
     }
 
     /// Variações: só a resposta do tipo do pedido resolve o `seq`.
