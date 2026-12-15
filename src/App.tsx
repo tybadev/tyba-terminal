@@ -723,6 +723,12 @@ import {
 import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
 import { shellBootStep, type ShellBoot } from "./lib/loading";
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_WIDTH_KEY,
+  parseSidebarWidth,
+  sidebarDragWidth,
+} from "./lib/sidebarWidth";
 
 const EMPTY_LAYOUT: LayoutState = { workspaces: [], active_workspace: null };
 type MenuParts = {
@@ -1154,6 +1160,8 @@ export default function App() {
     () => new Map(),
   );
   const [sidebar, setSidebar] = useState<SidebarMode>("open");
+  // Largura da barra aberta; sobrevive ao ⌘B e ao arrasto que oculta.
+  const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT_WIDTH);
   const [detailsPref, setDetailsPref] = useState<DetailsPref>("on");
   const [detailOverrides, setDetailOverrides] = useState<
     Record<string, DetailsPref>
@@ -1732,6 +1740,7 @@ export default function App() {
     const focusHudRaw = pref(FOCUS_HUD_KEY);
     const reviewAgentRaw = pref(REVIEW_AGENT_KEY);
     const promptModeRaw = pref(PROMPT_MODE_PREF_KEY);
+    setSidebarWidth(parseSidebarWidth(pref(SIDEBAR_WIDTH_KEY)));
     setPromptModePref(promptModeEnabled(promptModeRaw));
     if (detailsRaw === "on" || detailsRaw === "off") setDetailsPref(detailsRaw);
     if (overridesRaw) {
@@ -5289,6 +5298,51 @@ export default function App() {
     requestTerminalRelayout();
   }, [sidebar]);
 
+  // Alça da borda direita da barra, no molde do `startSideDrag`: limitada a
+  // [220, 400]; abaixo de 160 oculta (como o ⌘B) e a largura guardada fica a
+  // última válida. Relayout do terminal e gravação da pref só no fim.
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+  const startSidebarDrag = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    const aside = (e.currentTarget as HTMLElement).previousElementSibling;
+    if (!aside) return;
+    const left = aside.getBoundingClientRect().left;
+    const apply = (ev: PointerEvent) => {
+      const w = sidebarDragWidth(ev.clientX - left);
+      if (w === null) {
+        setSidebar("hidden");
+        return;
+      }
+      setSidebar("open");
+      setSidebarWidth(w);
+    };
+    const up = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      apply(ev);
+      requestTerminalRelayout();
+      void setPref(
+        SIDEBAR_WIDTH_KEY,
+        String(sidebarDragWidth(ev.clientX - left) ?? sidebarWidthRef.current),
+      ).catch(() => {});
+    };
+    function move(ev: PointerEvent) {
+      if (ev.buttons === 0) {
+        up(ev);
+        return;
+      }
+      apply(ev);
+    }
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }, []);
+  const resetSidebarWidth = useCallback(() => {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    requestTerminalRelayout();
+    void setPref(SIDEBAR_WIDTH_KEY, String(SIDEBAR_DEFAULT_WIDTH)).catch(() => {});
+  }, []);
+
   // ⌘B com movimento (dono, 2026-11-22), por FLIP como os painéis: a área
   // principal vai direto à largura nova e só desliza do lugar antigo; a
   // barra entra com fade (`.tyba-sidebar-in`). `offsetLeft` não enxerga o
@@ -8581,12 +8635,15 @@ export default function App() {
           )}
           <>
             {sidebar !== "hidden" && !orbitOpen && (
+              <>
                 <aside
                   // Barra lateral do quadro Sidebar (aprovada em 2026-11-15):
                   // busca, Nova sessão/Orbit/Conexões SSH, Sessões por grupo,
                   // Agentes em cartões e, no pé, Inbox e Configurações.
                   className="tyba-section tyba-mk-sidebar tyba-sidebar-in flex shrink-0 flex-col overflow-hidden"
-                  style={{ width: SIDEBAR_WIDTH[sidebar] }}
+                  style={{
+                    width: sidebar === "open" ? sidebarWidth : SIDEBAR_WIDTH[sidebar],
+                  }}
                 >
                   {/* A busca é o Input do Muriki com ícone (quadro Sidebar). */}
                   {open && (
@@ -8845,6 +8902,20 @@ export default function App() {
                     </div>
                   </div>
                 </aside>
+                {sidebar === "open" && (
+                  // Mesma alça do painel da direita (`startSideDrag`): sem
+                  // linha em repouso, linha no hover. As margens negativas
+                  // somam os 7px dela, então a barra continua encostada no
+                  // terminal como antes — a alça só fica por cima da borda.
+                  <div
+                    onPointerDown={startSidebarDrag}
+                    onDoubleClick={resetSidebarWidth}
+                    className="relative z-10 -ml-[3px] -mr-[4px] flex w-[7px] shrink-0 cursor-col-resize items-stretch justify-center"
+                  >
+                    <span className="w-px bg-transparent transition-colors hover:bg-tyba-green/70" />
+                  </div>
+                )}
+              </>
               )}
 
               <main ref={mainAreaRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
