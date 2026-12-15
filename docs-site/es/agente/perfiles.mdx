@@ -17,7 +17,19 @@ Si nunca creas un perfil, no cambia nada. Todo sigue como antes, en el perfil **
 | **GitHub (gh)** | Una carpeta propia (`GH_CONFIG_DIR`), con una sola cuenta. No hay cambio de cuenta con el que equivocarse. |
 | **Git identity** | Un `.gitconfig` del perfil (`GIT_CONFIG_GLOBAL`), con el nombre y el e-mail de los commits y la forma de hablar con GitHub. |
 
-Cada cuenta **empieza vacía**: el perfil no copia nada de tus cuentas actuales. Inicias sesión una vez en cada una, dentro del perfil.
+Cada cuenta **empieza vacía**: el perfil no copia ninguna sesión de tus cuentas actuales. Inicias sesión una vez en cada una, dentro del perfil.
+
+## Qué comparte un perfil
+
+El perfil separa la **cuenta**, no tu forma de trabajar. Toda sesión del perfil ve tus instrucciones y herramientas de Claude y de Codex: cada vez que se abre una sesión, TYBA enlaza la carpeta del perfil con tu carpeta de configuración (`~/.claude` y `~/.codex`, o la de `CLAUDE_CONFIG_DIR`/`CODEX_HOME` que define tu shell).
+
+| | Compartido con el perfil | Solo del perfil |
+| --- | --- | --- |
+| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins`, `projects` (enlace) | Sesión (`.claude.json`, `.credentials.json`) |
+| **`settings.json` de Claude** | Tus claves, copiadas al del perfil | El `env` y las claves de sesión (`apiKeyHelper` y similares): quedan las del perfil, las tuyas nunca entran |
+| **Codex** | `AGENTS.md`, `prompts`, `skills` (enlace) | `auth.json`, `config.toml`, `hooks.json` |
+
+Si el perfil ya tenía una carpeta con uno de esos nombres (por ejemplo un `plugins/` que Claude creó dentro del perfil), TYBA no la borra: la renombra a `plugins.perfil-<fecha>` y pone el enlace en su lugar.
 
 ## Crear un perfil
 

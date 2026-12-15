@@ -17,7 +17,19 @@ If you never create a profile, nothing changes. Everything keeps working as befo
 | **GitHub (gh)** | Its own folder (`GH_CONFIG_DIR`), holding a single account. There is no account switch to get wrong. |
 | **Git identity** | A per-profile `.gitconfig` (`GIT_CONFIG_GLOBAL`), with the name and email for commits and how git talks to GitHub. |
 
-Every account **starts empty**: the profile copies nothing from your current accounts. You sign in once to each one, inside the profile.
+Every account **starts empty**: the profile copies no sign-in from your current accounts. You sign in once to each one, inside the profile.
+
+## What a profile shares
+
+A profile separates the **account**, not the way you work. Every session in the profile sees your Claude and Codex instructions and tools: each time a session opens, TYBA links the profile folder to your config folder (`~/.claude` and `~/.codex`, or the `CLAUDE_CONFIG_DIR`/`CODEX_HOME` your shell sets).
+
+| | Shared with the profile | Profile only |
+| --- | --- | --- |
+| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins`, `projects` (linked) | Sign-in (`.claude.json`, `.credentials.json`) |
+| **Claude `settings.json`** | Your keys, copied into the profile's file | `env` and the sign-in keys (`apiKeyHelper` and the like): the profile keeps its own, yours never go in |
+| **Codex** | `AGENTS.md`, `prompts`, `skills` (linked) | `auth.json`, `config.toml`, `hooks.json` |
+
+If the profile already had a folder with one of these names (say, a `plugins/` Claude created inside the profile), TYBA doesn't delete it: it renames it to `plugins.perfil-<date>` and puts the link in its place.
 
 ## Create a profile
 

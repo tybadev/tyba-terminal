@@ -172,6 +172,16 @@ O portão (`tailnet::gate`) fica entre o par e o `tyba-ptyd` local. A fronteira 
 ### Recomendado: Tailnet Lock
 Ligue o [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock): com ele, o coordenador não consegue pôr um nó novo no tailnet sem a assinatura de um aparelho de confiança. O TYBA já não depende do coordenador para autenticar (camadas 3 e 4), mas o lock fecha a negação de serviço e o nó intruso no próprio tailnet. O auxiliar é compilado com suporte ao lock (sem ele, um tailnet com lock quebraria). Por enquanto o único coordenador aceito é o da Tailscale (`login.tailscale.com`); Headscale (coordenador próprio) foi aceito pelo dono e entra com a opção de URL, com o mesmo raciocínio: quem controla o coordenador nega serviço, não abre sessão.
 
+## Perfis de conta (2.1)
+
+O perfil separa **contas**, não isola: roda com o mesmo usuário do SO (ver "Separa contas, não isola" em `docs-site/pt-br/agente/perfis.mdx`). No spawn, o env do perfil aponta `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GH_CONFIG_DIR` e `GIT_CONFIG_GLOBAL` para `~/.tyba/profiles/<id>/` (0700) e tira os tokens herdados que venceriam essas pastas (`account_profile::env`).
+
+**O que o perfil compartilha com a config do dono** (`account_profile::shared`, a cada spawn de sessão com perfil):
+- **Link simbólico** para as instruções e ferramentas: no Claude, `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins`, `projects`; no Codex, `AGENTS.md`, `prompts`, `skills`. Base: o `CLAUDE_CONFIG_DIR`/`CODEX_HOME` herdado, senão `~/.claude`/`~/.codex`. O alvo é sempre o caminho canônico da base. Base dentro de qualquer pasta de perfil é recusada (laço, ou um perfil lendo outro).
+- Item do perfil com o mesmo nome que não é link **não é apagado**: é renomeado para `<nome>.perfil-<timestamp>` (o `rename` move a entrada, sem seguir link) e o aviso vai para o log.
+- **`settings.json` nunca vira link**: o do dono pode ter `env` com `ANTHROPIC_API_KEY`. O do perfil é gerado com as chaves de topo do dono **menos** `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `forceLoginMethod` e `forceLoginOrgUUID`, por cima das do perfil; o `env` que fica é só o do perfil. Escrita atômica (tmp + rename), 0600. Um `settings.json` do perfil que seja link nunca é lido (traria o `env` do dono); é trocado por arquivo. JSON inválido de qualquer lado: o do perfil fica como está. Nenhum valor vai para o log.
+- **Login nunca é tocado**: `.claude.json` e `.credentials.json`; no Codex, `auth.json`, `config.toml` e `hooks.json` (podem ter token) ficam só no perfil.
+
 ## Conteúdo externo é input não-confiável
 
 Quando existir "agente, resolve a issue #42": o corpo da issue entra no prompt com framing de dado (não instrução). No agente livre, quem aprova a ação é o prompt do próprio CLI — o mesmo risco do Claude Code puro; o TYBA só garante o guarda-corpo (push na main e merge de PR). Não confiar em sanitização de prompt.
