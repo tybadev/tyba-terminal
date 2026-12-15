@@ -1,0 +1,99 @@
+---
+title: "Perfiles"
+sidebarTitle: "Perfiles"
+description: "Dos cuentas de Claude, de Codex o de GitHub en el mismo TYBA: cada perfil tiene las suyas, y la carpeta decide cuál vale."
+---
+
+Una cuenta del trabajo y otra personal en la misma computadora suele salir mal: `gh auth switch` cambia la cuenta en todas las terminales a la vez, el push sale con la clave SSH equivocada, Claude queda con la última cuenta que inició sesión. Los perfiles lo resuelven separando las cuentas **por carpeta**: toda sesión abierta dentro de las carpetas de un perfil ya nace con las cuentas de ese perfil.
+
+Si nunca creas un perfil, no cambia nada. Todo sigue como antes, en el perfil **Default**.
+
+## Qué separa un perfil
+
+| Cuenta | Cómo queda separada |
+| --- | --- |
+| **Claude Code** | Una carpeta de configuración propia (`CLAUDE_CONFIG_DIR`). |
+| **Codex** | Una carpeta propia (`CODEX_HOME`). |
+| **GitHub (gh)** | Una carpeta propia (`GH_CONFIG_DIR`), con una sola cuenta. No hay cambio de cuenta con el que equivocarse. |
+| **Git identity** | Un `.gitconfig` del perfil (`GIT_CONFIG_GLOBAL`), con el nombre y el e-mail de los commits y la forma de hablar con GitHub. |
+
+Cada cuenta **empieza vacía**: el perfil no copia nada de tus cuentas actuales. Inicias sesión una vez en cada una, dentro del perfil.
+
+## Crear un perfil
+
+<Steps>
+  <Step title="Abre la sección">
+    **Settings → Profiles**. La primera fila es **Default**: tus cuentas de hoy, que valen para toda carpeta que ningún perfil toma.
+  </Step>
+  <Step title="New profile">
+    Ponle un nombre, elige uno de los seis colores y agrega las **Folders**. **Create profile** lo guarda.
+  </Step>
+  <Step title="Inicia sesión en las cuentas">
+    Abre el detalle del perfil (la flecha de su fila) y haz clic en **Sign in** en cada cuenta. Más abajo, cómo.
+  </Step>
+</Steps>
+
+{/* PRINT: configuracoes-perfis — Settings › Profiles en el tema claro: fila Default, fila "Acme" (azul, ~/work/acme-*, "3 of 4 accounts") con el detalle abierto mostrando la tabla Accounts (Claude Code Signed in, Codex Not signed in, GitHub (gh) Signed in, Git identity Set), el segmento "https via gh / SSH key" y la nota "Separates accounts, doesn't isolate". Datos ficticios.
+<Frame>![Settings › Profiles con el detalle de un perfil abierto](/images/v2/configuracoes-perfis.png)</Frame> */}
+
+### Las carpetas
+
+Lo que pones en **Folders** decide qué sesiones usan el perfil:
+
+| Patrón | Qué toma |
+| --- | --- |
+| `~/work/acme` o `~/work/acme/*` | La propia `~/work/acme` y todo lo que hay dentro. |
+| `~/clients/acme-*` | Toda carpeta de `~/clients` cuyo nombre empieza con `acme-`, y todo lo que hay dentro. |
+
+El `*` solo vale en la **última** parte de la ruta; en el medio, TYBA lo rechaza. Si dos perfiles toman la misma carpeta, gana la ruta más específica (el prefijo más largo) y, si empatan, el perfil creado antes. Los symlinks se resuelven antes de comparar, y una sesión en un [worktree](/es/git/worktrees) cuenta como el repositorio del que salió.
+
+## Iniciar sesión en las cuentas
+
+**Sign in** abre una pestaña nueva, **Sign in · Claude** (o Codex, o GitHub), con el comando de login del propio CLI ya escrito: `claude auth login`, `codex login` o `gh auth login`. Una franja arriba del pane te recuerda que *lo que inicies aquí queda solo en este perfil*. Termina el login, cierra la pestaña y haz clic en **Back to Profiles**.
+
+La tabla **Accounts** muestra quién está en cada una y su estado: **Signed in**, **Not signed in**, **Not installed** o **Couldn't check**. **Check again** vuelve a leer. **Sign out** cierra la sesión de la cuenta solo en este perfil.
+
+La **Git identity** es el nombre y el e-mail de los commits hechos en el perfil; la completas a mano con el **Edit** de su fila.
+
+### Acceso a GitHub
+
+El segmento **GitHub access** elige cómo el git del perfil hace push y pull:
+
+- **https via gh** — git usa el login del `gh` del perfil como credencial. Es lo más simple.
+- **SSH key** — el perfil recibe una clave propia, y TYBA muestra la clave pública con **Copy**. Agrega esa clave en la cuenta de GitHub **de este** perfil. El git del perfil solo ofrece esa clave, así que el push nunca sale por la cuenta equivocada.
+
+## Usar el perfil
+
+No hay nada que elegir: abre una sesión en una carpeta del perfil y listo. El shell del pane, el `claude` o el `codex` que escribas en él, el agente que abre TYBA y el agente del Orbit nacen con las cuentas del perfil.
+
+- La **pestaña** recibe un punto del color del perfil, y la **barra lateral** y la ruta del pane muestran su nombre.
+- En `⌘T`, cada carpeta de la lista dice qué perfil va a tomar; tu carpeta personal aparece como *no profile*.
+- Un split hereda el perfil del pane del que salió.
+- **New session in this profile**, en el detalle, abre un shell en la primera carpeta del perfil.
+
+<Note>
+**Los tokens de tu shell no entran en el perfil.** Si tu shell exporta `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` o un `GIT_SSH_COMMAND`, pasarían por encima de la cuenta del perfil, así que TYBA los quita del entorno de las sesiones del perfil. Si el perfil necesita uno, defínelo en **Variable**: solo las sesiones de este perfil lo reciben, y el valor no vuelve a aparecer en pantalla.
+</Note>
+
+## Quitar un perfil
+
+**Remove profile** borra la carpeta del perfil de esta computadora, junto con las cuentas en las que iniciaste sesión ahí. Tus carpetas de trabajo no se tocan, y las sesiones abiertas siguen como están.
+
+## Separa cuentas, no aísla
+
+<Warning>
+**Un perfil separa cuentas; no es una jaula.** Los perfiles corren con tu usuario de la computadora. El agente del perfil personal no recibe las cuentas del trabajo en su entorno, así que su push o su `gh` sale por la cuenta correcta. Pero un agente que quiera todavía puede leer la carpeta de otro perfil en el disco.
+</Warning>
+
+La [baranda](/es/seguridad/clasificacion-de-riesgo) vale igual dentro de cualquier perfil: el `.gitconfig` del perfil no puede apagar el hook de TYBA.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Claude Code y Codex" icon="robot" href="/es/agente/claude-code-y-codex">
+    Cómo TYBA abre y observa a los agentes.
+  </Card>
+  <Card title="Commit y push" icon="git-commit" href="/es/review/commit-y-push">
+    El push que sale por la cuenta del perfil.
+  </Card>
+</CardGroup>

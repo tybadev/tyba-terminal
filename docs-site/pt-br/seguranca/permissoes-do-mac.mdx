@@ -1,0 +1,88 @@
+---
+title: "Permissões do Mac"
+sidebarTitle: "Permissões do Mac"
+description: "O que o macOS deixa os comandos e agentes do TYBA fazerem, onde ver o estado de cada permissão e como ligar sem caçar o painel certo nos Ajustes."
+---
+
+No macOS, quem pede permissão ao sistema é o **app**, não o comando. Um `claude` que lê `~/Library`, um `op` do 1Password ou um agente que tira print da tela, todos rodando num pane, passam pelo TYBA aos olhos do macOS. Sem a permissão, o sistema trava o agente com um pedido por pasta, ou nega calado e o comando só diz que não achou nada.
+
+A tela **Permissões do Mac** junta isso num lugar só. Ela só aparece no macOS.
+
+<Note>
+**O TYBA nunca muda permissão sozinho.** Cada linha abre o painel certo dos Ajustes do Sistema; quem liga é você.
+</Note>
+
+## A tela
+
+**Configurações → Permissões do Mac**. Cada linha mostra o estado que o macOS informa: **Concedido**, **Não concedido**, **Não pedido** ou **O macOS não informa**. O estado é relido quando a tela abre e quando você volta dos Ajustes.
+
+{/* PRINT: configuracoes-permissoes — Configurações › Permissões do Mac no tema claro: grupo Recomendadas com Acesso total ao disco (Não concedido, botão Abrir Ajustes), Notificações (Concedido) e Dados de outros apps (O macOS não informa, Abrir Arquivos e pastas); grupo Quando precisar com as outras quatro e a nota de escopo no fim.
+<Frame>![Configurações › Permissões do Mac](/images/v2/configuracoes-permissoes.png)</Frame> */}
+
+**Recomendadas**
+
+| Permissão | Para quê |
+| --- | --- |
+| **Acesso total ao disco** | Agentes e comandos leem `~/Library`, Mail, Mensagens e as pastas protegidas sem um pedido por pasta. |
+| **Notificações** | O aviso de quando o agente termina ou precisa de você. Ver [Notificações](/pt-br/agente/notificacoes). |
+| **Dados de outros apps** | Comandos como `op` (1Password) leem os dados do app de origem. Quando falta, o macOS nega sem perguntar. |
+
+**Quando precisar**
+
+| Permissão | Para quê |
+| --- | --- |
+| **Gravação de tela e áudio** | Agentes que tiram print da tela, de uma janela, ou gravam o áudio do sistema. |
+| **Microfone** | O modo de voz dos CLIs de agente que rodam no pane. |
+| **Rede local** | Comandos que falam com aparelhos da sua rede: impressora, servidor de casa, outro Mac. |
+| **Ferramentas de desenvolvedor** | Binário recém-compilado roda sem a checagem do Gatekeeper a cada execução, como no Terminal. |
+
+O botão de cada linha é **Abrir Ajustes**, que leva ao painel daquela permissão. Duas exceções: em **Microfone** e **Notificações** que ainda não foram pedidas, o botão é **Pedir**, e o próprio macOS pergunta (antes do primeiro pedido, os Ajustes nem listam o app); em **Dados de outros apps**, o botão é **Abrir Arquivos e pastas**, onde essa liberação mora.
+
+<Note>
+Para **Dados de outros apps**, **Rede local** e **Ferramentas de desenvolvedor** o macOS não diz se a permissão foi dada, e a linha mostra **O macOS não informa**. O TYBA não chuta um estado que o sistema não deu.
+</Note>
+
+## A janelinha que mostra onde clicar
+
+Acesso total ao disco, Gravação de tela e áudio e Ferramentas de desenvolvedor são painéis com uma lista e um **+**, em que o app tem de ser adicionado à mão. Para esses, o TYBA abre o painel e encosta nele uma janelinha com três passos:
+
+<Steps>
+  <Step title="Clique em + embaixo da lista">
+    O botão fica no pé da lista do painel dos Ajustes.
+  </Step>
+  <Step title="Arraste o ícone">
+    A janelinha traz o ícone do TYBA pronto para arrastar até a janela que o **+** abriu.
+  </Step>
+  <Step title="Deixe a chave do TYBA ligada">
+    O app entra na lista; a chave ao lado dele tem de ficar ligada.
+  </Step>
+</Steps>
+
+A janelinha fica em *Esperando o macOS confirmar* e, quando o sistema confirma, mostra o check e volta ao TYBA sozinha em 3 segundos (**Ficar aqui** segura). Em Ferramentas de desenvolvedor, que o macOS não informa, você confirma com **Já liguei**.
+
+## Os panes que já estavam abertos
+
+O **Acesso total ao disco** vale para os **próximos** comandos. Um shell que já estava aberto continua sem ele até ser reaberto. Quando a permissão acaba de virar, a linha ganha um contorno verde, diz quantos panes ainda rodam sem e oferece **Reabrir os N panes**. Panes com agente rodando ficam de fora, para não interromper o trabalho: reabra quando o agente terminar.
+
+Logo abaixo aparece a **Próxima recomendada** que ainda falta.
+
+## O convite da primeira abertura
+
+Na primeira vez que o TYBA abre no Mac, se falta alguma das três recomendadas, um convite aparece sobre o terminal: *Deixe o Mac pronto para os agentes*. Cada **Ligar** leva ao painel certo, do mesmo jeito que a tela. Ele aparece **uma vez só**: **Agora não** não volta, e a tela continua em **Configurações → Permissões do Mac**.
+
+## Build com assinatura local
+
+<Warning>
+Num build com assinatura local (compilado por você, por exemplo), o macOS amarra a liberação àquele binário exato: **ela some no próximo build**. A linha de Dados de outros apps avisa quando é o caso. Na versão assinada, a liberação fica entre as atualizações.
+</Warning>
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Plataformas" icon="monitor" href="/pt-br/seguranca/plataformas">
+    O que muda entre macOS, Linux e Windows.
+  </Card>
+  <Card title="Notificações" icon="bell" href="/pt-br/agente/notificacoes">
+    Quando o TYBA te avisa.
+  </Card>
+</CardGroup>

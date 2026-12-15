@@ -1,0 +1,88 @@
+---
+title: "Permisos del Mac"
+sidebarTitle: "Permisos del Mac"
+description: "Qué deja macOS hacer a los comandos y agentes de TYBA, dónde ver el estado de cada permiso y cómo activarlo sin buscar el panel correcto en los Ajustes."
+---
+
+En macOS, quien pide permiso al sistema es la **app**, no el comando. Un `claude` que lee `~/Library`, un `op` de 1Password o un agente que saca una captura de pantalla, todos corriendo en un pane, pasan por TYBA a ojos de macOS. Sin el permiso, el sistema traba al agente con un pedido por carpeta, o lo niega en silencio y el comando solo dice que no encontró nada.
+
+La pantalla **Mac permissions** junta todo esto en un solo lugar. Solo aparece en macOS.
+
+<Note>
+**TYBA nunca cambia un permiso por su cuenta.** Cada fila abre el panel correcto de los Ajustes del Sistema; quien lo activa eres tú.
+</Note>
+
+## La pantalla
+
+**Settings → Mac permissions**. Cada fila muestra el estado que informa macOS: **Granted**, **Not granted**, **Not asked** o **macOS doesn't say**. El estado se vuelve a leer cuando la pantalla se abre y cuando vuelves de los Ajustes.
+
+{/* PRINT: configuracoes-permissoes — Settings › Mac permissions en el tema claro: grupo Recommended con Full Disk Access (Not granted, botón Open Settings), Notifications (Granted) y Other apps' data (macOS doesn't say, Open Files and Folders); grupo When you need it con los otros cuatro y la nota de alcance al final.
+<Frame>![Settings › Mac permissions](/images/v2/configuracoes-permissoes.png)</Frame> */}
+
+**Recommended**
+
+| Permiso | Para qué |
+| --- | --- |
+| **Full Disk Access** | Agentes y comandos leen `~/Library`, Mail, Mensajes y las carpetas protegidas sin un pedido por carpeta. |
+| **Notifications** | El aviso de cuando el agente termina o te necesita. Ver [Notificaciones](/es/agente/notificaciones). |
+| **Other apps' data** | Comandos como `op` (1Password) leen los datos de la app de origen. Si falta, macOS lo niega sin preguntar. |
+
+**When you need it**
+
+| Permiso | Para qué |
+| --- | --- |
+| **Screen & system audio recording** | Agentes que sacan una captura de la pantalla o de una ventana, o graban el audio del sistema. |
+| **Microphone** | El modo de voz de los CLIs de agente que corren en el pane. |
+| **Local network** | Comandos que hablan con aparatos de tu red: impresora, servidor de casa, otro Mac. |
+| **Developer tools** | Un binario recién compilado corre sin el chequeo de Gatekeeper en cada ejecución, como en Terminal. |
+
+El botón de cada fila es **Open Settings**, que lleva al panel de ese permiso. Dos excepciones: en **Microphone** y **Notifications** que todavía no se pidieron, el botón es **Ask**, y el propio macOS pregunta (antes del primer pedido, los Ajustes ni siquiera listan la app); en **Other apps' data**, el botón es **Open Files and Folders**, que es donde vive ese permiso.
+
+<Note>
+Para **Other apps' data**, **Local network** y **Developer tools**, macOS no dice si el permiso se dio, y la fila muestra **macOS doesn't say**. TYBA no inventa un estado que el sistema no dio.
+</Note>
+
+## La ventanita que muestra dónde hacer clic
+
+Full Disk Access, Screen & System Audio Recording y Developer Tools son paneles con una lista y un **+**, donde la app se agrega a mano. Para esos, TYBA abre el panel y le pega al lado una ventanita con tres pasos:
+
+<Steps>
+  <Step title="Haz clic en + debajo de la lista">
+    El botón está al pie de la lista del panel de los Ajustes.
+  </Step>
+  <Step title="Arrastra el ícono">
+    La ventanita trae el ícono de TYBA listo para arrastrar hasta la ventana que abrió el **+**.
+  </Step>
+  <Step title="Deja encendido el interruptor de TYBA">
+    La app entra en la lista; el interruptor de al lado tiene que quedar encendido.
+  </Step>
+</Steps>
+
+La ventanita queda en *Waiting for macOS to confirm* y, cuando el sistema confirma, muestra el check y vuelve a TYBA sola en 3 segundos (**Stay here** la retiene). En Developer Tools, que macOS no informa, confirmas con **I turned it on**.
+
+## Los panes que ya estaban abiertos
+
+**Full Disk Access** vale para los **próximos** comandos. Un shell que ya estaba abierto sigue sin él hasta que se reabre. Cuando el permiso acaba de cambiar, la fila recibe un contorno verde, dice cuántos panes todavía corren sin él y ofrece **Reopen the N panes**. Los panes con un agente corriendo quedan afuera para no interrumpir el trabajo: reábrelos cuando el agente termine.
+
+Justo debajo aparece la **Next recommended** que todavía falta.
+
+## La invitación de la primera apertura
+
+La primera vez que TYBA se abre en un Mac, si falta alguna de las tres recomendadas, aparece una invitación sobre el terminal: *Get your Mac ready for agents*. Cada **Turn on** lleva al panel correcto, igual que la pantalla. Aparece **una sola vez**: **Not now** no vuelve, y la pantalla sigue en **Settings → Mac permissions**.
+
+## Build con firma local
+
+<Warning>
+En un build con firma local (uno que compilaste tú, por ejemplo), macOS ata el permiso a ese binario exacto: **desaparece con el próximo build**. La fila de Other apps' data avisa cuando es el caso. En la versión firmada, el permiso se mantiene entre actualizaciones.
+</Warning>
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Plataformas" icon="monitor" href="/es/seguridad/plataformas">
+    Qué cambia entre macOS, Linux y Windows.
+  </Card>
+  <Card title="Notificaciones" icon="bell" href="/es/agente/notificaciones">
+    Cuándo te avisa TYBA.
+  </Card>
+</CardGroup>

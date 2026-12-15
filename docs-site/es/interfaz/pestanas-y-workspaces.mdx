@@ -135,6 +135,12 @@ El color y el grupo son solo del workspace — la pestaña ni los hereda ni tien
 
 Crear un grupo es escribir un nombre que todavía no existe en *New group…*. **Un nombre vacío lo saca del grupo.**
 
+### Varias ventanas
+
+`⌘⇧N` / `Ctrl+Alt+Shift+N` abre otra ventana. La sidebar de las dos lista los mismos workspaces, pero **cada ventana muestra su propio workspace activo**: hacer clic en un workspace de la sidebar cambia solo la ventana del clic. La ventana nueva empieza en el workspace de la que la abrió y desde ahí sigue por su cuenta.
+
+Dos ventanas en el mismo workspace muestran el mismo contenido; el tamaño de la terminal sigue a la ventana con foco. Si se cierra el workspace que muestra una ventana (en ella o en otra), pasa al vecino.
+
 ## El panel lateral
 
 Un panel por workspace que se abre **por encima de las pestañas**, deslizándose desde la derecha — no dentro de una pestaña. Quién ocupa ese lugar:
@@ -147,7 +153,7 @@ Un panel por workspace que se abre **por encima de las pestañas**, deslizándos
 | **Docker** | Icono del encabezado (solo con Docker) |
 | **Services and ports** | Icono del encabezado |
 | **Agents** (la cola de quien espera) | La etiqueta *Agents* en la sidebar, o `⌘⇧A` / `Ctrl+Alt+Shift+A` |
-| El detalle de un **subagente** | Clic en un subagente en el cajón de la sesión |
+| El detalle de un **subagente** | Se abre solo cuando empieza una ronda de [subagentes](/es/agente/subagentes), o clic en un subagente en el cajón de la sesión |
 
 <Note>
 Es **uno por workspace**. Abrir otro reemplaza lo que hay ahí; los que pertenecen a una sesión se cierran cuando ella termina.

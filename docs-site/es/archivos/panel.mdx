@@ -25,7 +25,7 @@ La barra superior muestra la raíz, la branch y cuántos cambios tiene el reposi
 
 La raíz del árbol no se elige en el momento: viene del contexto de la sesión. En una sesión en worktree, la raíz es el worktree. En una sesión dentro de un repositorio, es la raíz del repositorio. Fuera de un repositorio, es la carpeta donde estaba la sesión cuando abriste la pantalla.
 
-**No sigue** el `cd` que hagas después — queda fija en lo que era al abrirse. Si la sesión cambió de carpeta, el árbol ofrece **Re-anchor to current cwd**.
+Con la pantalla abierta, **no sigue** el `cd` que hagas después — queda fija en lo que era. Al **abrir** la pantalla de nuevo, sigue la carpeta donde está la sesión ahora. La excepción es cuando la sesión todavía tiene una pestaña de archivo abierta en la pantalla: ahí la raíz se queda donde estaba, para que la pestaña no termine apuntando a otro archivo, y el árbol ofrece **Re-anchor to current cwd**. En una sesión SSH, la raíz no cambia.
 
 ## Las secciones
 
@@ -53,7 +53,7 @@ Cada archivo se abre en una pestaña **de la propia pantalla**, encima del edito
 
 - **Un clic simple abre una vista previa**: la pestaña aparece en cursiva, y el próximo archivo que abras ocupa su lugar. Un doble clic, o empezar a editar, fija la pestaña.
 - **El código abre directo en el editor**, con syntax highlight.
-- **El Markdown abre renderizado**, con **Edit** / **Preview** arriba y **View source** para el texto crudo. Las imágenes remotas dentro de un markdown no se buscan (el `alt` se vuelve texto) y los links no navegan solos.
+- **El Markdown abre renderizado**, con **Edit** / **Preview** arriba y **View source** para el texto crudo. Las imágenes remotas dentro de un markdown no se buscan (el `alt` se vuelve texto). Un link a otro archivo del proyecto (`[setup](./docs/setup.md)`, `../README.md`) abre en la propia pantalla, en una pestaña nueva; el markdown abre en lectura. Los links fuera del proyecto y las URLs (`https:`, `mailto:`) no navegan.
 - **Los binarios y los archivos de más de 8 MB no abren en el editor**: la pestaña lo explica y ofrece **Open in default editor**.
 
 Un punto en la pestaña marca lo que no está guardado. Cerrar una pestaña sucia pide confirmación.

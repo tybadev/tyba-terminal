@@ -3,7 +3,9 @@ title: "CLI de TYBA"
 description: "El comando `tyba` permite que un agente (o tú) liste los paneles, lea lo que apareció en ellos, ejecute un comando en una pestaña nueva, siga lo que cambia y le mande un mensaje a otro agente."
 ---
 
-Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abierta**: con TYBA cerrado, la CLI sale con el código 4. En macOS y Linux las terminales [siguen corriendo](/es/terminal/sesiones-que-siguen) con la app cerrada, pero la CLI solo vuelve a alcanzarlas cuando abres TYBA.
+Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abierta**: con TYBA cerrado, la CLI sale con el código 4. En macOS y Linux las terminales [siguen corriendo](/es/terminal/sesiones-que-siguen) con la app cerrada, pero la CLI solo vuelve a alcanzarlas cuando abres TYBA — la excepción, experimental, está en [Con TYBA cerrado](#con-tyba-cerrado).
+
+La CLI habla inglés: ayuda, salida y mensajes de error. Solo la interfaz de la app está traducida.
 
 | Comando | Qué hace |
 | --- | --- |
@@ -26,6 +28,14 @@ Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abie
 | `tyba send <panel> <texto>` | Le manda el texto al agente del panel cuando está parado esperándote |
 
 Todo comando acepta `--json`, con campos estables: las versiones nuevas solo agregan.
+
+`tyba --help` muestra la lista corta de comandos; `tyba <comando> --help` (o `tyba help <comando>`) muestra el uso, las opciones, los ejemplos y los límites de ese comando. Un comando que no existe sale con el código 2 y sugiere el más parecido:
+
+```bash
+tyba sessions
+tyba: unknown command 'sessions'
+Did you mean 'tyba session ls'?
+```
 
 ## Elegir el panel
 
@@ -115,6 +125,43 @@ tyba resize 2 30
 Hacen lo mismo que el clic, la × y arrastrar el divisor en la app. `close` rechaza un panel con un agente trabajando o esperándote, que la app preguntaría antes de cerrar: ciérralo desde la app. `resize` sale con 1 si el panel está solo en su pestaña.
 
 `move` lleva el panel, con su proceso, junto a otro, incluso en otra pestaña; de donde salió se cierra como con la × (la pestaña que queda vacía se cierra), pero rechaza sacar el último panel de una sesión. El `N` opcional es cuánto ocupa ahí. `focus --left` (y las otras direcciones) va al vecino más cercano de ese lado, sin dar la vuelta; `--back` vuelve al panel que tenía el foco antes.
+
+## Con TYBA cerrado
+
+<Warning>
+**Experimental, apagado por defecto.** Solo en macOS y Linux, con `sessions_in_daemon = true` en la sección `[experimental]` de `~/.tyba/config.toml`. La clave se lee al abrir TYBA: reinicia la app después de cambiarla.
+</Warning>
+
+Con la clave encendida, la lista de sesiones, pestañas y paneles vive en el proceso que mantiene vivas las terminales, y no solo en la app. Entonces `tyba session ls`, `tyba tab ls` y `tyba pane ls` responden incluso con TYBA cerrado:
+
+```bash
+tyba session ls
+tyba: TYBA is closed; listing from the session daemon (pane titles need the app)
+  LABEL         ID      TABS  PANES
+* tyba-service  689b99  2     3
+```
+
+Es solo lectura, y solo esos tres comandos: los demás siguen saliendo con el código 4. El título, el tipo y el agente de cada panel solo los sabe la app, así que salen vacíos (`kind` `unknown`). Con `--json`, la respuesta lleva `"source": "daemon"`. La CLI nunca levanta nada: si no hay qué leer, sale con el código 4 como antes.
+
+## Leer otro dispositivo (`-S`)
+
+<Warning>
+**Experimental, apagado por defecto.** Necesita el [tailnet integrado](/es/tailnet/dispositivos) encendido y emparejado en los dos dispositivos (macOS y Linux), los dos TYBA abiertos, y `sessions_in_daemon` encendido en el dispositivo que se lee.
+</Warning>
+
+`tyba hosts` lista los dispositivos emparejados con este TYBA: el nombre en el tailnet, el id (`tailnet:…`) y si está conectado aquí (`connected here`), solo emparejado (`paired`) o necesita emparejarse de nuevo (`pair again`). El nombre o el id van en `-S/--server`:
+
+```bash
+tyba hosts
+NAME         ID               STATUS
+tyba-a1b2c3  tailnet:7c4e9f…  paired
+
+tyba session ls -S tyba-a1b2c3
+tyba capture -S tyba-a1b2c3 2 --trim
+tyba wait -S tyba-a1b2c3 2 --for 10m
+```
+
+Con `-S`, solo lectura: `session ls`, `tab ls`, `pane ls`, `capture`, `wait` y `events`. `run`, `send` y los comandos de layout rechazan el `-S` con el código 2, antes de conectar. Lo que llega del otro dispositivo se redacta aquí, por este TYBA, y nunca lleva la carpeta de la sesión. Los paneles llegan sin etiqueta ni agente, y `events -S` relee la lista cada 2 segundos, sin el estado del agente. Si el dispositivo deja de responder, la CLI dice `could not reach` y sale con 1. Con el tailnet apagado en este TYBA, lo dice y apunta a la clave `[experimental] tailnet`. Con `--json`, la respuesta lleva `"host"`.
 
 ## Seguridad
 

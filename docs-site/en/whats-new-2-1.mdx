@@ -1,0 +1,45 @@
+---
+title: "What's new in 2.1"
+sidebarTitle: "What's new in 2.1"
+description: "The front door to version 2.1: profiles with accounts split by folder, the subagent from the inside, Mac permissions, the CLI in English and, as an experiment, your devices over Tailscale."
+---
+
+Each section below sums up something new in 2.1 and points to the page that explains it end to end. Anything **experimental** comes off and only turns on with a line in `~/.tyba/config.toml`. For what came in 2.0, see [What's new in 2.0](/en/whats-new-2-0).
+
+## Profiles: one account per folder
+
+A work account and a personal one in the same TYBA. Each profile has its own Claude Code, Codex, `gh` and git identity, and every session opened in one of the profile's folders starts with them. If you don't create a profile, nothing changes. A profile separates accounts, it doesn't isolate them: they all run as the same user on the computer. See [Profiles](/en/agent/profiles).
+
+## The subagent from the inside
+
+The subagent detail shows each tool it calls, the way Claude shows it in the terminal: the command and the end of its output, what it read, the diff with line numbers. At the top, the model, the folder, the branch and the files changed so far. When a test command finishes, the list comes as ✓ and ✗, failures first. The Agents drawer opens on its own with the round, the detail follows the newest subagent (a click pins one) and both close 3 s after the round ends. See [Subagents](/en/agent/subagents).
+
+## Mac permissions
+
+**Settings → Mac permissions** shows the state of each macOS permission that affects the commands and agents in your panes (Full Disk Access, Notifications, Other apps' data and the rest) and takes you to the right System Settings pane, with a small window that shows where to click. On first launch, an invitation suggests the recommended ones. TYBA never changes a permission by itself. See [Mac permissions](/en/security/mac-permissions).
+
+## The `tyba` CLI in English
+
+`tyba` help, output and errors are now in English: `tyba --help` gives the short list, `tyba <command> --help` the detail, and an unknown command suggests the closest one. Commands are organized by `session`, `tab` and `pane`. See [TYBA CLI](/en/agent/cli).
+
+## One active session per window
+
+Each TYBA window shows its own active session. A new window (`⌘⇧N`) starts on the session you came from and then goes its own way. See [Tabs and workspaces](/en/interface/tabs-and-workspaces).
+
+## Closer at hand
+
+- **Sidebar at the width you want:** drag its edge; double-click goes back to the default, and dragging all the way hides it. See [Interface tour](/en/interface-tour).
+- **Optional turn timer:** the floating counter in the pane corner now comes off and turns on in **Settings → Agents**. See [Turn, queue and Hand off to…](/en/agent/turn-queue-and-handoff).
+- **`Ctrl+Enter` in Claude Code** sends the message in Claude's queue right away. See [Shortcuts](/en/interface/shortcuts).
+- **⌘-click on a path outside the session** opens the file in the external editor, always as text, with a notice. See [Using the terminal](/en/terminal/using-the-terminal).
+- **Files:** the screen follows the pane's current folder when it opens, and a link to another project file in Markdown opens in a tab. See [The Files panel](/en/files/panel).
+- **Linux:** the window no longer goes black on some Wayland and video driver combinations. See [Installation](/en/installation).
+- **New logo** in the app and in these docs.
+
+## Experimental: your devices over Tailscale
+
+With `[experimental] tailnet = true`, TYBA on one of your computers opens the sessions of TYBA on another of your computers over Tailscale, without SSH. Only devices from **your** Tailscale account get in, each one paired by hand with a 6-digit code checked on both screens. The pane shows who is in the session, and the **… here** pill opens **Who's here**. **Drop** cuts the connection now but keeps the pairing; for a lost device, it's **Revoke**, and removing the node in the Tailscale console. We recommend turning on Tailnet Lock. macOS and Linux. See [Your devices over Tailscale](/en/tailnet/devices).
+
+## Experimental: the session list in the daemon
+
+With `[experimental] sessions_in_daemon = true`, the session list moves into the process that holds the terminals. With that, `tyba session ls` (and `tab`, `pane`) answer with the app closed, and a device paired over the tailnet reads this one's sessions with `-S` on `ls`, `capture`, `wait` and `events`. See [Quit the app without killing the terminal](/en/terminal/sessions-keep-running) and [TYBA CLI](/en/agent/cli).
