@@ -23,6 +23,8 @@ mod holdback;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod host_tests;
 mod observe;
+mod pane_cwd;
+pub(crate) use pane_cwd::offers_process_cwd;
 pub(crate) use tyba_ptyd::session_kill;
 pub mod tmux_control;
 
@@ -34,6 +36,12 @@ pub const EVENT_CWD_CHANGED: &str = "session://cwd-changed";
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const READ_BUF_SIZE: usize = 8 * 1024;
 const SCROLLBACK_LINES: usize = 1000;
+/// Teto do tamanho de PTY que vem de outro aparelho (S6b): o `capture -S`
+/// interpreta o anel de lá nesse tamanho, e o portão recusa `Resize` acima
+/// dele. O app não põe teto nos PTYs locais (o tamanho vem da janela);
+/// 1000×500 cobre com folga uma tela 8K em fonte pequena (~600×200).
+pub const MAX_PEER_COLS: u16 = 1000;
+pub const MAX_PEER_ROWS: u16 = 500;
 const CHANNEL_CAPACITY: usize = 128;
 
 pub type PtyId = Uuid;
@@ -191,6 +199,11 @@ struct ScreenState {
     /// ou quando o shell não disse. É o que o `tyba wait` devolve com o
     /// shell já no prompt.
     last_exit_code: Option<i32>,
+    /// A pasta que o pane mostra — ver [`pane_cwd`]. Fica aqui para o pool
+    /// (leitura do processo do agente) e a thread leitora (`OSC 7`) filtrarem
+    /// contra o mesmo estado. Trava própria, e o `emit` sai sob ela: os dois
+    /// lados emitem na ordem em que gravaram. Quem a segura não toma outra.
+    pane_cwd: Arc<Mutex<pane_cwd::PaneCwd>>,
 }
 
 impl ScreenState {
@@ -206,6 +219,7 @@ impl ScreenState {
             command: SessionCommandPayload::default(),
             prompt_ready: false,
             last_exit_code: None,
+            pane_cwd: Arc::default(),
         }
     }
 
@@ -1152,6 +1166,9 @@ impl<F: FnMut(&[u8]) + Send> Tap for F {
 pub enum HostExit {
     /// A conexão caiu sem `Exit`: o processo segue no daemon de lá.
     Dropped(crate::daemon::client::DaemonId),
+    /// O dono de lá derrubou a conexão (o "Derrubar" do tailnet, gate do
+    /// T7b): o processo segue lá, mas a aba não religa sozinha.
+    Held(crate::daemon::client::DaemonId),
     /// O ⌘Q desligou o app: o processo segue lá e o boot religa.
     Quit,
     /// O processo saiu lá.
@@ -1251,9 +1268,39 @@ fn scrollback_rows<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>) -> Vec<
     rows
 }
 
+/// O histórico que `bytes` (a saída crua de um PTY, como o anel do daemon)
+/// deixa num terminal de `rows`×`cols` com o mesmo scrollback das abas, em
+/// linhas físicas ([`ScreenRow`]). Texto CRU, como o
+/// [`PtyPool::scrollback_rows`]: é o `tyba capture -S` (S6b), que não tem a
+/// tela do pane de outro aparelho, só o anel dele.
+pub fn rows_of_output(bytes: &[u8], rows: u16, cols: u16) -> Vec<ScreenRow> {
+    // O tamanho vem do outro aparelho: no teto (um par que diz 65535×65535
+    // faria o vt100 alocar ~137 GB; gate da S6b).
+    let (rows, cols) = (rows.clamp(1, MAX_PEER_ROWS), cols.clamp(1, MAX_PEER_COLS));
+    let mut parser = crate::status::screen::new_parser(rows, cols, SCROLLBACK_LINES);
+    parser.process(bytes);
+    scrollback_rows(&mut parser)
+}
+
 #[cfg(test)]
 mod scrollback_tests {
     use super::{scrollback_rows, ScreenRow};
+
+    #[test]
+    fn the_output_of_another_device_becomes_rows_at_its_size() {
+        let rows = super::rows_of_output(b"abcdefghijKLMNOPQRST\r\nfim\r\n", 4, 10);
+        assert_eq!(texts(&rows), ["abcdefghij", "KLMNOPQRST", "fim"]);
+        assert!(rows[0].wrapped);
+        // Tamanho zero (PTY que não disse) não derruba o parser.
+        assert!(!super::rows_of_output(b"x", 0, 0).is_empty());
+        // Gate da S6b: o tamanho que o par diz fica no teto (65535×65535
+        // alocaria ~137 GB). A tela tem no máximo o teto de linhas.
+        let huge = super::rows_of_output(b"x", u16::MAX, u16::MAX);
+        assert_eq!(huge.len(), usize::from(super::MAX_PEER_ROWS));
+        assert!(huge
+            .iter()
+            .all(|r| r.text.chars().count() <= usize::from(super::MAX_PEER_COLS)));
+    }
 
     fn texts(rows: &[ScreenRow]) -> Vec<&str> {
         rows.iter()
@@ -1584,6 +1631,9 @@ impl ProgramStatusLink {
 struct ActionSink<R: Runtime> {
     app: AppHandle<R>,
     session_id: PtyId,
+    /// O filtro da pasta ([`ScreenState::pane_cwd`]); o `emit` sai sob a
+    /// trava dele.
+    pane_cwd: Arc<Mutex<pane_cwd::PaneCwd>>,
     command_event: String,
     cwd_event: String,
     prompt_mode_event: String,
@@ -1766,8 +1816,11 @@ impl<R: Runtime> ActionSink<R> {
                     );
                 }
                 capture::Action::Cwd(payload) => {
-                    let _ = self.app.emit(&self.cwd_event, payload);
-                    let _ = self.app.emit(EVENT_CWD_CHANGED, self.session_id);
+                    let mut pane = self.pane_cwd.lock();
+                    if let Some(payload) = pane.offer(payload) {
+                        let _ = self.app.emit(&self.cwd_event, payload);
+                        let _ = self.app.emit(EVENT_CWD_CHANGED, self.session_id);
+                    }
                 }
                 capture::Action::Live(_)
                 | capture::Action::LiveEcho(_)
@@ -1849,6 +1902,12 @@ impl PtyPool {
     pub fn daemon_info(&self, id: PtyId) -> Option<crate::daemon::protocol::PtyInfo> {
         let daemon = self.daemon.lock().clone()?;
         daemon.list().ok()?.into_iter().find(|p| p.id == id)
+    }
+
+    /// O cliente do daemon ligado a este pool (o registro de sessões, S2b).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn daemon_client(&self) -> Option<Arc<crate::daemon::client::DaemonClient>> {
+        self.daemon.lock().clone()
     }
 
     /// Os PTYs que o daemon tem, para o boot, inclusive os que saíram com o
@@ -1972,14 +2031,19 @@ impl PtyPool {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let pair = client
-            .spawn_remote(
+        // Pelo tailnet (T6b) o spawn é montado do outro lado (o portão): vão
+        // só o id, o tamanho e o nome.
+        let pair = if client.is_tailnet() {
+            client.spawn_tailnet(session_id, size, spawn.label)
+        } else {
+            client.spawn_remote(
                 session_id,
                 spawn,
                 size,
                 crate::daemon::protocol::Sweep::Never,
             )
-            .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
+        }
+        .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
         // O link fica de pé até o kill abaixo: largado antes (o `spawn_inner`
         // que falha solta o `keep` dele), o cliente já estaria fechado e o
         // processo ficaria lá sem dono (gate do 3b-3).
@@ -2819,6 +2883,7 @@ impl PtyPool {
                 let sink = ActionSink {
                     app: app.clone(),
                     session_id,
+                    pane_cwd: Arc::clone(&reader_screen.lock().pane_cwd),
                     command_event,
                     cwd_event,
                     prompt_mode_event,
@@ -3450,6 +3515,36 @@ impl PtyPool {
         Some(continuing)
     }
 
+    /// A pasta que o pane `id` mostra agora; `None` sem leitura ainda.
+    pub fn shown_cwd(&self, id: PtyId) -> Option<SessionCwdPayload> {
+        let pane = Arc::clone(&self.screen_of(id)?.lock().pane_cwd);
+        let shown = pane.lock().shown().cloned();
+        shown
+    }
+
+    /// A pasta real do agente recém-detectado (fallback: o shell). Passa pela
+    /// régua do `OSC 7` e pelo filtro por canônico; emite os mesmos eventos
+    /// do `OSC 7`, sob a trava do filtro, só quando o que o pane mostra muda.
+    pub fn offer_process_cwd<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        id: PtyId,
+        dir: &std::path::Path,
+    ) {
+        let Some(payload) = pane_cwd::process_payload(dir) else {
+            return;
+        };
+        let Some(screen) = self.screen_of(id) else {
+            return;
+        };
+        let pane = Arc::clone(&screen.lock().pane_cwd);
+        let mut pane = pane.lock();
+        if let Some(payload) = pane.offer_process(payload) {
+            let _ = app.emit(&format!("session://cwd/{id}"), payload);
+            let _ = app.emit(EVENT_CWD_CHANGED, id);
+        }
+    }
+
     /// O estado do comando da sessão — o mesmo do `session://command`. Ver
     /// [`ScreenState::command`].
     pub fn command_state(&self, id: PtyId) -> Option<SessionCommandPayload> {
@@ -3624,6 +3719,20 @@ impl PtyPool {
     /// nada lá: a escrita passa a
     /// dar `NotFound` (a entrada trava) e a fila da aba larga o link dela.
     /// O handle cai fora da trava `ptys` — o link largado pode fazer rede.
+    /// A sessão de host `id` caiu pelo "Derrubar" do dono de lá
+    /// ([`crate::daemon::client::DaemonMaster::held`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn held_on_host(&self, id: PtyId) -> bool {
+        let ptys = self.ptys.lock();
+        ptys.get(&id).is_some_and(|h| {
+            let master: &dyn MasterPty = &*h.master;
+            h.on_host.is_some()
+                && master
+                    .downcast_ref::<crate::daemon::client::DaemonMaster>()
+                    .is_some_and(|m| m.held())
+        })
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn release_dropped(&self, id: PtyId) -> Option<crate::daemon::client::DaemonId> {
         let (handle, daemon) = {
@@ -3660,8 +3769,13 @@ impl PtyPool {
     /// processo: o banco não pode gravar a aba como encerrada.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn host_exit(&self, id: PtyId) -> HostExit {
+        let held = self.held_on_host(id);
         if let Some(daemon) = self.release_dropped(id) {
-            return HostExit::Dropped(daemon);
+            return if held {
+                HostExit::Held(daemon)
+            } else {
+                HostExit::Dropped(daemon)
+            };
         }
         if self.quitting() {
             return HostExit::Quit;
@@ -5789,6 +5903,7 @@ mod ephemeral_tests {
         ActionSink {
             app: app.clone(),
             session_id: PtyId::new_v4(),
+            pane_cwd: std::sync::Arc::default(),
             command_event: "c".into(),
             cwd_event: "w".into(),
             prompt_mode_event: "p".into(),
@@ -5815,6 +5930,41 @@ mod ephemeral_tests {
         sink.run(actions, 80, 24);
         sink.checkpoint(&machine, 80, 24);
         PERSISTED.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    /// O `OSC 7` sai a cada prompt; quem segura a repetição é o `PaneCwd`.
+    /// O mesmo prompt de novo não vira IPC (`session://cwd/<id>`) nem cutuca o
+    /// `reconcile_repo_watchers` (que escuta o `EVENT_CWD_CHANGED`).
+    #[test]
+    fn o_osc7_repetido_nao_vira_ipc_nem_reconcile() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let sink = sink(app.handle(), false);
+        let count = |event: &str| {
+            let n = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&n);
+            app.listen_any(event, move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            });
+            n
+        };
+        let ipc = count("w");
+        let reconcile = count(super::EVENT_CWD_CHANGED);
+        let mut machine = capture::CaptureMachine::new("s".into());
+        machine.on_chunk(b"\x1b]633;P;tyba-prompt=1\x07", 1_000, false);
+        let mut prompt = |dir: &str, at: i64| {
+            let osc7 = format!("\x1b]7;file://host{dir}\x07");
+            let actions = machine.on_chunk(osc7.as_bytes(), at, false);
+            assert!(actions.iter().any(|a| matches!(a, capture::Action::Cwd(_))));
+            sink.run(actions, 80, 24);
+            (ipc.load(Ordering::SeqCst), reconcile.load(Ordering::SeqCst))
+        };
+        assert_eq!(prompt("/repos/api", 2_000), (1, 1));
+        assert_eq!(prompt("/repos/api", 3_000), (1, 1));
+        assert_eq!(prompt("/repos/api", 4_000), (1, 1));
+        assert_eq!(prompt("/repos/web", 5_000), (2, 2));
     }
 
     #[test]
@@ -6178,6 +6328,32 @@ mod ephemeral_tests {
         );
         assert_eq!(leader_state(1), Leader::Gone, "processo alheio");
         assert_eq!(leader_state(std::process::id()), Leader::Gone, "o app");
+    }
+
+    /// O flake do `exit_no_no_terminal_mata_os_jobs_do_shell`: o shell saiu
+    /// antes do `spawn` ler o SID dele. Zumbi não colhido segue dando o SID
+    /// (no macOS o `getsid` dele falha), senão o `exit` não varre nada.
+    #[cfg(unix)]
+    #[test]
+    fn lider_que_ja_saiu_ainda_da_o_sid() {
+        use super::session_kill::{leader_state, session_of_leader, Leader};
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("openpty");
+        let mut child = pair
+            .slave
+            .spawn_command(CommandBuilder::new("/usr/bin/true"))
+            .expect("spawn");
+        let pid = child.process_id().expect("pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while leader_state(pid) != Leader::ExitedUnreaped {
+            assert!(std::time::Instant::now() < deadline, "o líder não saiu");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sid = session_of_leader(pid);
+        let _ = child.wait();
+
+        assert_eq!(sid, Some(pid));
     }
 
     #[cfg(unix)]

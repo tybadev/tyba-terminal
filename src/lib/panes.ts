@@ -1,4 +1,5 @@
-import type { PaneId, PaneNode, SessionId, SplitKind } from "./ipc";
+import type { PaneId, PaneNode, SessionId, SplitKind, Workspace } from "./ipc";
+import { leafSessions } from "./ipc";
 
 export interface PaneRect {
   pane: PaneId;
@@ -162,4 +163,17 @@ export function paneDropAt(
   ];
   const [side] = edges.reduce((best, e) => (e[1] < best[1] ? e : best));
   return { pane: target.pane, kind: "move", side };
+}
+
+/**
+ * Se alguma sessão que estava num pane saiu do layout. O core descarta sessão
+ * sem avisar a lista (o × do pane, `tyba close`, a SSH Session que acabou no
+ * Host): sem reler, a sessão fechada seguia "viva" na lista do `App`, e o
+ * cartão de Conexões SSH dizia "Conectado · 1 sessão" sem sessão nenhuma.
+ */
+export function layoutLostSession(prev: Workspace[], next: Workspace[]): boolean {
+  const panned = (workspaces: Workspace[]) =>
+    new Set(workspaces.flatMap((w) => w.tabs.flatMap((t) => (t.root ? leafSessions(t.root) : []))));
+  const now = panned(next);
+  return [...panned(prev)].some((id) => !now.has(id));
 }

@@ -1,6 +1,7 @@
 /**
- * Gera os ícones do app a partir da marca (`src-tauri/icons/art/tyba-mark.svg`,
- * cópia de `tyba-design-system/ds-bundle/assets/tyba-mark.svg`).
+ * Gera os ícones do app a partir da marca (`src-tauri/icons/art/tyba-mark.png`:
+ * o logo aprovado pelo dono em 2026-12-12, com o fundo preto convertido em
+ * transparência e recortado em volta da marca com 6% de folga de cada lado).
  *
  * Roda à mão, não no build — os arquivos gerados são commitados:
  *
@@ -9,7 +10,8 @@
  * Saídas:
  *
  * - `icons/art/app-icon-{dark,light}.svg` — o ladrilho 1024×1024 de cada tema:
- *   a marca colorida sobre #050505 (BLACKOUT) ou sobre #fafbff (Aurora).
+ *   a marca sobre #050505 (BLACKOUT) ou sobre #fafbff (Aurora). Apontam para
+ *   a marca por caminho relativo (`tyba-mark.png`, na mesma pasta).
  * - `icons/*` (icns, ico, PNGs, Square*Logo, android, ios) — o conjunto padrão
  *   do `tauri icon`, a partir do ladrilho **dark**. É o que Windows, Linux e o
  *   macOS anterior ao 26 usam: nenhum deles troca o ícone pelo tema do sistema.
@@ -29,7 +31,7 @@
  *   intermitente ("Bad file descriptor" do `ibtoold`) na máquina do dono.
  *   Se o `actool` falhar aqui também: `pkill -f ibtoold` e rode de novo.
  */
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -50,22 +52,18 @@ const THEMES = {
 const TILE = { inset: 100, size: 824, radius: 185 };
 /** Tamanho da marca dentro do ladrilho. */
 const MARK_SIZE = 540;
-
-// O comentário do SVG da marca tem `--`, que é XML inválido: o `actool` recusa.
-const mark = readFileSync(join(ART, "tyba-mark.svg"), "utf8")
-  .replace(/<!--[\s\S]*?-->\s*/g, "")
-  .trim();
-const inner = mark.replace(/^[\s\S]*?<svg[^>]*>/, "").replace(/<\/svg>\s*$/, "");
+/** A PNG tem 6% de folga de cada lado: a imagem é 1,12× a marca. */
+const MARK_IMAGE = Math.round(MARK_SIZE * 1.12);
+const MARK_PNG = join(ART, "tyba-mark.png");
 
 function tile(theme: keyof typeof THEMES): string {
   const { bg, edge } = THEMES[theme];
-  const offset = (1024 - MARK_SIZE) / 2;
-  const scale = MARK_SIZE / 64;
+  const offset = (1024 - MARK_IMAGE) / 2;
   const { inset, size, radius } = TILE;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <rect x="${inset}" y="${inset}" width="${size}" height="${size}" rx="${radius}" fill="${bg}"/>
   <rect x="${inset + 1}" y="${inset + 1}" width="${size - 2}" height="${size - 2}" rx="${radius - 1}" fill="none" stroke="${edge}" stroke-width="2"/>
-  <g transform="translate(${offset} ${offset}) scale(${scale})">${inner}</g>
+  <image href="tyba-mark.png" x="${offset}" y="${offset}" width="${MARK_IMAGE}" height="${MARK_IMAGE}"/>
 </svg>
 `;
 }
@@ -82,16 +80,15 @@ function srgb(hex: string): string {
   return `srgb:${c.join(",")},1.00000`;
 }
 
-function iconComposer(): void {
+async function iconComposer(): Promise<void> {
   const dir = join(ICONS, "Tyba.icon");
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, "Assets"), { recursive: true });
   // Camada única: a marca. No Icon Composer o canvas de 1024 É o ladrilho (o
   // sistema recorta e põe a margem), então a marca escala por 1024/824 para ter
-  // o mesmo peso do ícone legado.
-  const size = Math.round((MARK_SIZE * 1024) / TILE.size);
-  const layer = mark.replace("<svg ", `<svg width="${size}" height="${size}" `);
-  writeFileSync(join(dir, "Assets", "tyba-mark.svg"), layer);
+  // o mesmo peso do ícone legado. A camada entra no tamanho em pixels da PNG.
+  const size = Math.round((MARK_IMAGE * 1024) / TILE.size);
+  await run(["sips", "-z", String(size), String(size), MARK_PNG, "--out", join(dir, "Assets", "tyba-mark.png")]);
   const doc = {
     // Fundo BLACKOUT nos dois modos (decisão do dono): com o claro aqui, o
     // Finder e o Spotlight mostravam o ícone branco no modo claro enquanto o
@@ -99,7 +96,7 @@ function iconComposer(): void {
     "fill-specializations": [{ value: { solid: srgb(THEMES.dark.bg) } }],
     groups: [
       {
-        layers: [{ "image-name": "tyba-mark.svg", name: "tyba-mark" }],
+        layers: [{ "image-name": "tyba-mark.png", name: "tyba-mark" }],
         shadow: { kind: "neutral", opacity: 0.5 },
         translucency: { enabled: false, value: 0.5 },
       },
@@ -145,5 +142,5 @@ await run([
   "bunx", "tauri", "icon", light, "-o", join(ICONS, "light"),
   "-p", "32", "-p", "64", "-p", "128", "-p", "256", "-p", "512",
 ]);
-iconComposer();
+await iconComposer();
 await compileAssetsCar();

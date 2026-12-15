@@ -5,6 +5,8 @@ import {
   drawerPill,
   drawerTab,
   hasAgentDrawer,
+  ownerHover,
+  ownerPresent,
   pendingSubagentApprovals,
   pillOpensTab,
   pillTurn,
@@ -470,5 +472,34 @@ describe("aba Turno (quadros T2 e T3 de ResumoDoTurno)", () => {
       name: "osc133.rs",
     });
     expect(splitPath("README.md")).toEqual({ dir: "", name: "README.md" });
+  });
+});
+
+describe("ownerHover", () => {
+  test("painel que aparece embaixo do ponteiro parado não conta como presença", () => {
+    // O `pointermove` sintético do WebKit depois do layout não tem deslocamento.
+    expect(ownerHover(false, { type: "move", movementX: 0, movementY: 0 })).toBe(false);
+  });
+
+  test("mexer o mouse em cima conta; sair libera", () => {
+    let hovering = ownerHover(false, { type: "move", movementX: 3, movementY: 0 });
+    expect(hovering).toBe(true);
+    hovering = ownerHover(hovering, { type: "move", movementX: 0, movementY: 0 });
+    expect(hovering).toBe(true);
+    expect(ownerHover(hovering, { type: "leave" })).toBe(false);
+  });
+});
+
+describe("ownerPresent", () => {
+  test("com a janela ativa, mouse em cima ou foco dentro seguram o fechamento", () => {
+    expect(ownerPresent({ windowActive: true, hover: true, focusWithin: false })).toBe(true);
+    expect(ownerPresent({ windowActive: true, hover: false, focusWithin: true })).toBe(true);
+    expect(ownerPresent({ windowActive: true, hover: false, focusWithin: false })).toBe(false);
+  });
+
+  test("janela em segundo plano não segura: hover ou foco que ficaram para trás não contam", () => {
+    expect(ownerPresent({ windowActive: false, hover: true, focusWithin: false })).toBe(false);
+    expect(ownerPresent({ windowActive: false, hover: false, focusWithin: true })).toBe(false);
+    expect(ownerPresent({ windowActive: false, hover: true, focusWithin: true })).toBe(false);
   });
 });

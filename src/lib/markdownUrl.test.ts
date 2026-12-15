@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { isDangerousUrl, isRemoteUrl, safeMarkdownUrl } from "./markdownUrl";
+import { isDangerousUrl, isRemoteUrl, localLinkTarget, safeMarkdownUrl } from "./markdownUrl";
 
 describe("isRemoteUrl", () => {
   it("flags http, https and protocol-relative urls", () => {
@@ -34,5 +34,40 @@ describe("safeMarkdownUrl", () => {
     );
     expect(safeMarkdownUrl("./local.png")).toBe("./local.png");
     expect(safeMarkdownUrl("mailto:x@y.z")).toBe("mailto:x@y.z");
+  });
+});
+
+describe("localLinkTarget", () => {
+  it("resolves a relative link against the file's folder", () => {
+    expect(localLinkTarget("docs/guide.md", "setup.md")).toBe("docs/setup.md");
+    expect(localLinkTarget("docs/guide.md", "./setup.md")).toBe("docs/setup.md");
+    expect(localLinkTarget("docs/guide.md", "../README.md")).toBe("README.md");
+    expect(localLinkTarget("README.md", "docs/a/b.md")).toBe("docs/a/b.md");
+  });
+
+  it("drops the anchor and the query, and decodes the path", () => {
+    expect(localLinkTarget("docs/guide.md", "setup.md#install")).toBe("docs/setup.md");
+    expect(localLinkTarget("docs/guide.md", "setup.md?plain=1")).toBe("docs/setup.md");
+    expect(localLinkTarget("docs/guide.md", "my%20notes.md")).toBe("docs/my notes.md");
+  });
+
+  it("treats a leading slash as the session root", () => {
+    expect(localLinkTarget("docs/guide.md", "/CHANGELOG.md")).toBe("CHANGELOG.md");
+  });
+
+  it("ignores links that are not a local file", () => {
+    expect(localLinkTarget("docs/guide.md", "#install")).toBeNull();
+    expect(localLinkTarget("docs/guide.md", "")).toBeNull();
+    expect(localLinkTarget("docs/guide.md", "https://example.com/a.md")).toBeNull();
+    expect(localLinkTarget("docs/guide.md", "//example.com/a.md")).toBeNull();
+    expect(localLinkTarget("docs/guide.md", "mailto:someone@example.com")).toBeNull();
+    expect(localLinkTarget("docs/guide.md", "javascript:alert(1)")).toBeNull();
+    expect(localLinkTarget("docs/guide.md", "%zz.md")).toBeNull();
+  });
+
+  it("never leaves the session root", () => {
+    expect(localLinkTarget("docs/guide.md", "../../outside.md")).toBeNull();
+    expect(localLinkTarget("README.md", "../x.md")).toBeNull();
+    expect(localLinkTarget("docs/guide.md", "..")).toBeNull();
   });
 });

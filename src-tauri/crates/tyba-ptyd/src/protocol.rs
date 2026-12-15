@@ -7,6 +7,7 @@
 use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
+use tyba_redact::{invisible, stacked_marks};
 use uuid::Uuid;
 
 /// Sobe quando um lado deixa de entender o outro. App e daemon de versões
@@ -28,6 +29,14 @@ use uuid::Uuid;
 /// v8 (SSH fase 2, bloco 3): o pedido `AgentEvent` (o hook do `claude` no
 /// servidor) e o quadro `Agent` na conexão de dados — um app v7 não
 /// decodifica o `Agent` e derrubaria a conexão de dados da aba.
+/// v9 (S2 do registro de sessões): os pedidos `RegistryGet`,
+/// `RegistryChange` e `RegistryReplace` e as respostas `Registry` e
+/// `RegistryChanged` — um daemon v8 não decodifica o pedido e derrubaria a
+/// conexão de controle. Ainda na v9 (S2b-2, antes de a v9 sair em versão
+/// publicada): o pedido `RegistryWatch` e o evento `RegistryUpdated`. Um
+/// daemon v9 anterior a eles não decodifica o `RegistryWatch` e fecha a
+/// conexão — por isso o app o manda numa conexão própria, nunca na de
+/// controle: o pior caso é ficar sem avisos.
 /// A versão está no nome do socket, junto com a do app
 /// (`daemon-v6-2.0.0.sock`; D6, e a do app no D7 (c)): versões diferentes
 /// têm daemons diferentes, e o app fala com o de outra versão só
@@ -36,7 +45,7 @@ use uuid::Uuid;
 /// `HelloOk`, `Ptys`, `Ok` e `Error` (com a recusa "protocolo do daemon é a
 /// versão N") **nunca mudam de forma incompatível**: campo novo só com
 /// `#[serde(default)]`.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -116,7 +125,8 @@ impl AgentEvent {
 /// O `label` que dá para guardar e mostrar: não vazio, até
 /// [`MAX_LABEL_BYTES`], sem caractere de controle e sem os que mudam a ordem
 /// ou somem na tela (bidi, largura zero, separador de linha, preenchedor em
-/// branco) — vai a uma lista na tela de outro app, e um nome que se desenha
+/// branco) e sem pilha de marcas combinantes acima de
+/// [`tyba_redact::MAX_MARKS`] (T8) — vai a uma lista na tela de outro app, e um nome que se desenha
 /// diferente do que é engana quem escolhe a sessão. Fora disso, nenhum: o
 /// nome é enfeite, nunca motivo de recusa. Vale nos dois lados: o daemon
 /// confere o que recebe e o app, o que lê de um daemon de outra máquina.
@@ -125,31 +135,12 @@ pub fn clean_label(label: Option<String>) -> Option<String> {
         !l.trim().is_empty()
             && l.len() <= MAX_LABEL_BYTES
             && !l.chars().any(|c| c.is_control() || invisible(c))
+            && !stacked_marks(l)
     })
 }
 
-/// Formatação e branco que não se vê (Unicode Cf, Zl, Zp e os preenchedores).
-fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{061C}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF9}'..='\u{FFFB}'
-    )
-}
-
 /// Pedido do app. `seq` volta na resposta; eventos (`Output`, `Exit`) não têm.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Hello {
@@ -207,6 +198,13 @@ pub enum Request {
         seq: u64,
         id: Uuid,
     },
+    /// O `Attach` só de leitura (T8; `tyba capture|wait -S`): o mesmo anel e
+    /// a mesma saída, mas nada do que vai para a fila dele conta como visto
+    /// (o `seen` do `Attached`): nem no `Detach`, nem na queda da conexão.
+    Observe {
+        seq: u64,
+        id: Uuid,
+    },
     /// `processed`: até onde (na posição absoluta do `start` do `Attached`) o
     /// app processou a saída — o resto volta como não visto no próximo
     /// `attach`. Sem ele, conta como visto tudo o que entrou na fila.
@@ -238,6 +236,50 @@ pub enum Request {
         v: u32,
         event: AgentEvent,
     },
+    /// O registro de sessões (v9): responde `Registry` com o layout
+    /// REDIGIDO (rótulos e títulos, como no disco) em JSON no corpo.
+    RegistryGet {
+        seq: u64,
+    },
+    /// Uma mutação do registro (v9): responde `RegistryChanged`. Com
+    /// `expect` (S2b-2b, ainda v9: campo novo com `default`), só muda se o
+    /// registro ainda é aquele — senão `Error` com o `Stale` e nada muda.
+    RegistryChange {
+        seq: u64,
+        change: tyba_registry::Change,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<RegistryVersion>,
+    },
+    /// Troca o layout inteiro (v9): o layout em JSON no corpo. Sempre
+    /// guardada: com `expect`, só troca se o registro ainda é aquele
+    /// (`instance` e `generation` de um `Registry`/`RegistryChanged`); com
+    /// `migrate` (a migração do SQLite do app), só no registro nunca
+    /// gravado. Sem nenhum dos dois, ou com os dois, `Error` e nada muda.
+    RegistryReplace {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<RegistryVersion>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        migrate: bool,
+    },
+    /// Inscreve esta conexão nos avisos de mudança do registro (v9, S2b-2):
+    /// responde `Ok` e, daí em diante, cada mudança aceita (`Change` ou
+    /// `Replace`, de qualquer conexão deste daemon) chega como
+    /// `RegistryUpdated` — só a versão; quem quer o layout pede `Get`. O
+    /// app usa uma conexão só para isto. Daemon sem registro (o remoto)
+    /// recusa com `Error`.
+    RegistryWatch {
+        seq: u64,
+    },
+}
+
+/// Qual estado do registro: `instance` é a do arquivo (nasce na primeira
+/// gravação e só muda se o arquivo recomeça), `generation` sobe a cada
+/// gravação — de qualquer daemon na mesma pasta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryVersion {
+    pub instance: Uuid,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +457,22 @@ pub enum Reply {
         #[serde(default)]
         replay: bool,
     },
+    /// O registro (v9), em JSON no corpo, redigido.
+    Registry {
+        seq: u64,
+        version: RegistryVersion,
+    },
+    /// A mutação ou a troca entrou (v9). `outcome` só tem ids.
+    RegistryChanged {
+        seq: u64,
+        version: RegistryVersion,
+        outcome: tyba_registry::Outcome,
+    },
+    /// Evento (v9, S2b-2), a quem pediu `RegistryWatch`: o registro mudou e
+    /// está nesta versão. Sem layout e sem texto: quem quer, pede `Get`.
+    RegistryUpdated {
+        version: RegistryVersion,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,6 +557,16 @@ pub fn read_frame_within<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gate do T8b, S2: o nome de sessão (que o par manda no `Spawn` e no
+    /// `Label`) com pilha de marcas não é guardado; o birmanês real é.
+    #[test]
+    fn a_session_label_with_stacked_marks_is_dropped() {
+        let zalgo = format!("api{}", "\u{0301}".repeat(tyba_redact::MAX_MARKS + 1));
+        assert_eq!(clean_label(Some(zalgo)), None);
+        let real = "api \u{101C}\u{103B}\u{103E}\u{1031}\u{102C}\u{1037}".to_string();
+        assert_eq!(clean_label(Some(real.clone())), Some(real));
+    }
 
     fn info(exited: Option<Option<i32>>) -> PtyInfo {
         PtyInfo {

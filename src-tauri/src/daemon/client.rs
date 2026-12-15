@@ -27,8 +27,8 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, Pt
 use uuid::Uuid;
 
 use super::protocol::{
-    read_frame, write_frame, Frame, Opaque, PtyInfo, Reply, Request, Sweep, MAX_BODY_BYTES,
-    PROTOCOL_VERSION,
+    read_frame, write_frame, Frame, Opaque, PtyInfo, RegistryVersion, Reply, Request, Sweep,
+    MAX_BODY_BYTES, PROTOCOL_VERSION,
 };
 
 /// O token do pane (M6-B) no env do processo. O daemon o guarda como
@@ -104,20 +104,29 @@ pub trait Dial: Send + Sync {
 /// - `Forwarded`: o socket local de um `-O forward` (`ssh::stream_forward`)
 ///   até o daemon de um host SSH.
 /// - `Bridge`: a ponte por stdio até o daemon de um host SSH.
+/// - `Tailnet`: o portão do TYBA de outro aparelho pelo tailnet (T6), pela
+///   ponte cifrada de [`crate::tailnet::connect`]. O spawn não leva `argv`
+///   nem `env`: quem monta é o portão de lá ([`DaemonClient::spawn_tailnet`]).
 ///
-/// Os dois remotos nunca sobem nada local: quem põe o daemon de lá de pé é o
-/// `_remote ensure`, antes do conector existir. Os pids que vêm deles são de
-/// outra máquina e não saem do cliente (ver [`DaemonClient::is_remote`]).
+/// Os remotos nunca sobem nada local: quem põe o daemon de lá de pé é o
+/// `_remote ensure` (ou o app de lá, no tailnet), antes do conector existir.
+/// Os pids que vêm deles são de outra máquina e não saem do cliente (ver
+/// [`DaemonClient::is_remote`]).
 #[derive(Clone)]
 pub enum Connector {
     Local(PathBuf),
     Forwarded(PathBuf),
     Bridge(Arc<dyn Dial>),
+    Tailnet(Arc<dyn Dial>),
 }
 
 impl Connector {
     fn is_remote(&self) -> bool {
         !matches!(self, Connector::Local(_))
+    }
+
+    fn is_tailnet(&self) -> bool {
+        matches!(self, Connector::Tailnet(_))
     }
 
     fn deadlines(&self) -> Deadlines {
@@ -157,9 +166,22 @@ impl Connector {
                 None => UnixStream::connect(socket).map_err(|e| e.to_string()),
             }
             .map(|stream| (stream, None)),
-            Connector::Bridge(bridge) => bridge.dial().map(|(stream, keep)| (stream, Some(keep))),
+            Connector::Bridge(dial) | Connector::Tailnet(dial) => {
+                dial.dial().map(|(stream, keep)| (stream, Some(keep)))
+            }
         }
     }
+}
+
+/// Em cima de quê uma troca inteira do registro entra
+/// ([`DaemonClient::registry_replace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryBase {
+    /// O snapshot conhecido: o daemon recusa se o registro mudou desde ele.
+    Version(RegistryVersion),
+    /// A migração do SQLite do app: só no registro nunca gravado e só no
+    /// daemon local.
+    Migrate,
 }
 
 /// Um processo no daemon remoto ([`DaemonClient::spawn_remote`]): tudo
@@ -178,6 +200,11 @@ pub struct RemoteSpawn {
 
 /// O par que o `PtyPool` recebe, igual ao do spawn enjaulado.
 pub type PtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
+
+/// A recusa do filtro do portão do tailnet a um id que o par não pode
+/// tocar (`tailnet::gate::filter::UNKNOWN_ID`): o pedido não chegou ao
+/// daemon de lá. Aqui para o cliente distinguir de "não existe" no daemon.
+pub const GATE_UNKNOWN_ID: &str = "sessão fora do alcance do tailnet";
 
 /// Por que um pedido não deu certo — e, no `spawn`, se o app pode subir o
 /// processo no lugar do daemon.
@@ -335,10 +362,14 @@ fn seq_of(reply: &Reply) -> Option<u64> {
         | Reply::Attached { seq, .. }
         | Reply::State { seq, .. }
         | Reply::Error { seq, .. }
-        | Reply::SpawnAborted { seq, .. } => Some(*seq),
-        Reply::HelloOk { .. } | Reply::Output { .. } | Reply::Exit { .. } | Reply::Agent { .. } => {
-            None
-        }
+        | Reply::SpawnAborted { seq, .. }
+        | Reply::Registry { seq, .. }
+        | Reply::RegistryChanged { seq, .. } => Some(*seq),
+        Reply::HelloOk { .. }
+        | Reply::Output { .. }
+        | Reply::Exit { .. }
+        | Reply::Agent { .. }
+        | Reply::RegistryUpdated { .. } => None,
     }
 }
 
@@ -533,6 +564,16 @@ fn listen(
 }
 
 /// A conexão de dados de um PTY, já ligada.
+/// O motivo que o portão do tailnet manda antes de fechar no "Derrubar" do
+/// dono de lá (gate do T7b, C1), num `Reply::Error` de `seq` 0: a queda que
+/// vem depois é fim, não rede, e a aba não religa sozinha.
+pub const DROPPED_BY_OWNER: &str = "tailnet_dropped_by_owner";
+
+/// O quadro é o aviso de "Derrubar" do dono de lá ([`DROPPED_BY_OWNER`]).
+fn dropped_by_owner(reply: &Reply) -> bool {
+    matches!(reply, Reply::Error { seq: 0, message } if message == DROPPED_BY_OWNER)
+}
+
 struct Attachment {
     output: Receiver<Vec<u8>>,
     exit: Arc<ExitSlot>,
@@ -550,6 +591,8 @@ struct Attachment {
     cut: Arc<AtomicBool>,
     /// A conexão remota caiu sem `Exit`: ver [`DaemonMaster::dropped`].
     dropped: Arc<AtomicBool>,
+    /// O dono de lá derrubou: ver [`DaemonMaster::held`].
+    held: Arc<AtomicBool>,
     wake: Weak<SyncSender<Vec<u8>>>,
     /// O que segura esta conexão (a ponte): com o master e com a thread.
     keep: Option<Keep>,
@@ -562,6 +605,25 @@ pub(crate) fn foreign_label(label: Option<String>) -> Option<String> {
     super::protocol::clean_label(label)
         .map(|label| crate::session::redact::redact(&label).into_owned())
 }
+
+/// O que [`DaemonClient::observe`] entrega a quem olha.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Seen<'a> {
+    /// O anel do PTY (a resposta do `Attach`). `exited`: o processo já
+    /// tinha saído (o `Exit` vem logo depois).
+    Ring { bytes: &'a [u8], exited: bool },
+    /// Saída nova.
+    Output(&'a [u8]),
+    /// O processo saiu (`None`: sem código).
+    Exit(Option<i32>),
+    /// Nada chegou em [`OBSERVE_TICK`]: quem olha confere os prazos dele.
+    Tick,
+}
+
+/// De quanto em quanto tempo o [`DaemonClient::observe`] parado avisa.
+const OBSERVE_TICK: Duration = Duration::from_millis(250);
+/// Quanto o [`DaemonClient::observe`] espera o `Ok` do `Detach`.
+const OBSERVE_DETACH: Duration = Duration::from_secs(2);
 
 /// A conexão de dados de um PTY: `attach` (o anel volta na resposta e entra
 /// na frente da fila) e, depois, a saída dele até o `Exit`. Cada pedaço
@@ -606,6 +668,7 @@ fn attach(
     let data = Arc::new(data);
     let cut = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(false));
     let remote = connector.is_remote();
     let exit = Arc::new(ExitSlot::default());
     let ring_len = ring.len();
@@ -625,6 +688,7 @@ fn attach(
         start,
         cut: Arc::clone(&cut),
         dropped: Arc::clone(&dropped),
+        held: Arc::clone(&held),
         wake: Arc::downgrade(&data),
         keep: keep.clone(),
     };
@@ -639,6 +703,11 @@ fn attach(
             let _out = out;
             let _keep = keep;
             while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                // Só o daemon remoto (o portão do tailnet) derruba assim.
+                if remote && dropped_by_owner(&frame.header) {
+                    held.store(true, Ordering::SeqCst);
+                    continue;
+                }
                 match frame.header {
                     // Depois do corte, o que chega não é do app: volta como
                     // não visto no próximo `attach`. A leitura segue para o
@@ -684,6 +753,38 @@ fn attach(
         })
         .map_err(|e| e.to_string())?;
     Ok(attachment)
+}
+
+/// A inscrição nos avisos do registro ([`DaemonClient::registry_watch`]).
+/// Solta, a conexão fecha e a thread que a lê acaba.
+pub(crate) struct RegistryWatch {
+    stream: UnixStream,
+    updates: Receiver<RegistryVersion>,
+}
+
+impl RegistryWatch {
+    /// A versão mais nova avisada: espera a primeira e esvazia a fila — os
+    /// avisos acumulados viram uma releitura só (gate da S2b-2a). `None`
+    /// quando a conexão acabou.
+    pub(crate) fn next(&self) -> Option<RegistryVersion> {
+        let mut newest = self.updates.recv().ok()?;
+        while let Ok(version) = self.updates.try_recv() {
+            newest = version;
+        }
+        Some(newest)
+    }
+
+    /// A ponta da conexão, para o teste derrubá-la.
+    #[cfg(test)]
+    pub(crate) fn stream(&self) -> UnixStream {
+        self.stream.try_clone().unwrap()
+    }
+}
+
+impl Drop for RegistryWatch {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 /// Um PTY religado depois do ⌘Q (D4): o par, e quanto do começo da saída é
@@ -794,16 +895,18 @@ impl DaemonClient {
         let mut unsent = Vec::new();
         for id in pending.into_values() {
             let answered = unsent.is_empty()
-                && !matches!(
-                    self.send(
-                        |seq| Request::Kill { seq, id },
-                        Vec::new(),
-                        self.connector.deadlines().reply,
-                        None,
-                    ),
-                    // `Refused`: o daemon respondeu (não havia o que matar).
-                    Err(Failure::Uncertain(_))
-                )
+                && match self.send(
+                    |seq| Request::Kill { seq, id },
+                    Vec::new(),
+                    self.connector.deadlines().reply,
+                    None,
+                ) {
+                    Ok(_) => true,
+                    // O portão do tailnet recusou sem perguntar ao daemon (o
+                    // id não chegou a ele): não é "não havia".
+                    Err(Failure::Refused(why)) => !self.gate_refused(&why),
+                    Err(Failure::Uncertain(_)) => false,
+                }
                 && !self.is_closed();
             if !answered {
                 unsent.push(id);
@@ -838,6 +941,17 @@ impl DaemonClient {
     /// nada local (prober, cwd, pausa, kill) recebe pid dele.
     pub fn is_remote(&self) -> bool {
         self.connector.is_remote()
+    }
+
+    /// O conector é o do tailnet ([`Connector::Tailnet`]).
+    pub fn is_tailnet(&self) -> bool {
+        self.connector.is_tailnet()
+    }
+
+    /// A recusa veio do filtro do portão do tailnet ([`GATE_UNKNOWN_ID`]),
+    /// não do daemon: o pedido não chegou a ele, e nada se sabe do id lá.
+    fn gate_refused(&self, why: &str) -> bool {
+        self.connector.is_tailnet() && why == GATE_UNKNOWN_ID
     }
 
     /// O pid que o daemon disse, só se ele é desta máquina.
@@ -950,6 +1064,21 @@ impl DaemonClient {
         self.send(build, body, timeout, late_kill)
     }
 
+    /// [`DaemonClient::request`] que devolve o quadro inteiro (o `Registry`
+    /// traz o layout no corpo).
+    fn request_frame(
+        &self,
+        build: impl FnOnce(u64) -> Request,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Frame<Reply>, Failure> {
+        if self.is_closed() {
+            self.reopen()
+                .map_err(|e| Failure::Refused(format!("a conexão com o daemon caiu ({e})")))?;
+        }
+        self.send_frame(build, body, timeout, None)
+    }
+
     /// [`DaemonClient::request`] sem reabrir a conexão caída.
     fn send(
         &self,
@@ -958,6 +1087,17 @@ impl DaemonClient {
         timeout: Duration,
         late_kill: Option<Uuid>,
     ) -> Result<Reply, Failure> {
+        self.send_frame(build, body, timeout, late_kill)
+            .map(|frame| frame.header)
+    }
+
+    fn send_frame(
+        &self,
+        build: impl FnOnce(u64) -> Request,
+        body: Vec<u8>,
+        timeout: Duration,
+        late_kill: Option<Uuid>,
+    ) -> Result<Frame<Reply>, Failure> {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         let generation = {
@@ -1019,7 +1159,7 @@ impl DaemonClient {
                 header: Reply::SpawnAborted { message, .. },
                 ..
             }) => Err(Failure::Uncertain(self.connector.told(message))),
-            Ok(frame) => Ok(frame.header),
+            Ok(frame) => Ok(frame),
             Err(why) => Err(Failure::Uncertain(why)),
         }
     }
@@ -1096,6 +1236,11 @@ impl DaemonClient {
                 "spawn_remote é só para o daemon remoto".into(),
             ));
         }
+        if self.connector.is_tailnet() {
+            return Err(Failure::Refused(
+                "pelo tailnet o spawn é montado do outro lado (spawn_tailnet)".into(),
+            ));
+        }
         if remote.argv.is_empty() {
             return Err(Failure::Refused("spawn sem comando".into()));
         }
@@ -1106,6 +1251,33 @@ impl DaemonClient {
             label,
         } = remote;
         self.spawn_request(id, argv, env, cwd, None, size, sweep, label)
+    }
+
+    /// Sessão nova no aparelho do outro lado do tailnet (T6): só o id, o
+    /// tamanho e o nome. O `argv`, o `env` e a pasta saem do portão de lá
+    /// (shell de login com o guarda-corpo, `tailnet::gate`); o que este lado
+    /// mandasse seria recusado. Só no conector `Tailnet`.
+    pub fn spawn_tailnet(
+        self: &Arc<Self>,
+        id: Uuid,
+        size: PtySize,
+        label: Option<String>,
+    ) -> Result<PtyPair, Failure> {
+        if !self.connector.is_tailnet() {
+            return Err(Failure::Refused(
+                "spawn_tailnet é só para o daemon do tailnet".into(),
+            ));
+        }
+        self.spawn_request(
+            id,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            size,
+            Sweep::Never,
+            label,
+        )
     }
 
     /// O `Spawn` e o `attach` que liga a saída.
@@ -1173,6 +1345,7 @@ impl DaemonClient {
             start: a.start,
             cut: a.cut,
             dropped: a.dropped,
+            held: a.held,
             wake: a.wake,
             _keep: a.keep,
         };
@@ -1234,6 +1407,132 @@ impl DaemonClient {
         })
     }
 
+    /// Olha a saída de `id` só para ler (S6b: `tyba capture|wait -S`):
+    /// `Observe` (o `Attach` só de leitura, T8: nem a queda conta como visto)
+    /// numa conexão própria, o anel e depois a saída nova, até
+    /// `see` devolver `false`, o processo sair ou a conexão cair. No fim,
+    /// `Detach` com `processed: 0`: nada conta como visto no daemon (a conta
+    /// do app que serve fica como estava). Nunca escreve, redimensiona nem
+    /// repassa estado de agente. O que chega é cru: quem olha redige.
+    pub(crate) fn observe(
+        &self,
+        id: Uuid,
+        see: &mut dyn FnMut(Seen<'_>) -> bool,
+    ) -> Result<(), String> {
+        let connector = &self.connector;
+        let (mut out, mut input, _, keep) = open(connector, None)?;
+        let failed = |e: std::io::Error| connector.told(e.to_string());
+        write_frame(&mut out, &Frame::new(Request::Observe { seq: 1, id })).map_err(failed)?;
+        input
+            .get_ref()
+            .set_read_timeout(Some(connector.deadlines().reply))
+            .map_err(failed)?;
+        let (ring, exited) = match read_frame::<Reply>(&mut input).map_err(failed)? {
+            Some(Frame {
+                header: Reply::Attached { exited, .. },
+                body,
+            }) => (body, exited),
+            Some(Frame {
+                header: Reply::Error { message, .. },
+                ..
+            }) => return Err(connector.told(message)),
+            other => return Err(connector.unexpected("attach sem resposta válida:", &other)),
+        };
+        // Já tinha saído: o daemon não liga ninguém (nada a desligar).
+        if let Some(code) = exited {
+            if see(Seen::Ring {
+                bytes: &ring,
+                exited: true,
+            }) {
+                see(Seen::Exit(code));
+            }
+            return Ok(());
+        }
+        input.get_ref().set_read_timeout(None).map_err(failed)?;
+        // Fila com teto, como a das abas: quem olha devagar segura a leitura
+        // (e o daemon de lá), nunca a memória daqui.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Frame<Reply>>(OUTPUT_CHUNKS);
+        let reader = std::thread::Builder::new()
+            .name(format!("tyba-daemon-observe-{id}"))
+            .spawn(move || {
+                let _keep = keep;
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                    if tx.send(frame).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let mut result = Ok(());
+        if see(Seen::Ring {
+            bytes: &ring,
+            exited: false,
+        }) {
+            loop {
+                match rx.recv_timeout(OBSERVE_TICK) {
+                    Ok(Frame {
+                        header: Reply::Output { .. },
+                        body,
+                    }) => {
+                        if !see(Seen::Output(&body)) {
+                            break;
+                        }
+                    }
+                    Ok(Frame {
+                        header: Reply::Exit { code, .. },
+                        ..
+                    }) => {
+                        see(Seen::Exit(code));
+                        // Saiu: o daemon já desligou todo mundo. A fila sai
+                        // antes do `join`: a leitura parada nela acaba.
+                        let _ = out.shutdown(std::net::Shutdown::Both);
+                        drop(rx);
+                        let _ = reader.join();
+                        return Ok(());
+                    }
+                    // `Agent` e o que mais vier: não é saída.
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if !see(Seen::Tick) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        result = Err("the connection dropped".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        if result.is_ok() {
+            let detach = Frame::new(Request::Detach {
+                seq: 2,
+                id,
+                processed: Some(0),
+            });
+            if write_frame(&mut out, &detach).is_ok() {
+                // O `Ok` do `Detach` vem depois de toda saída já na fila;
+                // espera por ele um pouco, para o `Detach` chegar antes de a
+                // conexão fechar (a queda contaria o que foi como visto).
+                let until = Instant::now() + connector.deadlines().reply.min(OBSERVE_DETACH);
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                    match rx.recv_timeout(left) {
+                        Ok(Frame {
+                            header: Reply::Ok { .. } | Reply::Exit { .. },
+                            ..
+                        })
+                        | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+        let _ = out.shutdown(std::net::Shutdown::Both);
+        drop(rx);
+        let _ = reader.join();
+        result
+    }
+
     /// Mata o grupo inteiro pelo daemon (princípio 9). É o daemon que sabe se
     /// o processo já foi colhido: o app nunca sinaliza o pid sozinho.
     pub(crate) fn kill(&self, id: Uuid) -> Result<(), String> {
@@ -1282,6 +1581,167 @@ impl DaemonClient {
         .map_err(|e| e.to_string())
     }
 
+    /// O registro de sessões (v9, S2b): a versão e o layout, redigido pelo
+    /// daemon (padrões) — o app já tinha mandado com a redação completa.
+    pub(crate) fn registry_get(&self) -> Result<(RegistryVersion, tyba_registry::Layout), String> {
+        self.registry_get_or_fail().map_err(|e| e.to_string())
+    }
+
+    /// [`Self::registry_get`] que diz se o daemon respondeu (`Refused`) ou
+    /// não (`Uncertain`, ou a conexão caída): a queda não vira releitura.
+    pub(crate) fn registry_get_or_fail(
+        &self,
+    ) -> Result<(RegistryVersion, tyba_registry::Layout), Failure> {
+        let frame = self.request_frame(
+            |seq| Request::RegistryGet { seq },
+            Vec::new(),
+            self.connector.deadlines().reply,
+        )?;
+        match frame.header {
+            Reply::Registry { version, .. } => {
+                // O erro do `serde_json` cita o valor que não leu: só a posição.
+                let layout = serde_json::from_slice(&frame.body).map_err(|e| {
+                    Failure::Refused(format!(
+                        "registro ilegível (linha {}, coluna {})",
+                        e.line(),
+                        e.column()
+                    ))
+                })?;
+                Ok((version, layout))
+            }
+            other => Err(Failure::Refused(
+                self.connector
+                    .unexpected("registro: resposta inesperada", &other),
+            )),
+        }
+    }
+
+    /// Troca o registro inteiro pelo `layout`, que quem chama já redigiu
+    /// (a redação completa do app: literais do Orbit e impressões). A
+    /// migração ([`RegistryBase::Migrate`]) só vale no daemon local: pela
+    /// ponte ou pelo socket encaminhado de um host, recusada aqui, antes de
+    /// sair qualquer byte.
+    pub(crate) fn registry_replace(
+        &self,
+        layout: &tyba_registry::Layout,
+        base: RegistryBase,
+    ) -> Result<RegistryVersion, Failure> {
+        let (expect, migrate) = match base {
+            RegistryBase::Version(v) => (Some(v), false),
+            RegistryBase::Migrate if self.is_remote() => {
+                return Err(Failure::Refused(
+                    "a migração do layout só vale no daemon local".into(),
+                ))
+            }
+            RegistryBase::Migrate => (None, true),
+        };
+        let body = serde_json::to_vec(layout)
+            .map_err(|_| Failure::Refused("registro: falha ao serializar".into()))?;
+        match self.request(
+            |seq| Request::RegistryReplace {
+                seq,
+                expect,
+                migrate,
+            },
+            body,
+            self.connector.deadlines().reply,
+            None,
+        )? {
+            Reply::RegistryChanged { version, .. } => Ok(version),
+            other => Err(Failure::Refused(
+                self.connector
+                    .unexpected("registro: resposta inesperada", &other),
+            )),
+        }
+    }
+
+    /// Uma mutação do registro (S2b-2b) em cima da versão `expect`: se outro
+    /// cliente gravou no meio, `Refused` com o `Stale` e nada muda. O texto
+    /// da mudança já vem redigido por quem chama (a redação completa do
+    /// app).
+    pub(crate) fn registry_change(
+        &self,
+        change: &tyba_registry::Change,
+        expect: RegistryVersion,
+    ) -> Result<RegistryVersion, Failure> {
+        match self.request(
+            |seq| Request::RegistryChange {
+                seq,
+                change: change.clone(),
+                expect: Some(expect),
+            },
+            Vec::new(),
+            self.connector.deadlines().reply,
+            None,
+        )? {
+            Reply::RegistryChanged { version, .. } => Ok(version),
+            other => Err(Failure::Refused(
+                self.connector
+                    .unexpected("registro: resposta inesperada", &other),
+            )),
+        }
+    }
+
+    /// Os avisos de mudança do registro (S2b-2), numa conexão própria com o
+    /// mesmo daemon: cada `RegistryUpdated` vira uma versão no `Receiver`.
+    /// A conexão caída (o daemon saiu, ou derrubou o aviso que não coube)
+    /// fecha o `Receiver`: quem ouve reabre e relê com `Get`. Conexão
+    /// própria porque um daemon v9 anterior ao `RegistryWatch` fecha a
+    /// conexão que o manda — a de controle levaria as abas junto.
+    ///
+    /// Só o daemon local: pela ponte ou pelo socket encaminhado de um host,
+    /// recusado aqui, antes de sair qualquer byte (a mesma regra da
+    /// migração).
+    pub(crate) fn registry_watch(&self) -> Result<RegistryWatch, String> {
+        if self.is_remote() {
+            return Err("os avisos do registro só valem no daemon local".into());
+        }
+        let deadlines = self.connector.deadlines();
+        let (mut out, mut input, pid, _keep) = open(&self.connector, Some(deadlines.reopen))?;
+        if pid != self.daemon_pid {
+            return Err("o daemon do socket não é mais o deste cliente".into());
+        }
+        let failed = |e: std::io::Error| e.to_string();
+        write_frame(&mut out, &Frame::new(Request::RegistryWatch { seq: 1 })).map_err(failed)?;
+        input
+            .get_ref()
+            .set_read_timeout(Some(deadlines.reply))
+            .map_err(failed)?;
+        match read_frame::<Reply>(&mut input).map_err(failed)? {
+            Some(Frame {
+                header: Reply::Ok { seq: 1 },
+                ..
+            }) => {}
+            Some(Frame {
+                header: Reply::Error { message, .. },
+                ..
+            }) => return Err(message),
+            other => {
+                return Err(self
+                    .connector
+                    .unexpected("registro: resposta inesperada", &other))
+            }
+        }
+        input.get_ref().set_read_timeout(None).map_err(failed)?;
+        let (tx, updates) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("tyba-registry-watch".into())
+            .spawn(move || {
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                    if let Reply::RegistryUpdated { version } = frame.header {
+                        if tx.send(version).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(RegistryWatch {
+            stream: out,
+            updates,
+        })
+    }
+
     /// `ECHO` do termios do PTY `id`, perguntado ao daemon.
     pub(crate) fn line_echo(&self, id: Uuid) -> Option<bool> {
         self.query(id)?.1
@@ -1319,6 +1779,7 @@ pub struct DaemonMaster {
     start: Option<u64>,
     cut: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
     wake: Weak<SyncSender<Vec<u8>>>,
     /// O que segura a conexão de dados (a ponte), com a thread dela.
     _keep: Option<Keep>,
@@ -1330,6 +1791,12 @@ impl DaemonMaster {
     /// daemon local é sempre `false` (lá a queda é a saída, D6).
     pub fn dropped(&self) -> bool {
         self.dropped.load(Ordering::SeqCst)
+    }
+
+    /// A queda foi o "Derrubar" do dono de lá ([`DROPPED_BY_OWNER`]): a aba
+    /// não religa sozinha.
+    pub fn held(&self) -> bool {
+        self.dropped() && self.held.load(Ordering::SeqCst)
     }
 
     /// O daemon desta sessão, opaco (para a volta e o kill depois da queda
@@ -1679,6 +2146,20 @@ fn start_daemon() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Gate do T7b, C1: só o aviso do portão, de `seq` 0 e com o motivo
+    /// exato, conta como "Derrubar"; qualquer outro erro é erro.
+    #[test]
+    fn only_the_gate_notice_is_dropped_by_owner() {
+        let notice = |seq, message: &str| Reply::Error {
+            seq,
+            message: message.into(),
+        };
+        assert!(dropped_by_owner(&notice(0, DROPPED_BY_OWNER)));
+        assert!(!dropped_by_owner(&notice(3, DROPPED_BY_OWNER)));
+        assert!(!dropped_by_owner(&notice(0, "outro erro")));
+        assert!(!dropped_by_owner(&Reply::Ok { seq: 0 }));
+    }
+
     fn reader(output: Receiver<Vec<u8>>) -> DaemonReader {
         DaemonReader {
             output,
@@ -1839,6 +2320,53 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// Gate da S2b-2a: a inscrição nos avisos confere o pid do `hello`.
+    /// Outro daemon no mesmo socket (o deste cliente saiu e outro subiu no
+    /// lugar) nem recebe o pedido: os avisos seriam de outro registro.
+    #[test]
+    fn the_registry_watch_refuses_another_daemon_on_the_socket() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdw-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let socket = dir.join("daemon.sock");
+        let published = crate::daemon::endpoint::publish(&socket).expect("publica");
+        let (asked, watches) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _lock = &published;
+            for (n, stream) in published.listener.incoming().enumerate() {
+                let Ok(stream) = stream else { break };
+                let asked = asked.clone();
+                std::thread::spawn(move || {
+                    let mut input = BufReader::new(stream.try_clone().unwrap());
+                    let mut out = stream;
+                    let _ = read_frame::<Request>(&mut input);
+                    // A primeira conexão é a do cliente; as outras, de
+                    // "outro daemon".
+                    let pid = if n == 0 { FAKE_PID } else { FAKE_PID + 1 };
+                    let hello = Frame::new(Reply::HelloOk {
+                        v: PROTOCOL_VERSION,
+                        pid,
+                    });
+                    if write_frame(&mut out, &hello).is_err() {
+                        return;
+                    }
+                    while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+                        if let Request::RegistryWatch { seq } = frame.header {
+                            let _ = asked.send(());
+                            let _ = write_frame(&mut out, &Frame::new(Reply::Ok { seq }));
+                        }
+                    }
+                });
+            }
+        });
+        let client = DaemonClient::connect(&socket).unwrap();
+        let err = client.registry_watch().err().expect("recusada");
+        assert!(err.contains("não é mais"), "{err}");
+        assert!(watches.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn wait_closed(client: &DaemonClient) {

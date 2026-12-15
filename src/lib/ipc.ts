@@ -5,9 +5,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ShellBoot } from "./loading";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 import type { MenuSpec } from "./appMenu";
 import type { QueueState } from "./promptQueue";
+import type { ProfileRef } from "./accountProfile";
 
 export type SessionId = string;
 
@@ -49,7 +51,9 @@ export type FailureReason =
   | "host_key_rejected"
   | "host_unresolved"
   | "no_route"
-  | "unknown";
+  | "unknown"
+  /** Não é do `ssh`: o dono do aparelho do tailnet derrubou lá (gate do T7b). */
+  | "dropped_by_owner";
 
 /** `detail` é a última linha que o `ssh` deixou antes de morrer. */
 export interface CanoFailure {
@@ -163,6 +167,10 @@ export interface Session {
    * de uma de host desanexada). Só ela deixa a tela trocar o "encerrada"
    * pelo vivo. */
   epoch?: number;
+  /** Perfis: o perfil com que a sessão nasceu (não troca). Gravado no store. */
+  profile?: ProfileRef | null;
+  /** Perfis: a conta que esta aba de login entra ("claude", "codex", "gh"). */
+  login_for?: string | null;
 }
 
 export interface RateWindow {
@@ -1239,6 +1247,70 @@ export type NotifyPermission = "granted" | "denied" | "not_determined";
 export const notificationPermission = () =>
   invoke<NotifyPermission | null>("notification_permission");
 
+/** Configurações › Permissões do Mac: as permissões que a seção lista. */
+export type PermissionId =
+  | "full_disk_access"
+  | "notifications"
+  | "app_data"
+  | "screen_capture"
+  | "microphone"
+  | "local_network"
+  | "developer_tools";
+/** `unknown`: o macOS não tem API de leitura para ela ("O macOS não informa"). */
+export type PermissionState = "granted" | "denied" | "not_asked" | "unknown";
+export interface PermissionsReport {
+  items: { id: PermissionId; state: PermissionState }[];
+  /** Build com assinatura local: a liberação de Dados de outros apps some no próximo. */
+  local_signature: boolean;
+  /** Panes abertos antes do acesso total ao disco, que ainda rodam sem. */
+  stale_panes: SessionId[];
+}
+/** O estado de cada permissão, lido do sistema agora (macOS). */
+export const permissionsStatus = () => invoke<PermissionsReport>("permissions_status");
+/** Abre o painel certo dos Ajustes do Sistema para a permissão. */
+export const permissionsOpen = (id: PermissionId) => invoke<void>("permissions_open", { id });
+/** Mostra o pedido do próprio macOS (só microfone e notificações). */
+export const permissionsRequest = (id: PermissionId) =>
+  invoke<PermissionState>("permissions_request", { id });
+/** Reabre os panes que abriram antes do acesso total ao disco; pane com
+ * agente rodando fica de fora e é contado. */
+export interface ReopenReport {
+  reopened: number;
+  skipped_agents: number;
+}
+export const permissionsReopenStale = () => invoke<ReopenReport>("permissions_reopen_stale");
+/** Convite da primeira abertura no Mac: o relatório se ele aparece agora,
+ * `null` nas outras vezes (o core decide e grava que já apareceu). */
+export const permissionsInvite = () => invoke<PermissionsReport | null>("permissions_invite");
+
+/** A janelinha encostada nos Ajustes (quadro PermissoesMac, M2a e M2b): o
+ * estado vem pronto do core, a cada segundo. */
+export interface PermissionHelperView {
+  id: PermissionId;
+  /** O macOS informa o estado; senão o botão é "Já liguei". */
+  readable: boolean;
+  /** O macOS confirmou (M2b). */
+  granted: boolean;
+  /** Segundos até voltar ao TYBA sozinho; `null`: não volta. */
+  return_in: number | null;
+  /** Panes abertos que ainda rodam sem (só o disco). */
+  stale_panes: number;
+  /** De que lado estão os Ajustes: para lá desliza o ícone. */
+  settings_side: "left" | "right";
+}
+export type PermissionHelperAction = "cancel" | "stay" | "return";
+export const permissionHelperView = () => invoke<PermissionHelperView | null>("permission_helper_view");
+export const onPermissionHelperView = (
+  handler: (view: PermissionHelperView) => void,
+): Promise<UnlistenFn> =>
+  listen<PermissionHelperView>("permission-helper://view", (e) => handler(e.payload));
+export const permissionHelperAct = (action: PermissionHelperAction) =>
+  invoke<void>("permission_helper_act", { action });
+export const permissionHelperFit = (width: number, height: number) =>
+  invoke<void>("permission_helper_fit", { width, height });
+/** Começa o arraste nativo do TYBA.app; chamar com o botão do mouse apertado. */
+export const permissionHelperDrag = () => invoke<void>("permission_helper_drag");
+
 /** Um `.tyba/config.toml` aprovado (Segurança → "Ver aprovados"). */
 export interface ApprovedRepoConfig {
   repo_root: string;
@@ -1525,6 +1597,158 @@ export const remoteSessionDetach = (id: SessionId) =>
 /** As abas de host que, ao abrir, já tinham outro TYBA nelas (decisão 3). */
 export const remoteElsewhereSessions = () =>
   invoke<SessionId[]>("remote_elsewhere_sessions");
+
+// --- Tailscale embutido (T6b core; T7 a tela) ------------------------------
+// Tudo atrás de `[experimental] tailnet`: com a flag desligada, `tailnetStatus`
+// responde `enabled: false` e o resto falha com `tailnet.disabled`. Outros
+// erros: `tailnet.failed` com `params.reason` (código). Só macOS e Linux.
+
+/** Espelho de `tailnet::state::SelfInfo` (texto já limpo no core). */
+export interface TailnetSelf {
+  login: string | null;
+  userId: number;
+  stableNodeId: string | null;
+  dnsName: string | null;
+  ips: string[];
+  /** RFC 3339; `null` = a chave não expira. */
+  keyExpiry: string | null;
+}
+/** Espelho de `tailnet::state::NodeState`. `url` já validada (https, coordenador oficial). */
+export type TailnetNodeState =
+  | { state: "off" }
+  | { state: "starting" }
+  | { state: "needsLogin"; url: string | null }
+  | { state: "needsApproval" }
+  | { state: "running"; me: TailnetSelf }
+  | { state: "failed"; reason: string };
+/** Espelho de `tailnet::state::Serving`: o nó pode estar `running` só discando. */
+export type TailnetServing =
+  | { serving: "no" }
+  | { serving: "listening" }
+  | { serving: "failed"; reason: string };
+/** Espelho de `tailnet::service::Status`. */
+export type TailnetStatus = TailnetServing & {
+  enabled: boolean;
+  node: TailnetNodeState;
+  /** O nome deste aparelho no tailnet (o que o outro digita para parear). */
+  hostname: string | null;
+  /** Em `needsLogin`: já esteve no tailnet com este nó ("login expirado"). */
+  relogin: boolean;
+  /** A lista de aparelhos não abriu (`pairings_*`): T2c com o código. */
+  pairingsError: string | null;
+};
+/** Espelho de `tailnet::service::DeviceView`. */
+export interface TailnetDevice {
+  /** `tailnet:<chave>`: o `hostId` de `remoteSessionCreate`/`remoteSessionOpen`. */
+  id: string;
+  /** O nome do nó no tailnet (o cliente disca por ele). */
+  name: string | null;
+  /** O nome que o dono deu ao aparelho lá, vindo no pareamento (T7b); mostrar este primeiro. */
+  label: string | null;
+  stableNodeId: string;
+  login: string;
+  /** Segundos Unix. */
+  createdAt: number;
+  lastUsedAt: number | null;
+  /** Este nó voltou com outro StableNodeID: parear de novo. */
+  needsRepair: boolean;
+  /** Conexões que ele tem abertas neste aparelho agora. */
+  connectedHere: number;
+}
+/**
+ * Espelho de `tailnet::service::HereView`: uma sessão deste aparelho e um
+ * aparelho de fora nela — aberta por ele (`opened`, morre na revogação), com
+ * ele ligado agora (`here`, "aparelho X nesta sessão"), ou os dois.
+ */
+export interface TailnetHere {
+  sessionId: string;
+  device: string;
+  /** O nome do aparelho (o do dono lá, o do nó, ou o StableNodeID); nunca a chave. */
+  name: string | null;
+  /** A conta do aparelho. */
+  login: string | null;
+  /** O nome da sessão no daemon, limpo e redigido no core. */
+  label: string | null;
+  opened: boolean;
+  here: boolean;
+  /** Segundos Unix, com `here`. */
+  since: number | null;
+}
+/** Espelho de `tailnet::service::Entered`: o aviso do SO já saiu do core. */
+export interface TailnetEntered {
+  sessionId: string;
+  device: string;
+  label: string | null;
+}
+/** Espelho de `tailnet::service::PairingEvent`. Uma tentativa por vez. */
+export type TailnetPairingEvent = { attempt: number; side: "respond" | "initiate" } & (
+  | { phase: "waiting"; expiresInMs: number }
+  | {
+      phase: "sas";
+      code: string;
+      /** O nome do nó do par (WhoIs). */
+      peerName: string | null;
+      /** O nome que o dono deu ao aparelho lá (T7b). */
+      peerLabel: string | null;
+      peerLogin: string | null;
+    }
+  /** O outro lado já confirmou; este ainda não. */
+  | { phase: "peerConfirmed" }
+  | { phase: "paired"; device: TailnetDevice }
+  | { phase: "failed"; code: string }
+  /** Uma conexão a mais na mesma janela foi recusada; a tentativa segue. */
+  | { phase: "refused"; code: string }
+);
+
+export const EVENT_TAILNET_STATE = "tailnet://state";
+export const EVENT_TAILNET_PAIRING = "tailnet://pairing";
+/** A lista de aparelhos mudou: reler `tailnetDevices`. */
+export const EVENT_TAILNET_DEVICES = "tailnet://devices";
+/** As sessões abertas por aparelhos mudaram: reler `tailnetHere`. */
+export const EVENT_TAILNET_HERE = "tailnet://here";
+/** Um aparelho entrou numa sessão deste lado (o aviso do SO já saiu). */
+export const EVENT_TAILNET_ENTERED = "tailnet://entered";
+
+export const onTailnetState = (handler: (s: TailnetStatus) => void): Promise<UnlistenFn> =>
+  listen<TailnetStatus>(EVENT_TAILNET_STATE, (e) => handler(e.payload));
+export const onTailnetPairing = (handler: (e: TailnetPairingEvent) => void): Promise<UnlistenFn> =>
+  listen<TailnetPairingEvent>(EVENT_TAILNET_PAIRING, (e) => handler(e.payload));
+export const onTailnetDevices = (handler: () => void): Promise<UnlistenFn> =>
+  listen(EVENT_TAILNET_DEVICES, () => handler());
+export const onTailnetHere = (handler: () => void): Promise<UnlistenFn> =>
+  listen(EVENT_TAILNET_HERE, () => handler());
+
+export const tailnetStatus = () => invoke<TailnetStatus>("tailnet_status");
+/** Sobe o nó (o boot já sobe com a flag ligada). */
+export const tailnetStart = () => invoke<TailnetStatus>("tailnet_start");
+export const tailnetStop = () => invoke<TailnetStatus>("tailnet_stop");
+export const tailnetDevices = () => invoke<TailnetDevice[]>("tailnet_devices");
+/** Revoga pelo portão: a ponte cai e as sessões que o aparelho abriu aqui morrem. */
+export const tailnetRevoke = (device: string) => invoke<boolean>("tailnet_revoke", { device });
+/** "Derrubar": as sessões que o aparelho abriu aqui morrem; ele segue pareado. */
+export const tailnetDropDevice = (device: string) => invoke<void>("tailnet_drop_device", { device });
+export const tailnetHere = () => invoke<TailnetHere[]>("tailnet_here");
+/** Abre a janela de pareamento deste lado; devolve o `attempt`. */
+export const tailnetPairOpen = () => invoke<number>("tailnet_pair_open");
+/** Disca o aparelho `host` (o `hostname` que a outra tela mostra) para parear. */
+export const tailnetPairDial = (host: string) => invoke<number>("tailnet_pair_dial", { host });
+/** Só depois do SAS (`phase: "sas"`). */
+export const tailnetPairConfirm = (attempt: number) =>
+  invoke<void>("tailnet_pair_confirm", { attempt });
+export const tailnetPairCancel = (attempt: number) =>
+  invoke<void>("tailnet_pair_cancel", { attempt });
+/** As sessões do daemon do aparelho pareado (a lista para "Abrir"). */
+export const tailnetDeviceSessions = (device: string) =>
+  invoke<RemoteSession[]>("tailnet_device_sessions", { device });
+/** "Sair do tailnet" (T7): logout, todos viram "parear de novo", o interruptor desliga. */
+export const tailnetLogout = () => invoke<TailnetStatus>("tailnet_logout");
+/** "Recomeçar lista" (T7), só depois de um `pairings_*`. */
+export const tailnetResetPairings = () => invoke<void>("tailnet_reset_pairings");
+/** O nome deste aparelho na tela; `null` = o do nó. */
+export const tailnetLabel = () => invoke<string | null>("tailnet_label");
+/** "Renomear": vazio apaga. Erro `tailnet.failed{reason: bad_label}`. */
+export const tailnetSetLabel = (label: string) =>
+  invoke<string | null>("tailnet_set_label", { label });
 
 /** Espelho de `remote::state` (tela do R1): consentimento e última conferência por Host. */
 export type RemoteConsent =
@@ -2583,10 +2807,14 @@ export const onBootFailed = (
 ): Promise<UnlistenFn> =>
   listen<BootFailure>("app://boot-failed", (e) => handler(e.payload));
 
+/** Só o layout desta janela: o core manda a cada janela o dela, com a sessão
+ * ativa dela (S3). */
 export const onLayoutChanged = (
   handler: (state: LayoutState) => void,
 ): Promise<UnlistenFn> =>
-  listen<LayoutState>("layout://changed", (e) => handler(e.payload));
+  getCurrentWebviewWindow().listen<LayoutState>("layout://changed", (e) =>
+    handler(e.payload),
+  );
 
 export type SubagentStatus = "starting" | "running" | "done";
 
@@ -2615,12 +2843,15 @@ export interface SubagentRun {
 
 export interface SubagentSnapshot {
   focused: string | null;
+  /** O detalhe acompanha a rodada (o core troca `focused` sozinho). */
+  following: boolean;
   subagents: SubagentRun[];
 }
 
 export interface SubagentsChanged {
   session_id: SessionId;
   focused: string | null;
+  following: boolean;
   subagents: SubagentRun[];
 }
 
@@ -2633,9 +2864,59 @@ export type TranscriptKind =
 export interface TranscriptEntry {
   seq: number;
   kind: TranscriptKind;
+  /** Resumo de uma linha (achatado e cortado). */
   text: string;
   tool_name?: string | null;
   ts?: string | null;
+  /** Casa o `tool_result` com o seu `tool_use`. */
+  tool_use_id?: string | null;
+  /** Argumento inteiro da ferramenta, redigido pelo core. */
+  detail?: string | null;
+  /** Diff de Edit/MultiEdit/Write, redigido pelo core. No `tool_use` vem
+   * montado do input; no `tool_result`, com número de linha. */
+  diff?: EntryDiff | null;
+  /** Cauda da saída (até 200 linhas), redigida pelo core. */
+  output_lines?: string[] | null;
+  /** Linhas da saída inteira, antes do teto. */
+  output_total?: number | null;
+  is_error?: boolean;
+  /** Lista de testes de um Bash que rodou um executor conhecido, montada
+   * pelo core da saída inteira já redigida. */
+  tests?: TestReport | null;
+  /** O Bash roda um executor de testes conhecido (a lista vem no fim). */
+  runs_tests?: boolean;
+}
+
+export interface TestReport {
+  /** `cargo`, `bun`, `vitest`, `jest`, `pytest` ou `go`. */
+  runner: string;
+  total: number;
+  passed: number;
+  failed: number;
+  duration?: string | null;
+  /** Quantos arquivos ou módulos rodaram; 0 quando não se sabe. */
+  groups_total: number;
+  /** Com falha primeiro; arquivo ou módulo, o que o executor der. O de
+   * nome vazio junta as falhas sem arquivo conhecido. */
+  groups: TestGroup[];
+}
+
+export interface TestGroup {
+  name: string;
+  passed?: number | null;
+  total?: number | null;
+  failed: number;
+  failures: { name: string; error?: string | null }[];
+}
+
+/** Cada linha começa com `+`, `-` ou espaço (contexto). */
+export interface EntryDiff {
+  lines: string[];
+  total: number;
+  added: number;
+  removed: number;
+  /** Número de linha de cada linha (só com o `structuredPatch`). */
+  numbers?: number[] | null;
 }
 
 export interface SubagentTranscript {
@@ -2696,6 +2977,25 @@ export const agentsDrawerTab = (sessionId: SessionId, tab: DrawerTab) =>
 /** Mouse em cima ou foco dentro da gaveta: o core adia o recolhimento. */
 export const agentsDrawerPresence = (sessionId: SessionId, present: boolean) =>
   invoke<void>("agents_drawer_presence", { sessionId, present });
+
+/** Mouse em cima ou foco dentro do detalhe do subagente: o core adia o
+ *  fechamento do fim da rodada. */
+export const agentsDetailPresence = (sessionId: SessionId, present: boolean) =>
+  invoke<void>("agents_detail_presence", { sessionId, present });
+
+/** Onde e com quê o subagente roda, pelo core (JSONL + git da pasta). */
+export interface SubagentContext {
+  model: string | null;
+  cwd: string | null;
+  folder: string | null;
+  is_worktree: boolean;
+  branch: string | null;
+  /** `null` na pasta do claude principal: ali a conta seria de todo mundo. */
+  changed_files: number | null;
+}
+
+export const subagentContext = (sessionId: SessionId, agentId: string) =>
+  invoke<SubagentContext>("subagent_context", { sessionId, agentId });
 
 export const subagentTranscript = (
   sessionId: SessionId,
@@ -2973,6 +3273,12 @@ export const onConfigPrefs = (
   handler: (prefs: Record<string, string>) => void,
 ): Promise<UnlistenFn> =>
   listen<Record<string, string>>("config://prefs", (e) => handler(e.payload));
+
+/** Aviso sobre o layout salvo no daemon (S2b-2b), em pt-BR, pronto para o toast. */
+export const onLayoutNotice = (
+  handler: (message: string) => void,
+): Promise<UnlistenFn> =>
+  listen<string>("layout://registry-notice", (e) => handler(e.payload));
 
 /** Avisos do `config.toml`, em pt-BR, prontos para o toast. */
 export const onConfigWarnings = (
@@ -3871,6 +4177,9 @@ export const lspSignature = (
 
 export const lspOpenExternal = (path: string, editor?: string) =>
   invoke<void>("lsp_open_external", { path, editor: editor ?? null });
+
+export const terminalOpenPathExternal = (id: SessionId, path: string, editor?: string) =>
+  invoke<void>("terminal_open_path_external", { id, path, editor: editor ?? null });
 
 export const lspManagedRegistry = () =>
   invoke<LspManagedCard[]>("lsp_managed_registry", {});

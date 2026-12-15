@@ -17,6 +17,7 @@ const REASONS: FailureReason[] = [
   "host_unresolved",
   "no_route",
   "unknown",
+  "dropped_by_owner",
 ];
 
 describe("failureCopy", () => {
@@ -272,5 +273,17 @@ describe("todo texto usado existe em pt-BR e en", () => {
     }
     const missing = [...keys].filter((k) => occurrences(k) !== 2);
     expect(missing).toEqual([]);
+  });
+});
+
+describe("derrubada lá (gate do T7b, C1)", () => {
+  test("o véu diz que o dono de lá derrubou e oferece Reconectar", () => {
+    expect(canoDisplay("dropped", { reason: "dropped_by_owner", detail: "" }, false)).toEqual({
+      kind: "overlay",
+      labelKey: "tailnetDroppedThere",
+      spinner: false,
+      retry: true,
+    });
+    expect(canoDisplay("dropped", null, false)).toMatchObject({ labelKey: "sshDropped" });
   });
 });

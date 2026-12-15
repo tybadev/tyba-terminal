@@ -53,6 +53,7 @@ import { toastError } from "@/lib/toast";
 import { getEffectiveBase, onEffectiveBaseChange } from "@/theme";
 import { lineDiff } from "@/lib/lineDiff";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
+import { localLinkTarget } from "@/lib/markdownUrl";
 import { HighlightedSource, MarkdownView } from "./MarkdownView";
 import { LspBanners, LspStatusChip, useLspStatus } from "./LspStatusUi";
 import { LoadingState } from "./ui/loading";
@@ -376,6 +377,20 @@ export function EditorTab({
     return () => window.removeEventListener("keydown", onKey);
   }, [active, save]);
 
+  // Link do markdown para outro arquivo da sessão abre aqui mesmo (markdown
+  // em modo leitura). Link externo, âncora sozinha e fora da raiz: nada.
+  const openMarkdownLink = useCallback(
+    (href: string) => {
+      const target = localLinkTarget(rel, href);
+      if (!target) return;
+      void openEditorTab(target, undefined, {
+        session: session.id,
+        preview: isMarkdownPath(target),
+      }).catch((e) => toastError(t("editorOpenError"), e));
+    },
+    [rel, session.id, t],
+  );
+
   const gotoDefinition = useCallback(
     async (loc: LspLocation) => {
       if (loc.in_root) {
@@ -633,7 +648,11 @@ export function EditorTab({
             {showSource ? (
               <HighlightedSource text={previewText ?? loaded.text} path={rel} dark={isDark} />
             ) : (
-              <MarkdownView text={previewText ?? loaded.text} dark={isDark} />
+              <MarkdownView
+                text={previewText ?? loaded.text}
+                dark={isDark}
+                onLink={openMarkdownLink}
+              />
             )}
           </div>
         )}

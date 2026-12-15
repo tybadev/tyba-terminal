@@ -6,6 +6,10 @@
 	<string>A program in TYBA wants to access files in your Desktop folder.</string>
 	<key>NSDocumentsFolderUsageDescription</key>
 	<string>A program in TYBA wants to access files in your Documents folder.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>A program in TYBA wants to access devices on your local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A program in TYBA wants to use your microphone.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
 	<string>A program in TYBA wants to access files in your Downloads folder.</string>
 	<key>NSNetworkVolumesUsageDescription</key>

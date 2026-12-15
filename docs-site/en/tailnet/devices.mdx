@@ -1,0 +1,126 @@
+---
+title: "Your devices over Tailscale"
+sidebarTitle: "Devices on the tailnet"
+description: "Experimental: pair the computers on your Tailscale account with a code and open one's sessions from the other, without SSH. How to turn it on, pair, see who is in a session, drop and revoke."
+---
+
+With the tailnet, TYBA on one of your computers opens sessions in TYBA on another of your computers, over [Tailscale](https://tailscale.com), without SSH and without opening a port to the internet. You pick up the desktop's work on the laptop, in the same tab, with the agent that was already running there.
+
+<Warning>
+**Experimental and off by default.** It may change between versions. **macOS and Linux only**; on Windows the section doesn't even show. Both computers need TYBA 2.1 open and on the tailnet.
+</Warning>
+
+## What this gives a device
+
+A paired device **sees the screen and types** in this computer's sessions, like an SSH key with no passphrase. Typing in a pane is running it; typing in a live agent's prompt makes the agent act with the permissions you already gave it. Pair only your own computers, and treat a lost or stolen device like a leaked key: [revoke](#revoke) it right away.
+
+That's why TYBA adds layers beyond Tailscale:
+
+- **Being on the tailnet grants access to nothing.** Only devices from **your** Tailscale account get in. Tagged nodes (a CI runner, a server), nodes shared from another tailnet and someone else's devices are refused before anything else.
+- **Each device is paired by hand**, with a 6-digit code you check on both screens.
+- **On top of Tailscale's WireGuard**, each connection uses a second layer of encryption with the keys pinned at pairing. Whoever controls the Tailscale coordinator can take the service down, but can't open a session or read the screen.
+- **The device doesn't run your commands.** A new session requested from there opens your login shell here, in your home folder, with TYBA's [guardrail](/en/security/risk-classification): a `claude` or `codex` typed there gets push to `main`/`master`, PR merge and PR approval refused just like here. It doesn't see Orbit sessions or the app's env.
+
+<Tip>
+Turn on [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) on your account. With it, not even the coordinator can add a new node to your tailnet without a signature from one of your devices.
+</Tip>
+
+## Turn it on
+
+1. In `~/.tyba/config.toml`, on both computers:
+
+   ```toml
+   [experimental]
+   tailnet = true
+   ```
+
+   TYBA picks up the change without a restart. Without this line, nothing of the tailnet runs: no process starts and nothing is written to disk.
+
+2. In **Settings → Integrations**, the **Tailscale** group (with the *Experimental* badge) shows up. Turn on **Join the tailnet**. The **Coordinator** is Tailscale's (`login.tailscale.com`), the only one accepted for now.
+
+3. The first time, TYBA shows the login link: **Open in browser** or **Copy**. Sign in with **your** Tailscale account. *"This link works like a password until you sign in: don't send it to anyone."* If your account requires approving new devices, the state stays at *Waiting for approval* until you approve it in the Tailscale console.
+
+With the node up, the group shows **This device**: the name, which you can change with **Rename**, the **Tailnet node**, the **Account**, when the **Login expires** and what is **Listening**: *one port, only inside the tailnet*. When it's off, nothing listens.
+
+{/* PRINT: tailnet-configuracoes — Settings › Integrations in the light theme, Tailscale group with the Experimental badge, "Join the tailnet" on and "Connected", This device card (name "studio", node "studio", account demo@example.com, coordinator login.tailscale.com, "Listening: one port, only inside the tailnet") and the Paired devices table with one device "laptop". Fictitious data.
+<Frame>![The Tailscale group in Settings](/images/v2/tailnet-configuracoes.png)</Frame> */}
+
+When the login expires, no device connects until you click **Sign in again**. Pairings still hold.
+
+## Pair two devices
+
+Call **A** the computer whose sessions you want to open and **B** the computer you'll open them from. Both are already on the tailnet.
+
+<Steps>
+  <Step title="On A, open the pairing window">
+    In **Settings → Integrations → Tailscale**, click **Pair a device** and then **Open 2-min window**. The screen shows A's node name. The window stays open for 2 minutes and accepts **a single attempt**: outside it, A doesn't even answer pairing requests.
+  </Step>
+  <Step title="On B, ask to pair">
+    On the **Connections** screen, click **Pair device**, type A's **Node name** and click **Pair with …**.
+  </Step>
+  <Step title="Check the code on both screens">
+    Both screens show **Check the code** with 6 digits. If they're **the same**, click **Confirm** on both. If they differ, cancel: someone may be trying to pass as one of the devices.
+  </Step>
+</Steps>
+
+Each side records the other: once paired, either one can open sessions on the other. The window only decides who answers the request that time.
+
+If it fails, the screen says why: the window closed, it was already used, the device belongs to another account, it's a tagged or shared node. Nothing is saved until both confirm.
+
+## Open a session on the other device
+
+On B, the **Connections** screen gets the **Tailscale · your devices** group, with a card per paired device. **Connect** (or **Open**, when a tab is already linked to it) shows **Sessions on …**:
+
+- **Open there**: A's live sessions, with name and size. Opening one brings the same screen and the same process, including the agent running in it;
+- **New**: a new shell in A's home folder.
+
+The session opens as a tab here. A's Orbit sessions don't show up.
+
+{/* PRINT: tailnet-abrir — "Sessions on studio" dialog on the Connections screen: "Open there" with two sessions (claude in ~/tyba-service, zsh) and the line "New · shell in the home folder there". Fictitious data.
+<Frame>![The dialog with the other device's sessions](/images/v2/tailnet-abrir.png)</Frame> */}
+
+To list and read the other device's sessions from the terminal, the [TYBA CLI](/en/agent/cli) has `tyba hosts` and `-S` on `ls`, `capture`, `wait` and `events`, read only. `-S` only reads a device that also has `sessions_in_daemon = true` in the `[experimental]` section (see [Sessions that keep running](/en/terminal/sessions-keep-running)); the tabs from the **Connections** screen don't depend on it.
+
+## Who's here
+
+On A, you always know when a device is in one of your sessions:
+
+- the pane shows the bar *"… is in this session: it sees the screen and can type."*, with the time it joined and the **Drop** button. It doesn't go away while the device is there;
+- the tab bar shows the **… here** pill. Clicking it opens **Who's here**: each device, since when and in how many sessions, with **Drop**.
+
+## Drop or revoke
+
+They are different things, and the difference matters:
+
+| | **Drop** | **Revoke** |
+| --- | --- | --- |
+| Where | The pane's bar and **Who's here** | **Settings → Integrations → Tailscale → Paired devices**, or the card menu in **Connections** |
+| Its connection | Drops now | Drops now |
+| Sessions it opened here | **Stay open** | Are **closed** |
+| The pairing | **Holds**: it can come back with **Reconnect** | Is gone: the only way back is pairing again |
+
+<Warning>
+**Drop doesn't get anyone out.** It cuts that device's connection now, but the device stays paired and can connect again. Use it to end a visit of your own (the laptop left the tab open). If the device was lost, stolen, or you don't recognize the connection, **revoke** it, and also remove its node in the Tailscale console.
+</Warning>
+
+### Revoke
+
+**Revoke** erases the device's key and drops its connection right away. The confirmation says how many sessions it opened are closed, and which. Your own sessions it was only watching stay open.
+
+TYBA doesn't touch your Tailscale account: revoking here doesn't take the node off the tailnet. Remove the node in the Tailscale console so it stops talking to any of your devices.
+
+### Leave the tailnet
+
+**Leave the tailnet** erases this computer's node identity. Connected devices drop right away, the sessions they opened here are closed (yours stay), and every paired device is marked *needs pairing again*: when you join again the node changes, and each one pairs again. If you're not coming back, remove the node in the Tailscale console.
+
+## Limits
+
+- At most **64 paired devices**.
+- Only Tailscale as the coordinator, for now. No Headscale yet.
+- TYBA on the other side has to be open and on the tailnet.
+
+## See also
+
+- [Sessions in the host daemon](/en/ssh/host-daemon): the same kind of session that keeps running, on a Linux server over SSH
+- [The guardrail](/en/security/risk-classification): what applies in sessions opened over the tailnet
+- [User configuration](/en/reference/user-config): the `~/.tyba/config.toml`

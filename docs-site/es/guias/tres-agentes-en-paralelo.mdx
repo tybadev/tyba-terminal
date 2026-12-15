@@ -70,18 +70,22 @@ Cada sesión aislada es un workspace. En la barra lateral, la parte **Agents** m
 
 No necesitas quedarte mirando. Cuando uno de ellos pide permiso o termina el turno, sale un aviso del sistema y un ítem en el Inbox, con **Go** al panel. La respuesta siempre va en el prompt del propio agente. Ver [Notificaciones](/es/agente/notificaciones).
 
-Desde la terminal, `tyba ls` muestra el mismo cuadro, con el título de la task como nombre del workspace y del panel. La CLI imprime los estados en portugués:
+Desde la terminal, `tyba ls` muestra el mismo cuadro, con el título de la task como nombre de la sesión y del panel:
 
 ```bash
 tyba ls
-loja (ativa)
-    1  4c1d9e20  zsh  [shell]
-cupom de desconto
-    2  5b2e81f0  cupom de desconto  [agent]  claude · rodando
-página de pedidos
-    3  9c47d3a1  página de pedidos  [agent]  claude · esperando você
-testes do carrinho
-    4  e06f2b44  testes do carrinho  [agent]  claude · parado
+session loja  a3f01c  (active)
+  tab 1  zsh  7d2b90  (active)
+    pane  1  4c1d9e20  zsh  [shell]
+session cupom de desconto  e18b42
+  tab 1  cupom de desconto  0c5a1f  (active)
+    pane  2  5b2e81f0  cupom de desconto  [agent]  claude · running
+session página de pedidos  52c9d7
+  tab 1  página de pedidos  b4e630  (active)
+    pane  3  9c47d3a1  página de pedidos  [agent]  claude · waiting for you
+session testes do carrinho  f6a0e3
+  tab 1  testes do carrinho  2e97c8  (active)
+    pane  4  e06f2b44  testes do carrinho  [agent]  claude · idle
 ```
 
 ## Revisar el diff de cada uno

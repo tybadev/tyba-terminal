@@ -88,3 +88,23 @@ describe("ícone nas abas de terminal", () => {
     expect(html({ ...tab(1), root: null, view: "connections" })).toBe("");
   });
 });
+
+describe("ícone nas abas do tailnet (T4)", () => {
+  const remote = (host: string, connection: string): Session =>
+    ({ ...session("s1"), kind: { type: "remote", host_id: host }, connection }) as unknown as Session;
+  const icon = (s: Session, visited?: ReadonlySet<string>) =>
+    renderToStaticMarkup(<>{tabIcon(tab(1), new Map([["s1", s]]), { "host-1": "green" }, undefined, visited)}</>);
+
+  test("aparelho do tailnet: o computador azul, apagado sem conexão; SSH segue com o servidor", () => {
+    expect(icon(remote("tailnet:ab", "live"))).toContain("text-tyba-blue");
+    expect(icon(remote("tailnet:ab", "dropped"))).toContain("text-tyba-text-faint");
+    expect(icon(remote("host-1", "live"))).toContain("var(--tyba-green)");
+  });
+
+  test("um aparelho nesta sessão vira o laptop azul; fora dela, nada muda", () => {
+    const laptop = icon(session("s1"), new Set(["s1"]));
+    expect(laptop).toContain("text-tyba-blue");
+    expect(isShell(laptop)).toBe(false);
+    expect(isShell(icon(session("s1"), new Set(["s9"])))).toBe(true);
+  });
+});

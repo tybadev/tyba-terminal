@@ -296,15 +296,32 @@ fn inbox(app: &AppHandle, host_id: &str, id: SessionId, settled: Settled) {
     std::thread::spawn(move || notify(&app, &host_id, id, &notice));
 }
 
+/// O nome do Host de uma sessão: o alias do cadastro, ou o nome do
+/// aparelho pareado quando o `host_id` é do tailnet (`tailnet:…`, T7), que
+/// não está no cadastro.
+fn host_label(
+    app: &AppHandle,
+    store: &crate::session::store::Store,
+    host_id: &str,
+) -> Option<String> {
+    if crate::remote::link::is_tailnet_id(host_id) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return crate::tailnet::commands::device_name(app, host_id);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return None;
+    }
+    let _ = app;
+    store
+        .load_hosts()
+        .ok()?
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .map(|h| h.alias)
+}
+
 fn notify(app: &AppHandle, host_id: &str, id: SessionId, notice: &Notice) {
     let state = app.state::<crate::AppState>();
-    let host = state
-        .store
-        .load_hosts()
-        .ok()
-        .and_then(|hosts| hosts.into_iter().find(|h| h.id == host_id))
-        .map(|h| h.alias)
-        .unwrap_or_else(|| "host".into());
+    let host = host_label(app, &state.store, host_id).unwrap_or_else(|| "host".into());
     let session = state.sessions.get(id).map(|s| s.title).unwrap_or_default();
     let (kind, title, body) = notice_text(notice, &host, &session);
     crate::agent::session::notify_native_shown(

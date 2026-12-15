@@ -79,6 +79,8 @@ URLs in the output become links. **`⌘`+click** (`Ctrl`+click on Windows and Li
 
 File paths become links too — `src/app.tsx`, `./lib/db.rs:12`. The same `⌘`+click opens the file in the [Files screen](/en/files/panel), at that line. To turn it off, use **Settings → Integrations → Editor → ⌘-click opens inside TYBA** (`Ctrl-click` outside macOS).
 
+An **absolute** path outside the session folder (`/tmp/build.log`, a file from another project) doesn't fit in the Files screen. In that case the file opens in your external editor — the one in **Settings → Integrations → Editor → Open files in** or, with none chosen, macOS's default text editor (on Windows and Linux, pick an editor there) — and a notice says *File outside the session folder: opened in the external editor*. It always opens **as text**: a script or `.app` left at that path is never run by the click. A relative path never leaves the session folder, and in an SSH session an outside path doesn't open, because it belongs to the other host.
+
 <Warning>
 Only `http://` and `https://` open. Any other scheme — `file:`, `javascript:`, a custom protocol someone planted in the output — is **silently ignored**. A URL with embedded credentials (`https://user:password@host`) doesn't open either.
 

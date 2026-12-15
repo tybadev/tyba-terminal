@@ -34,6 +34,8 @@ use crate::session::{Session, SessionId};
 /// Quanto cabe na fila de UMA conexão antes de fechá-la: o cliente que não
 /// lê não segura memória do app.
 pub const BACKLOG_BYTES: usize = 1024 * 1024;
+/// O `reason` do `closed` quando o aparelho do `events -S` some (S6b).
+pub const REMOTE_LOST: &str = "host_lost";
 /// Quantos `tyba events` ao mesmo tempo. Cada um prende uma das vagas do
 /// socket ([`super::server`]); sobram vagas para `ls`, `run` e companhia.
 pub const MAX_SUBSCRIBERS: usize = 8;
@@ -47,6 +49,10 @@ const MAX_UNPLACED: usize = 256;
 pub enum Event {
     PaneOpened {
         pane: String,
+        /// A sessão (id) onde o pane abriu.
+        #[serde(default)]
+        session: String,
+        /// Obsoleto: o mesmo que `session`.
         workspace: String,
         label: String,
         kind: String,
@@ -55,13 +61,17 @@ pub enum Event {
     PaneClosed {
         pane: String,
     },
-    /// O pane trocou de workspace ou de lugar na ordem da tela (zoom não
-    /// conta: não muda a ordem). `after` é o pane logo antes dele no
-    /// workspace (`null` = o primeiro); `position` é a do `ls` depois da
+    /// O pane trocou de sessão ou de lugar na ordem da tela (zoom não
+    /// conta: não muda a ordem). `after` é o pane logo antes dele na
+    /// sessão (`null` = o primeiro); `position` é a do `ls` depois da
     /// mudança. Sai o mínimo que explica a ordem nova: numa troca de dois
     /// panes vizinhos, um evento só basta.
     PaneMoved {
         pane: String,
+        /// A sessão (id) onde o pane ficou.
+        #[serde(default)]
+        session: String,
+        /// Obsoleto: o mesmo que `session`.
         workspace: String,
         after: Option<String>,
         position: usize,
@@ -94,6 +104,7 @@ pub fn diff(before: &Listing, after: &Listing) -> Vec<Event> {
         let Some((_, o)) = old.iter().find(|(_, o)| o.id == pane.id) else {
             events.push(Event::PaneOpened {
                 pane: pane.id.clone(),
+                session: workspace.clone(),
                 workspace: workspace.clone(),
                 label: pane.label.clone(),
                 kind: pane.kind.clone(),
@@ -109,6 +120,7 @@ pub fn diff(before: &Listing, after: &Listing) -> Vec<Event> {
                 .map(|(_, p)| p.id.clone());
             events.push(Event::PaneMoved {
                 pane: pane.id.clone(),
+                session: workspace.clone(),
                 workspace: workspace.clone(),
                 after,
                 position: pane.position,
@@ -174,17 +186,17 @@ pub fn render(event: &Event) -> String {
     };
     let agent = |a: &Option<AgentEntry>| match a {
         Some(a) => format!("{} · {}", a.name, super::state_label(a.state.as_deref())),
-        None => "sem agente".into(),
+        None => "no agent".into(),
     };
     match event {
         Event::PaneOpened {
             pane, label, kind, ..
-        } => format!("abriu    {}  {label}  [{kind}]", short(pane)),
-        Event::PaneClosed { pane } => format!("fechou   {}", short(pane)),
+        } => format!("opened   {}  {label}  [{kind}]", short(pane)),
+        Event::PaneClosed { pane } => format!("closed   {}", short(pane)),
         Event::PaneMoved { pane, position, .. } => {
-            format!("moveu    {}  → posição {position}", short(pane))
+            format!("moved    {}  → position {position}", short(pane))
         }
-        Event::Agent { pane, agent: a } => format!("agente   {}  {}", short(pane), agent(a)),
+        Event::Agent { pane, agent: a } => format!("agent    {}  {}", short(pane), agent(a)),
     }
 }
 
@@ -203,15 +215,14 @@ pub fn apply(listing: &mut Listing, event: &Event) {
             label,
             kind,
             agent,
+            ..
         } => {
             let index = match listing.workspaces.iter().position(|w| &w.id == workspace) {
                 Some(i) => i,
                 None => {
                     listing.workspaces.push(WorkspaceEntry {
                         id: workspace.clone(),
-                        name: String::new(),
-                        active: false,
-                        panes: Vec::new(),
+                        ..Default::default()
                     });
                     listing.workspaces.len() - 1
                 }
@@ -219,6 +230,7 @@ pub fn apply(listing: &mut Listing, event: &Event) {
             listing.workspaces[index].panes.push(PaneEntry {
                 id: pane.clone(),
                 position: 0,
+                tab: String::new(),
                 label: label.clone(),
                 kind: kind.clone(),
                 agent: agent.clone(),
@@ -229,6 +241,7 @@ pub fn apply(listing: &mut Listing, event: &Event) {
             workspace,
             after,
             position,
+            ..
         } => {
             let mut entry = None;
             for ws in &mut listing.workspaces {
@@ -243,9 +256,7 @@ pub fn apply(listing: &mut Listing, event: &Event) {
                 None => {
                     listing.workspaces.push(WorkspaceEntry {
                         id: workspace.clone(),
-                        name: String::new(),
-                        active: false,
-                        panes: Vec::new(),
+                        ..Default::default()
                     });
                     listing.workspaces.len() - 1
                 }
@@ -267,7 +278,7 @@ pub fn apply(listing: &mut Listing, event: &Event) {
     }
 }
 
-fn event_type(event: &Event) -> &'static str {
+pub fn event_type(event: &Event) -> &'static str {
     match event {
         Event::PaneOpened { .. } => "pane_opened",
         Event::PaneClosed { .. } => "pane_closed",
@@ -347,6 +358,11 @@ pub struct Snapshot {
     /// O último `seq` que o snapshot já inclui (0: é o primeiro quadro).
     pub through_seq: u64,
     pub listing: Listing,
+    /// Com `-S` (S6b): o aparelho de onde vêm os eventos, como o app o
+    /// resolveu. A CLI só aceita o `events -S` com ele: um app anterior
+    /// ignora o `server` e mandaria os eventos desta máquina.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<super::HostRef>,
 }
 
 fn layout_sessions(layout: &LayoutState) -> HashSet<SessionId> {
@@ -555,7 +571,7 @@ impl Hub {
     ) -> Result<(Arc<Subscriber>, u64, Snapshot), &'static str> {
         let mut inner = self.inner.lock();
         if inner.subscribers.len() >= MAX_SUBSCRIBERS {
-            return Err("muitos `tyba events` abertos; feche algum e tente de novo");
+            return Err("too many `tyba events` open; close one and try again");
         }
         // Layout mais velho que o do hub (um `emit_layout` chegou entre a
         // leitura e o lock) é descartado aqui dentro.
@@ -572,6 +588,7 @@ impl Hub {
         let snapshot = Snapshot {
             through_seq: 0,
             listing: inner.listing.clone(),
+            host: None,
         };
         Ok((sub, inner.revision, snapshot))
     }
@@ -629,12 +646,20 @@ enum Ended {
 }
 
 /// Roda até o app fechar (sai com 4) ou a saída fechar (`| head`: sai com 0).
-pub fn watch(socket: &Path, json: bool, out: &mut impl Write, err: &mut impl Write) -> i32 {
+/// Com `server` (`-S`, S6b), os eventos são os do aparelho pareado, que o
+/// app relê pelo tailnet; o primeiro quadro tem de dizer de que aparelho.
+pub fn watch(
+    socket: &Path,
+    json: bool,
+    server: Option<&str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
     let mut known: Option<Listing> = None;
     loop {
-        match watch_once(socket, json, &mut known, out, err) {
+        match watch_once(socket, json, server, &mut known, out, err) {
             Ended::Reread => {
-                let _ = writeln!(err, "tyba: a fila de eventos encheu; relendo o estado");
+                let _ = writeln!(err, "tyba: the event queue filled up; rereading the state");
             }
             Ended::Exit(code) => return code,
         }
@@ -650,6 +675,7 @@ fn fail(err: &mut impl Write, code: i32, message: &str) -> Ended {
 fn watch_once(
     socket: &Path,
     json: bool,
+    server: Option<&str>,
     known: &mut Option<Listing>,
     out: &mut impl Write,
     err: &mut impl Write,
@@ -659,6 +685,7 @@ fn watch_once(
     let request = super::ControlRequest {
         v: super::PROTOCOL_VERSION,
         op: "events".into(),
+        server: server.map(String::from),
         ..Default::default()
     };
     let stream = match super::open_request(socket, &request, None) {
@@ -676,7 +703,11 @@ fn watch_once(
     };
     let mut line = String::new();
     if !matches!(read_line(&mut line), Ok(n) if n > 0) {
-        return fail(err, EXIT_FAILURE, "o TYBA fechou a conexão sem responder");
+        return fail(
+            err,
+            EXIT_FAILURE,
+            "TYBA closed the connection without answering",
+        );
     }
     let first: serde_json::Value = match serde_json::from_str(line.trim_end()) {
         Ok(v) => v,
@@ -684,7 +715,7 @@ fn watch_once(
             return fail(
                 err,
                 EXIT_FAILURE,
-                &format!("resposta inválida do TYBA: {e}"),
+                &format!("invalid response from TYBA: {e}"),
             )
         }
     };
@@ -696,13 +727,13 @@ fn watch_once(
                 return fail(
                     err,
                     EXIT_FAILURE,
-                    &format!("resposta inválida do TYBA: {e}"),
+                    &format!("invalid response from TYBA: {e}"),
                 )
             }
         };
         let message = response
             .error
-            .unwrap_or_else(|| "o TYBA recusou o pedido".into());
+            .unwrap_or_else(|| "TYBA refused the request".into());
         return fail(err, response.code.unwrap_or(EXIT_FAILURE), &message);
     }
     let (snapshot, revision) = match serde_json::from_value::<Frame>(first) {
@@ -713,12 +744,18 @@ fn watch_once(
                     return fail(
                         err,
                         EXIT_FAILURE,
-                        &format!("resposta inválida do TYBA: {e}"),
+                        &format!("invalid response from TYBA: {e}"),
                     )
                 }
             }
         }
-        _ => return fail(err, EXIT_FAILURE, "o TYBA não começou pelo estado"),
+        _ => return fail(err, EXIT_FAILURE, "TYBA did not start with the state"),
+    };
+    // Com `-S`, a origem vem do primeiro quadro: sem ela, quem respondeu é
+    // um app anterior à S6b, e os eventos seriam os desta máquina.
+    let host = match (server, &snapshot.host) {
+        (Some(_), None) => return fail(err, EXIT_FAILURE, super::SERVER_UNSUPPORTED),
+        (_, host) => host.clone(),
     };
     let write = |out: &mut dyn Write, event: &Event, seq: Option<u64>, revision: u64| {
         writeln!(out, "{}", line_of(event, json, seq, revision)).and_then(|_| out.flush())
@@ -735,27 +772,39 @@ fn watch_once(
         // No stderr: o stdout do `--json` fica só com eventos. Sem isto o
         // bloco parece travado até a primeira mudança.
         None => {
-            let _ = writeln!(err, "observando o TYBA… (Ctrl-C para sair)");
+            let _ = writeln!(err, "watching TYBA… (Ctrl-C to stop)");
         }
     }
     let listing = known.insert(snapshot.listing);
     let mut last_seq = snapshot.through_seq;
     loop {
         if !matches!(read_line(&mut line), Ok(n) if n > 0) {
-            return fail(err, super::EXIT_NOT_RUNNING, "o TYBA fechou");
+            return fail(err, super::EXIT_NOT_RUNNING, "TYBA closed");
         }
         let frame: Frame = match serde_json::from_str(line.trim_end()) {
             Ok(f) => f,
-            Err(e) => return fail(err, EXIT_FAILURE, &format!("evento inválido do TYBA: {e}")),
+            Err(e) => return fail(err, EXIT_FAILURE, &format!("invalid event from TYBA: {e}")),
         };
         if frame.seq != last_seq + 1 {
-            return fail(err, EXIT_FAILURE, "evento fora de ordem; rode de novo");
+            return fail(err, EXIT_FAILURE, "event out of order; run again");
         }
         last_seq = frame.seq;
         if frame.kind == "closed" {
             return match frame.payload.get("reason").and_then(|r| r.as_str()) {
                 Some("backlog") => Ended::Reread,
-                _ => fail(err, super::EXIT_NOT_RUNNING, "o TYBA fechou"),
+                // O aparelho do `-S` parou de responder (S6b).
+                Some(REMOTE_LOST) => {
+                    let name = host
+                        .as_ref()
+                        .map(|h| h.name.clone().unwrap_or_else(|| h.id.clone()))
+                        .unwrap_or_default();
+                    fail(
+                        err,
+                        EXIT_FAILURE,
+                        &format!("lost the connection to {}", super::printable(&name)),
+                    )
+                }
+                _ => fail(err, super::EXIT_NOT_RUNNING, "TYBA closed"),
             };
         }
         // Tipo que um app mais novo inventou: pula, não derruba o fluxo.
@@ -773,6 +822,7 @@ fn watch_once(
 fn watch_once(
     _socket: &Path,
     _json: bool,
+    _server: Option<&str>,
     _known: &mut Option<Listing>,
     _out: &mut impl Write,
     err: &mut impl Write,
@@ -780,6 +830,6 @@ fn watch_once(
     fail(
         err,
         EXIT_FAILURE,
-        "a CLI do TYBA ainda não existe neste sistema (só Linux e macOS)",
+        "the TYBA CLI is not available on this system yet (Linux and macOS only)",
     )
 }

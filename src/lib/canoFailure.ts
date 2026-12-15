@@ -47,6 +47,11 @@ const COPY: Record<FailureReason, FailureCopy> = {
     hintKey: "canoFailUnknownHint",
     tone: "warning",
   },
+  dropped_by_owner: {
+    titleKey: "tailnetDroppedThere",
+    hintKey: "tailnetDroppedThereHint",
+    tone: "warning",
+  },
 };
 
 export const failureCopy = (reason: FailureReason): FailureCopy =>
@@ -96,7 +101,15 @@ export const canoDisplay = (
     };
   }
   if (connection === "dropped") {
-    return { kind: "overlay", labelKey: "sshDropped", spinner: false, retry: true };
+    // O dono do aparelho de lá derrubou (gate do T7b, C1): não religa
+    // sozinha; o véu diz isso e oferece "Reconectar".
+    const held = failure?.reason === "dropped_by_owner";
+    return {
+      kind: "overlay",
+      labelKey: held ? "tailnetDroppedThere" : "sshDropped",
+      spinner: false,
+      retry: true,
+    };
   }
   if (connection === "failed") {
     return {

@@ -4,7 +4,7 @@
 
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
-import { handle, setup, state } from "./core";
+import { PREFS, handle, setup, state } from "./core";
 import { SCENARIO_SETUP, runScenario } from "./scenarios";
 
 const params = new URLSearchParams(location.search);
@@ -19,6 +19,8 @@ state.theme = params.get("theme") === "light" ? "light" : "dark";
 localStorage.clear();
 // A Aparência do quadro está no Sistema (dois terminais, claro e escuro).
 if (screen === "settings-appearance") state.mode = "system";
+// O FocusHUD sai desligado por padrão: os quadros dele ligam a chave.
+if (screen.startsWith("focus-hud")) PREFS["pref.focus_hud"] = "on";
 localStorage.setItem("tyba.theme", state.mode ?? state.theme);
 localStorage.setItem("tyba.theme.migrated", "1");
 if (state.font) localStorage.setItem("tyba.font", state.font);

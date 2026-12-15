@@ -135,6 +135,12 @@ Color and group belong to the workspace only — the tab neither inherits nor ha
 
 Creating a group means typing a name that doesn't exist yet in *New group…*. **An empty name removes it from the group.**
 
+### Several windows
+
+`⌘⇧N` / `Ctrl+Alt+Shift+N` opens another window. Both sidebars list the same workspaces, but **each window shows its own active workspace**: clicking a workspace in the sidebar switches only the window you clicked in. The new window starts on the workspace of the one that opened it and goes its own way from there.
+
+Two windows on the same workspace show the same content; the terminal size follows the focused window. If the workspace a window shows is closed (there or in another window), it moves to the neighbour.
+
 ## The side panel
 
 One panel per workspace that opens **over the tabs**, sliding in from the right — not inside a tab. What takes that spot:
@@ -147,7 +153,7 @@ One panel per workspace that opens **over the tabs**, sliding in from the right 
 | **Docker** | Header icon (only with Docker) |
 | **Services and ports** | Header icon |
 | **Agents** (the queue of who's waiting) | The *Agents* label in the sidebar, or `⌘⇧A` / `Ctrl+Alt+Shift+A` |
-| A **subagent**'s detail | Clicking a subagent in the session drawer |
+| A **subagent**'s detail | Opens on its own when a round of [subagents](/en/agent/subagents) starts, or click a subagent in the session drawer |
 
 <Note>
 It's **one per workspace**. Opening another replaces what's there; the ones that belong to a session close when it ends.

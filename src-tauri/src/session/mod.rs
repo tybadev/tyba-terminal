@@ -326,6 +326,15 @@ pub struct Session {
     /// Fixo na criação. Só memória: o que está no banco é sempre da grade.
     #[serde(skip)]
     pub owner: SessionOwner,
+    /// Perfil de conta em que a sessão nasceu ([`crate::account_profile`]).
+    /// Não troca: `cd` não muda, editar o perfil não mexe em sessão aberta.
+    /// Gravado, para a sessão restaurada manter a marca.
+    #[serde(default)]
+    pub profile: Option<crate::account_profile::ProfileRef>,
+    /// A conta que esta aba de login entra (`claude`, `codex`, `gh`), para a
+    /// faixa da aba. Gravado com `profile`.
+    #[serde(default)]
+    pub login_for: Option<String>,
 }
 
 /// Liga `waiting_since_ms` quando a sessão passa a esperar o dono (pelo
@@ -389,6 +398,70 @@ pub struct CreateSessionOpts {
     /// diff sem nenhuma validação.
     #[serde(skip)]
     pub prepared_worktree: Option<(crate::worktree::Worktree, PathBuf)>,
+    /// Perfil escolhido pelo core (aba de login, shell restaurado). `None`:
+    /// resolve pela pasta, ou herda da sessão de origem no split. Nunca vem
+    /// do webview.
+    #[serde(skip)]
+    pub account_profile: Option<ProfilePick>,
+}
+
+/// O perfil fixo de uma sessão nova: `id: None` é "sem perfil".
+#[derive(Debug, Clone, Default)]
+pub struct ProfilePick {
+    pub id: Option<String>,
+    pub login_for: Option<String>,
+}
+
+/// O perfil de uma sessão nova feita a partir de `origin` (split, reabrir a
+/// aba, `tyba run --split`): o dela, sem a marca de login. Origem sem perfil
+/// dá sessão sem perfil — não resolve pela pasta.
+pub fn inherited_profile(origin: Option<&Session>) -> ProfilePick {
+    ProfilePick {
+        id: origin
+            .and_then(|s| s.profile.as_ref())
+            .map(|p| p.id.clone()),
+        login_for: None,
+    }
+}
+
+/// O perfil do shell novo: o escolhido pelo core; no split, o da sessão de
+/// origem (`split_origin`: `Some` quando há origem, com a sessão se ela
+/// ainda existe); senão `None`, que resolve pela pasta.
+pub(crate) fn shell_profile_pick(
+    explicit: Option<ProfilePick>,
+    split_origin: Option<Option<Session>>,
+) -> Option<ProfilePick> {
+    explicit.or_else(|| split_origin.map(|origin| inherited_profile(origin.as_ref())))
+}
+
+impl Session {
+    /// Há um agente na frente do pane: a sessão é de agente, a tela mostra um
+    /// (palpite do observador, o mesmo da lateral) ou o hook diz que há turno
+    /// aberto ou espera do dono. Na dúvida conta como agente: matar um
+    /// agente é pior que deixar um shell sem reabrir.
+    pub fn has_foreground_agent(&self) -> bool {
+        matches!(self.kind, SessionKind::Agent { .. })
+            || self.observed.is_some()
+            || self.turn_open
+            || matches!(self.status, SessionStatus::AwaitingInput { .. })
+    }
+}
+
+/// O perfil que o registro grava: o que o spawn marcou; sem marca (religar
+/// no daemon, host), o que a sessão já tinha — ela não troca de perfil.
+fn mark_or_previous(mark: Option<ProfileMark>, previous: Option<&Session>) -> ProfileMark {
+    mark.unwrap_or_else(|| ProfileMark {
+        profile: previous.and_then(|s| s.profile.clone()),
+        login_for: previous.and_then(|s| s.login_for.clone()),
+    })
+}
+
+/// O perfil que o spawn aplicou, esperando o `register_spawned` gravar na
+/// sessão.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProfileMark {
+    pub profile: Option<crate::account_profile::ProfileRef>,
+    pub login_for: Option<String>,
 }
 
 /// O `on_exit` de uma sessão remota que pode chegar antes do registro dela
@@ -474,6 +547,10 @@ pub struct SessionManager {
     /// `SessionManager` nasce antes do `AppState` — e porque o construtor é o
     /// mesmo que os testes de outros módulos usam.
     host_queries: OnceLock<crate::ssh::query::SharedHostQueries>,
+    /// Os painéis de arquivos remotos (um `ssh -s sftp` cada), ligados no boot
+    /// como os canais: a sessão SSH que morre leva o painel dela junto, por
+    /// qualquer caminho que a feche.
+    remote_files: OnceLock<crate::files::remote::SharedRemoteFiles>,
     /// Quem encerra a sessão que fecha sem PTY no pool ([`Self::on_orphaned`]).
     orphaned: OnceLock<Orphaned>,
     /// M6-B: o token de cada pane (`TYBA_PANE_TOKEN`). O plugin do Claude
@@ -493,6 +570,12 @@ pub struct SessionManager {
     /// com teto: só ids de PTY anexado chegam (o cliente confere), e o que
     /// não for adotado em [`PENDING_REMOTE_AGENT_TTL`] cai.
     pending_remote_agent: parking_lot::Mutex<HashMap<SessionId, PendingRemoteAgent>>,
+    /// Ver [`ProfileMark`].
+    profile_marks: parking_lot::Mutex<HashMap<SessionId, ProfileMark>>,
+    /// Quando o processo de cada sessão subiu nesta execução; `None` = religado
+    /// do daemon, subiu antes dela. Só memória: é o que diz quais panes ficaram
+    /// sem o acesso total ao disco liberado depois (ver [`crate::permissions`]).
+    spawned_at: parking_lot::Mutex<HashMap<SessionId, Option<std::time::Instant>>>,
 }
 
 /// Quanto o `Agent` de uma sessão ainda não registrada espera pelo registro.
@@ -581,11 +664,14 @@ impl SessionManager {
             store,
             canos: parking_lot::Mutex::new(HashMap::new()),
             host_queries: OnceLock::new(),
+            remote_files: OnceLock::new(),
             orphaned: OnceLock::new(),
             pane_tokens: parking_lot::Mutex::new(HashMap::new()),
             turns: Default::default(),
             elsewhere: Default::default(),
             pending_remote_agent: Default::default(),
+            profile_marks: Default::default(),
+            spawned_at: Default::default(),
         }
     }
 
@@ -617,6 +703,10 @@ impl SessionManager {
 
     pub fn attach_host_queries(&self, queries: crate::ssh::query::SharedHostQueries) {
         let _ = self.host_queries.set(queries);
+    }
+
+    pub fn attach_remote_files(&self, panels: crate::files::remote::SharedRemoteFiles) {
+        let _ = self.remote_files.set(panels);
     }
 
     /// Desligado por padrão: trocar o dono da linha de comando é uma mudança
@@ -652,6 +742,31 @@ impl SessionManager {
             .flatten()
             .map(|v| v != "off")
             .unwrap_or(true)
+    }
+
+    /// O perfil que vale para um spawn local: o escolhido (`pick`), senão o
+    /// da pasta `folder`. Banco que não lê = sem perfil.
+    pub(crate) fn account_profile_for(
+        &self,
+        pick: Option<&ProfilePick>,
+        folder: &Path,
+    ) -> Option<crate::account_profile::AccountProfile> {
+        let profiles = self.store.load_account_profiles().ok()?;
+        match pick {
+            Some(pick) => {
+                let id = pick.id.as_deref()?;
+                profiles.into_iter().find(|p| p.id == id)
+            }
+            None => {
+                let home = cwd::home()?;
+                crate::account_profile::resolve::resolve(&profiles, folder, &home).cloned()
+            }
+        }
+    }
+
+    /// Guarda o perfil aplicado no spawn de `id` para o registro da sessão.
+    pub(crate) fn mark_profile(&self, id: SessionId, mark: ProfileMark) {
+        self.profile_marks.lock().insert(id, mark);
     }
 
     pub fn create_shell_session(
@@ -718,6 +833,25 @@ impl SessionManager {
             cmd.env(k, v);
         }
 
+        // Perfil de conta: o escolhido pelo core, o da sessão de origem no
+        // split, ou o da pasta (a do repo, no worktree). Também antes do env
+        // do TYBA: nenhum nome dele é aceito no perfil.
+        let pick = shell_profile_pick(
+            opts.account_profile.take(),
+            opts.inherit_cwd_from.map(|origin| self.get(origin)),
+        );
+        let folder = crate::account_profile::resolve::folder_for(
+            &resolve_cwd(opts.cwd.as_deref()),
+            repo_root.as_deref(),
+        );
+        let profile = self.account_profile_for(pick.as_ref(), &folder);
+        let profile_env = profile
+            .as_ref()
+            .map(|p| crate::account_profile::env::profile_env(p, &|k| std::env::var(k).ok()));
+        if let Some(env) = &profile_env {
+            crate::account_profile::env::apply_to_cmd(&mut cmd, env);
+        }
+
         let bash_rc = if cfg!(unix) && label == "bash" && integration {
             bash_integration_file()
         } else {
@@ -761,6 +895,15 @@ impl SessionManager {
             }
         }
 
+        // O rc do usuário roda depois do env do spawn e pode reexportar um
+        // token: o rc do TYBA, que roda por último, reaplica o perfil com
+        // estas cópias (e as apaga). Sem integração não há quem as limpe.
+        if let (Some(env), true) = (&profile_env, hook_expected) {
+            for (k, v) in crate::account_profile::env::rc_env(env) {
+                cmd.env(k, v);
+            }
+        }
+
         // O modo prompt do TYBA depende inteiramente do hook: sem integração o
         // `PS1` não sai da tela e a linha do app não pode assumir nada.
         if wants_prompt_mode(integration, self.prompt_mode_enabled()) {
@@ -784,6 +927,13 @@ impl SessionManager {
             .title
             .or_else(|| opts.worktree_task.clone())
             .unwrap_or_else(|| label.clone());
+        self.mark_profile(
+            id,
+            ProfileMark {
+                profile: profile.as_ref().map(|p| p.to_ref()),
+                login_for: pick.and_then(|p| p.login_for),
+            },
+        );
         let result = self.spawn_session(
             app,
             pty_pool,
@@ -1232,6 +1382,7 @@ impl SessionManager {
             Box::new(move || on_exit(id)),
         );
         if let Err(e) = spawned {
+            self.profile_marks.lock().remove(&id);
             // Sem sessão não há `dispose`: a memória aberta no `set_ephemeral`
             // fecha aqui.
             crate::blocks::LIVE.close(&id.to_string());
@@ -1292,7 +1443,7 @@ impl SessionManager {
         if let Some(token) = &info.meta {
             self.restore_pane_token(id, &token.0);
         }
-        Ok(self.register_spawned(
+        Ok(self.mark_reattached(self.register_spawned(
             &app,
             id,
             old.kind,
@@ -1303,7 +1454,7 @@ impl SessionManager {
             SessionOwner::Grid,
             ConnectionState::Live,
             None,
-        ))
+        )))
     }
 
     /// D5 fatia 3: o agente de um nó do Orbit que seguiu vivo no daemon volta
@@ -1329,7 +1480,7 @@ impl SessionManager {
             self.restore_pane_token(id, &token.0);
         }
         let repo_root = crate::repo::toplevel(&cwd).map(|r| crate::repo::canonicalize_or(&r));
-        Ok(self.register_spawned(
+        Ok(self.mark_reattached(self.register_spawned(
             &app,
             id,
             kind,
@@ -1340,7 +1491,7 @@ impl SessionManager {
             SessionOwner::Orbit,
             ConnectionState::Live,
             None,
-        ))
+        )))
     }
 
     /// D5 fatia 3: o status em que a sessão religada estava quando o app
@@ -1459,6 +1610,9 @@ impl SessionManager {
         // agora aqui faria a sessão pular para o fim da lista até o próximo boot
         // devolvê-la ao lugar.
         let previous = self.sessions.read().get(&id).cloned();
+        // O perfil vem do spawn; sem marca (religar no daemon, host), fica o
+        // que a sessão já tinha: ela não troca de perfil.
+        let mark = mark_or_previous(self.profile_marks.lock().remove(&id), previous.as_ref());
         // O processo é outro: turno aberto e árvores do anterior não valem.
         self.turns.forget(id);
         // A aba de host reaberta é o MESMO PTY no daemon: o estado do agente
@@ -1504,11 +1658,44 @@ impl SessionManager {
             epoch: reopened_epoch(previous.as_ref()),
             agent_conversation_cwd: previous.and_then(|s| s.agent_conversation_cwd),
             owner,
+            profile: mark.profile,
+            login_for: mark.login_for,
         };
         self.sessions.write().insert(id, session.clone());
+        self.spawned_at
+            .lock()
+            .insert(id, Some(std::time::Instant::now()));
         self.persist(&session);
         emit_status(app, &session);
         session
+    }
+
+    /// O PTY religado do daemon subiu antes desta execução.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn mark_reattached(&self, session: Session) -> Session {
+        self.spawned_at.lock().insert(session.id, None);
+        session
+    }
+
+    /// Shells e agentes locais vivos da grade com o instante em que o processo
+    /// subiu (`None`: antes desta execução). Os de SSH, host e container rodam
+    /// fora do processo do TYBA e não entram; os de nó do Orbit não têm pane
+    /// na grade para reabrir.
+    pub fn live_local_spawns(&self) -> Vec<(SessionId, Option<std::time::Instant>)> {
+        let spawned = self.spawned_at.lock();
+        self.sessions
+            .read()
+            .values()
+            .filter(|s| matches!(s.kind, SessionKind::Shell | SessionKind::Agent { .. }))
+            .filter(|s| s.owner == SessionOwner::Grid)
+            .filter(|s| {
+                !matches!(
+                    s.status,
+                    SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                )
+            })
+            .map(|s| (s.id, spawned.get(&s.id).copied().flatten()))
+            .collect()
     }
 
     /// Grava a sessão no banco, salvo a do Orbit ([`SessionOwner`]).
@@ -2055,7 +2242,28 @@ impl SessionManager {
             return None;
         }
         s.connection = connection;
+        // O "derrubado lá" vale só enquanto a aba está fora do ar.
+        if connection != ConnectionState::Dropped
+            && s.connection_failure
+                .as_ref()
+                .is_some_and(|f| f.reason == crate::ssh::classify::FailureReason::DroppedByOwner)
+        {
+            s.connection_failure = None;
+        }
         Some(s.clone())
+    }
+
+    /// O dono do aparelho de lá derrubou a conexão desta sessão (gate do
+    /// T7b, C1): a aba diz isso no véu até voltar. Sem IPC: quem emite é o
+    /// [`Self::set_connection`] que vem logo depois.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn mark_dropped_by_owner(&self, id: SessionId) {
+        if let Some(s) = self.sessions.write().get_mut(&id) {
+            s.connection_failure = Some(crate::ssh::classify::CanoFailure {
+                reason: crate::ssh::classify::FailureReason::DroppedByOwner,
+                detail: String::new(),
+            });
+        }
     }
 
     /// S5: a fase da instalação do agente em todas as abas do host
@@ -2320,6 +2528,7 @@ impl SessionManager {
         crate::agent::prompt_queue::book().forget(id);
         self.canos.lock().remove(&id);
         self.pane_tokens.lock().remove(&id);
+        self.spawned_at.lock().remove(&id);
         self.turns.forget(id);
         crate::history::forget_session_host(&id.to_string());
         // O canal por Host sobrevive à sessão (ele é do Host), então o que é
@@ -2327,6 +2536,17 @@ impl SessionManager {
         // teto pendurado pela vida do app.
         if let Some(queries) = self.host_queries.get() {
             queries.forget_session(id);
+            // A última sessão do Host fecha o canal: o `ssh -s sftp` dele
+            // seguraria o ControlMaster de pé sem sessão nenhuma.
+            if let Some(SessionKind::Ssh { host_id }) = removed.as_ref().map(|s| &s.kind) {
+                if !self.has_open_ssh_session(host_id) {
+                    queries.forget_host(host_id);
+                }
+            }
+        }
+        // O painel de arquivos remoto é desta sessão (outro `ssh -s sftp`).
+        if let Some(panels) = self.remote_files.get() {
+            panels.close(id);
         }
         if pty_pool.kill(id).is_err() {
             if let (Some(session), Some(hook)) = (&removed, self.orphaned.get()) {
@@ -2341,6 +2561,17 @@ impl SessionManager {
         if !self.is_elsewhere(id) {
             let _ = self.store.remove_session(id);
         }
+    }
+
+    /// Se ainda há SSH Session aberta (não encerrada) deste Host.
+    fn has_open_ssh_session(&self, host_id: &str) -> bool {
+        self.sessions.read().values().any(|s| {
+            matches!(&s.kind, SessionKind::Ssh { host_id: h } if h == host_id)
+                && !matches!(
+                    s.status,
+                    SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                )
+        })
     }
 
     /// "Desanexar" a sessão de host `id` (R2, decisão do dono 2026-12-05):
@@ -2459,6 +2690,7 @@ impl SessionManager {
         self.sessions.write().remove(&id);
         self.canos.lock().remove(&id);
         self.pane_tokens.lock().remove(&id);
+        self.spawned_at.lock().remove(&id);
         self.turns.forget(id);
         let _ = self.store.remove_session(id);
     }
@@ -2817,7 +3049,13 @@ pub(crate) const TYBA_ZSH_RC: &str = include_str!("tyba-zsh-rc.sh");
 
 fn write_zsh_integration() -> std::io::Result<PathBuf> {
     let dir = integration_dir("zsh")?;
+    write_zsh_integration_in(&dir)?;
+    Ok(dir)
+}
 
+/// Os arquivos do ZDOTDIR do TYBA em `dir` (o teste do rc usa uma pasta sua).
+pub(crate) fn write_zsh_integration_in(dir: &Path) -> std::io::Result<()> {
+    let dir = dir.to_path_buf();
     write_private(&dir, ".zshenv", &zsh_chain(".zshenv"))?;
     write_private(&dir, ".zprofile", &zsh_chain(".zprofile"))?;
     write_private(&dir, ".zlogin", &zsh_chain(".zlogin"))?;
@@ -2825,7 +3063,7 @@ fn write_zsh_integration() -> std::io::Result<PathBuf> {
     let hooks = format!("\n{TYBA_ZSH_RC}\nZDOTDIR=\"$TYBA_USER_ZDOTDIR\"\n");
     write_private(&dir, ".zshrc", &format!("{}{}", zsh_chain(".zshrc"), hooks))?;
 
-    Ok(dir)
+    Ok(())
 }
 
 /// Arquivo rc de shell integration do bash. Lançado via `bash --rcfile <arquivo>`
@@ -3471,11 +3709,63 @@ pub(crate) mod tests {
             shell_resume_offer: false,
             epoch: 0,
             agent_conversation_cwd: None,
+            profile: None,
+            login_for: None,
             owner: Default::default(),
         }
     }
 
     // --- item 3 do claude-monitor: retomar a conversa no shell restaurado ---
+
+    fn with_profile(id: &str, login_for: Option<&str>) -> Session {
+        let mut s = make(SessionKind::Shell, SessionStatus::Running);
+        s.profile = Some(crate::account_profile::ProfileRef {
+            id: id.into(),
+            name: id.into(),
+            color: crate::account_profile::ProfileColor::Amber,
+        });
+        s.login_for = login_for.map(str::to_string);
+        s
+    }
+
+    /// C7/C11 do gate: split, reabrir a aba e `tyba run --split` herdam o
+    /// perfil da sessão de origem (sem a marca de login); sem origem, a pasta
+    /// decide.
+    #[test]
+    fn split_inherits_the_origin_profile() {
+        let origin = with_profile("acme", Some("gh"));
+        let pick = shell_profile_pick(None, Some(Some(origin))).unwrap();
+        assert_eq!(pick.id.as_deref(), Some("acme"));
+        assert_eq!(pick.login_for, None);
+        // Origem sem perfil: sem perfil, nunca o da pasta.
+        let plain = make(SessionKind::Shell, SessionStatus::Running);
+        let pick = shell_profile_pick(None, Some(Some(plain))).unwrap();
+        assert_eq!(pick.id, None);
+        // Origem que já sumiu: idem.
+        assert_eq!(shell_profile_pick(None, Some(None)).unwrap().id, None);
+        // Sem split: resolve pela pasta.
+        assert!(shell_profile_pick(None, None).is_none());
+        // A escolha do core vence.
+        let login = ProfilePick {
+            id: Some("pessoal".into()),
+            login_for: Some("claude".into()),
+        };
+        let pick = shell_profile_pick(Some(login), Some(Some(with_profile("acme", None))));
+        assert_eq!(pick.unwrap().id.as_deref(), Some("pessoal"));
+    }
+
+    /// C11 do gate: religar no daemon (sem marca de spawn) mantém o perfil e
+    /// a marca de login que a sessão tinha; spawn novo vale o que marcou.
+    #[test]
+    fn reattach_keeps_the_profile_it_had() {
+        let previous = with_profile("acme", Some("codex"));
+        let kept = mark_or_previous(None, Some(&previous));
+        assert_eq!(kept.profile, previous.profile);
+        assert_eq!(kept.login_for.as_deref(), Some("codex"));
+        let fresh = mark_or_previous(Some(ProfileMark::default()), Some(&previous));
+        assert_eq!(fresh.profile, None);
+        assert_eq!(mark_or_previous(None, None).profile, None);
+    }
 
     fn offered_shell(conversation: Option<&str>) -> Session {
         let mut s = make(SessionKind::Shell, SessionStatus::Running);
@@ -4991,6 +5281,73 @@ echo beta
         assert!(manager.get(theirs.id).is_none(), "sai da memória deste app");
     }
 
+    /// Permissões do Mac: só shell e agente locais vivos entram, com o
+    /// instante do spawn (`None` = religado ou sem marca).
+    #[test]
+    fn live_local_spawns_lists_only_live_local_processes() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let t = std::time::Instant::now();
+        let shell = make(SessionKind::Shell, SessionStatus::Running);
+        let reattached = make(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::ClaudeCode,
+            },
+            SessionStatus::Running,
+        );
+        let dead = make(SessionKind::Shell, SessionStatus::Exited { code: 0 });
+        let mut orbit = make(SessionKind::Shell, SessionStatus::Running);
+        orbit.owner = SessionOwner::Orbit;
+        let ssh = make(
+            SessionKind::Ssh {
+                host_id: "h".into(),
+            },
+            SessionStatus::Running,
+        );
+        for s in [&shell, &reattached, &dead, &orbit, &ssh] {
+            manager.sessions.write().insert(s.id, s.clone());
+        }
+        manager.spawned_at.lock().insert(shell.id, Some(t));
+        manager.spawned_at.lock().insert(reattached.id, None);
+        let mut got = manager.live_local_spawns();
+        got.sort_by_key(|(id, _)| *id);
+        let mut want = vec![(shell.id, Some(t)), (reattached.id, None)];
+        want.sort_by_key(|(id, _)| *id);
+        assert_eq!(got, want);
+    }
+
+    /// "Reabrir os N panes" deixa de fora o pane com agente na frente.
+    #[test]
+    fn foreground_agent_keeps_the_pane_out_of_reopen() {
+        let shell = make(SessionKind::Shell, SessionStatus::Running);
+        assert!(!shell.has_foreground_agent());
+        let agent = make(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::Codex,
+            },
+            SessionStatus::Idle { summary: None },
+        );
+        assert!(agent.has_foreground_agent());
+        let mut typed = make(SessionKind::Shell, SessionStatus::Running);
+        typed.observed = Some(ObservedAgent {
+            agent: "claude".into(),
+            state: None,
+            kind: None,
+        });
+        assert!(typed.has_foreground_agent());
+        let mut hooked = make(SessionKind::Shell, SessionStatus::Running);
+        hooked.turn_open = true;
+        assert!(hooked.has_foreground_agent());
+        let waiting = make(
+            SessionKind::Shell,
+            SessionStatus::AwaitingInput {
+                hint: None,
+                reason: Default::default(),
+            },
+        );
+        assert!(waiting.has_foreground_agent());
+    }
+
     /// SSH fase 2, bloco 7: o estado do agente remoto só vale na sessão
     /// `Remote` do mesmo host; id desconhecido, outro host ou sessão local é
     /// ignorado. E nunca vai ao banco.
@@ -6261,6 +6618,208 @@ echo beta
             0,
             "o canal continuou acompanhando uma sessão que não existe mais"
         );
+    }
+
+    /// Uma conexão `ssh -s sftp` de mentira: só avisa quando cai (o `Drop`
+    /// do `SshRemote` real mata o filho `ssh`). Nenhuma rede.
+    pub(crate) struct DroppedFs(pub(crate) Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DroppedFs {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    mod dropped_fs {
+        use crate::files::remote::fs::{
+            ExecOutput, RemoteDirEntry, RemoteError, RemoteFs, RemoteResult, RemoteStat,
+        };
+
+        impl RemoteFs for super::DroppedFs {
+            fn host(&self) -> &str {
+                "vps"
+            }
+            fn realpath(&self, _: &str) -> RemoteResult<String> {
+                Ok("/srv".into())
+            }
+            fn readdir(&self, _: &str) -> RemoteResult<Vec<RemoteDirEntry>> {
+                Err(RemoteError::Disconnected)
+            }
+            fn lstat(&self, _: &str) -> RemoteResult<RemoteStat> {
+                Err(RemoteError::Disconnected)
+            }
+            fn stat(&self, _: &str) -> RemoteResult<RemoteStat> {
+                Err(RemoteError::Disconnected)
+            }
+            fn read_chunk(&self, _: &str, _: u64, _: usize) -> RemoteResult<Vec<u8>> {
+                Err(RemoteError::Disconnected)
+            }
+            fn write_new(&self, _: &str, _: &[u8], _: u32) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn posix_rename(&self, _: &str, _: &str) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn rename(&self, _: &str, _: &str) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn remove(&self, _: &str) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn rmdir(&self, _: &str) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn mkdir(&self, _: &str, _: u32) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn exec(&self, _: &[&str]) -> RemoteResult<ExecOutput> {
+                Ok(ExecOutput {
+                    code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// Os dois `ssh -s sftp` que o app segura por Host, de mentira: o canal
+    /// por Host (já conectado) e o painel de arquivos de `panel_of`. Devolve
+    /// quando cada um caiu.
+    pub(crate) struct SshChannels {
+        pub(crate) queries: crate::ssh::query::SharedHostQueries,
+        pub(crate) panels: crate::files::remote::SharedRemoteFiles,
+        pub(crate) channel_dropped: Arc<std::sync::atomic::AtomicBool>,
+        pub(crate) panel_dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SshChannels {
+        pub(crate) fn wire(manager: &SessionManager, host_id: &str, panel_of: SessionId) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let queries = Arc::new(crate::ssh::query::HostQueries::new());
+            let channel_dropped = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&channel_dropped);
+            let canal = Arc::new(crate::ssh::query::HostQuery::new(
+                "vps",
+                Box::new(move |_| {
+                    Ok(Arc::new(DroppedFs(Arc::clone(&flag)))
+                        as Arc<dyn crate::files::remote::fs::RemoteFs>)
+                }),
+                Arc::new(crate::ssh::query::SystemClock),
+            ));
+            // Conecta de fato (o probe abre a conexão e a guarda).
+            let _ = canal.host_probe();
+            assert!(!channel_dropped.load(Ordering::SeqCst));
+            queries.track_for_test(host_id, canal);
+
+            let panels = Arc::new(crate::files::remote::RemoteFilesManager::new());
+            let panel_dropped = Arc::new(AtomicBool::new(false));
+            let fs = Arc::new(DroppedFs(Arc::clone(&panel_dropped)));
+            panels
+                .ensure(panel_of, || {
+                    Ok(Arc::new(crate::files::remote::RemotePanel::new(
+                        fs,
+                        "vps".into(),
+                        "/srv".into(),
+                        crate::files::remote::RemoteContext::OutsideRepo,
+                    )))
+                })
+                .unwrap();
+
+            manager.attach_host_queries(Arc::clone(&queries));
+            manager.attach_remote_files(Arc::clone(&panels));
+            Self {
+                queries,
+                panels,
+                channel_dropped,
+                panel_dropped,
+            }
+        }
+
+        pub(crate) fn channel_closed(&self, host_id: &str) -> bool {
+            !self.queries.has_host(host_id)
+                && self
+                    .channel_dropped
+                    .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn panel_closed(&self, id: SessionId) -> bool {
+            !self.panels.has_panel(id)
+                && self.panel_dropped.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn live_ssh(manager: &SessionManager, host_id: &str) -> SessionId {
+        let s = make(
+            SessionKind::Ssh {
+                host_id: host_id.into(),
+            },
+            SessionStatus::Running,
+        );
+        let id = s.id;
+        manager.sessions.write().insert(id, s);
+        id
+    }
+
+    /// O bug do dono: fechada a única sessão SSH, o canal por Host e o painel
+    /// de arquivos seguiam com um `ssh -s sftp` cada, e o ControlMaster
+    /// (`ControlPersist`) nunca caía. Fechar a aba, o pane ou o workspace
+    /// passa por aqui (`dispose_shells`/`dispose_all`/`dispose_session_now`).
+    #[test]
+    fn fechar_a_ultima_sessao_do_host_fecha_o_canal_e_o_painel() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let id = live_ssh(&manager, "h1");
+        let ch = SshChannels::wire(&manager, "h1", id);
+
+        manager.dispose(&Arc::new(crate::pty::PtyPool::new()), id);
+
+        assert!(ch.channel_closed("h1"), "o canal do Host sobreviveu");
+        assert!(ch.panel_closed(id), "o painel de arquivos sobreviveu");
+    }
+
+    /// O canal é do Host: enquanto outra sessão dele estiver aberta, fica. O
+    /// painel é da sessão: sai com ela. Reabrir conecta um canal novo.
+    #[test]
+    fn o_canal_fica_enquanto_houver_outra_sessao_do_host() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let a = live_ssh(&manager, "h1");
+        let b = live_ssh(&manager, "h1");
+        let ch = SshChannels::wire(&manager, "h1", a);
+        let pool: SharedPtyPool = Arc::new(crate::pty::PtyPool::new());
+
+        manager.dispose(&pool, a);
+        assert!(ch.panel_closed(a));
+        assert!(ch.queries.has_host("h1"), "fechou o canal com `b` aberta");
+
+        manager.dispose(&pool, b);
+        assert!(ch.channel_closed("h1"));
+
+        // Reabrir: a próxima pergunta monta um canal novo (sem conectar aqui).
+        let _ = ch.queries.get("h1", "vps");
+        assert!(ch.queries.has_host("h1"));
+    }
+
+    /// Sessão de outro Host, ou encerrada deste, não segura o canal.
+    #[test]
+    fn sessao_encerrada_ou_de_outro_host_nao_segura_o_canal() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let id = live_ssh(&manager, "h1");
+        let _other_host = live_ssh(&manager, "h2");
+        let mut ended = make(
+            SessionKind::Ssh {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Exited { code: 0 },
+        );
+        ended.connection = ConnectionState::Live;
+        manager.sessions.write().insert(ended.id, ended);
+        let ch = SshChannels::wire(&manager, "h1", id);
+
+        manager.dispose(&Arc::new(crate::pty::PtyPool::new()), id);
+
+        assert!(ch.channel_closed("h1"));
     }
 
     #[test]

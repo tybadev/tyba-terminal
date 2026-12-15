@@ -338,14 +338,16 @@ fn a_connection_idle_after_the_hello_stays_open() {
 }
 
 #[test]
-fn a_v7_hello_is_another_version() {
-    assert_eq!(PROTOCOL_VERSION, 8);
+fn an_older_hello_is_another_version() {
+    assert_eq!(PROTOCOL_VERSION, 9);
     let daemon = Daemon::start();
-    match send_event(&daemon.socket, &Request::Hello { v: 7 }) {
-        Some(Reply::Error { message, .. }) => {
-            assert_eq!(message, "protocolo do daemon é a versão 8")
+    for v in [7, 8] {
+        match send_event(&daemon.socket, &Request::Hello { v }) {
+            Some(Reply::Error { message, .. }) => {
+                assert_eq!(message, "protocolo do daemon é a versão 9")
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
     }
 }
 

@@ -106,7 +106,7 @@ impl Cache {
             return ControlResponse::error(
                 EXIT_USAGE,
                 format!(
-                    "a chave de idempotência tem de ter 1 a {MAX_KEY_LEN} caracteres de A-Z, a-z, 0-9, '.', '_', ':' ou '-'"
+                    "the idempotency key must be 1 to {MAX_KEY_LEN} characters of A-Z, a-z, 0-9, '.', '_', ':' or '-'"
                 ),
             );
         }
@@ -122,14 +122,14 @@ impl Cache {
                 if entry.fingerprint() != print {
                     return ControlResponse::error(
                         EXIT_USAGE,
-                        "essa chave de idempotência já foi usada com outro pedido",
+                        "this idempotency key was already used with a different request",
                     );
                 }
                 return match entry {
                     Entry::Done { response, .. } => response.clone(),
                     Entry::Running { .. } => ControlResponse::error(
                         EXIT_FAILURE,
-                        "o pedido com essa chave ainda está rodando",
+                        "the request with this key is still running",
                     ),
                 };
             }
@@ -149,7 +149,7 @@ impl Cache {
                     None => {
                         return ControlResponse::error(
                             EXIT_FAILURE,
-                            "pedidos demais com chave em andamento; tente de novo",
+                            "too many keyed requests in progress; try again",
                         )
                     }
                 }

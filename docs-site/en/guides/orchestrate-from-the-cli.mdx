@@ -44,7 +44,7 @@ echo "$agente"
 Without `--wait`, `run` prints only the pane id and returns. `claude` starts its turn with the request that came on the line. It runs free, like the typed one: if it asks for permission, the request shows up in its prompt and in the Inbox, and you are the one who answers.
 </Step>
 <Step title="Wait for the agent's turn to end">
-`tyba wait` is for shell commands. For an agent, what tells you the turn is over is `tyba events`: wait for the line where the pane's agent becomes `idle` (the `parado` in the text output, which the CLI prints in Portuguese).
+`tyba wait` is for shell commands. For an agent, what tells you the turn is over is `tyba events`: wait for the line where the pane's agent becomes `idle` (the same `idle` the text output shows).
 
 ```bash
 tyba events --json \

@@ -3,12 +3,17 @@ title: "CLI de TYBA"
 description: "El comando `tyba` permite que un agente (o tú) liste los paneles, lea lo que apareció en ellos, ejecute un comando en una pestaña nueva, siga lo que cambia y le mande un mensaje a otro agente."
 ---
 
-Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abierta**: con TYBA cerrado, la CLI sale con el código 4. En macOS y Linux las terminales [siguen corriendo](/es/terminal/sesiones-que-siguen) con la app cerrada, pero la CLI solo vuelve a alcanzarlas cuando abres TYBA.
+Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abierta**: con TYBA cerrado, la CLI sale con el código 4. En macOS y Linux las terminales [siguen corriendo](/es/terminal/sesiones-que-siguen) con la app cerrada, pero la CLI solo vuelve a alcanzarlas cuando abres TYBA — la excepción, experimental, está en [Con TYBA cerrado](#con-tyba-cerrado).
+
+La CLI habla inglés: ayuda, salida y mensajes de error. Solo la interfaz de la app está traducida.
 
 | Comando | Qué hace |
 | --- | --- |
-| `tyba ls` | Lista workspaces y paneles, con el estado del agente de cada uno |
-| `tyba whoami` | Dice en qué panel estás: sesión, workspace, carpeta y si todavía existe |
+| `tyba ls` | Muestra sesiones, pestañas y paneles en árbol, con el estado del agente de cada uno |
+| `tyba session ls` | Lista las sesiones: etiqueta e id corto, como `rex session ls` |
+| `tyba tab ls [-s <sesión>]` | Lista las pestañas, de todas las sesiones o de una |
+| `tyba pane ls [-s <sesión>] [-t <pestaña>]` | Lista los paneles, numerados dentro de la sesión o la pestaña |
+| `tyba whoami` | Dice en qué panel estás: sesión, pestaña, carpeta y si todavía existe |
 | `tyba capture <panel> [--trim] [--unwrap]` | Muestra lo que apareció en el panel, ya sin secretos |
 | `tyba run [--wait] [--split] [--cwd <carpeta>] -- <comando>` | Abre una pestaña con un shell y ejecuta el comando en ella |
 | `tyba wait <panel> [--for <duración>]` | Espera a que termine el comando que corre en el panel y sale con su código |
@@ -24,19 +29,41 @@ Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abie
 
 Todo comando acepta `--json`, con campos estables: las versiones nuevas solo agregan.
 
+`tyba --help` muestra la lista corta de comandos; `tyba <comando> --help` (o `tyba help <comando>`) muestra el uso, las opciones, los ejemplos y los límites de ese comando. Un comando que no existe sale con el código 2 y sugiere el más parecido:
+
+```bash
+tyba sessions
+tyba: unknown command 'sessions'
+Did you mean 'tyba session ls'?
+```
+
 ## Elegir el panel
 
 `<panel>` acepta, en este orden: el id completo, la etiqueta, la posición en `tyba ls` (1, 2, 3…) o el final del id. Si más de un panel coincide, la CLI sale con el código 3 y no hace nada.
+
+Todo comando que recibe `<panel>` también acepta `-s/--session <sesión>` y `-t/--tab <pestaña>`. La sesión (la barra lateral) y la pestaña se eligen igual: id, etiqueta, posición (1, 2, 3…, en la barra lateral o en la de pestañas) o el final del id, como el id corto que muestra `tyba session ls`. Con ellos, la posición del panel cuenta dentro de esa sesión o pestaña:
+
+```bash
+tyba session ls
+  LABEL  ID      TABS  PANES
+* api    689b99  2     3
+  web    1f0c2e  1     1
+
+tyba capture -s api 2      # el segundo panel de la sesión api
+tyba capture -s api -t 2 1 # el primer panel de su segunda pestaña
+```
+
+Sin `-s` ni `-t`, `<panel>` funciona como antes, entre todas las sesiones. La posición de pestaña cuenta dentro de su sesión, así que `-t 2` solo suele coincidir con más de una pestaña: añade `-s`. En `--json`, `sessions` reemplaza a `workspaces`; la clave antigua (y el `name` de cada sesión) sigue llegando, como copia obsoleta.
 
 Dentro de un panel, `TYBA_PANE` y `TYBA_SESSION` dicen cuál es, y `tyba whoami` muestra dónde está:
 
 ```bash
 tyba whoami
 pane       e5f6a7b8-…
-sessão     e5f6a7b8-…
-workspace  api
-rótulo     zsh
-pasta      /proyectos/api
+session    api (689b99)
+tab        1 zsh
+label      zsh
+folder     /proyectos/api
 ```
 
 Si el panel de `TYBA_PANE` ya no existe en el TYBA abierto, `whoami` lo dice y sale con el código 3. Fuera de un panel, sale con 2.
@@ -55,7 +82,7 @@ Imprime el scrollback del panel línea por línea, como aparece en la pantalla, 
 tyba run --wait -- 'cargo test 2>&1 | tail -20'
 ```
 
-Abre una pestaña nueva, espera a que el shell esté listo y escribe el comando. Con `--wait`, espera a que el comando termine, imprime la salida y sale con su código, igual que `ssh` y `docker run`. Usa `--cwd <carpeta>` para elegir la carpeta de la pestaña: **sin él, el comando no hereda la carpeta desde donde lo llamaste** — para ejecutarlo donde estás, pasa `--cwd "$PWD"` (una ruta relativa vale, desde la actual). Con `--split`, en vez de abrir pestaña, divide tu panel lado a lado, y el foco sigue en tu panel.
+Abre una pestaña nueva, espera a que el shell esté listo y escribe el comando. Con `--wait`, espera a que el comando termine, imprime la salida y sale con su código, igual que `ssh` y `docker run`. Usa `--cwd <carpeta>` para elegir la carpeta de la pestaña: **sin él, el comando no hereda la carpeta desde donde lo llamaste** — para ejecutarlo donde estás, pasa `--cwd "$PWD"` (una ruta relativa vale, desde la actual). Con `--split`, en vez de abrir pestaña, divide tu panel lado a lado, y el foco sigue en tu panel. `-s <sesión>` abre la pestaña en esa sesión en lugar de la activa, y `-t <pestaña>` divide el panel enfocado de esa pestaña.
 
 Tú ves el comando corriendo en la pestaña, y quien lo llamó recibe el resultado.
 
@@ -71,9 +98,9 @@ Espera a que termine el comando que corre en el panel y sale con su código, com
 
 ```bash
 tyba events
-abriu    a1b2c3d4  zsh  [shell]
-agente   e5f6a7b8  claude · esperando você
-fechou   a1b2c3d4
+opened   a1b2c3d4  zsh  [shell]
+agent    e5f6a7b8  claude · waiting for you
+closed   a1b2c3d4
 ```
 
 Sigue corriendo hasta que presiones Ctrl-C o la app se cierre. Solo escribe cuando algo cambia, así que quedarse quieto es lo normal. El estado inicial viene de `tyba ls`, y la app avisa cada cambio en el momento en que ocurre: uno que va y vuelve aparece dos veces. Con `--json`, cada línea lleva `seq` (cuenta sin saltos dentro de la conexión) y `revision` (sube con cada cambio en la app). Si la CLI no alcanza a leer, relee el estado y sigue; las líneas de esa relectura vienen sin `seq`.
@@ -82,7 +109,7 @@ Sigue corriendo hasta que presiones Ctrl-C o la app se cierre. Solo escribe cuan
 
 ```bash
 tyba send 2 'corre los tests y dime si pasan'
-entregue a e5f6a7b8-…
+delivered to e5f6a7b8-…
 ```
 
 Le entrega el texto al Claude Code o al Codex del panel y espera hasta 10 segundos a que el agente empiece su turno. Si no empieza, sale con el código 1.
@@ -97,7 +124,44 @@ tyba resize 2 30
 
 Hacen lo mismo que el clic, la × y arrastrar el divisor en la app. `close` rechaza un panel con un agente trabajando o esperándote, que la app preguntaría antes de cerrar: ciérralo desde la app. `resize` sale con 1 si el panel está solo en su pestaña.
 
-`move` lleva el panel, con su proceso, junto a otro, incluso en otra pestaña; de donde salió se cierra como con la × (la pestaña que queda vacía se cierra), pero rechaza sacar el último panel de un workspace. El `N` opcional es cuánto ocupa ahí. `focus --left` (y las otras direcciones) va al vecino más cercano de ese lado, sin dar la vuelta; `--back` vuelve al panel que tenía el foco antes.
+`move` lleva el panel, con su proceso, junto a otro, incluso en otra pestaña; de donde salió se cierra como con la × (la pestaña que queda vacía se cierra), pero rechaza sacar el último panel de una sesión. El `N` opcional es cuánto ocupa ahí. `focus --left` (y las otras direcciones) va al vecino más cercano de ese lado, sin dar la vuelta; `--back` vuelve al panel que tenía el foco antes.
+
+## Con TYBA cerrado
+
+<Warning>
+**Experimental, apagado por defecto.** Solo en macOS y Linux, con `sessions_in_daemon = true` en la sección `[experimental]` de `~/.tyba/config.toml`. La clave se lee al abrir TYBA: reinicia la app después de cambiarla.
+</Warning>
+
+Con la clave encendida, la lista de sesiones, pestañas y paneles vive en el proceso que mantiene vivas las terminales, y no solo en la app. Entonces `tyba session ls`, `tyba tab ls` y `tyba pane ls` responden incluso con TYBA cerrado:
+
+```bash
+tyba session ls
+tyba: TYBA is closed; listing from the session daemon (pane titles need the app)
+  LABEL         ID      TABS  PANES
+* tyba-service  689b99  2     3
+```
+
+Es solo lectura, y solo esos tres comandos: los demás siguen saliendo con el código 4. El título, el tipo y el agente de cada panel solo los sabe la app, así que salen vacíos (`kind` `unknown`). Con `--json`, la respuesta lleva `"source": "daemon"`. La CLI nunca levanta nada: si no hay qué leer, sale con el código 4 como antes.
+
+## Leer otro dispositivo (`-S`)
+
+<Warning>
+**Experimental, apagado por defecto.** Necesita el [tailnet integrado](/es/tailnet/dispositivos) encendido y emparejado en los dos dispositivos (macOS y Linux), los dos TYBA abiertos, y `sessions_in_daemon` encendido en el dispositivo que se lee.
+</Warning>
+
+`tyba hosts` lista los dispositivos emparejados con este TYBA: el nombre en el tailnet, el id (`tailnet:…`) y si está conectado aquí (`connected here`), solo emparejado (`paired`) o necesita emparejarse de nuevo (`pair again`). El nombre o el id van en `-S/--server`:
+
+```bash
+tyba hosts
+NAME         ID               STATUS
+tyba-a1b2c3  tailnet:7c4e9f…  paired
+
+tyba session ls -S tyba-a1b2c3
+tyba capture -S tyba-a1b2c3 2 --trim
+tyba wait -S tyba-a1b2c3 2 --for 10m
+```
+
+Con `-S`, solo lectura: `session ls`, `tab ls`, `pane ls`, `capture`, `wait` y `events`. `run`, `send` y los comandos de layout rechazan el `-S` con el código 2, antes de conectar. Lo que llega del otro dispositivo se redacta aquí, por este TYBA, y nunca lleva la carpeta de la sesión. Los paneles llegan sin etiqueta ni agente, y `events -S` relee la lista cada 2 segundos, sin el estado del agente. Si el dispositivo deja de responder, la CLI dice `could not reach` y sale con 1. Con el tailnet apagado en este TYBA, lo dice y apunta a la clave `[experimental] tailnet`. Con `--json`, la respuesta lleva `"host"`.
 
 ## Seguridad
 
@@ -135,7 +199,7 @@ Claude Code y Codex corriendo en un panel de TYBA ya empiezan la sesión sabién
 | 0 | ok |
 | 1 | falla (o rechazo de la barrera) |
 | 2 | uso inválido |
-| 3 | panel no encontrado o ambiguo |
+| 3 | sesión, pestaña o panel no encontrado o ambiguo |
 | 4 | TYBA no está abierto |
 | 124 | se acabó el plazo de `wait --for` |
 | 130 | interrumpido |

@@ -2044,11 +2044,15 @@ pub(crate) const FORCE_HYPERLINK: (&str, &str) = ("FORCE_HYPERLINK", "1");
 /// PATH com `TYBA_HOSTED=1`, como no pane: um claude aberto de dentro do
 /// agente (Bash, script, `claude -p`) passa pelo `_jail` e ganha o
 /// guarda-corpo.
+///
+/// `profile`: o env do perfil de conta da pasta ([`crate::account_profile`]),
+/// por cima do env de login e antes do guarda-corpo, que ele não toca.
 pub(crate) fn free_agent_env(
     base: HashMap<String, String>,
     login_path: String,
     nested_wrapper: Option<&Path>,
     git_hooks: Option<&Path>,
+    profile: Option<&crate::account_profile::env::ProfileEnv>,
 ) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = base
         .into_iter()
@@ -2069,6 +2073,11 @@ pub(crate) fn free_agent_env(
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("COLORTERM".into(), "truecolor".into());
     env.insert(FORCE_HYPERLINK.0.into(), FORCE_HYPERLINK.1.into());
+    // O perfil antes da remoção: uma variável dele que desligasse os hooks
+    // (`CLAUDE_CODE_SIMPLE`) não sobrevive, mesmo vinda de banco adulterado.
+    if let Some(profile) = profile {
+        crate::account_profile::env::apply_to_map(&mut env, profile);
+    }
     for key in crate::agent::claude_cli::HOOK_DISABLING_ENV
         .iter()
         .chain(FREE_ENV_REMOVE)
@@ -2809,6 +2818,11 @@ pub(crate) fn node_agent_env(
     for (k, v) in extra {
         env.insert(k.clone(), v.clone());
     }
+    // O extra vem depois do `free_agent_env`: o que desligaria os hooks (e o
+    // guarda-corpo) sai de novo aqui.
+    for key in crate::agent::claude_cli::HOOK_DISABLING_ENV {
+        env.remove(*key);
+    }
     env
 }
 
@@ -2882,12 +2896,20 @@ pub fn spawn_free_agent(
     let runner = build_runner(&spec.runner)?;
     let exe = std::env::current_exe().map_err(|e| format!("exe do Tyba: {e}"))?;
     let hook_cmd = observer_hook_command(&exe);
+    let base = crate::shell_path::login_shell_vars().unwrap_or_else(|| std::env::vars().collect());
+    let profile = ctx
+        .sessions
+        .account_profile_for(None, &agent_profile_folder(&spec.cwd));
+    let profile_env = profile
+        .as_ref()
+        .map(|p| crate::account_profile::env::profile_env(p, &|k| base.get(k).cloned()));
     let mut env = node_agent_env(
         free_agent_env(
-            crate::shell_path::login_shell_vars().unwrap_or_else(|| std::env::vars().collect()),
+            base,
             crate::shell_path::agent_path(),
             crate::session::nested_guard_wrapper(),
             git_hooks_for_session(&ctx.app, id).as_deref(),
+            profile_env.as_ref(),
         ),
         &spec.extra_env,
     );
@@ -3006,6 +3028,13 @@ pub fn spawn_free_agent(
         on_exit(id);
     };
     let repo_root = crate::repo::toplevel(&spec.cwd).map(|r| crate::repo::canonicalize_or(&r));
+    ctx.sessions.mark_profile(
+        id,
+        crate::session::ProfileMark {
+            profile: profile.as_ref().map(|p| p.to_ref()),
+            login_for: None,
+        },
+    );
     let session = ctx
         .sessions
         .spawn_session(
@@ -3075,6 +3104,7 @@ pub fn resume_agent_session(
         agent_model: None,
         agent_command: None,
         prepared_worktree: None,
+        account_profile: None,
     };
     spawn_prepared(
         ctx,
@@ -3203,6 +3233,14 @@ fn agent_home(env: &HashMap<String, String>) -> Option<PathBuf> {
     env.get("HOME")
         .map(PathBuf::from)
         .filter(|h| h.is_absolute())
+}
+
+/// A pasta que decide o perfil do agente: a pedida, e o repo só quando ela é
+/// um worktree gerenciado pelo TYBA. Nunca o `--git-common-dir` de uma pasta
+/// qualquer: um `~/.git` de dotfiles levaria a sessão para perfil nenhum, e
+/// um `.git` com `gitdir:` para o perfil de outra pasta.
+fn agent_profile_folder(requested: &Path) -> PathBuf {
+    crate::account_profile::resolve::folder_for(requested, None)
 }
 
 /// Raiz do repositório principal de `path` (worktree ou checkout). Fora de um
@@ -3341,12 +3379,36 @@ fn spawn_prepared(
     };
 
     let user_env: HashMap<String, String> = std::env::vars().collect();
+    // Perfil de conta, só no agente livre (o runner custom é o modo de jaula,
+    // com env por allowlist): o que a sessão já tinha (retomar é a mesma
+    // sessão e não troca de perfil), senão o da pasta pedida.
+    let pick = ctx.sessions.get(id).map(|s| crate::session::ProfilePick {
+        id: s.profile.map(|p| p.id),
+        login_for: None,
+    });
+    let profile = free
+        .then(|| {
+            ctx.sessions.account_profile_for(
+                pick.as_ref(),
+                &agent_profile_folder(&crate::session::resolve_cwd(opts.cwd.as_deref())),
+            )
+        })
+        .flatten();
+    let base = if free {
+        crate::shell_path::login_shell_vars().unwrap_or_else(|| user_env.clone())
+    } else {
+        user_env.clone()
+    };
+    let profile_env = profile
+        .as_ref()
+        .map(|p| crate::account_profile::env::profile_env(p, &|k| base.get(k).cloned()));
     let mut env = if free {
         free_agent_env(
-            crate::shell_path::login_shell_vars().unwrap_or_else(|| user_env.clone()),
+            base,
             crate::shell_path::agent_path(),
             crate::session::nested_guard_wrapper(),
             git_hooks_for_session(&ctx.app, id).as_deref(),
+            profile_env.as_ref(),
         )
     } else {
         let config = consented_config(&ctx.store, &root);
@@ -3531,6 +3593,13 @@ fn spawn_prepared(
         crate::agent::codex_app_server::stop(sid);
         on_exit(sid)
     };
+    ctx.sessions.mark_profile(
+        id,
+        crate::session::ProfileMark {
+            profile: profile.as_ref().map(|p| p.to_ref()),
+            login_for: None,
+        },
+    );
     // O id da conversa não é repassado aqui: `spawn_session` o herda da sessão
     // que ocupava este `SessionId` — que, no caso de retomar, é a mesma conversa.
     let spawned = ctx
@@ -4099,6 +4168,7 @@ mod build_hosted_command_tests {
             "/usr/bin".into(),
             None,
             Some(Path::new("/dados/git-hooks")),
+            None,
         );
         let env = node_agent_env(free, &[("TYBA_IN".into(), "/r/in".into())]);
         assert!(!env.contains_key("CLAUDE_CODE_SIMPLE"));
@@ -4108,6 +4178,86 @@ mod build_hosted_command_tests {
         assert!(env
             .iter()
             .any(|(k, v)| k.starts_with("GIT_CONFIG_VALUE_") && v == "/dados/git-hooks"));
+    }
+
+    /// S1 do gate: o perfil é aplicado ANTES da remoção do que desliga os
+    /// hooks, então nem um perfil de banco adulterado religa o
+    /// `CLAUDE_CODE_SIMPLE`.
+    #[test]
+    fn profile_env_cannot_turn_hooks_off() {
+        let profile = crate::account_profile::env::ProfileEnv {
+            set: vec![
+                ("CLAUDE_CODE_SIMPLE".into(), "1".into()),
+                ("CLAUDE_CODE_SAFE_MODE".into(), "1".into()),
+                ("CLAUDE_CONFIG_DIR".into(), "/p/claude".into()),
+            ],
+            unset: vec!["GH_TOKEN".into()],
+        };
+        let base = HashMap::from([("GH_TOKEN".to_string(), "fixture-x".to_string())]);
+        let env = free_agent_env(
+            base,
+            "/usr/bin".into(),
+            None,
+            Some(Path::new("/h")),
+            Some(&profile),
+        );
+        assert!(!env.contains_key("CLAUDE_CODE_SIMPLE"));
+        assert!(!env.contains_key("CLAUDE_CODE_SAFE_MODE"));
+        assert!(!env.contains_key("GH_TOKEN"));
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], "/p/claude");
+    }
+
+    /// S1b do gate: o extra do nó do Orbit também não desliga os hooks.
+    #[test]
+    fn node_extra_env_cannot_turn_hooks_off() {
+        let env = node_agent_env(
+            HashMap::new(),
+            &[
+                ("CLAUDE_CODE_SAFE_MODE".into(), "1".into()),
+                ("TYBA_IN".into(), "/r/in".into()),
+            ],
+        );
+        assert!(!env.contains_key("CLAUDE_CODE_SAFE_MODE"));
+        assert_eq!(env["TYBA_IN"], "/r/in");
+    }
+
+    /// S2 do gate: o perfil do agente sai da pasta pedida, não do
+    /// `--git-common-dir`. Com a home inteira num repo de dotfiles, a pasta
+    /// `~/acme/app` ainda é do perfil Acme.
+    #[test]
+    fn agent_profile_comes_from_the_requested_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let app = home.join("acme/app");
+        std::fs::create_dir_all(&app).unwrap();
+        let profiles = vec![crate::account_profile::AccountProfile {
+            id: "acme".into(),
+            name: "Acme".into(),
+            color: crate::account_profile::ProfileColor::Blue,
+            folders: vec!["~/acme/*".into()],
+            git_access: crate::account_profile::GitAccess::HttpsGh,
+            git_name: None,
+            git_email: None,
+            vars: vec![],
+        }];
+        let resolve = |folder: &Path| {
+            crate::account_profile::resolve::resolve(&profiles, folder, home).map(|p| p.id.clone())
+        };
+        assert_eq!(
+            resolve(&agent_profile_folder(&app)).as_deref(),
+            Some("acme")
+        );
+        // O caminho antigo (raiz do repo) perdia o perfil.
+        let root = crate::repo::toplevel(&app).unwrap();
+        assert_eq!(resolve(&root), None);
     }
 
     fn hook(raw: serde_json::Value, agent_id: Option<&str>) -> HookEvent {
@@ -4568,7 +4718,7 @@ mod free_session_tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let env = free_agent_env(base, "/opt/homebrew/bin:/usr/bin".into(), None, None);
+        let env = free_agent_env(base, "/opt/homebrew/bin:/usr/bin".into(), None, None, None);
         assert_eq!(env["PATH"], "/opt/homebrew/bin:/usr/bin");
         // O env do dono passa inteiro, sem allowlist.
         assert_eq!(env["AWS_PROFILE"], "dev");
@@ -4605,7 +4755,13 @@ mod free_session_tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let env = free_agent_env(base, "/usr/bin".into(), Some(Path::new("/w/bin")), None);
+        let env = free_agent_env(
+            base,
+            "/usr/bin".into(),
+            Some(Path::new("/w/bin")),
+            None,
+            None,
+        );
         let dirs: Vec<PathBuf> = std::env::split_paths(&env["PATH"]).collect();
         assert_eq!(dirs, [PathBuf::from("/w/bin"), PathBuf::from("/usr/bin")]);
         assert_eq!(env["TYBA_HOSTED"], "1");

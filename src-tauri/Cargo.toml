@@ -1,16 +1,18 @@
 [package]
 name = "tyba"
-version = "2.0.0"
+version = "2.1.0"
 description = "TYBA — seu ambiente, tudo conectado. Terminal orientado a agentes."
 authors = ["TYBA contributors"]
 license = "Apache-2.0"
 edition = "2021"
 
-# O daemon de PTY sem Tauri (`crates/tyba-ptyd`) mora no mesmo workspace e
-# entra no `cargo test`/`clippy` daqui por `default-members`.
+# O daemon de PTY sem Tauri (`crates/tyba-ptyd`), o registro de sessões
+# (`crates/tyba-registry`) e a redação por padrões (`crates/tyba-redact`)
+# moram no mesmo workspace e entram no `cargo test`/`clippy` daqui por
+# `default-members`.
 [workspace]
-members = ["crates/tyba-ptyd"]
-default-members = [".", "crates/tyba-ptyd"]
+members = ["crates/tyba-ptyd", "crates/tyba-registry", "crates/tyba-redact"]
+default-members = [".", "crates/tyba-ptyd", "crates/tyba-registry", "crates/tyba-redact"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -49,6 +51,19 @@ png = "0.18"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tyba-ptyd = { path = "crates/tyba-ptyd" }
+# A árvore sessão → aba → pane (S1b: o `LayoutManager` delega a ela).
+tyba-registry = { path = "crates/tyba-registry" }
+# Os padrões de redação (S4); `session::redact` põe os literais por cima.
+tyba-redact = { path = "crates/tyba-redact" }
+# Tailscale embutido, T3 (`tailnet::noise`): Noise XX/IK sobre o canal do
+# tailnet. Só as primitivas dos dois padrões (25519, ChaChaPoly, BLAKE2s), todas
+# RustCrypto em Rust puro; nada de `ring` nem de C.
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+# A chave do aparelho zerada na memória (`tailnet::identity`); já vinha no lockfile.
+zeroize = "1"
+# A pública da chave do aparelho (`tailnet::identity`) com o escalar zerado;
+# já vinha pelo `snow`, aqui só liga o `zeroize`. Rust puro.
+curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -56,7 +71,9 @@ rustix = { version = "1", features = ["fs"] }
 
 # Ícone do Dock em tempo de execução (`app_icon`). Já vêm do tao; aqui só as
 # features que o `NSApplication.applicationIconImage` e o selo do `NSDockTile`
-# pedem.
+# pedem. `NSWorkspace`: abrir o painel dos Ajustes (`permissions`);
+# `NSRunningApplication` e `NSDragging*`: a janelinha encostada nos Ajustes e o
+# arraste do TYBA.app (`permissions::helper`).
 #
 # Navegador nativo do Orbit (`orbit::browser`, Fase 5): o `wry` direto, na
 # MESMA versão do `tauri-runtime-wry` (um teste confere que o Cargo.lock tem
@@ -68,7 +85,7 @@ rustix = { version = "1", features = ["fs"] }
 security-framework = "3"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSArray", "NSURL", "NSURLRequest", "NSError", "NSGeometry", "NSProcessInfo", "NSValue", "NSDictionary", "NSBundle", "NSSet"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSImage", "NSDockTile", "NSView", "NSWindow", "NSEvent", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "block2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSImage", "NSDockTile", "NSView", "NSWindow", "NSEvent", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "NSWorkspace", "block2", "NSRunningApplication", "libc", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSPasteboard"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKUIDelegate", "WKFrameInfo", "WKSecurityOrigin", "WKOpenPanelParameters", "WKNavigationAction", "WKNavigation", "WKWindowFeatures", "WKWebViewConfiguration", "WKSnapshotConfiguration", "WKContentWorld", "WKUserScript", "WKUserContentController"] }
 block2 = "0.6"
 # "Avisos do macOS: Permitidos" (`notifications::permission`) e o aviso com

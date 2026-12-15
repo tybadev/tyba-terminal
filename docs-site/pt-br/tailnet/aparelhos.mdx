@@ -1,0 +1,126 @@
+---
+title: "Seus aparelhos pelo Tailscale"
+sidebarTitle: "Aparelhos no tailnet"
+description: "Experimental: pareie os computadores da sua conta Tailscale com um código e abra, de um, as sessões do outro, sem SSH. Como ligar, parear, ver quem está numa sessão, derrubar e revogar."
+---
+
+Com o tailnet, o TYBA de um computador seu abre sessões no TYBA de outro computador seu, pelo [Tailscale](https://tailscale.com), sem SSH e sem abrir porta na internet. Você continua o trabalho do desktop no notebook, na mesma aba, com o agente que já estava rodando lá.
+
+<Warning>
+**Experimental e desligado por padrão.** Pode mudar entre versões. Só no **macOS e no Linux**; no Windows a seção nem aparece. Os dois computadores precisam do TYBA 2.1 aberto e no tailnet.
+</Warning>
+
+## O que isso dá a um aparelho
+
+Um aparelho pareado **vê a tela e digita** nas sessões deste computador, como uma chave SSH sem senha. Escrever num pane é executar; escrever no prompt de um agente vivo faz o agente agir com as permissões que você já deu a ele. Pareie só computadores seus, e trate um aparelho perdido ou roubado como uma chave vazada: [revogue](#revogar) na hora.
+
+Por isso o TYBA põe camadas além do Tailscale:
+
+- **Estar no tailnet não dá acesso a nada.** Só entra aparelho da **sua conta** Tailscale. Nó com tag (um runner de CI, um servidor), nó compartilhado de outro tailnet e aparelho de outra pessoa são recusados antes de qualquer coisa.
+- **Cada aparelho é pareado à mão**, com um código de 6 dígitos que você confere nas duas telas.
+- **Por cima do WireGuard do Tailscale**, cada conexão usa uma segunda criptografia com as chaves fixadas no pareamento. Quem controla o coordenador do Tailscale consegue derrubar o serviço, mas não abre sessão nem lê a tela.
+- **O aparelho não roda comando seu.** Uma sessão nova pedida de lá abre aqui o seu shell de login, na pasta pessoal, com o [guarda-corpo](/pt-br/seguranca/classificacao-de-risco) do TYBA: o `claude` ou o `codex` digitado ali tem push para `main`/`master`, merge e aprovação de PR recusados como aqui. Ele não vê as sessões do Orbit nem o env do app.
+
+<Tip>
+Ligue o [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) na sua conta. Com ele, nem o coordenador consegue pôr um nó novo no seu tailnet sem a assinatura de um aparelho seu.
+</Tip>
+
+## Ligar
+
+1. Em `~/.tyba/config.toml`, nos dois computadores:
+
+   ```toml
+   [experimental]
+   tailnet = true
+   ```
+
+   O TYBA lê a mudança sem reiniciar. Sem essa linha, nada do tailnet roda: nenhum processo sobe e nada é gravado em disco.
+
+2. Em **Configurações → Integrações**, o grupo **Tailscale** (com o selo *Experimental*) aparece. Ligue **Entrar no tailnet**. O **Coordenador** é o da Tailscale (`login.tailscale.com`), o único aceito por enquanto.
+
+3. Na primeira vez, o TYBA mostra o link de login: **Abrir no navegador** ou **Copiar**. Entre com a **sua conta** Tailscale. *"Este link vale como senha até você entrar: não mande para ninguém."* Se a sua conta exige aprovar aparelhos novos, o estado fica *Esperando aprovação* até você aprovar no console do Tailscale.
+
+Com o nó de pé, o grupo mostra **Este aparelho**: o nome, que você pode trocar em **Renomear**, o **Nó no tailnet**, a **Conta**, quando o **Login expira** e o que está **Escutando**: *uma porta, só dentro do tailnet*. Desligado, nada escuta.
+
+{/* PRINT: tailnet-configuracoes — Configurações › Integrações no tema claro, grupo Tailscale com o selo Experimental, "Entrar no tailnet" ligado e "Conectado", card Este aparelho (nome "studio", nó "studio", conta demo@example.com, coordenador login.tailscale.com, "Escutando: uma porta, só dentro do tailnet") e a tabela Aparelhos pareados com um aparelho "laptop". Dados fictícios.
+<Frame>![O grupo Tailscale nas Configurações](/images/v2/tailnet-configuracoes.png)</Frame> */}
+
+Quando o login expira, nenhum aparelho conecta até você clicar em **Entrar de novo**. Os pareamentos continuam valendo.
+
+## Parear dois aparelhos
+
+Chame de **A** o computador cujas sessões você quer abrir e de **B** o computador de onde você vai abrir. Os dois já estão no tailnet.
+
+<Steps>
+  <Step title="Em A, abra a janela de pareamento">
+    Em **Configurações → Integrações → Tailscale**, clique em **Parear um aparelho** e em **Abrir janela de 2 min**. A tela mostra o nome do nó de A. A janela fica aberta por 2 minutos e aceita **uma tentativa só**: fora dela, A nem responde a pedidos de pareamento.
+  </Step>
+  <Step title="Em B, peça o pareamento">
+    Na tela **Conexões**, clique em **Parear aparelho**, digite o **Nome do nó** de A e clique em **Parear com …**.
+  </Step>
+  <Step title="Confira o código nas duas telas">
+    As duas telas mostram **Confira o código** com 6 dígitos. Se forem **iguais**, clique em **Confirmar** nos dois. Se forem diferentes, cancele: alguém pode estar tentando se passar por um dos aparelhos.
+  </Step>
+</Steps>
+
+Cada lado grava o outro: depois de parear, qualquer um dos dois abre sessões no outro. Quem abre a janela é só quem atende o pedido daquela vez.
+
+Se der errado, a tela diz o motivo: a janela fechou, já foi usada, o aparelho é de outra conta, é um nó com tag ou compartilhado. Nada é gravado até os dois confirmarem.
+
+## Abrir uma sessão no outro aparelho
+
+Em B, a tela **Conexões** ganha o grupo **Tailscale · seus aparelhos**, com um cartão por aparelho pareado. **Conectar** (ou **Abrir**, quando já há aba ligada a ele) mostra **Sessões em …**:
+
+- **Abertas lá**: as sessões vivas de A, com nome e tamanho. Abrir uma traz a mesma tela e o mesmo processo, inclusive o agente que roda nela;
+- **Nova**: um shell novo na pasta pessoal de A.
+
+A sessão abre como uma aba daqui. As sessões do Orbit de A não aparecem.
+
+{/* PRINT: tailnet-abrir — diálogo "Sessões em studio" na tela Conexões: "Abertas lá" com duas sessões (claude em ~/tyba-service, zsh) e a linha "Nova · shell na pasta pessoal de lá". Dados fictícios.
+<Frame>![O diálogo de sessões do outro aparelho](/images/v2/tailnet-abrir.png)</Frame> */}
+
+Para listar e ler sessões do outro aparelho pelo terminal, a [CLI do TYBA](/pt-br/agente/cli) tem `tyba hosts` e o `-S` em `ls`, `capture`, `wait` e `events`, só de leitura. O `-S` só lê um aparelho que também tenha `sessions_in_daemon = true` na seção `[experimental]` (ver [Sessões que continuam](/pt-br/terminal/sessoes-que-continuam)); as abas da tela **Conexões** não dependem disso.
+
+## Quem está aqui
+
+Em A, você sempre sabe quando um aparelho está numa sessão sua:
+
+- o pane mostra a faixa *"… está nesta sessão: vê a tela e pode digitar."*, com a hora em que ele entrou e o botão **Derrubar**. Ela não some enquanto ele estiver ali;
+- a barra de abas mostra a pílula **… aqui**. Clicar nela abre **Quem está aqui**: cada aparelho, desde quando e em quantas sessões, com **Derrubar**.
+
+## Derrubar ou revogar
+
+São coisas diferentes, e a diferença importa:
+
+| | **Derrubar** | **Revogar** |
+| --- | --- | --- |
+| Onde | Faixa do pane e **Quem está aqui** | **Configurações → Integrações → Tailscale → Aparelhos pareados**, ou o menu do cartão em **Conexões** |
+| A conexão dele | Cai agora | Cai agora |
+| As sessões que ele abriu aqui | **Ficam abertas** | São **fechadas** |
+| O pareamento | **Continua**: ele pode voltar com **Reconectar** | Sai: para voltar, só pareando de novo |
+
+<Warning>
+**Derrubar não tira ninguém de dentro.** Ele corta a conexão daquele aparelho agora, mas o aparelho segue pareado e pode conectar de novo. Use para encerrar uma visita sua (o notebook esqueceu a aba aberta). Se o aparelho foi perdido, roubado ou você não reconhece a conexão, **revogue**, e remova também o nó dele no console do Tailscale.
+</Warning>
+
+### Revogar
+
+**Revogar** apaga a chave do aparelho e derruba a conexão dele na hora. A confirmação diz quantas sessões abertas por ele são fechadas e quais. Sessões suas que ele só estava vendo continuam abertas.
+
+O TYBA não mexe na sua conta Tailscale: revogar aqui não tira o nó do tailnet. Remova o nó no console do Tailscale para ele não falar mais com nenhum aparelho seu.
+
+### Sair do tailnet
+
+**Sair do tailnet** apaga a identidade do nó deste computador. Os aparelhos conectados caem na hora, as sessões que eles abriram aqui são fechadas (as suas ficam), e todo aparelho pareado fica como *precisa parear de novo*: ao entrar outra vez, o nó muda e cada um pareia de novo. Se não for voltar, remova o nó no console do Tailscale.
+
+## Limites
+
+- No máximo **64 aparelhos** pareados.
+- Só a Tailscale como coordenador, por enquanto. Headscale ainda não.
+- O TYBA do outro lado precisa estar aberto e no tailnet.
+
+## Veja também
+
+- [Sessões no daemon do host](/pt-br/ssh/daemon-no-host): o mesmo tipo de sessão que continua, num servidor Linux pelo SSH
+- [O guarda-corpo](/pt-br/seguranca/classificacao-de-risco): o que vale nas sessões abertas pelo tailnet
+- [Configuração do usuário](/pt-br/configuracao/usuario): o `~/.tyba/config.toml`

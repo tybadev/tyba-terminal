@@ -36,6 +36,8 @@ import {
 } from "../lib/ipc";
 import {
   drawerTab,
+  ownerHover,
+  ownerPresent,
   pendingSubagentApprovals,
   pillTurnCount,
   pillTurnHead,
@@ -52,10 +54,12 @@ import { queueIndicator, reorderIds, slotAt, type QueueTone } from "../lib/promp
 import { toastError } from "../lib/toast";
 import { formatElapsed } from "../lib/agentTree";
 import { useNow } from "./ui/loading";
-import { AgentsPanel, RobotIcon } from "./AgentsPanel";
+import { AgentsPanel } from "./AgentsPanel";
+import { RobotIcon } from "./AgentsSidebar";
 import { PLATE, PLATE_FLOAT, PLATE_LINE } from "./plate";
 import { TurnPanel } from "./TurnPanel";
 import { usePromptQueue } from "./usePromptQueue";
+import { useWindowActive } from "../lib/useWindowActive";
 
 interface Props {
   session: Session;
@@ -118,13 +122,27 @@ export function PromptQueue({
   // Mouse em cima ou foco de teclado dentro: o core não recolhe a gaveta aberta
   // sozinha enquanto o dono está nela (4D). Foco deixado por clique não conta:
   // o mouse sai e o botão clicado segue focado, e a gaveta nunca recolheria.
-  const present = open && (hover || focusWithin);
+  // Com a janela em segundo plano não conta (`ownerPresent`): o dono em
+  // outro app não segura o fim da rodada.
+  const windowActive = useWindowActive();
+  useEffect(() => {
+    if (!windowActive) setHover(false);
+  }, [windowActive]);
+  const present = open && ownerPresent({ windowActive, hover, focusWithin });
   const sentPresent = useRef(false);
   useEffect(() => {
     if (present === sentPresent.current) return;
     sentPresent.current = present;
     void agentsDrawerPresence(sessionId, present).catch(() => {});
   }, [present, sessionId]);
+  // Desmontada com o dono em cima (o pane deixou de ser o ativo, o painel
+  // lateral abriu): sem avisar a saída, o core segurava a gaveta para sempre.
+  useEffect(
+    () => () => {
+      if (sentPresent.current) void agentsDrawerPresence(sessionId, false).catch(() => {});
+    },
+    [sessionId],
+  );
   useEffect(() => {
     if (!open) {
       setHover(false);
@@ -230,7 +248,11 @@ export function PromptQueue({
       // Quadro Agentes (`.g4-dw`): vidro `is-float` com raio 14.
       className={cn(PLATE, PLATE_LINE, PLATE_FLOAT, "fixed z-30 overflow-hidden rounded-[14px]")}
       style={{ left: box.box.left, width: box.box.width, bottom: box.box.bottom }}
-      onPointerEnter={() => setHover(true)}
+      onPointerMove={(e) =>
+        setHover((h) =>
+          ownerHover(h, { type: "move", movementX: e.movementX, movementY: e.movementY }),
+        )
+      }
       onPointerLeave={() => setHover(false)}
       onFocus={(e) => setFocusWithin(e.target.matches(":focus-visible"))}
       onBlur={(e) => {

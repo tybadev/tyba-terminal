@@ -21,7 +21,7 @@ Clicar na pílula abre a gaveta, com três abas:
 {/* PRINT: gaveta-agentes — sessão de agente com a gaveta aberta na aba Agentes: orquestrador "em andamento" e três subagentes fictícios (dois concluídos, um rodando com a caixa AGORA · Bash · npm test), pílula "Fila · 0 | Agentes 2/3" no canto
 <Frame>![A gaveta da sessão na aba Agentes](/images/v2/gaveta-agentes.png)</Frame> */}
 
-A gaveta **abre sozinha** quando uma rodada de subagentes começa, e recolhe sozinha uns segundos depois que a rodada termina — só se foi ela que abriu e você não mexeu. Abriu ou recolheu na mão, ela passa a ser sua e fica como você deixou. **Recolher** fecha.
+A gaveta **abre sozinha** quando uma rodada de subagentes começa, e o [detalhe](#o-detalhe-do-subagente) abre junto no painel lateral. Quando a rodada termina, gaveta e detalhe **fecham sozinhos 3 segundos depois**, mesmo que você tenha mexido neles. Só esperam enquanto você está num dos dois: o mouse mexendo em cima ou o foco do teclado dentro, com a janela do TYBA ativa. Aberta à mão fora de uma rodada, a gaveta fica até você fechar. **Recolher** fecha.
 
 ## A aba Agentes
 
@@ -36,9 +36,37 @@ Na raiz está o **orquestrador** — a própria sessão —, com o tempo de sess
 
 Rodadas anteriores ficam agrupadas embaixo (*Rodada N*).
 
-Clicar num subagente abre o **detalhe** dele no painel lateral: o transcript ao vivo (o texto que ele escreve, cada ferramenta que chama e o resultado), com o scroll acompanhando o fim como um `tail -f` — role para cima para ler algo que passou, e ele para de seguir até você voltar ao fim. Ao concluir, o **Resumo** do que ele fez fica em destaque.
+## O detalhe do subagente
+
+O detalhe **acompanha a rodada**: abre sozinho no subagente que começou por último e, quando começa outro ou o acompanhado termina, passa para o mais novo que ainda roda. Ele só abre sozinho com o painel lateral livre — nunca tira um diff ou os Arquivos da frente. **Clicar num subagente fixa o detalhe nele** até a rodada acabar; fora de rodada, o clique abre o detalhe daquele subagente e ele fica.
+
+{/* PRINT: subagente-detalhe — detalhe de um subagente fictício em ~/tyba-service: linha de contexto (modelo, worktree, branch tyba/fix-retry, "3 arquivos mudados até agora"), filtro Tudo · Só comandos · Só edições, um ⏺ Bash(bun test) com a lista de testes (✗ 1 em cima, "+ 4 arquivos verdes") e um ⏺ Update com diff numerado
+<Frame>![O detalhe do subagente](/images/v2/subagente-detalhe.png)</Frame> */}
+
+Ele se lê como o terminal do Claude:
+
+| O quê | Como aparece |
+| --- | --- |
+| **Chamada de ferramenta** | `⏺ Ferramenta(argumento)`, com o argumento inteiro: o comando do Bash, o padrão e o caminho do Grep, o arquivo do Read. O resultado vem embaixo, depois do `⎿`. |
+| **Saída** | As últimas 6 linhas à vista; o resto em **+ N linhas**, que abre no lugar. O Read mostra **Leu N linhas**; sem saída, **(sem saída)**. |
+| **Edição** | Aparece como `Update`, com o diff do trecho: número da linha, `+` em verde, `−` em vermelho, a contagem `+a −r` e até 6 linhas antes do **+ N linhas**. |
+| **Fala do subagente** | O texto inteiro, com o mesmo `⏺`. |
+
+No topo, **Tudo · Só comandos · Só edições** filtra os passos, ao lado da contagem de ferramentas. Logo abaixo do título, a linha de contexto diz onde e com quê ele trabalha: o **modelo**, o **worktree** ou a **pasta**, a **branch** (lida pelo git na pasta do subagente, não a da sessão) e **N arquivos mudados** — *até agora*, enquanto ele roda.
+
+O scroll acompanha o fim como um `tail -f`: role para cima para ler algo que passou, e ele para de seguir até você voltar ao fim. O rodapé diz **Segue o fim sozinho** enquanto o subagente roda; quando termina, **Resultado entregue ao claude principal** e **Copiar resultado**, que copia a última fala dele (ou o relatório que ele entregou). O **Resumo** do que ele fez fica em destaque.
+
+**Ampliar** (`⤢`) leva o detalhe para a área inteira do pane, com a trilha `claude › Agentes › tarefa`. **Voltar ao terminal** (`←`) ou `Esc` voltam ao terminal; **Reduzir** (`⤡`) devolve o detalhe à lateral.
+
+### Testes em ✓ e ✗
+
+Quando um comando de teste do subagente termina, o passo dele ganha uma lista: quantos testes, quantos passaram (✓) e falharam (✗), e a duração. **As falhas vêm em cima e abertas**, com o nome do teste e o erro; os arquivos verdes ficam recolhidos em **+ N arquivos verdes** (no `cargo test` e no `go test`, módulos). A saída crua continua em **+ N linhas da saída**.
+
+A lista entende `cargo test`, `bun test`, `vitest`, `jest`, `pytest` e `go test`; outra saída fica como saída comum. Enquanto o comando roda, o passo diz **rodando · a lista aparece quando o comando termina**: o transcript do subagente só recebe a saída do Bash no fim, então não há lista ao vivo.
 
 <Note>
+Tudo no detalhe passa pela mesma redação do resto do TYBA: chave, token e senha saem mascarados, inclusive dentro de um diff ou de uma saída de teste. E o TYBA não para um subagente: ele roda dentro do processo do agente, e quem decide é o agente.
+
 **O subagente tem as mesmas regras da sessão.** Quem pede permissão para o que ele roda é o próprio agente, no prompt da sessão, e o [guarda-corpo](/pt-br/seguranca/classificacao-de-risco) vale para ele também.
 </Note>
 

@@ -69,6 +69,10 @@ fn main() {
     // sha256 do `tyba-ptyd` musl, compilados no app (`remote::bundle`).
     println!("cargo:rerun-if-env-changed=TYBA_PTYD_SHA256_X86_64_UNKNOWN_LINUX_MUSL");
     println!("cargo:rerun-if-env-changed=TYBA_PTYD_SHA256_AARCH64_UNKNOWN_LINUX_MUSL");
+    // sha256 do `tyba-tailnet` e do `tyba-ptyd` local deste alvo, compilados
+    // no app (`tailnet::helper`); postos pelo release (`scripts/sidecars.sh`).
+    println!("cargo:rerun-if-env-changed=TYBA_TAILNET_SHA256");
+    println!("cargo:rerun-if-env-changed=TYBA_LOCAL_PTYD_SHA256");
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
     emit_git_info(Path::new(&manifest));
     tauri_build::build()

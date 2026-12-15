@@ -16,12 +16,17 @@ use super::protocol::{
     read_frame, read_frame_within, write_frame, Frame, Reply, Request, MAX_AGENT_EVENT_BYTES,
     PROTOCOL_VERSION,
 };
+use super::registry_host::{RegistryHost, RegistrySetup};
 
 /// Quadros na fila de uma conexão. Cheia, o PTY que manda saída para ela
 /// espera (ver `host::pump`): o teto da memória por aba.
 const OUTBOX_FRAMES: usize = 1024;
+/// Bytes à espera na fila de uma conexão. Passou, a conexão cai: o teto de
+/// quadros sozinho deixaria 1024 anéis de 1 MiB (ou snapshots de 4 MiB)
+/// esperando um cliente que não lê.
+const OUTBOX_BYTES: usize = 16 * 1024 * 1024;
 /// O app abre uma conexão de controle e uma de dados por aba (D2).
-const MAX_CONNECTIONS: usize = 256;
+pub const MAX_CONNECTIONS: usize = 256;
 /// O primeiro quadro (`hello` ou `AgentEvent`) tem de chegar INTEIRO neste
 /// prazo, contado uma vez desde a conexão (não por leitura: quem goteja um
 /// byte de cada vez não segura a vaga); depois do `hello`, a conexão pode
@@ -43,6 +48,9 @@ pub const IDLE_EXIT: Duration = Duration::from_secs(10);
 
 pub struct Server {
     host: Arc<Host>,
+    /// O registro de sessões (v9). Não conta para a ociosidade: o arquivo
+    /// fica no disco e o próximo daemon o reabre.
+    registry: RegistryHost,
     next_conn: AtomicU64,
     connections: Arc<AtomicUsize>,
     shutdown: AtomicBool,
@@ -61,9 +69,15 @@ impl Drop for ConnGuard {
 }
 
 impl Server {
+    /// Sem registro: os pedidos de registro são recusados.
     pub fn new(host: Arc<Host>) -> Arc<Self> {
+        Self::with_registry(host, None)
+    }
+
+    pub fn with_registry(host: Arc<Host>, registry: Option<RegistrySetup>) -> Arc<Self> {
         Arc::new(Server {
             host,
+            registry: RegistryHost::new(registry),
             next_conn: AtomicU64::new(1),
             connections: Arc::new(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),
@@ -118,6 +132,7 @@ impl Server {
                 .spawn(move || {
                     let _guard = guard;
                     server.handle(conn, stream);
+                    server.registry.unwatch(conn);
                     server.host.drop_connection(conn);
                 });
         }
@@ -179,12 +194,31 @@ impl Server {
         let Ok(write_half) = stream.try_clone() else {
             return;
         };
-        let (outbox, queue) = std::sync::mpsc::sync_channel::<Frame<Reply>>(OUTBOX_FRAMES);
+        let Ok(cut_half) = stream.try_clone() else {
+            return;
+        };
+        // Quem derruba a conexão por excesso de bytes na fila: vale enquanto
+        // esta conexão é atendida (o `Weak` não segura o socket aberto).
+        let cut_half = Arc::new(cut_half);
+        let cut_weak = Arc::downgrade(&cut_half);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let (tx, queue) = std::sync::mpsc::sync_channel::<Frame<Reply>>(OUTBOX_FRAMES);
+        let outbox = Outbox::new(
+            tx,
+            Arc::clone(&queued),
+            OUTBOX_BYTES,
+            Arc::new(move || {
+                if let Some(stream) = cut_weak.upgrade() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            }),
+        );
         let writer = std::thread::Builder::new()
             .name(format!("daemon-out-{conn}"))
             .spawn(move || {
                 let mut out = BufWriter::new(write_half);
                 for frame in queue {
+                    queued.fetch_sub(super::host::queued_bytes(&frame), Ordering::SeqCst);
                     if write_frame(&mut out, &frame).is_err() {
                         break;
                     }
@@ -314,7 +348,11 @@ impl Server {
             }),
             // A resposta do `attach` entra na fila pelo próprio host, junto
             // com o registro: nada a mandar daqui quando deu certo.
-            Request::Attach { seq, id } => match self.host.attach(id, seq, conn, outbox) {
+            Request::Attach { seq, id } => match self.host.attach(id, seq, conn, outbox, false) {
+                Ok(()) => return None,
+                Err(message) => Frame::new(Reply::Error { seq, message }),
+            },
+            Request::Observe { seq, id } => match self.host.attach(id, seq, conn, outbox, true) {
                 Ok(()) => return None,
                 Err(message) => Frame::new(Reply::Error { seq, message }),
             },
@@ -322,6 +360,39 @@ impl Server {
                 self.host.detach(id, conn, processed);
                 Frame::new(Reply::Ok { seq })
             }
+            Request::RegistryGet { seq } => match self.registry.get() {
+                Ok((version, body)) => Frame::with_body(Reply::Registry { seq, version }, body),
+                Err(message) => Frame::new(Reply::Error { seq, message }),
+            },
+            Request::RegistryChange {
+                seq,
+                change,
+                expect,
+            } => Frame::new(match self.registry.change(change, expect) {
+                Ok((version, outcome)) => Reply::RegistryChanged {
+                    seq,
+                    version,
+                    outcome,
+                },
+                Err(message) => Reply::Error { seq, message },
+            }),
+            Request::RegistryReplace {
+                seq,
+                expect,
+                migrate,
+            } => Frame::new(match self.registry.replace(&frame.body, expect, migrate) {
+                Ok(version) => Reply::RegistryChanged {
+                    seq,
+                    version,
+                    outcome: tyba_registry::Outcome::Done,
+                },
+                Err(message) => Reply::Error { seq, message },
+            }),
+            // O `Ok` sai pelo próprio registro, antes da inscrição.
+            Request::RegistryWatch { seq } => match self.registry.watch(conn, seq, outbox) {
+                Ok(()) => return None,
+                Err(message) => Frame::new(Reply::Error { seq, message }),
+            },
             Request::Query { seq, id } => Frame::new(match self.host.query(id) {
                 Ok((foreground_group, line_echo)) => Reply::State {
                     seq,

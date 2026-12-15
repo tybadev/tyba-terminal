@@ -125,6 +125,7 @@ impl RunHost for Arc<ClaudeHost> {
                 std::env::var("PATH").unwrap_or_default(),
                 None,
                 None,
+                None,
             ),
             &[
                 ("TYBA_IN".into(), launch.in_dir.to_string_lossy().into()),

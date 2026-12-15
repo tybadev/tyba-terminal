@@ -1,0 +1,16 @@
+# O `tyba-ptyd` musl (daemon remoto e, no Linux, o `tyba-ptyd-local` do
+# tailnet) sai estático NÃO-PIE (ET_EXEC, sem seção DYNAMIC). O padrão do
+# Rust para musl é static-pie (ET_DYN com DYNAMIC): o linuxdeploy do AppImage
+# grava `RUNPATH` nele como num binário dinâmico, o que muda os bytes depois
+# do hash compilado no app e ainda o quebra (segfault visto com patchelf).
+# Sem DYNAMIC, como o Go estático, ele passa intacto (ensaio dry-v2.0.0-7).
+# Custo: o executável carrega em endereço fixo (pilha, heap e mmap seguem
+# aleatórios), como o `tyba-tailnet` do Go.
+#
+# Só os alvos musl: nada muda no app nem no `tyba-ptyd` gnu/macOS. Um
+# RUSTFLAGS no env substituiria isto; nenhum workflow o define.
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "relocation-model=static", "-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "relocation-model=static", "-C", "target-feature=+crt-static"]

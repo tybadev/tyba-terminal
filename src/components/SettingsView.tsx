@@ -16,6 +16,7 @@ import {
   Gear,
   Globe,
   Keyboard,
+  Lock,
   MagnifyingGlass,
   PenNib,
   Play,
@@ -24,6 +25,7 @@ import {
   ShieldCheck,
   Trash,
   User,
+  Users,
   X,
 } from "@phosphor-icons/react";
 
@@ -56,6 +58,9 @@ import {
 } from "@/lib/notifyPrefs";
 import { ClaudePluginSetting } from "./ClaudePluginSetting";
 import { SshSection } from "./settings/SshSection";
+import { TailnetSection } from "./settings/TailnetSection";
+import { ProfilesSection, type ProfileActions } from "./settings/ProfilesSection";
+import { PermissionsSection } from "./settings/PermissionsSection";
 import { AppIconPicker } from "./AppIconPicker";
 import { LANGUAGES, setLanguage, type LanguageCode } from "../i18n";
 import {
@@ -159,6 +164,8 @@ type Section =
   | "appearance"
   | "terminal"
   | "agents"
+  | "profiles"
+  | "permissions"
   | "notifications"
   | "integrations"
   | "security"
@@ -174,6 +181,11 @@ const SECTIONS: { id: Section; label: string; sub: string; icon: React.ReactNode
   { id: "appearance", label: "settingsAppearance", sub: "cfgSubAppearance", icon: <CircleHalf size={16} /> },
   { id: "terminal", label: "settingsTerminal", sub: "cfgSubTerminal", icon: <Code size={16} /> },
   { id: "agents", label: "settingsAgents", sub: "cfgSubAgents", icon: <User size={16} /> },
+  { id: "profiles", label: "settingsProfiles", sub: "cfgSubProfiles", icon: <Users size={16} /> },
+  // Quadro PermissoesMac (M1): depois de Perfis, só no macOS.
+  ...(IS_MAC
+    ? [{ id: "permissions" as const, label: "settingsPermissions", sub: "cfgSubPermissions", icon: <Lock size={16} /> }]
+    : []),
   { id: "notifications", label: "settingsNotifications", sub: "cfgSubNotifications", icon: <Bell size={16} /> },
   { id: "integrations", label: "settingsIntegrations", sub: "cfgSubIntegrations", icon: <Plug size={16} /> },
   { id: "security", label: "settingsSecurity", sub: "cfgSubSecurity", icon: <ShieldCheck size={16} /> },
@@ -328,8 +340,21 @@ const searchKeys = (): Record<Section, string[]> => ({
     "cfgAgentCommands",
     "richInputShowOnMatch",
     "worktreeDefaultPref",
+    "cfgFocusHud",
     "cfgReviewer",
     "cfgGroupLaunch",
+  ],
+  profiles: ["cfgGroupProfiles", "profileNew", "profileDefault", "profileGitAccess"],
+  permissions: [
+    "permGroupRecommended",
+    "permGroupWhenNeeded",
+    "perm_full_disk_access",
+    "perm_notifications",
+    "perm_app_data",
+    "perm_screen_capture",
+    "perm_microphone",
+    "perm_local_network",
+    "perm_developer_tools",
   ],
   notifications: [...NOTIFY_KINDS.map((k) => NOTIFY_LABELS[k.id] ?? k.label), "cfgSoundWhen", "cfgSoundWhich", "cfgMacos"],
   integrations: ["cfgClaudeCode", "cfgDocker", "cfgGroupSsh", "sshTypedDetect", "sshTypedWhen", "cfgEditor", "cfgFileLinks"],
@@ -469,6 +494,8 @@ interface Props {
   onToolbarPrefChange: (value: ToolbarPref) => void;
   worktreeDefault: boolean;
   onWorktreeDefaultChange: (value: boolean) => void;
+  focusHud: boolean;
+  onFocusHudChange: (value: boolean) => void;
   onShowGitStatusChange: (value: boolean) => void;
   shellIntegration: boolean;
   onShellIntegrationChange: (value: boolean) => void;
@@ -483,6 +510,8 @@ interface Props {
   onReviewAgentChange: (value: string) => void;
   /** R2: "Abrir" e "Nova sessão no daemon" no detalhe do Host. */
   remote?: { hereIds: ReadonlySet<string>; onOpen: (hostId: string, id: string | null) => void };
+  /** Perfis: "Nova sessão neste perfil" e "Entrar" abrem sessão, coisa do `App`. */
+  profileActions?: ProfileActions;
 }
 
 type RichInputToggle = {
@@ -896,6 +925,8 @@ export function SettingsView({
   onToolbarPrefChange,
   worktreeDefault,
   onWorktreeDefaultChange,
+  focusHud,
+  onFocusHudChange,
   onShowGitStatusChange,
   shellIntegration,
   onShellIntegrationChange,
@@ -909,6 +940,7 @@ export function SettingsView({
   reviewAgent,
   onReviewAgentChange,
   remote,
+  profileActions,
 }: Props) {
   const { t, i18n } = useTranslation();
   // O SSH de antes mora em Integrações › Hosts SSH.
@@ -1422,6 +1454,13 @@ export function SettingsView({
                     aria-label={t("worktreeDefaultPref")}
                   />
                 </SettingLine>
+                <SettingLine label={t("cfgFocusHud")} hint={t("cfgFocusHudHint")}>
+                  <Switch
+                    checked={focusHud}
+                    onCheckedChange={onFocusHudChange}
+                    aria-label={t("cfgFocusHud")}
+                  />
+                </SettingLine>
               </SettingGroup>
               <SettingGroup title={t("cfgGroupReview")}>
                 <SettingLine label={t("cfgReviewer")} hint={t("cfgReviewerHint")}>
@@ -1480,6 +1519,9 @@ export function SettingsView({
             </>
           )}
 
+          {!searching && section === "profiles" && <ProfilesSection actions={profileActions} />}
+          {!searching && section === "permissions" && <PermissionsSection />}
+
           {!searching && section === "notifications" && <NotifyPrefs />}
 
           {!searching && section === "integrations" && (
@@ -1500,6 +1542,7 @@ export function SettingsView({
                 </SettingLine>
               </SettingGroup>
               <SshSection remote={remote} />
+              <TailnetSection />
               <SettingGroup title={t("settingsEditor")}>
                 <SettingLine label={t("cfgEditor")} hint={editorPath ?? t("cfgEditorHint")}>
                   <Select

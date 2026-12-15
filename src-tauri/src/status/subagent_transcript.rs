@@ -11,8 +11,9 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::agent::subagents::{session_orchestrator_idle, SharedCoordinator, SharedSessions};
-use crate::session::redact::redact;
+use crate::session::redact::{looks_like_key_body, redact, LineRedactor, REDACTION_MARK};
 use crate::session::SessionId;
+use crate::status::test_report::{self, TestReport};
 use crate::status::transcript::clean_summary;
 
 pub const EVENT_SUBAGENT_TRANSCRIPT: &str = "subagents://transcript";
@@ -50,10 +51,85 @@ pub enum EntryKind {
 pub struct TranscriptEntry {
     pub seq: u64,
     pub kind: EntryKind,
+    /// Resumo de uma linha (espaço achatado, cortado): o contrato antigo.
     pub text: String,
     pub tool_name: Option<String>,
     pub ts: Option<String>,
+    /// `id` do `tool_use` (ou o `tool_use_id` do `tool_result`): casa o
+    /// resultado com a chamada quando o subagente chama em paralelo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    /// Argumento inteiro da ferramenta (comando, caminho e padrão,
+    /// descrição), com as quebras de linha; redigido.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Diff do trecho de Edit/MultiEdit/Write, montado do input; redigido.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<EntryDiff>,
+    /// Cauda da saída da ferramenta (até `OUTPUT_LINES_MAX` linhas); redigida.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_lines: Option<Vec<String>>,
+    /// Quantas linhas a saída tinha ao todo (antes do teto).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_total: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
+    /// A lista de testes de um Bash que rodou um executor conhecido (quadro
+    /// `TestesNoSubagente.html`), lida da saída inteira já redigida.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestReport>,
+    /// O Bash roda um executor de testes conhecido: enquanto roda, o passo
+    /// avisa que a lista vem quando o comando terminar.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub runs_tests: bool,
 }
+
+/// Diff de uma edição. Cada linha começa com `+`, `-` ou espaço (contexto).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryDiff {
+    pub lines: Vec<String>,
+    /// Linhas do diff inteiro (antes do teto).
+    pub total: usize,
+    pub added: usize,
+    pub removed: usize,
+    /// Número de linha no arquivo de cada linha guardada (a antiga no `-`, a
+    /// nova no `+` e no contexto). Só vem do `structuredPatch` do Claude
+    /// Code; o diff montado do input não sabe onde o trecho está.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub numbers: Option<Vec<u64>>,
+}
+
+impl TranscriptEntry {
+    fn new(kind: EntryKind, text: String) -> Self {
+        Self {
+            seq: 0,
+            kind,
+            text,
+            tool_name: None,
+            ts: None,
+            tool_use_id: None,
+            detail: None,
+            diff: None,
+            output_lines: None,
+            output_total: None,
+            is_error: false,
+            tests: None,
+            runs_tests: false,
+        }
+    }
+}
+
+/// Teto de linhas guardadas por passo (saída e diff).
+const OUTPUT_LINES_MAX: usize = 200;
+/// Teto por linha guardada.
+const OUTPUT_LINE_CHARS: usize = 400;
+/// Teto do que um campo leva ao IPC, somando as linhas.
+const FIELD_CHARS_MAX: usize = 16 * 1024;
+const DETAIL_MAX: usize = 4 * 1024;
+/// `id` de tool_use é curto (`toolu_…`); o teto só segura um JSONL estranho.
+const TOOL_USE_ID_MAX: usize = 128;
+/// Fala do subagente e prompt: inteiros, mas com teto para o IPC.
+const TEXT_MAX: usize = 32 * 1024;
 
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -68,7 +144,303 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn clean_text(text: &str) -> String {
-    redact(text.trim()).into_owned()
+    truncate_chars(&redact(text.trim()), TEXT_MAX)
+}
+
+fn input_str<'a>(input: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    input
+        .and_then(|i| i.get(key))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// O argumento inteiro, como o Claude mostra em `Ferramenta(argumento)`:
+/// Bash o comando, Grep/Glob o padrão e o caminho, Read o caminho, Task a
+/// descrição. Sem achatar espaço; redigido e com teto.
+fn tool_use_detail(block: &Value, name: &str) -> Option<String> {
+    let input = block.get("input");
+    let raw = match name {
+        "Grep" | "Glob" => {
+            input_str(input, "pattern").map(|pattern| match input_str(input, "path") {
+                Some(path) => format!("\"{pattern}\", path: \"{path}\""),
+                None => format!("\"{pattern}\""),
+            })
+        }
+        "SubagentHandback" => input_str(input, "message").map(str::to_string),
+        _ => [
+            "command",
+            "file_path",
+            "notebook_path",
+            "url",
+            "query",
+            "description",
+        ]
+        .iter()
+        .find_map(|key| input_str(input, key))
+        .map(str::to_string),
+    }?;
+    let max = if name == "SubagentHandback" {
+        TEXT_MAX
+    } else {
+        DETAIL_MAX
+    };
+    Some(truncate_chars(&redact(raw.trim_end()), max))
+}
+
+/// Corta uma linha guardada no teto, sem partir caractere.
+fn cap_line(line: &str) -> String {
+    truncate_chars(line.trim_end_matches('\r'), OUTPUT_LINE_CHARS)
+}
+
+/// Guarda o fim das linhas: até `OUTPUT_LINES_MAX` e `FIELD_CHARS_MAX`.
+fn keep_tail(lines: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = 0usize;
+    for line in lines.iter().rev().take(OUTPUT_LINES_MAX) {
+        let line = cap_line(line);
+        chars += line.chars().count() + 1;
+        if chars > FIELD_CHARS_MAX && !out.is_empty() {
+            break;
+        }
+        out.push(line);
+    }
+    out.reverse();
+    out
+}
+
+/// Guarda o começo das linhas (o diff se lê de cima): mesmos tetos.
+fn keep_head(lines: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = 0usize;
+    for line in lines.into_iter().take(OUTPUT_LINES_MAX) {
+        let line = cap_line(&line);
+        chars += line.chars().count() + 1;
+        if chars > FIELD_CHARS_MAX && !out.is_empty() {
+            break;
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Diff de linhas entre o trecho antigo e o novo: o que é igual no começo e
+/// no fim vira contexto, o miolo sai como `-` e `+`. Basta para o tamanho de
+/// trecho que um Edit troca.
+fn hunk_lines(old: &str, new: &str, out: &mut Vec<String>) {
+    let old: Vec<&str> = if old.is_empty() {
+        Vec::new()
+    } else {
+        old.lines().collect()
+    };
+    let new: Vec<&str> = if new.is_empty() {
+        Vec::new()
+    } else {
+        new.lines().collect()
+    };
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    for line in &old[..prefix] {
+        out.push(format!(" {line}"));
+    }
+    for line in &old[prefix..old.len() - suffix] {
+        out.push(format!("-{line}"));
+    }
+    for line in &new[prefix..new.len() - suffix] {
+        out.push(format!("+{line}"));
+    }
+    for line in &old[old.len() - suffix..] {
+        out.push(format!(" {line}"));
+    }
+}
+
+/// Diff de Edit/MultiEdit/Write a partir do input. Cada trecho é redigido
+/// ANTES de virar linha: segredo em várias linhas (chave PEM) não escapa.
+fn tool_use_diff(block: &Value, name: &str) -> Option<EntryDiff> {
+    let input = block.get("input")?;
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| redact(s).into_owned())
+    };
+    let mut lines = Vec::new();
+    match name {
+        "Edit" => hunk_lines(&text("old_string")?, &text("new_string")?, &mut lines),
+        "Write" => hunk_lines("", &text("content")?, &mut lines),
+        "MultiEdit" => {
+            for edit in input.get("edits")?.as_array()? {
+                let get = |key: &str| {
+                    edit.get(key)
+                        .and_then(Value::as_str)
+                        .map(|s| redact(s).into_owned())
+                };
+                if let (Some(old), Some(new)) = (get("old_string"), get("new_string")) {
+                    hunk_lines(&old, &new, &mut lines);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(finish_diff(lines, None))
+}
+
+fn finish_diff(lines: Vec<String>, numbers: Option<Vec<u64>>) -> EntryDiff {
+    let added = lines.iter().filter(|l| l.starts_with('+')).count();
+    let removed = lines.iter().filter(|l| l.starts_with('-')).count();
+    let total = lines.len();
+    let lines = keep_head(lines);
+    let numbers = numbers.map(|mut n| {
+        n.truncate(lines.len());
+        n
+    });
+    EntryDiff {
+        lines,
+        total,
+        added,
+        removed,
+        numbers,
+    }
+}
+
+/// Diff com número de linha, do `toolUseResult.structuredPatch` que o Claude
+/// Code grava junto do resultado de Edit/MultiEdit/Write (hunks com
+/// `oldStart`/`newStart` e as linhas com `+`, `-` ou espaço). O texto das
+/// linhas é redigido junto, como um bloco só, antes de cortar: chave de várias
+/// linhas não escapa. Sem patch (ou vazio, como no Write de arquivo novo),
+/// `None` e a tela fica com o diff montado do input.
+fn structured_patch_diff(v: &Value) -> Option<EntryDiff> {
+    let hunks = v.get("toolUseResult")?.get("structuredPatch")?.as_array()?;
+    let mut signs = Vec::new();
+    let mut bodies = Vec::new();
+    let mut numbers = Vec::new();
+    for hunk in hunks {
+        let mut old_n = hunk.get("oldStart").and_then(Value::as_u64)?;
+        let mut new_n = hunk.get("newStart").and_then(Value::as_u64)?;
+        for line in hunk.get("lines")?.as_array()? {
+            let line = line.as_str()?;
+            let mut chars = line.chars();
+            let sign = chars.next().unwrap_or(' ');
+            let number = match sign {
+                '-' => {
+                    old_n += 1;
+                    old_n - 1
+                }
+                '+' => {
+                    new_n += 1;
+                    new_n - 1
+                }
+                // `\ No newline at end of file` não é linha do arquivo.
+                '\\' => continue,
+                _ => {
+                    old_n += 1;
+                    new_n += 1;
+                    new_n - 1
+                }
+            };
+            signs.push(if matches!(sign, '+' | '-') { sign } else { ' ' });
+            bodies.push(chars.as_str());
+            numbers.push(number);
+        }
+    }
+    if signs.is_empty() {
+        return None;
+    }
+    // O `redact` troca um bloco de chave por uma marca e as mesmas quebras:
+    // o número de linhas não muda e cada uma volta ao seu sinal e número. Se
+    // mudar, redige linha a linha.
+    let joined = redact(&bodies.join("\n")).into_owned();
+    let redacted: Vec<String> = if joined.split('\n').count() == bodies.len() {
+        joined.split('\n').map(str::to_string).collect()
+    } else {
+        bodies.iter().map(|b| redact(b).into_owned()).collect()
+    };
+    // O hunk pode pegar só o fim de uma chave (corpo e END de contexto, sem
+    // o BEGIN): o corpo antes do END é redigido para trás.
+    let redacted = redact_unseen_heads(redacted);
+    let lines = signs
+        .into_iter()
+        .zip(redacted)
+        .map(|(sign, body)| format!("{sign}{body}"))
+        .collect();
+    Some(finish_diff(lines, Some(numbers)))
+}
+
+fn tool_use_id(block: &Value, key: &str) -> Option<String> {
+    block
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|id| id.chars().take(TOOL_USE_ID_MAX).collect())
+}
+
+fn tool_result_raw(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut acc = String::new();
+            for part in parts {
+                if part.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        if !acc.is_empty() && !acc.ends_with('\n') {
+                            acc.push('\n');
+                        }
+                        acc.push_str(text);
+                    }
+                }
+            }
+            acc
+        }
+        _ => String::new(),
+    }
+}
+
+/// A saída inteira, redigida de uma vez (segredo de várias linhas), cortada
+/// nas últimas `OUTPUT_LINES_MAX` linhas. Devolve (cauda, total de linhas) e,
+/// com `tests`, a lista de testes da saída inteira já redigida (antes do
+/// corte da cauda).
+fn tool_result_output(raw: &str, tests: bool) -> (Vec<String>, usize, Option<TestReport>) {
+    let redacted = redact(raw.trim_end());
+    let lines: Vec<String> = if redacted.trim().is_empty() {
+        Vec::new()
+    } else {
+        // Um Read com `offset` começa no meio de uma chave do mesmo jeito.
+        redact_unseen_heads(redacted.lines().map(str::to_string).collect())
+    };
+    let report = if tests {
+        test_report::parse(&lines)
+    } else {
+        None
+    };
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    (keep_tail(&refs), lines.len(), report)
+}
+
+/// Linhas já redigidas como bloco passam de novo pelo `LineRedactor`; um END
+/// cujo BEGIN não está nelas (ficou fora do trecho) vira marca, e as linhas
+/// com cara de corpo logo antes dele também — como o `redact_lines` dos
+/// blocos.
+fn redact_unseen_heads(lines: Vec<String>) -> Vec<String> {
+    let mut redactor = LineRedactor::default();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if redactor.closes_unseen(&line) {
+            for prev in out.iter_mut().rev() {
+                if !looks_like_key_body(prev) {
+                    break;
+                }
+                *prev = REDACTION_MARK.to_string();
+            }
+            out.push(REDACTION_MARK.to_string());
+            continue;
+        }
+        let red = redactor.line(&line).into_owned();
+        out.push(red);
+    }
+    out
 }
 
 fn tool_use_summary(block: &Value, name: &str) -> String {
@@ -78,46 +450,55 @@ fn tool_use_summary(block: &Value, name: &str) -> String {
         .or_else(|| input.and_then(|i| i.get("file_path").and_then(Value::as_str)))
         .or_else(|| input.and_then(|i| i.get("description").and_then(Value::as_str)))
         .unwrap_or(name);
-    let redacted = redact(&collapse_whitespace(raw)).into_owned();
+    let redacted = collapse_whitespace(&redact(raw));
     truncate_chars(&redacted, TOOL_SUMMARY_MAX)
 }
 
-fn tool_result_text(block: &Value) -> String {
-    let raw = match block.get("content") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => {
-            let mut acc = String::new();
-            for part in parts {
-                if part.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        acc.push_str(text);
-                    }
-                }
-            }
-            acc
-        }
-        _ => String::new(),
-    };
-    let redacted = redact(&collapse_whitespace(&raw)).into_owned();
+fn tool_result_text(raw: &str) -> String {
+    let redacted = collapse_whitespace(&redact(raw));
     truncate_chars(&redacted, TOOL_RESULT_MAX)
+}
+
+/// Quantos ids de `tool_use` de teste ficam lembrados à espera do resultado.
+const TEST_RUNS_MAX: usize = 256;
+
+/// Ids dos `tool_use` de Bash que rodam teste, à espera do `tool_result`:
+/// só o resultado de um deles ganha a lista. Vive entre linhas e entre
+/// leituras (no alvo do watcher); leitura que começa no meio e não viu o
+/// `tool_use` fica sem lista.
+#[derive(Clone, Default)]
+struct TestRuns(VecDeque<String>);
+
+impl TestRuns {
+    fn insert(&mut self, id: String) {
+        if self.0.len() >= TEST_RUNS_MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back(id);
+    }
+
+    /// Tira o id se ele estava à espera.
+    fn take(&mut self, id: &str) -> bool {
+        match self.0.iter().position(|x| x == id) {
+            Some(i) => {
+                self.0.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 fn push_entry(
     out: &mut Vec<TranscriptEntry>,
     line_offset: u64,
     local: &mut u64,
-    kind: EntryKind,
-    text: String,
-    tool_name: Option<String>,
+    mut entry: TranscriptEntry,
     ts: &Option<String>,
 ) {
-    out.push(TranscriptEntry {
-        seq: line_offset + *local,
-        kind,
-        text,
-        tool_name,
-        ts: ts.clone(),
-    });
+    entry.seq = line_offset + *local;
+    entry.ts = ts.clone();
+    out.push(entry);
     *local += 1;
 }
 
@@ -127,6 +508,7 @@ fn parse_assistant(
     line_offset: u64,
     local: &mut u64,
     ts: &Option<String>,
+    test_runs: &mut TestRuns,
 ) {
     let Some(content) = v.get("message").and_then(|m| m.get("content")) else {
         return;
@@ -138,9 +520,7 @@ fn parse_assistant(
                 out,
                 line_offset,
                 local,
-                EntryKind::AssistantText,
-                text,
-                None,
+                TranscriptEntry::new(EntryKind::AssistantText, text),
                 ts,
             );
         }
@@ -163,26 +543,30 @@ fn parse_assistant(
             out,
             line_offset,
             local,
-            EntryKind::AssistantText,
-            combined,
-            None,
+            TranscriptEntry::new(EntryKind::AssistantText, combined),
             ts,
         );
     }
     for block in blocks {
         if block.get("type").and_then(Value::as_str) == Some("tool_use") {
             let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-            let summary = tool_use_summary(block, name);
-            let tool_name = (!name.is_empty()).then(|| name.to_string());
-            push_entry(
-                out,
-                line_offset,
-                local,
-                EntryKind::ToolUse,
-                summary,
-                tool_name,
-                ts,
-            );
+            let mut entry = TranscriptEntry::new(EntryKind::ToolUse, tool_use_summary(block, name));
+            entry.tool_name = (!name.is_empty()).then(|| name.to_string());
+            entry.tool_use_id = tool_use_id(block, "id");
+            entry.detail = tool_use_detail(block, name);
+            entry.diff = tool_use_diff(block, name);
+            entry.runs_tests = name == "Bash"
+                && block
+                    .get("input")
+                    .and_then(|i| i.get("command"))
+                    .and_then(Value::as_str)
+                    .is_some_and(runs_tests);
+            if entry.runs_tests {
+                if let Some(id) = &entry.tool_use_id {
+                    test_runs.insert(id.clone());
+                }
+            }
+            push_entry(out, line_offset, local, entry, ts);
         }
     }
 }
@@ -193,6 +577,7 @@ fn parse_user(
     line_offset: u64,
     local: &mut u64,
     ts: &Option<String>,
+    test_runs: &mut TestRuns,
 ) {
     let Some(content) = v.get("message").and_then(|m| m.get("content")) else {
         return;
@@ -200,32 +585,78 @@ fn parse_user(
     if let Some(text) = content.as_str() {
         let text = clean_text(text);
         if !text.is_empty() {
-            push_entry(out, line_offset, local, EntryKind::UserText, text, None, ts);
+            push_entry(
+                out,
+                line_offset,
+                local,
+                TranscriptEntry::new(EntryKind::UserText, text),
+                ts,
+            );
         }
         return;
     }
     let Some(blocks) = content.as_array() else {
         return;
     };
+    // O `toolUseResult` é da linha inteira: só vale com um resultado nela.
+    let results = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .count();
     for block in blocks {
         if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-            let text = tool_result_text(block);
-            if !text.is_empty() {
-                push_entry(
-                    out,
-                    line_offset,
-                    local,
-                    EntryKind::ToolResult,
-                    text,
-                    None,
-                    ts,
-                );
+            let raw = tool_result_raw(block);
+            let text = tool_result_text(&raw);
+            let id = tool_use_id(block, "tool_use_id");
+            // Só o resultado de um Bash que roda teste, inclusive o que
+            // falhou: teste vermelho sai com erro.
+            let of_test = id.as_deref().is_some_and(|id| test_runs.take(id));
+            let (lines, total, tests) = tool_result_output(&raw, of_test);
+            let mut entry = TranscriptEntry::new(EntryKind::ToolResult, text);
+            entry.tool_use_id = id;
+            entry.output_lines = Some(lines);
+            entry.output_total = Some(total);
+            entry.tests = tests;
+            entry.is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+            if results == 1 && !entry.is_error {
+                entry.diff = structured_patch_diff(v);
             }
+            push_entry(out, line_offset, local, entry, ts);
         }
     }
 }
 
-fn parse_into(out: &mut Vec<TranscriptEntry>, line: &str, line_offset: u64) {
+/// Algum trecho do comando (separado por `&&`, `||`, `;` ou quebra de
+/// linha) começa, depois de `VAR=valor`, por um executor que a lista de
+/// testes lê: cargo test, bun test, vitest, jest, pytest ou go test. Com
+/// pipe (`| tail`, `| grep`) a saída chega cortada e a lista quase nunca
+/// sai: não conta.
+fn runs_tests(command: &str) -> bool {
+    if command.replace("||", "").contains('|') {
+        return false;
+    }
+    command.split(['&', '|', ';', '\n']).any(|part| {
+        let mut words = part
+            .split_whitespace()
+            .skip_while(|w| w.contains('=') && !w.starts_with('-'));
+        let first = words.next().unwrap_or("");
+        let second = words.next().unwrap_or("");
+        match first {
+            "cargo" | "bun" | "go" => second == "test",
+            "vitest" | "jest" | "pytest" => true,
+            "npx" | "bunx" | "pnpx" => matches!(second, "vitest" | "jest" | "pytest"),
+            "python" | "python3" => second == "-m" && words.next() == Some("pytest"),
+            _ => false,
+        }
+    })
+}
+
+fn parse_into(
+    out: &mut Vec<TranscriptEntry>,
+    line: &str,
+    line_offset: u64,
+    test_runs: &mut TestRuns,
+) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return;
@@ -239,8 +670,8 @@ fn parse_into(out: &mut Vec<TranscriptEntry>, line: &str, line_offset: u64) {
         .map(str::to_string);
     let mut local = 0u64;
     match v.get("type").and_then(Value::as_str) {
-        Some("assistant") => parse_assistant(&v, out, line_offset, &mut local, &ts),
-        Some("user") => parse_user(&v, out, line_offset, &mut local, &ts),
+        Some("assistant") => parse_assistant(&v, out, line_offset, &mut local, &ts, test_runs),
+        Some("user") => parse_user(&v, out, line_offset, &mut local, &ts, test_runs),
         _ => {}
     }
 }
@@ -250,6 +681,16 @@ pub fn read_entries(
     cursor: Option<u64>,
     max_entries: usize,
 ) -> (Vec<TranscriptEntry>, u64, bool) {
+    read_entries_with(path, cursor, max_entries, &mut TestRuns::default())
+}
+
+/// `read_entries` lembrando, entre leituras, os `tool_use` de teste.
+fn read_entries_with(
+    path: &Path,
+    cursor: Option<u64>,
+    max_entries: usize,
+    test_runs: &mut TestRuns,
+) -> (Vec<TranscriptEntry>, u64, bool) {
     let Ok(mut file) = File::open(path) else {
         return (Vec::new(), cursor.unwrap_or(0), true);
     };
@@ -257,9 +698,9 @@ pub fn read_entries(
         return (Vec::new(), cursor.unwrap_or(0), true);
     };
     match cursor {
-        None => read_tail(&mut file, max_entries),
-        Some(start) if start > len => read_forward(&mut file, 0, max_entries),
-        Some(start) => read_forward(&mut file, start, max_entries),
+        None => read_tail(&mut file, max_entries, test_runs),
+        Some(start) if start > len => read_forward(&mut file, 0, max_entries, test_runs),
+        Some(start) => read_forward(&mut file, start, max_entries, test_runs),
     }
 }
 
@@ -267,6 +708,7 @@ fn read_forward(
     file: &mut File,
     start: u64,
     max_entries: usize,
+    test_runs: &mut TestRuns,
 ) -> (Vec<TranscriptEntry>, u64, bool) {
     if file.seek(SeekFrom::Start(start)).is_err() {
         return (Vec::new(), start, true);
@@ -283,7 +725,7 @@ fn read_forward(
             Some(off) => {
                 let line_end = rel + off;
                 if let Ok(line) = std::str::from_utf8(&buf[rel..line_end]) {
-                    parse_into(&mut entries, line, start + rel as u64);
+                    parse_into(&mut entries, line, start + rel as u64, test_runs);
                 }
                 rel = line_end + 1;
                 if entries.len() >= max_entries {
@@ -300,7 +742,11 @@ fn read_forward(
     (entries, start + rel as u64, complete)
 }
 
-fn read_tail(file: &mut File, max_entries: usize) -> (Vec<TranscriptEntry>, u64, bool) {
+fn read_tail(
+    file: &mut File,
+    max_entries: usize,
+    test_runs: &mut TestRuns,
+) -> (Vec<TranscriptEntry>, u64, bool) {
     if file.seek(SeekFrom::Start(0)).is_err() {
         return (Vec::new(), 0, true);
     }
@@ -316,7 +762,7 @@ fn read_tail(file: &mut File, max_entries: usize) -> (Vec<TranscriptEntry>, u64,
         let line_end = rel + off;
         if let Ok(text) = std::str::from_utf8(&buf[rel..line_end]) {
             line.clear();
-            parse_into(&mut line, text, rel as u64);
+            parse_into(&mut line, text, rel as u64, test_runs);
             for entry in line.drain(..) {
                 window.push_back(entry);
                 while window.len() > max_entries {
@@ -361,6 +807,7 @@ struct WatchTarget {
     stable_cycles: u32,
     finished: bool,
     stale_end_len: Option<u64>,
+    test_runs: TestRuns,
 }
 
 impl WatchTarget {
@@ -376,6 +823,7 @@ impl WatchTarget {
             stable_cycles: 0,
             finished: false,
             stale_end_len: spec.stale_end_len,
+            test_runs: TestRuns::default(),
         }
     }
 
@@ -515,6 +963,7 @@ struct PollResult {
     cursor: u64,
     entries: Vec<TranscriptEntry>,
     file_len: Option<u64>,
+    test_runs: TestRuns,
 }
 
 #[derive(Default)]
@@ -696,11 +1145,13 @@ fn watch_loop<R: Runtime>(
                 .collect()
         };
         let mut results: Vec<PollResult> = Vec::new();
-        for poll in &polls {
+        for poll in polls {
             let Some(path) = poll.path.clone().or_else(|| poll.resolve()) else {
                 continue;
             };
-            let (entries, next, _complete) = read_entries(&path, poll.cursor, TAIL_ENTRIES);
+            let mut test_runs = poll.test_runs;
+            let (entries, next, _complete) =
+                read_entries_with(&path, poll.cursor, TAIL_ENTRIES, &mut test_runs);
             let file_len = std::fs::metadata(&path).map(|m| m.len()).ok();
             results.push(PollResult {
                 agent_id: poll.agent_id.clone(),
@@ -708,6 +1159,7 @@ fn watch_loop<R: Runtime>(
                 cursor: next,
                 entries,
                 file_len,
+                test_runs,
             });
         }
         let orchestrator_idle = session_orchestrator_idle(sessions, session);
@@ -717,7 +1169,7 @@ fn watch_loop<R: Runtime>(
             };
             let mut emit = Vec::new();
             let mut done = Vec::new();
-            for result in results {
+            for mut result in results {
                 let Some(target) = guard
                     .targets
                     .iter_mut()
@@ -729,6 +1181,7 @@ fn watch_loop<R: Runtime>(
                     target.path = Some(result.path.clone());
                 }
                 target.cursor = Some(result.cursor);
+                target.test_runs = std::mem::take(&mut result.test_runs);
                 let (cycles, last_len) =
                     advance_stable_cycles(target.stable_cycles, target.last_len, result.file_len);
                 target.stable_cycles = cycles;
@@ -806,13 +1259,14 @@ fn finish_target<R: Runtime>(
     );
 }
 
-fn emit_final<R: Runtime>(app: &AppHandle<R>, session: SessionId, target: WatchTarget) {
+fn emit_final<R: Runtime>(app: &AppHandle<R>, session: SessionId, mut target: WatchTarget) {
     let Some(path) = target.path.clone().or_else(|| target.resolve()) else {
         return;
     };
     let mut cursor = target.cursor;
     loop {
-        let (entries, next, complete) = read_entries(&path, cursor, TAIL_ENTRIES);
+        let (entries, next, complete) =
+            read_entries_with(&path, cursor, TAIL_ENTRIES, &mut target.test_runs);
         let progressed = Some(next) != cursor || !entries.is_empty();
         if !entries.is_empty() {
             emit_transcript(app, session, &target.agent_id, entries, next);
@@ -850,7 +1304,7 @@ mod tests {
 
     fn parse_line(line: &str, line_offset: u64) -> Vec<TranscriptEntry> {
         let mut out = Vec::new();
-        parse_into(&mut out, line, line_offset);
+        parse_into(&mut out, line, line_offset, &mut TestRuns::default());
         out
     }
 
@@ -893,6 +1347,41 @@ mod tests {
         assert_eq!(entries[0].kind, EntryKind::ToolUse);
         assert_eq!(entries[0].tool_name.as_deref(), Some("Bash"));
         assert_eq!(entries[0].text, "cargo test --all");
+    }
+
+    #[test]
+    fn test_commands_are_recognized() {
+        for cmd in [
+            "cargo test --lib status::osc133",
+            "cd src-tauri && cargo test",
+            "RUST_LOG=off cargo test -- --nocapture",
+            "bun test src/lib",
+            "bunx vitest run",
+            "npx jest --ci",
+            "python -m pytest -q",
+            "pytest tests/",
+            "go test ./...",
+            "cargo build\ncargo test",
+            "cargo test || echo falhou",
+        ] {
+            assert!(runs_tests(cmd), "{cmd}");
+        }
+        for cmd in [
+            "ls -la",
+            "cargo build",
+            "git commit -m 'cargo test passa'",
+            "echo pytest",
+            "bun run dev",
+            "cat test.log",
+            "cargo test 2>&1 | tail -20",
+            "bun test | grep fail",
+        ] {
+            assert!(!runs_tests(cmd), "{cmd}");
+        }
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test --all"}}]}}"#;
+        assert!(parse_line(line, 0)[0].runs_tests);
+        let read = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"cargo test"}}]}}"#;
+        assert!(!parse_line(read, 0)[0].runs_tests);
     }
 
     #[test]
@@ -987,6 +1476,489 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(!entries[0].text.contains("sk-abcdef1234567890ABCDEFghijkl"));
         assert!(entries[0].text.contains("[REDACTED]"));
+    }
+
+    // ---- Subagente por dentro: argumento inteiro, saída, diff ----
+    // Fixtures escritas à mão; as chaves são sintéticas.
+
+    fn tool_use_line(name: &str, input: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "toolu_x1", "name": name, "input": input}]}
+        })
+        .to_string()
+    }
+
+    fn tool_result_line(content: &str, is_error: bool) -> String {
+        serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_x1", "content": content, "is_error": is_error}]}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn bash_detail_is_the_whole_command_with_newlines() {
+        let command = "cd src-tauri && \\\n  cargo test --lib status::osc133 -- --nocapture 2>&1 | tail -40 && echo 'sem reticências no fim do comando longo'";
+        let entries = parse_line(
+            &tool_use_line(
+                "Bash",
+                serde_json::json!({"command": command, "description": "testes"}),
+            ),
+            0,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].detail.as_deref(), Some(command));
+        assert_eq!(entries[0].tool_use_id.as_deref(), Some("toolu_x1"));
+        assert!(entries[0].diff.is_none());
+    }
+
+    #[test]
+    fn grep_detail_has_pattern_and_path_and_read_has_path() {
+        let grep = parse_line(
+            &tool_use_line(
+                "Grep",
+                serde_json::json!({"pattern": "133;D", "path": "src/status"}),
+            ),
+            0,
+        );
+        assert_eq!(
+            grep[0].detail.as_deref(),
+            Some(r#""133;D", path: "src/status""#)
+        );
+        let read = parse_line(
+            &tool_use_line(
+                "Read",
+                serde_json::json!({"file_path": "src/status/osc133.rs"}),
+            ),
+            0,
+        );
+        assert_eq!(read[0].detail.as_deref(), Some("src/status/osc133.rs"));
+        let task = parse_line(
+            &tool_use_line(
+                "Task",
+                serde_json::json!({"description": "Revisar parser", "prompt": "longo"}),
+            ),
+            0,
+        );
+        assert_eq!(task[0].detail.as_deref(), Some("Revisar parser"));
+    }
+
+    #[test]
+    fn bash_output_keeps_every_line_and_counts_the_total() {
+        let out: String = (1..=10).map(|n| format!("linha {n}\n")).collect();
+        let entries = parse_line(&tool_result_line(&out, false), 0);
+        assert_eq!(entries.len(), 1);
+        let lines = entries[0].output_lines.as_ref().unwrap();
+        assert_eq!(entries[0].output_total, Some(10));
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.last().map(String::as_str), Some("linha 10"));
+        // As últimas 6 são as que a tela mostra; estão no fim, na ordem.
+        assert_eq!(
+            &lines[4..],
+            &["linha 5", "linha 6", "linha 7", "linha 8", "linha 9", "linha 10"]
+        );
+        assert!(!entries[0].is_error);
+    }
+
+    #[test]
+    fn bash_output_keeps_only_the_last_200_lines() {
+        let out: String = (1..=450).map(|n| format!("l{n}\n")).collect();
+        let entries = parse_line(&tool_result_line(&out, false), 0);
+        let lines = entries[0].output_lines.as_ref().unwrap();
+        assert_eq!(entries[0].output_total, Some(450));
+        assert_eq!(lines.len(), OUTPUT_LINES_MAX);
+        assert_eq!(lines.first().map(String::as_str), Some("l251"));
+        assert_eq!(lines.last().map(String::as_str), Some("l450"));
+    }
+
+    #[test]
+    fn output_field_has_a_size_cap() {
+        let big = "x".repeat(5000);
+        let out: String = (0..150).map(|_| format!("{big}\n")).collect();
+        let entries = parse_line(&tool_result_line(&out, false), 0);
+        let lines = entries[0].output_lines.as_ref().unwrap();
+        let chars: usize = lines.iter().map(|l| l.chars().count()).sum();
+        assert!(chars <= FIELD_CHARS_MAX);
+        assert!(lines.iter().all(|l| l.chars().count() <= OUTPUT_LINE_CHARS));
+        assert_eq!(entries[0].output_total, Some(150));
+    }
+
+    #[test]
+    fn empty_result_still_closes_the_step_and_error_is_flagged() {
+        let entries = parse_line(&tool_result_line("", false), 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].output_total, Some(0));
+        let err = parse_line(&tool_result_line("String to replace not found", true), 0);
+        assert!(err[0].is_error);
+    }
+
+    #[test]
+    fn edit_diff_keeps_context_and_marks_the_change() {
+        let old = "    Some(b\"133;D;\") => parse_exit(rest),\n    Some(b\"133;D\") => Err(ParseError::MissingCode),\n    _ => Err(ParseError::Unknown),";
+        let new = "    Some(b\"133;D;\") => parse_exit(rest),\n    // D sem código\n    Some(b\"133;D\") => Ok(Mark::CommandEnd { exit: None }),\n    _ => Err(ParseError::Unknown),";
+        let entries = parse_line(
+            &tool_use_line(
+                "Edit",
+                serde_json::json!({"file_path": "src/osc133.rs", "old_string": old, "new_string": new}),
+            ),
+            0,
+        );
+        let diff = entries[0].diff.as_ref().unwrap();
+        assert_eq!(
+            diff.lines,
+            vec![
+                "     Some(b\"133;D;\") => parse_exit(rest),",
+                "-    Some(b\"133;D\") => Err(ParseError::MissingCode),",
+                "+    // D sem código",
+                "+    Some(b\"133;D\") => Ok(Mark::CommandEnd { exit: None }),",
+                "     _ => Err(ParseError::Unknown),",
+            ]
+        );
+        assert_eq!((diff.added, diff.removed, diff.total), (2, 1, 5));
+        assert_eq!(entries[0].detail.as_deref(), Some("src/osc133.rs"));
+    }
+
+    #[test]
+    fn write_diff_is_all_added_and_capped_at_200_lines() {
+        let content: String = (1..=300).map(|n| format!("fn f{n}() {{}}\n")).collect();
+        let entries = parse_line(
+            &tool_use_line(
+                "Write",
+                serde_json::json!({"file_path": "src/novo.rs", "content": content}),
+            ),
+            0,
+        );
+        let diff = entries[0].diff.as_ref().unwrap();
+        assert_eq!((diff.added, diff.removed, diff.total), (300, 0, 300));
+        assert_eq!(diff.lines.len(), OUTPUT_LINES_MAX);
+        assert_eq!(diff.lines[0], "+fn f1() {}");
+        assert!(diff.lines.iter().all(|l| l.starts_with('+')));
+    }
+
+    #[test]
+    fn multiedit_diff_joins_every_edit() {
+        let entries = parse_line(
+            &tool_use_line(
+                "MultiEdit",
+                serde_json::json!({"file_path": "a.rs", "edits": [
+                    {"old_string": "a", "new_string": "b"},
+                    {"old_string": "c", "new_string": "d"}
+                ]}),
+            ),
+            0,
+        );
+        let diff = entries[0].diff.as_ref().unwrap();
+        assert_eq!(diff.lines, vec!["-a", "+b", "-c", "+d"]);
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_output_detail_and_diff() {
+        let sk = "sk-SYNTHETICabcdefghijklmnop1234";
+        let aws = "AKIAZZZZSYNTHETIC123";
+        let out = parse_line(
+            &tool_result_line(&format!("ok\nOPENAI={sk}\nAWS={aws}\n"), false),
+            0,
+        );
+        let joined = out[0].output_lines.as_ref().unwrap().join("\n");
+        assert!(!joined.contains(sk) && !joined.contains(aws));
+        assert!(joined.contains("[REDACTED]"));
+        assert!(!out[0].text.contains(sk));
+
+        let cmd = parse_line(
+            &tool_use_line(
+                "Bash",
+                serde_json::json!({"command": format!("curl -H 'Authorization: Bearer {sk}' x")}),
+            ),
+            0,
+        );
+        assert!(!cmd[0].detail.as_ref().unwrap().contains(sk));
+
+        let edit = parse_line(
+            &tool_use_line(
+                "Edit",
+                serde_json::json!({"file_path": ".env", "old_string": "KEY=", "new_string": format!("KEY={aws}\nOTHER={sk}")}),
+            ),
+            0,
+        );
+        let diff = edit[0].diff.as_ref().unwrap().lines.join("\n");
+        assert!(!diff.contains(sk) && !diff.contains(aws));
+        assert!(diff.contains("[REDACTED]"));
+
+        let write = parse_line(
+            &tool_use_line(
+                "Write",
+                serde_json::json!({"file_path": ".env", "content": format!("A={sk}\n")}),
+            ),
+            0,
+        );
+        assert!(!write[0]
+            .diff
+            .as_ref()
+            .unwrap()
+            .lines
+            .join("\n")
+            .contains(sk));
+    }
+
+    fn synthetic_pem() -> String {
+        "-----BEGIN RSA PRIVATE KEY-----\nSYNTHETICFAKEpemAAAA0001\nSYNTHETICFAKEpemBBBB0002\n-----END RSA PRIVATE KEY-----\n".to_string()
+    }
+
+    #[test]
+    fn multiline_pem_never_leaves_in_output_text_or_diff() {
+        let pem = synthetic_pem();
+        let read: String = pem
+            .lines()
+            .enumerate()
+            .map(|(i, l)| format!("{:>6}→{l}\n", i + 1))
+            .collect();
+        for raw in [pem.clone(), read] {
+            let out = parse_line(&tool_result_line(&format!("ok\n{raw}fim\n"), false), 0);
+            let lines = out[0].output_lines.as_ref().unwrap().join("\n");
+            for field in [lines.as_str(), out[0].text.as_str()] {
+                assert!(!field.contains("SYNTHETICFAKE"), "{field}");
+                assert!(!field.contains("END RSA"), "{field}");
+            }
+        }
+        let cmd = parse_line(
+            &tool_use_line(
+                "Bash",
+                serde_json::json!({"command": format!("cat <<EOF > k.pem\n{pem}EOF")}),
+            ),
+            0,
+        );
+        for field in [cmd[0].text.as_str(), cmd[0].detail.as_deref().unwrap()] {
+            assert!(!field.contains("SYNTHETICFAKE"), "{field}");
+        }
+        let write = parse_line(
+            &tool_use_line(
+                "Write",
+                serde_json::json!({"file_path": "k.pem", "content": pem}),
+            ),
+            0,
+        );
+        let diff = &write[0].diff.as_ref().unwrap().lines;
+        assert!(
+            diff.iter().all(|l| !l.contains("SYNTHETICFAKE")),
+            "{diff:?}"
+        );
+        assert!(diff.iter().all(|l| !l.starts_with("+-----END")), "{diff:?}");
+    }
+
+    #[test]
+    fn secret_near_the_line_cap_is_never_cut_in_half() {
+        let sk = "sk-SYNTHETICabcdefghijklmnop1234";
+        let line = format!("{} {sk} resto", "x".repeat(OUTPUT_LINE_CHARS - 10));
+        let out = parse_line(&tool_result_line(&line, false), 0);
+        let kept = &out[0].output_lines.as_ref().unwrap()[0];
+        assert!(!kept.contains("sk-SYNTH"), "{kept}");
+        assert!(kept.chars().count() <= OUTPUT_LINE_CHARS);
+    }
+
+    #[test]
+    fn tool_use_id_is_capped() {
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "t".repeat(5000), "name": "Bash", "input": {"command": "ls"}}]}
+        })
+        .to_string();
+        let entries = parse_line(&line, 0);
+        assert_eq!(
+            entries[0].tool_use_id.as_ref().unwrap().len(),
+            TOOL_USE_ID_MAX
+        );
+    }
+
+    /// Saída sintética de `cargo test` com uma falha.
+    const CARGO_OUT: &str = "running 2 tests\ntest status::osc133::tests::a ... ok\ntest status::osc133::tests::b ... FAILED\n\nfailures:\n\n---- status::osc133::tests::b stdout ----\n\nthread 'status::osc133::tests::b' panicked at src/status/osc133.rs:9:5:\nassertion failed: ok\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+
+    /// As linhas em sequência, com o mesmo estado entre elas.
+    fn parse_lines(lines: &[String]) -> Vec<TranscriptEntry> {
+        let mut runs = TestRuns::default();
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            parse_into(&mut out, line, i as u64 * 100, &mut runs);
+        }
+        out
+    }
+
+    fn bash_use_line(id: &str, command: &str) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}
+        })
+        .to_string()
+    }
+
+    /// Bash que saiu com código ≠ 0: o `toolUseResult` é uma string.
+    fn failed_result_line(id: &str, content: &str) -> String {
+        serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": format!("Exit code 101\n{content}"), "is_error": true}]},
+            "toolUseResult": format!("Error: Exit code 101\n{content}")
+        })
+        .to_string()
+    }
+
+    /// Quadro `TestesNoSubagente.html`: o resultado do Bash que rodou testes
+    /// (inclusive o que falhou) ganha a lista; o resultado sem o `tool_use`
+    /// casado, ou de um Bash que não roda teste, não.
+    #[test]
+    fn a_bash_with_test_output_gets_the_test_list() {
+        let out = parse_lines(&[
+            bash_use_line("toolu_t1", "cd src-tauri && cargo test --lib"),
+            failed_result_line("toolu_t1", CARGO_OUT),
+        ]);
+        assert!(out[0].runs_tests);
+        let tests = out[1].tests.as_ref().expect("lista de testes do Bash");
+        assert_eq!((tests.passed, tests.failed), (1, 1));
+        assert!(tests.groups[0].failures[0].name.ends_with('b'));
+
+        // Leitura que começou depois do `tool_use`: sem lista.
+        let alone = parse_lines(&[failed_result_line("toolu_t1", CARGO_OUT)]);
+        assert!(alone[0].tests.is_none());
+
+        // Ler o arquivo de código não é rodar teste, mesmo parecendo cargo.
+        let sed = parse_lines(&[
+            bash_use_line("toolu_t2", "sed -n 1,80p src/status/test_report.rs"),
+            failed_result_line("toolu_t2", CARGO_OUT),
+        ]);
+        assert!(!sed[0].runs_tests);
+        assert!(sed[1].tests.is_none());
+    }
+
+    /// O `tool_use` lido numa leitura e o resultado na seguinte: o watcher
+    /// lembra o id entre as duas.
+    #[test]
+    fn test_use_is_remembered_across_reads() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("agent-x.jsonl");
+        let first = format!("{}\n", bash_use_line("toolu_t3", "cargo test"));
+        write(&path, &first);
+        let mut runs = TestRuns::default();
+        let (_, cursor, _) = read_entries_with(&path, None, TAIL_ENTRIES, &mut runs);
+        write(
+            &path,
+            &format!("{first}{}\n", failed_result_line("toolu_t3", CARGO_OUT)),
+        );
+        let (more, _, _) = read_entries_with(&path, Some(cursor), TAIL_ENTRIES, &mut runs);
+        assert!(more[0].tests.is_some());
+        // Sem o estado (leitura avulsa pelo cursor), fica sem lista.
+        let (avulsa, _, _) = read_entries(&path, Some(cursor), TAIL_ENTRIES);
+        assert!(avulsa[0].tests.is_none());
+    }
+
+    fn patch_result_line(patch: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_x1", "content": "The file src/osc133.rs has been updated."}]},
+            "toolUseResult": {"filePath": "src/osc133.rs", "structuredPatch": patch}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn structured_patch_gives_line_numbers() {
+        let line = patch_result_line(serde_json::json!([{
+            "oldStart": 88, "oldLines": 6, "newStart": 88, "newLines": 7,
+            "lines": [
+                "     Some(b\"133;D;\") => parse_exit(rest),",
+                "     Some(b\"133;C\") => Ok(Mark::Start),",
+                "     // fim",
+                "-    Some(b\"133;D\") => Err(ParseError::MissingCode),",
+                "+    // D sem código",
+                "+    Some(b\"133;D\") => Ok(Mark::CommandEnd { exit: None }),",
+                "     _ => Err(ParseError::Unknown),"
+            ]
+        }]));
+        let entries = parse_line(&line, 0);
+        let diff = entries[0].diff.as_ref().unwrap();
+        assert_eq!(
+            diff.numbers.as_deref(),
+            Some(&[88, 89, 90, 91, 91, 92, 93][..])
+        );
+        assert_eq!(
+            diff.lines[3],
+            "-    Some(b\"133;D\") => Err(ParseError::MissingCode),"
+        );
+        assert_eq!((diff.added, diff.removed, diff.total), (2, 1, 7));
+    }
+
+    #[test]
+    fn structured_patch_is_redacted_and_empty_patch_falls_back() {
+        let pem: Vec<String> = synthetic_pem().lines().map(|l| format!("+{l}")).collect();
+        let mut lines = vec![
+            " KEY=1".to_string(),
+            "+OPENAI=sk-SYNTHETICabcdefghijklmnop1234".to_string(),
+        ];
+        lines.extend(pem);
+        let line = patch_result_line(
+            serde_json::json!([{ "oldStart": 1, "newStart": 1, "lines": lines }]),
+        );
+        let diff = parse_line(&line, 0)[0].diff.clone().unwrap();
+        let joined = diff.lines.join("\n");
+        assert!(
+            !joined.contains("sk-SYNTH") && !joined.contains("SYNTHETICFAKE"),
+            "{joined}"
+        );
+        assert!(
+            diff.lines.iter().all(|l| !l.starts_with("+-----END")),
+            "{joined}"
+        );
+        assert_eq!(diff.numbers.as_ref().unwrap().len(), diff.lines.len());
+
+        let empty = parse_line(&patch_result_line(serde_json::json!([])), 0);
+        assert!(empty[0].diff.is_none());
+        let plain = parse_line(&tool_result_line("ok", false), 0);
+        assert!(plain[0].diff.is_none());
+    }
+
+    #[test]
+    fn patch_with_only_the_tail_of_a_key_is_redacted_backwards() {
+        // config.yaml com a chave inline; a edição é logo abaixo do END e o
+        // hunk começa no meio do corpo, sem o BEGIN.
+        let line = patch_result_line(serde_json::json!([{
+            "oldStart": 3, "newStart": 3,
+            "lines": [
+                "   SYNTHETICFAKEyamlAAAA0001",
+                "   SYNTHETICFAKEyamlBBBB0002",
+                "   -----END PRIVATE KEY-----",
+                "-port: 8080",
+                "+port: 9090"
+            ]
+        }]));
+        let diff = parse_line(&line, 0)[0].diff.clone().unwrap();
+        let joined = diff.lines.join("\n");
+        assert!(!joined.contains("SYNTHETICFAKE"), "{joined}");
+        assert!(!joined.contains("END PRIVATE"), "{joined}");
+        assert!(joined.contains("+port: 9090"), "{joined}");
+        assert_eq!(diff.lines.len(), 5);
+    }
+
+    #[test]
+    fn read_output_starting_mid_key_is_redacted_backwards() {
+        let out = "    10→SYNTHETICFAKEreadAAAA0001\n    11→SYNTHETICFAKEreadBBBB0002\n    12→-----END PRIVATE KEY-----\n    13→fim\n";
+        let entries = parse_line(&tool_result_line(out, false), 0);
+        let lines = entries[0].output_lines.as_ref().unwrap().join("\n");
+        assert!(
+            !lines.contains("SYNTHETICFAKE") && !lines.contains("END PRIVATE"),
+            "{lines}"
+        );
+        assert!(lines.contains("fim"), "{lines}");
+    }
+
+    #[test]
+    fn structured_patch_numbers_follow_the_line_cap() {
+        let lines: Vec<String> = (0..300).map(|n| format!("+l{n}")).collect();
+        let line = patch_result_line(
+            serde_json::json!([{ "oldStart": 1, "newStart": 10, "lines": lines }]),
+        );
+        let diff = parse_line(&line, 0)[0].diff.clone().unwrap();
+        assert_eq!(diff.lines.len(), OUTPUT_LINES_MAX);
+        assert_eq!(diff.numbers.as_ref().unwrap().len(), OUTPUT_LINES_MAX);
+        assert_eq!(diff.numbers.as_ref().unwrap()[0], 10);
+        assert_eq!(diff.total, 300);
     }
 
     fn write(path: &Path, body: &str) {

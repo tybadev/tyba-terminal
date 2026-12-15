@@ -1,4 +1,6 @@
 import { memo, useCallback, useEffect, useReducer, useRef, useState } from "react";
+import type { ProfileColor } from "../lib/accountProfile";
+import { ProfileChip } from "./ProfileChip";
 import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -24,6 +26,7 @@ import type {
   SnippetInvite,
   StyleRun,
 } from "../lib/ipc";
+import { BLOCK_LIST_LAYER } from "../lib/paneLayers";
 import { toastError } from "../lib/toast";
 import { compactPath } from "../lib/workspaceCwd";
 import { ansiColor, getTerminalTheme, onTerminalThemeChange } from "../theme";
@@ -633,9 +636,11 @@ function SnippetInviteRow({
 function SessionOpened({
   cwd,
   at,
+  profile,
   fontSizePx,
 }: {
   cwd: string | null;
+  profile: { name: string; color: ProfileColor } | null;
   /** Quando a sessão abriu, em ms. */
   at: number | null;
   fontSizePx: number;
@@ -660,7 +665,8 @@ function SessionOpened({
       className="flex items-center justify-between gap-2 px-[18px] pb-1.5 font-mono text-tyba-text-faint"
       style={{ fontSize: `${Math.max(10, fontSizePx - 2)}px` }}
     >
-      <span title={cwd ?? undefined} className="min-w-0 truncate">
+      <span title={cwd ?? undefined} className="flex min-w-0 items-center gap-1.5 truncate">
+        {profile && <ProfileChip name={profile.name} color={profile.color} small />}
         {where ?? "~"}
       </span>
       {when && <span className="shrink-0 tabular-nums">{when}</span>}
@@ -790,7 +796,12 @@ interface Props {
    * Ausente não é caso de erro: sessão sem cwd conhecido ainda merece a marca de
    * início.
    */
-  opened?: { cwd: string | null; atMs: number | null };
+  opened?: {
+    cwd: string | null;
+    atMs: number | null;
+    /** Perfis (P4): a etiqueta antes do caminho. */
+    profile?: { name: string; color: ProfileColor } | null;
+  };
   /** A sessão integrada que substituiu o shell do `ssh` digitado: a marca vai acima do cartão-zero. */
   swapMark?: ReplacedShell | null;
   /** O cartão do daemon remoto (RemotoR1): depois do último bloco, colado no prompt. Estável (useMemo). */
@@ -1193,7 +1204,7 @@ export const BlockList = memo(function BlockList({
       //
       // Seguro porque esta lista só existe em modo prompt (ver `App`): no modo
       // clássico ela não é montada e o terminal recebe o ponteiro inteiro.
-      className="pointer-events-none z-10"
+      className={`pointer-events-none ${BLOCK_LIST_LAYER}`}
       style={{
         position: "absolute",
         left: `${rect.left}%`,
@@ -1236,6 +1247,7 @@ export const BlockList = memo(function BlockList({
             <SessionOpened
               cwd={opened.cwd}
               at={opened.atMs}
+              profile={opened.profile ?? null}
               fontSizePx={fontSizePx}
             />
           )}

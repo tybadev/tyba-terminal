@@ -18,6 +18,7 @@ import {
   GitDiff,
   GithubLogo,
   HardDrives,
+  Laptop,
   MagnifyingGlass,
   Monitor,
   Plug,
@@ -73,6 +74,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WindowControls, WindowResizeEdges } from "./components/WindowChrome";
 import { UpdateToast } from "./components/UpdateToast";
 import { IS_MAC, IS_WINDOWS } from "./lib/platform";
+import { EDITOR_PREF_KEY } from "./lib/fileLinks";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { dropPointToCss, dropText, paneAtPoint } from "./lib/fileDrop";
 import { uiScaleFactor } from "./uiScale";
@@ -173,6 +175,9 @@ import {
   remoteGuardBar,
   type RemoteGuardBar,
 } from "./lib/remoteTab";
+import { clockTime, liveTailnetSessions, presentDevices, presentIn } from "./lib/tailnet";
+import { useTailnetHere } from "./lib/useTailnetHere";
+import { TailnetHerePill } from "./components/TailnetHerePill";
 import { RemoteDaemonNote } from "./components/RemoteDaemonNote";
 import { SshSwapToast } from "./components/SshSwap";
 import { DockerIcon } from "./components/icons/DockerIcon";
@@ -219,6 +224,7 @@ import { PrDetailView } from "./components/PrDetailView";
 import { SubagentDetail } from "./components/SubagentViewer";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
+import { PermissionsInvite } from "./components/PermissionsInvite";
 import { SnippetArgsDialog } from "./components/SnippetArgsDialog";
 import { SaveSnippetDialog } from "./components/SaveSnippetDialog";
 import { SnippetSecretDialog } from "./components/SnippetSecretDialog";
@@ -269,6 +275,7 @@ import {
   configWarnings,
   onConfigPrefs,
   onConfigWarnings,
+  onLayoutNotice,
   onAgentOpenUrl,
   onWorktreeSetup,
   onAgentSandboxWarning,
@@ -319,6 +326,7 @@ import {
   remoteAgentWithoutJail,
   remoteSessionCreate,
   remoteSessionOpen,
+  tailnetDropDevice,
   remoteSessionDetach,
   remoteElsewhereSessions,
   getPref,
@@ -449,6 +457,9 @@ import {
   withoutResolved,
 } from "./lib/approvalPanel";
 import { basename } from "@/lib/utils";
+import { accountProfileLogin, type AccountProfileView, type ProfileAccount } from "./lib/accountProfile";
+import { firstProfile, loginAccountKey, profileStartDir } from "./lib/accountProfileView";
+import { ProfileChip } from "./components/ProfileChip";
 import {
   SESSION_FILTER_KEYS,
   SESSION_FILTER_STATES,
@@ -534,6 +545,7 @@ import {
 import {
   computeRects,
   findAncestorSplit,
+  layoutLostSession,
   paneCount,
   paneDropAt,
   paneDragAlive,
@@ -575,8 +587,13 @@ const LINE_ECHO_POLL_MS = 200;
  *  resto é o mínimo para o conteúdo ao lado dela não virar uma fresta. Abaixo
  *  disso o painel fica menor que o próprio conteúdo e a árvore transborda. */
 const SIDE_MIN_PX = 360;
-/** Largura da superfície de agentes (árvore + detalhe inline). */
+/** Largura dos painéis estreitos (git, docker, túneis). */
 const AGENTS_PANEL_WIDTH_PX = 380;
+/** O detalhe do subagente é mais largo (quadro S1 da 2.1): cabe o comando
+ *  inteiro e o diff sem quebrar tudo. */
+const SUBAGENT_DETAIL_WIDTH_PX = 520;
+const narrowPanelWidth = (view: string | null) =>
+  view?.startsWith("agents:") ? SUBAGENT_DETAIL_WIDTH_PX : AGENTS_PANEL_WIDTH_PX;
 /** Piso do terminal. Sem ele o arrasto para o outro lado engole a área de
  *  trabalho, que é o problema simétrico e igualmente fácil de provocar. */
 const MAIN_MIN_PX = 320;
@@ -706,6 +723,12 @@ import {
 import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
 import { shellBootStep, type ShellBoot } from "./lib/loading";
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_WIDTH_KEY,
+  parseSidebarWidth,
+  sidebarDragWidth,
+} from "./lib/sidebarWidth";
 
 const EMPTY_LAYOUT: LayoutState = { workspaces: [], active_workspace: null };
 type MenuParts = {
@@ -736,7 +759,7 @@ const DETAILS_PREF_KEY = "pref.sidebar_details";
 const DETAILS_OVERRIDES_KEY = "pref.session_details";
 const TOOLBAR_PREF_KEY = "pref.toolbar";
 const WORKTREE_DEFAULT_KEY = "pref.worktree_default";
-const EDITOR_PREF_KEY = "pref.editor";
+const FOCUS_HUD_KEY = "pref.focus_hud";
 const REVIEW_AGENT_KEY = "pref.review_agent";
 const DEFAULT_REVIEW_AGENT = "claude";
 const ACCOUNT_NAME_KEY = "pref.account_name";
@@ -1137,6 +1160,8 @@ export default function App() {
     () => new Map(),
   );
   const [sidebar, setSidebar] = useState<SidebarMode>("open");
+  // Largura da barra aberta; sobrevive ao ⌘B e ao arrasto que oculta.
+  const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT_WIDTH);
   const [detailsPref, setDetailsPref] = useState<DetailsPref>("on");
   const [detailOverrides, setDetailOverrides] = useState<
     Record<string, DetailsPref>
@@ -1151,6 +1176,7 @@ export default function App() {
   const [newSessionIsolate, setNewSessionIsolate] = useState(false);
   const [worktreeDir, setWorktreeDir] = useState<string | null>(null);
   const [worktreeDefault, setWorktreeDefault] = useState(false);
+  const [focusHud, setFocusHud] = useState(false);
   const [launchConfigs, setLaunchConfigs] = useState<LaunchConfig[]>([]);
   const [launchDraft, setLaunchDraft] =
     useState<LaunchConfigDraftState | null>(null);
@@ -1711,8 +1737,10 @@ export default function App() {
     const richInputRaw = pref(RICH_INPUT_PREF_KEY);
     const editorRaw = pref(EDITOR_PREF_KEY);
     const worktreeDefaultRaw = pref(WORKTREE_DEFAULT_KEY);
+    const focusHudRaw = pref(FOCUS_HUD_KEY);
     const reviewAgentRaw = pref(REVIEW_AGENT_KEY);
     const promptModeRaw = pref(PROMPT_MODE_PREF_KEY);
+    setSidebarWidth(parseSidebarWidth(pref(SIDEBAR_WIDTH_KEY)));
     setPromptModePref(promptModeEnabled(promptModeRaw));
     if (detailsRaw === "on" || detailsRaw === "off") setDetailsPref(detailsRaw);
     if (overridesRaw) {
@@ -1733,6 +1761,7 @@ export default function App() {
     setToolbarPref(parseToolbarPref(toolbarRaw));
     if (editorRaw) setEditorPref(editorRaw);
     setWorktreeDefault(worktreeDefaultRaw === "on");
+    setFocusHud(focusHudRaw === "on");
     if (reviewAgentRaw) setReviewAgent(reviewAgentRaw);
     const richInput = parseRichInputPref(richInputRaw);
     setRichInputPref(richInput);
@@ -1791,6 +1820,9 @@ export default function App() {
     };
     void configWarnings().then(warn).catch(() => {});
     const offWarnings = onConfigWarnings(warn);
+    const offLayoutNotice = onLayoutNotice((message) =>
+      pushToast({ tone: "warning", title: t("layoutNoticeTitle"), detail: message }),
+    );
     const offPrefs = onConfigPrefs((prefs) => {
       setBindings(parseBindings(prefs[BINDINGS_PREF_KEY] ?? null));
       const size = Number(prefs[FONT_SIZE_KEY] ?? 13);
@@ -1799,6 +1831,7 @@ export default function App() {
     });
     return () => {
       void offWarnings.then((off) => off());
+      void offLayoutNotice.then((off) => off());
       void offPrefs.then((off) => off());
     };
   }, [t]);
@@ -2263,6 +2296,10 @@ export default function App() {
   useEffect(() => {
     sessionIdsRef.current = new Set(sessions.map((s) => s.id));
   }, [sessions]);
+  const layoutRef = useRef<LayoutState>(layout);
+  useEffect(() => {
+    layoutRef.current = layout;
+  }, [layout]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2271,7 +2308,11 @@ export default function App() {
       if (cancelled) return;
       setSubagentsBySession((prev) => {
         const next = new Map(prev);
-        next.set(p.session_id, { focused: p.focused, subagents: p.subagents });
+        next.set(p.session_id, {
+          focused: p.focused,
+          following: p.following,
+          subagents: p.subagents,
+        });
         return next;
       });
     }).then((un) => {
@@ -2490,12 +2531,15 @@ export default function App() {
   );
 
   // Linha de subagente na gaveta (4E): abre o detalhe dele na lateral,
-  // troca de subagente, ou fecha quando é a linha já aberta.
+  // troca de subagente, ou fecha quando é a linha já aberta e escolhida. A
+  // linha que o detalhe só acompanha (rodada correndo) fica escolhida.
   const selectSubagent = useCallback(
     (sessionId: SessionId, agentId: string) => {
+      const snap = subagentsBySession.get(sessionId);
       const open =
         sideView === `agents:${sessionId}` &&
-        subagentsBySession.get(sessionId)?.focused === agentId;
+        snap?.focused === agentId &&
+        !snap.following;
       if (open && activeWorkspace) {
         void closeSideView(activeWorkspace.id).catch(() => {});
         return;
@@ -4311,6 +4355,22 @@ export default function App() {
     return ids;
   }, [sessions, connectRequests]);
   const liveHostSessions = useMemo(() => liveSessionsByHost(sessions), [sessions]);
+  const liveDeviceSessions = useMemo(() => liveTailnetSessions(sessions), [sessions]);
+  // T4g, o lado que serve: quem do tailnet está em que sessão daqui agora.
+  const tailnetHereList = useTailnetHere();
+  const tailnetPresent = useMemo(() => presentDevices(tailnetHereList), [tailnetHereList]);
+  const tailnetVisited = useMemo(
+    () => new Set(tailnetHereList.filter((h) => h.here).map((h) => h.sessionId)),
+    [tailnetHereList],
+  );
+  const [tailnetHereOpen, setTailnetHereOpen] = useState(false);
+  const dropTailnetDevice = useCallback(
+    (device: string) =>
+      void tailnetDropDevice(device).catch((e) =>
+        toastError(t("connectionsActionFailed"), translateError(e, t)),
+      ),
+    [t],
+  );
 
   // A troca no mesmo pane (quadros 1C/1D de SshTrocaNoPane): a marca no topo
   // do pane integrado e, na troca automática, o toast no pé dele. O que trocou
@@ -4328,7 +4388,7 @@ export default function App() {
 
   // "Ajustar" do toast: Configurações já na seção SSH. Volta ao normal quando
   // a tela de Configurações sai.
-  const [settingsSection, setSettingsSection] = useState<"ssh" | undefined>();
+  const [settingsSection, setSettingsSection] = useState<"ssh" | "profiles" | undefined>();
   const activeView = activeTab?.view;
   useEffect(() => {
     if (activeView !== "settings") setSettingsSection(undefined);
@@ -4337,6 +4397,34 @@ export default function App() {
     setSettingsSection("ssh");
     void openViewTab("settings").catch(() => {});
   }, []);
+  // Perfis (P3): "Voltar a Perfis" da aba de login.
+  const openProfileSettings = useCallback(() => {
+    setSettingsSection("profiles");
+    void openViewTab("settings").catch(() => {});
+  }, []);
+  // Perfis: as duas ações do detalhe que abrem sessão. O perfil da sessão é
+  // decidido pelo core (pela pasta, ou pela aba de login); aqui só se abre.
+  const profileActions = useMemo(
+    () => ({
+      onNewSession: (profile: AccountProfileView) => {
+        const dir = profileStartDir(profile.folders);
+        void newSession(dir, dir ? basename(dir) : "shell");
+      },
+      onLogin: async (profile: AccountProfileView, account: ProfileAccount) => {
+        const session = await accountProfileLogin(profile.id, account);
+        setSessions((prev) => upsertSession(prev, session));
+        const name = t("profileLoginTab", { account: t(loginAccountKey(account)) });
+        try {
+          const workspaceId = await createWorkspace(name, null, session.id);
+          // Nome fixo: o automático seguiria o cwd e perderia o "Entrar · …".
+          await renameWorkspace(workspaceId, name);
+        } catch {
+          void disposeSession(session.id).catch(() => {});
+        }
+      },
+    }),
+    [newSession, t],
+  );
 
   /** `replace`: o shell do `ssh` digitado que a sessão integrada substitui. */
   const connectToHost = useCallback(async (host: Host, replace: SessionId | null = null) => {
@@ -5151,6 +5239,11 @@ export default function App() {
     void setPref(WORKTREE_DEFAULT_KEY, value ? "on" : "off").catch(() => {});
   }, []);
 
+  const changeFocusHud = useCallback((value: boolean) => {
+    setFocusHud(value);
+    void setPref(FOCUS_HUD_KEY, value ? "on" : "off").catch(() => {});
+  }, []);
+
   const changeToolbarPref = useCallback((next: ToolbarPref) => {
     setToolbarPref(next);
     void setPref(TOOLBAR_PREF_KEY, JSON.stringify(next)).catch(() => {});
@@ -5204,6 +5297,51 @@ export default function App() {
   useEffect(() => {
     requestTerminalRelayout();
   }, [sidebar]);
+
+  // Alça da borda direita da barra, no molde do `startSideDrag`: limitada a
+  // [220, 400]; abaixo de 160 oculta (como o ⌘B) e a largura guardada fica a
+  // última válida. Relayout do terminal e gravação da pref só no fim.
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+  const startSidebarDrag = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    const aside = (e.currentTarget as HTMLElement).previousElementSibling;
+    if (!aside) return;
+    const left = aside.getBoundingClientRect().left;
+    const apply = (ev: PointerEvent) => {
+      const w = sidebarDragWidth(ev.clientX - left);
+      if (w === null) {
+        setSidebar("hidden");
+        return;
+      }
+      setSidebar("open");
+      setSidebarWidth(w);
+    };
+    const up = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      apply(ev);
+      requestTerminalRelayout();
+      void setPref(
+        SIDEBAR_WIDTH_KEY,
+        String(sidebarDragWidth(ev.clientX - left) ?? sidebarWidthRef.current),
+      ).catch(() => {});
+    };
+    function move(ev: PointerEvent) {
+      if (ev.buttons === 0) {
+        up(ev);
+        return;
+      }
+      apply(ev);
+    }
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }, []);
+  const resetSidebarWidth = useCallback(() => {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    requestTerminalRelayout();
+    void setPref(SIDEBAR_WIDTH_KEY, String(SIDEBAR_DEFAULT_WIDTH)).catch(() => {});
+  }, []);
 
   // ⌘B com movimento (dono, 2026-11-22), por FLIP como os painéis: a área
   // principal vai direto à largura nova e só desliza do lugar antigo; a
@@ -5261,6 +5399,7 @@ export default function App() {
     void (async () => {
       const un = await onLayoutChanged((state) => {
         if (cancelled) return;
+        const lost = layoutLostSession(layoutRef.current.workspaces, state.workspaces);
         setLayout(state);
         const known = sessionIdsRef.current;
         const hasUnknownSession = state.workspaces.some((w) =>
@@ -5270,7 +5409,7 @@ export default function App() {
               leafSessions(tab.root).some((id) => !known.has(id)),
           ),
         );
-        if (hasUnknownSession) void refreshSessions();
+        if (hasUnknownSession || lost) void refreshSessions();
       });
       if (cancelled) {
         un();
@@ -6948,6 +7087,26 @@ export default function App() {
     );
     const ports = workspacePorts(sessionPorts, workspaceSessions);
     const portsChip = chipText(ports);
+    // Perfis (P4): a etiqueta do perfil na linha de estado.
+    const wsProfile = isConfig || isWtView ? null : firstProfile(workspaceSessions, sessionById);
+    // T4g: o aparelho do tailnet numa sessão daqui, como etiqueta azul.
+    const wsVisitors =
+      isConfig || isWtView
+        ? []
+        : [
+            ...new Set(
+              tailnetHereList
+                .filter((h) => h.here && workspaceSessions.has(h.sessionId))
+                .map((h) => h.device),
+            ),
+          ];
+    const wsVisitor =
+      wsVisitors.length === 0
+        ? null
+        : wsVisitors.length === 1
+          ? (tailnetHereList.find((h) => h.device === wsVisitors[0])?.name ??
+            t("tailnetDeviceFallback"))
+          : t("tailnetVisitors", { count: wsVisitors.length });
     const dot = workspaceDotOf(w);
     // O ponto do ícone (quadro: `sdot`): pedir alguém vence; depois o estado
     // do agente; um comando rodando numa sessão sem agente.
@@ -7030,8 +7189,15 @@ export default function App() {
                       : "~"}
                 </span>
               )}
-              {!isConfig && !isWtView && (agentLine || runningCmd || branch || showDetails) && (
+              {!isConfig && !isWtView && (agentLine || runningCmd || branch || showDetails || wsProfile || wsVisitor) && (
                 <span className="flex w-full min-w-0 items-center gap-1.5 font-mono text-[10.5px] font-medium leading-4">
+                  {wsProfile && <ProfileChip name={wsProfile.name} color={wsProfile.color} small />}
+                  {wsVisitor && (
+                    <span className="inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded-[5px] bg-tyba-blue/12 px-1.5 text-tyba-blue">
+                      <Laptop size={11} className="shrink-0" />
+                      <span className="min-w-0 truncate">{wsVisitor}</span>
+                    </span>
+                  )}
                   {agentStatus && agentLine ? (
                     <span
                       className={`flex min-w-0 items-center gap-1.5 ${agentStatus.visual.textClass}`}
@@ -7439,8 +7605,10 @@ export default function App() {
               </div>
             )}
           {/* Agente com turno rodando no painel ativo: o FocusHUD no canto
-              de baixo, acima do rodapé; some com a gaveta de Agentes aberta. */}
-          {!bare &&
+              de baixo, acima do rodapé; some com a gaveta de Agentes aberta.
+              Só com a chave de Configurações ligada (desligada por padrão). */}
+          {focusHud &&
+            !bare &&
             s.id === activeId &&
             !(drawers.get(s.id)?.open ?? false) &&
             turnElapsedMs(s, 0) !== null &&
@@ -7532,10 +7700,33 @@ export default function App() {
               s.kind.type === "ssh" || daemonHostId ? s.connection : undefined
             }
             connectionFailure={
-              s.kind.type === "ssh" ? s.connection_failure : null
+              s.kind.type === "ssh" || daemonHostId ? s.connection_failure : null
             }
             remoteHost={bare ? null : daemonHostAlias}
             remoteElsewhere={remoteElsewhere.has(s.id)}
+            tailnetPresence={(() => {
+              if (bare) return null;
+              const present = presentIn(tailnetHereList, s.id);
+              const first = present[0];
+              if (!first) return null;
+              const nameOf = (h: { name: string | null }) => h.name ?? t("tailnetDeviceFallback");
+              // Todos pelo nome; com mais de um, Derrubar abre "Quem está
+              // aqui", que derruba um por um (gate do T7b, C2).
+              if (present.length > 1) {
+                return {
+                  message: t("tailnetPresenceMany", { names: present.map(nameOf).join(", ") }),
+                  onDrop: () => setTailnetHereOpen(true),
+                };
+              }
+              const name = nameOf(first);
+              return {
+                message:
+                  first.since !== null
+                    ? t("tailnetPresenceSince", { name, time: clockTime(first.since) })
+                    : t("tailnetPresence", { name }),
+                onDrop: () => dropTailnetDevice(first.device),
+              };
+            })()}
             remoteEnded={
               daemonHostId
                 ? {
@@ -7576,6 +7767,11 @@ export default function App() {
             remoteAgentWait={remoteAgentWaitOnDrop(s)}
             remoteInstall={daemonHostId ? s.remote_install : null}
             onOpenSettings={daemonHostId ? openSshSettings : undefined}
+            profileLogin={
+              s.login_for && s.profile
+                ? { name: s.profile.name, onBack: openProfileSettings }
+                : null
+            }
             knownHostsCommand={
               sshHostId ? knownHostsCommandFor(sshHostId) : null
             }
@@ -7619,10 +7815,13 @@ export default function App() {
             })}
             bindings={bindings}
             // Quem lê o teclado neste painel é um composer de
-            // agente: a sessão gerenciada, ou o `claude` cru que
-            // o probe achou rodando no shell. É o que libera
-            // Shift/Ctrl/Option+Enter como quebra de linha.
-            agentTui={s.kind.type === "agent" || detected !== null}
+            // agente: a sessão gerenciada, ou o agente cru que o
+            // probe achou rodando no shell. É o que libera Enter
+            // com modificador (quebra de linha; Ctrl+Enter no
+            // Claude é o "manda já" da fila).
+            agentTui={
+              s.kind.type === "agent" ? s.kind.runner : (detected?.kind ?? null)
+            }
             onLineHeight={(px) => reportLineHeight(s.id, px)}
             onCellWidth={(px) => reportCellWidth(s.id, px)}
             onLiveRows={
@@ -7780,6 +7979,7 @@ export default function App() {
               key={`${s.id}:line`}
               sessionId={s.id}
               cwd={cwdKeyOf(s.id)}
+              profile={s.profile ?? null}
               program={programName(
                 sessionCommands[s.id]?.command,
               )}
@@ -7926,7 +8126,7 @@ export default function App() {
           agentReadyWarnings={agentReadyWarnings}
           hiddenApprovalIds={approvalHiddenIds}
           viewportRightPx={
-            agentsSideNarrow ? AGENTS_PANEL_WIDTH_PX + 16 : undefined
+            agentsSideNarrow ? narrowPanelWidth(renderSideView) + 16 : undefined
           }
           onDismissAgentReady={(sessionId) =>
             setAgentReadyWarnings((prev) => {
@@ -8008,6 +8208,7 @@ export default function App() {
           setSshHosts((prev) => prev.map((h) => (h.id === saved.id ? saved : h)));
         }}
       />
+      <PermissionsInvite version={version} />
       <PasteConfirmDialog
         text={pastePrompt?.text ?? null}
         onCancel={() => setPastePrompt(null)}
@@ -8123,6 +8324,7 @@ export default function App() {
             ? (prompt.ws.group ?? "")
             : (prompt?.ws.name ?? "")
         }
+        maxLength={prompt?.kind === "rename" ? 512 : undefined}
         onSubmit={(value) => {
           if (!prompt) return;
           if (prompt.kind === "rename") {
@@ -8196,6 +8398,15 @@ export default function App() {
               <>
                 <span aria-hidden>/</span>
                 <TabBar
+                  visited={tailnetVisited}
+                  trailing={
+                    <TailnetHerePill
+                      present={tailnetPresent}
+                      onDrop={dropTailnetDevice}
+                      open={tailnetHereOpen}
+                      onOpenChange={setTailnetHereOpen}
+                    />
+                  }
                   hostColors={hostColors}
                   onDetach={(id) => void detachRemote(id)}
                   tabs={activeWorkspace.tabs}
@@ -8424,12 +8635,15 @@ export default function App() {
           )}
           <>
             {sidebar !== "hidden" && !orbitOpen && (
+              <>
                 <aside
                   // Barra lateral do quadro Sidebar (aprovada em 2026-11-15):
                   // busca, Nova sessão/Orbit/Conexões SSH, Sessões por grupo,
                   // Agentes em cartões e, no pé, Inbox e Configurações.
                   className="tyba-section tyba-mk-sidebar tyba-sidebar-in flex shrink-0 flex-col overflow-hidden"
-                  style={{ width: SIDEBAR_WIDTH[sidebar] }}
+                  style={{
+                    width: sidebar === "open" ? sidebarWidth : SIDEBAR_WIDTH[sidebar],
+                  }}
                 >
                   {/* A busca é o Input do Muriki com ícone (quadro Sidebar). */}
                   {open && (
@@ -8688,6 +8902,20 @@ export default function App() {
                     </div>
                   </div>
                 </aside>
+                {sidebar === "open" && (
+                  // Mesma alça do painel da direita (`startSideDrag`): sem
+                  // linha em repouso, linha no hover. As margens negativas
+                  // somam os 7px dela, então a barra continua encostada no
+                  // terminal como antes — a alça só fica por cima da borda.
+                  <div
+                    onPointerDown={startSidebarDrag}
+                    onDoubleClick={resetSidebarWidth}
+                    className="relative z-10 -ml-[3px] -mr-[4px] flex w-[7px] shrink-0 cursor-col-resize items-stretch justify-center"
+                  >
+                    <span className="w-px bg-transparent transition-colors hover:bg-tyba-green/70" />
+                  </div>
+                )}
+              </>
               )}
 
               <main ref={mainAreaRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -8949,6 +9177,9 @@ export default function App() {
                         }
                         liveSessions={liveHostSessions}
                         onOpenSession={focusSessionOrNode}
+                        liveDevices={liveDeviceSessions}
+                        hereIds={hereSessionIds}
+                        onOpenRemote={(hostId, id) => void openRemoteSession(hostId, id)}
                       />
                     </div>
                   )}
@@ -9033,6 +9264,8 @@ export default function App() {
                         onToolbarPrefChange={changeToolbarPref}
                         worktreeDefault={worktreeDefault}
                         onWorktreeDefaultChange={changeWorktreeDefault}
+                        focusHud={focusHud}
+                        onFocusHudChange={changeFocusHud}
                         richInputPref={richInputPref}
                         onRichInputPrefChange={(next) => {
                           void changeRichInputPref(next);
@@ -9046,6 +9279,7 @@ export default function App() {
                           hereIds: hereSessionIds,
                           onOpen: (hostId, id) => void openRemoteSession(hostId, id),
                         }}
+                        profileActions={profileActions}
                       />
                     </div>
                   )}
@@ -9060,6 +9294,25 @@ export default function App() {
                       null;
                     return renderPane(s, paneRect);
                   })}
+                  {/* Pane de um processo que esta janela não tem (outra
+                      instância o abriu no mesmo daemon): só o marcador, sem
+                      terminal e sem teclado. */}
+                  {paneLayout?.panes
+                    .filter((p) => !sessionById.has(p.session))
+                    .map((p) => (
+                      <div
+                        key={p.pane}
+                        className="tyba-pane-elsewhere pointer-events-none absolute flex items-center justify-center text-[12px] text-[var(--tyba-text-muted)]"
+                        style={{
+                          left: `${p.x}%`,
+                          top: `${p.y}%`,
+                          width: `${p.w}%`,
+                          height: `${p.h}%`,
+                        }}
+                      >
+                        {t("paneElsewhere")}
+                      </div>
+                    ))}
                   {/* Onde o foco está: foco B (dono, 2026-11-18) — sem marca
                       no painel ativo; quem diz "é aqui" é o contraste dos
                       outros, apagados (`.tyba-pane[data-pane-dim]`). */}
@@ -9306,7 +9559,7 @@ export default function App() {
                         sideExpanded
                           ? undefined
                           : agentsSideNarrow
-                            ? { width: AGENTS_PANEL_WIDTH_PX }
+                            ? { width: narrowPanelWidth(renderSideView) }
                             : { minWidth: SIDE_MIN_PX }
                       }
                       className={`flex min-h-0 min-w-0 ${
@@ -9392,6 +9645,13 @@ export default function App() {
                             sessionId={agentsTarget.id}
                             snapshot={
                               subagentsBySession.get(agentsTarget.id) ?? null
+                            }
+                            expanded={sideExpanded}
+                            onToggleExpand={() =>
+                              void setSideViewExpanded(
+                                activeWorkspace.id,
+                                !sideExpanded,
+                              ).catch(() => {})
                             }
                             onClose={() =>
                               void closeSideView(activeWorkspace.id).catch(

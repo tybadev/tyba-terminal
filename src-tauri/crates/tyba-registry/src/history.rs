@@ -1,10 +1,10 @@
-//! Histórico de abas por workspace — o "voltar" do navegador.
+//! Histórico de abas por sessão — o "voltar" do navegador.
 //!
 //! A pilha guarda as abas que estiveram ativas antes da atual, da mais antiga
 //! para a mais recente. Ela não persiste: é memória da sessão de uso, igual ao
 //! histórico de uma janela de navegador.
 
-use super::TabId;
+use crate::TabId;
 
 /// Teto da pilha. Ninguém volta trinta e duas abas; o teto só impede que uma
 /// janela aberta por semanas acumule ids mortos sem fim.

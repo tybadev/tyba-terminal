@@ -7,17 +7,17 @@ Los binarios de la versión actual están en la [página de descarga](https://ww
 
 <Tabs>
 <Tab title="macOS">
-**macOS 11 o superior.** Descarga el `.dmg` de tu chip — Apple Silicon o Intel.
+**macOS 11 o superior**, Apple Silicon o Intel.
 
-Firmado y notarizado: abre sin aviso de Gatekeeper.
+El `.dmg` todavía no está en la página de descarga: solo sale firmado y notarizado por Apple, para abrir sin aviso de Gatekeeper, y el certificado todavía no llegó. Cuando llegue, el `.dmg` de cada chip se suma a la misma versión.
 </Tab>
 
 <Tab title="Linux">
 Descarga el `.deb`, el `.rpm` o el `.AppImage`:
 
 ```bash
-sudo apt install ./Tyba_2.0.0_amd64.deb     # Debian / Ubuntu
-sudo dnf install ./Tyba-2.0.0-1.x86_64.rpm  # Fedora
+sudo apt install ./Tyba_2.1.0_amd64.deb     # Debian / Ubuntu
+sudo dnf install ./Tyba-2.1.0-1.x86_64.rpm  # Fedora
 ```
 
 En Arch y derivadas, usa el `.AppImage`: no hay paquete en el AUR.
@@ -29,6 +29,8 @@ El `.deb` y el `.rpm` ya lo instalan. Con el AppImage, instálalo tú: `apt inst
 </Warning>
 
 Si tu distribución deshabilita los namespaces de usuario no privilegiados — algunos kernels endurecidos, o Debian con `kernel.unprivileged_userns_clone=0` — esas mismas funciones fallan con un mensaje que explica el motivo. La jaula nunca se degrada en silencio.
+
+En varias combinaciones de Wayland y driver de video, el renderer DMABUF de WebKit dejaba la ventana toda negra. Por eso TYBA lo apaga por defecto en Linux (`WEBKIT_DISABLE_DMABUF_RENDERER=1`), y WebKit dibuja por el camino viejo, un poco más lento y estable. Si ya defines esa variable, TYBA respeta tu valor; para recuperar el DMABUF, abre la app con `WEBKIT_DISABLE_DMABUF_RENDERER=0`.
 </Tab>
 
 <Tab title="Windows">

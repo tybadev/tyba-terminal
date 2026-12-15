@@ -3,12 +3,17 @@ title: "CLI do TYBA"
 description: "O comando `tyba` deixa um agente (ou você) listar os panes, ler o que apareceu neles, rodar comando numa aba nova, acompanhar o que muda e mandar mensagem a outro agente."
 ---
 
-Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**: com o TYBA fechado, a CLI sai com o código 4. No macOS e no Linux os terminais [seguem rodando](/pt-br/terminal/sessoes-que-continuam) com o app fechado, mas a CLI só os alcança de novo quando você abre o TYBA.
+Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**: com o TYBA fechado, a CLI sai com o código 4. No macOS e no Linux os terminais [seguem rodando](/pt-br/terminal/sessoes-que-continuam) com o app fechado, mas a CLI só os alcança de novo quando você abre o TYBA — a exceção, experimental, está em [Com o TYBA fechado](#com-o-tyba-fechado).
+
+A CLI fala inglês: ajuda, saída e mensagens de erro. Só a interface do app é em português.
 
 | Comando | O que faz |
 | --- | --- |
-| `tyba ls` | Lista workspaces e panes, com o estado do agente de cada um |
-| `tyba whoami` | Diz em que pane você está: sessão, workspace, pasta e se ele ainda existe |
+| `tyba ls` | Mostra sessões, abas e panes em árvore, com o estado do agente de cada um |
+| `tyba session ls` | Lista as sessões: rótulo e id curto, como o `rex session ls` |
+| `tyba tab ls [-s <sessão>]` | Lista as abas, de todas as sessões ou de uma |
+| `tyba pane ls [-s <sessão>] [-t <aba>]` | Lista os panes, numerados dentro da sessão ou da aba |
+| `tyba whoami` | Diz em que pane você está: sessão, aba, pasta e se ele ainda existe |
 | `tyba capture <pane> [--trim] [--unwrap]` | Mostra o que apareceu no pane, já sem segredos |
 | `tyba run [--wait] [--split] [--cwd <pasta>] -- <comando>` | Abre uma aba com um shell e roda o comando nela |
 | `tyba wait <pane> [--for <duração>]` | Espera o comando que está rodando no pane terminar e sai com o código dele |
@@ -24,19 +29,41 @@ Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**:
 
 Todo comando aceita `--json`, com campos estáveis: versões novas só acrescentam.
 
+`tyba --help` mostra a lista curta dos comandos; `tyba <comando> --help` (ou `tyba help <comando>`) mostra o uso, as opções, os exemplos e os limites daquele comando. Um comando que não existe sai com o código 2 e sugere o mais parecido:
+
+```bash
+tyba sessions
+tyba: unknown command 'sessions'
+Did you mean 'tyba session ls'?
+```
+
 ## Escolher o pane
 
 `<pane>` aceita, nesta ordem: o id completo, o rótulo, a posição no `tyba ls` (1, 2, 3…) ou o fim do id. Se mais de um pane bate, a CLI sai com o código 3 e não faz nada.
+
+Todo comando que recebe `<pane>` também aceita `-s/--session <sessão>` e `-t/--tab <aba>`. Sessão (a lateral) e aba se escolhem do mesmo jeito: id, rótulo, posição (1, 2, 3…, na lateral ou na barra de abas) ou o fim do id, como o id curto que o `tyba session ls` mostra. Com eles, a posição do pane conta dentro daquela sessão ou aba:
+
+```bash
+tyba session ls
+  LABEL  ID      TABS  PANES
+* api    689b99  2     3
+  web    1f0c2e  1     1
+
+tyba capture -s api 2      # o segundo pane da sessão api
+tyba capture -s api -t 2 1 # o primeiro pane da segunda aba dela
+```
+
+Sem `-s` e `-t`, o `<pane>` vale como antes, entre todas as sessões. A posição de aba conta dentro da sessão, então `-t 2` sozinho costuma bater em mais de uma aba: junte o `-s`. No `--json`, `sessions` substitui `workspaces`; a chave antiga (e o `name` de cada sessão) continua vindo, como cópia obsoleta.
 
 Dentro de um pane, `TYBA_PANE` e `TYBA_SESSION` dizem qual é ele, e `tyba whoami` mostra onde ele está:
 
 ```bash
 tyba whoami
 pane       e5f6a7b8-…
-sessão     e5f6a7b8-…
-workspace  api
-rótulo     zsh
-pasta      /projetos/api
+session    api (689b99)
+tab        1 zsh
+label      zsh
+folder     /projetos/api
 ```
 
 Se o pane do `TYBA_PANE` não existe mais no TYBA aberto, o `whoami` diz isso e sai com o código 3. Fora de um pane, sai com 2.
@@ -55,7 +82,7 @@ Imprime o scrollback do pane linha por linha, como aparece na tela, já sem segr
 tyba run --wait -- 'cargo test 2>&1 | tail -20'
 ```
 
-Abre uma aba nova, espera o shell ficar pronto e digita o comando. Com `--wait`, espera o comando terminar, imprime a saída e sai com o código dele, como o `ssh` e o `docker run` fazem. Use `--cwd <pasta>` para escolher a pasta da aba: **sem ele, o comando não herda a pasta de onde você chamou** — para rodar onde você está, passe `--cwd "$PWD"` (pasta relativa vale, a partir da atual). Com `--split`, em vez de abrir aba, divide o seu pane lado a lado, e o foco continua no seu pane.
+Abre uma aba nova, espera o shell ficar pronto e digita o comando. Com `--wait`, espera o comando terminar, imprime a saída e sai com o código dele, como o `ssh` e o `docker run` fazem. Use `--cwd <pasta>` para escolher a pasta da aba: **sem ele, o comando não herda a pasta de onde você chamou** — para rodar onde você está, passe `--cwd "$PWD"` (pasta relativa vale, a partir da atual). Com `--split`, em vez de abrir aba, divide o seu pane lado a lado, e o foco continua no seu pane. `-s <sessão>` abre a aba naquela sessão em vez da ativa, e `-t <aba>` divide o pane em foco daquela aba.
 
 Você vê o comando rodando na aba, e quem chamou recebe o resultado.
 
@@ -71,9 +98,9 @@ Espera o comando que está rodando no pane terminar e sai com o código dele, co
 
 ```bash
 tyba events
-abriu    a1b2c3d4  zsh  [shell]
-agente   e5f6a7b8  claude · esperando você
-fechou   a1b2c3d4
+opened   a1b2c3d4  zsh  [shell]
+agent    e5f6a7b8  claude · waiting for you
+closed   a1b2c3d4
 ```
 
 Fica rodando até você apertar Ctrl-C ou o app fechar. Ele só escreve quando algo muda, então ficar parado é o normal. O estado inicial vem do `tyba ls`, e o app avisa cada mudança na hora em que ela acontece: uma que vai e volta aparece duas vezes. Com `--json`, cada linha leva `seq` (conta sem pular dentro da conexão) e `revision` (sobe a cada mudança no app). Se a CLI não der conta de ler, ela relê o estado e segue; as linhas dessa releitura vêm sem `seq`.
@@ -82,7 +109,7 @@ Fica rodando até você apertar Ctrl-C ou o app fechar. Ele só escreve quando a
 
 ```bash
 tyba send 2 'rode os testes e me diga se passou'
-entregue a e5f6a7b8-…
+delivered to e5f6a7b8-…
 ```
 
 Entrega o texto ao Claude Code ou ao Codex do pane e espera até 10 segundos o agente começar o turno. Se ele não começar, sai com o código 1.
@@ -97,7 +124,44 @@ tyba resize 2 30
 
 Fazem o mesmo que o clique, o × e o arrasto da divisória no app. O `close` recusa um pane com agente rodando ou esperando você, que o app perguntaria antes de fechar: feche esse pelo app. O `resize` sai com 1 se o pane estiver sozinho na aba.
 
-O `move` leva o pane, com o processo dele, para junto de outro, até em outra aba; de onde ele saiu fecha como o × (a aba que fica vazia fecha), mas ele recusa tirar o último pane de um workspace. O `N` opcional é quanto ele ocupa ali. O `focus --left` (e as outras direções) vai para o vizinho mais próximo daquele lado, sem dar a volta; o `--back` volta ao pane que tinha o foco antes.
+O `move` leva o pane, com o processo dele, para junto de outro, até em outra aba; de onde ele saiu fecha como o × (a aba que fica vazia fecha), mas ele recusa tirar o último pane de uma sessão. O `N` opcional é quanto ele ocupa ali. O `focus --left` (e as outras direções) vai para o vizinho mais próximo daquele lado, sem dar a volta; o `--back` volta ao pane que tinha o foco antes.
+
+## Com o TYBA fechado
+
+<Warning>
+**Experimental, desligado por padrão.** Só funciona no macOS e no Linux, com `sessions_in_daemon = true` na seção `[experimental]` do `~/.tyba/config.toml`. A chave é lida quando o TYBA abre: reinicie o app depois de mudar.
+</Warning>
+
+Com a chave ligada, a lista de sessões, abas e panes passa a morar no processo que mantém os terminais vivos, e não só no app. Aí `tyba session ls`, `tyba tab ls` e `tyba pane ls` respondem mesmo com o TYBA fechado:
+
+```bash
+tyba session ls
+tyba: TYBA is closed; listing from the session daemon (pane titles need the app)
+  LABEL         ID      TABS  PANES
+* tyba-service  689b99  2     3
+```
+
+É só leitura, e só esses três comandos: os outros continuam saindo com o código 4. O título, o tipo e o agente de cada pane só o app sabe, então saem vazios (`kind` `unknown`). No `--json`, a resposta leva `"source": "daemon"`. A CLI nunca sobe nada: se não há o que ler, sai com o código 4 como antes.
+
+## Ler outro aparelho (`-S`)
+
+<Warning>
+**Experimental, desligado por padrão.** Precisa do [tailnet embutido](/pt-br/tailnet/aparelhos) ligado e pareado nos dois aparelhos (macOS e Linux), os dois TYBAs abertos, e `sessions_in_daemon` ligado no aparelho que é lido.
+</Warning>
+
+`tyba hosts` lista os aparelhos pareados com este TYBA: o nome no tailnet, o id (`tailnet:…`) e se ele está conectado aqui (`connected here`), só pareado (`paired`) ou precisa parear de novo (`pair again`). O nome ou o id vão no `-S/--server`:
+
+```bash
+tyba hosts
+NAME         ID               STATUS
+tyba-a1b2c3  tailnet:7c4e9f…  paired
+
+tyba session ls -S tyba-a1b2c3
+tyba capture -S tyba-a1b2c3 2 --trim
+tyba wait -S tyba-a1b2c3 2 --for 10m
+```
+
+Com `-S`, só leitura: `session ls`, `tab ls`, `pane ls`, `capture`, `wait` e `events`. `run`, `send` e os comandos de layout recusam o `-S` com o código 2, antes de conectar. O que sai do outro aparelho é redigido aqui, por este TYBA, e nunca leva a pasta da sessão. Os panes vêm sem rótulo nem agente, e o `events -S` relê a lista a cada 2 segundos, sem o estado do agente. Se o aparelho para de responder, a CLI diz `could not reach` e sai com 1. Com o tailnet desligado neste TYBA, ela diz isso e aponta a chave `[experimental] tailnet`. No `--json`, a resposta leva `"host"`.
 
 ## Segurança
 
@@ -135,7 +199,7 @@ O Claude Code e o Codex que rodam num pane do TYBA já começam a sessão sabend
 | 0 | ok |
 | 1 | falha (ou recusa do guarda-corpo) |
 | 2 | uso inválido |
-| 3 | pane não encontrado ou ambíguo |
+| 3 | sessão, aba ou pane não encontrado ou ambíguo |
 | 4 | o TYBA não está aberto |
 | 124 | o prazo do `wait --for` acabou |
 | 130 | interrompido |

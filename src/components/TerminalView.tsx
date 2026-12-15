@@ -1,17 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { TERMINAL_FONT_EVENT, getTerminalFont, terminalFontFamily } from "@/lib/terminalFont";
 import {
-  ArrowCounterClockwise,
   ArrowsLeftRight,
   CaretDoubleRight,
   CornersIn,
   CornersOut,
-  Info,
   Plus,
-  ShieldCheck,
-  ShieldSlash,
   Terminal as TerminalGlyph,
-  WarningOctagon,
 } from "@phosphor-icons/react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -22,8 +17,9 @@ import "@xterm/xterm/css/xterm.css";
 
 import i18n from "../i18n";
 import { CanoStatus } from "./CanoStatus";
+import { SessionNoticeBar } from "./SessionNoticeBar";
 import { ApprovalPanel } from "./ApprovalPanel";
-import type { ApprovalRequest, RemoteInstall } from "../lib/ipc";
+import type { AgentRunner, ApprovalRequest, RemoteInstall } from "../lib/ipc";
 
 import {
   ContextMenu,
@@ -48,6 +44,8 @@ import {
   attachSession,
   detachSession,
   writeToSession,
+  getPref,
+  terminalOpenPathExternal,
   type SessionId,
   type CanoFailure,
   type ConnectionState,
@@ -80,7 +78,9 @@ import {
   parsePathUri,
   rangeContains,
 } from "../lib/terminalLinks";
-import { fileLinksEnabled } from "../lib/fileLinks";
+import { EDITOR_PREF_KEY, fileLinksEnabled } from "../lib/fileLinks";
+import { openTerminalPath } from "../lib/terminalPathOpen";
+import { pushToast, toastError } from "../lib/toast";
 import { openEditorTab } from "../lib/contentTabs";
 import { IS_MAC } from "../lib/platform";
 import {
@@ -92,7 +92,7 @@ import {
 import {
   DEFAULT_BINDINGS,
   keydownGoesToPty,
-  ptyNewlineFor,
+  ptyEnterFor,
   type Bindings,
 } from "../lib/keys";
 import { getTerminalTheme, onTerminalThemeChange } from "../theme";
@@ -384,6 +384,8 @@ interface Props {
   remoteHost?: string | null;
   /** Decisão 3: também aberta em outro TYBA (faixa âmbar, sem ação). */
   remoteElsewhere?: boolean;
+  /** Um aparelho do tailnet nesta sessão agora (quadro T4g): faixa azul fixa com "Derrubar". */
+  tailnetPresence?: { message: string; onDrop: () => void } | null;
   /** Quadro 2f: a sessão de lá acabou; `code` nulo quando não se sabe. */
   remoteEnded?: { code: number | null; onReopen: () => void } | null;
   /** A faixa do guarda-corpo na aba de host (quadro SshAgenteRemoto, S1):
@@ -399,6 +401,9 @@ interface Props {
   remoteInstall?: RemoteInstall | null;
   /** S5b: "Configurações" do cartão de falha. */
   onOpenSettings?: () => void;
+  /** Perfis (P3): a aba de login de uma conta do perfil. A faixa diz em que
+   * perfil o login fica e volta a Configurações › Perfis. */
+  profileLogin?: { name: string; onBack: () => void } | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -486,121 +491,15 @@ interface Props {
    */
   bindings?: Bindings;
   /**
-   * Há um agente lendo o teclado neste painel — sessão gerenciada ou `claude`
-   * cru detectado no shell.
+   * O agente lendo o teclado neste painel — sessão gerenciada ou agente cru
+   * detectado no shell —, ou `null`.
    *
-   * Só serve a UMA regra: Shift/Ctrl/Option+Enter abre linha no composer do
-   * agente em vez de enviar (ver `ptyNewlineFor`). Fica amarrado ao agente de
-   * propósito — num `vim` a mesma tecla sairia do modo de inserção.
+   * Só serve a UMA regra: Enter com modificador vira os bytes que o composer
+   * do agente entende (quebra de linha; Ctrl+Enter no Claude é o "manda já"
+   * da fila — ver `ptyEnterFor`). Fica amarrado ao agente de propósito — num
+   * `vim` a mesma tecla sairia do modo de inserção.
    */
-  agentTui?: boolean;
-}
-
-type NoticeTone = "amber" | "cyan" | "red" | "green";
-
-/** Cada classe é uma string LITERAL completa -- não um template dinâmico
- * (`` `text-tyba-${tone}` ``) -- porque o scanner do Tailwind v4 procura por
- * strings de classe inteiras no código-fonte; uma classe montada em runtime
- * não aparece no CSS gerado. Mesmo desenho de `TONE_CLASS`/`TONE_ICON` em
- * `ToastHost.tsx`. */
-const NOTICE_TONE_CLASSES: Record<
-  NoticeTone,
-  { border: string; icon: string; action: string }
-> = {
-  amber: {
-    border: "border-tyba-amber/30",
-    icon: "text-tyba-amber",
-    action: "border-tyba-amber/40 text-tyba-amber hover:bg-tyba-amber/10",
-  },
-  cyan: {
-    border: "border-tyba-cyan/30",
-    icon: "text-tyba-cyan",
-    action: "border-tyba-cyan/40 text-tyba-cyan hover:bg-tyba-cyan/10",
-  },
-  red: {
-    border: "border-tyba-red/30",
-    icon: "text-tyba-red",
-    action: "border-tyba-red/40 text-tyba-red hover:bg-tyba-red/10",
-  },
-  green: {
-    border: "border-tyba-green/30",
-    icon: "text-tyba-green",
-    action: "border-tyba-green/40 text-tyba-green hover:bg-tyba-green/10",
-  },
-};
-
-interface SessionNoticeBarProps {
-  rect: { left: number; top: number; width: number };
-  tone: NoticeTone;
-  icon: ReactNode;
-  message: string;
-  actionLabel?: string;
-  onAction?: () => void;
-  dismissLabel?: string;
-  onDismiss?: () => void;
-}
-
-/**
- * Uma faixa fixa no topo do painel do terminal: ícone + mensagem truncada +
- * até dois botões opcionais (ação e dispensa), posicionada pelo `rect` do
- * layout de painéis.
- *
- * Terceira ocorrência do mesmo desenho inline (`agentNotice`, `resumeNotice`
- * -- e agora a faixa de auth de runtime da Entrega C): a regra do
- * `ui-component` é extrair um componente na terceira repetição, não copiar
- * de novo. As duas faixas antigas passaram a usar este componente sem
- * mudar de marcação (mesmas classes, só vindas de `NOTICE_TONE_CLASSES` em
- * vez de escritas duas vezes).
- */
-function SessionNoticeBar({
-  rect,
-  tone,
-  icon,
-  message,
-  actionLabel,
-  onAction,
-  dismissLabel,
-  onDismiss,
-}: SessionNoticeBarProps) {
-  const classes = NOTICE_TONE_CLASSES[tone];
-  return (
-    <div
-      className={`z-10 flex items-center gap-2 border-b ${classes.border} bg-tyba-paper-solid px-2 py-1`}
-      style={{
-        position: "absolute",
-        left: `${rect.left}%`,
-        top: `${rect.top}%`,
-        width: `${rect.width}%`,
-      }}
-    >
-      <span className={`shrink-0 ${classes.icon}`}>{icon}</span>
-      {/* Cortada na largura do painel; o texto inteiro no hover. */}
-      <span
-        title={message}
-        className="min-w-0 flex-1 truncate font-mono text-[11px] text-tyba-text-muted"
-      >
-        {message}
-      </span>
-      {onAction && actionLabel && (
-        <button
-          type="button"
-          onClick={onAction}
-          className={`shrink-0 rounded-[3px] border px-2 py-0.5 font-mono text-[10px] ${classes.action}`}
-        >
-          {actionLabel}
-        </button>
-      )}
-      {onDismiss && dismissLabel && (
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="shrink-0 rounded-[3px] px-1.5 py-0.5 font-mono text-[10px] text-tyba-text-faint hover:text-tyba-text"
-        >
-          {dismissLabel}
-        </button>
-      )}
-    </div>
-  );
+  agentTui?: AgentRunner | null;
 }
 
 export function TerminalView({
@@ -635,11 +534,13 @@ export function TerminalView({
   elsewhere = false,
   remoteHost = null,
   remoteElsewhere = false,
+  tailnetPresence = null,
   remoteEnded = null,
   remoteGuard = null,
   remoteAgentWait = null,
   remoteInstall = null,
   onOpenSettings,
+  profileLogin = null,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -719,8 +620,8 @@ export function TerminalView({
   bindingsRef.current = bindings ?? DEFAULT_BINDINGS;
   // Mesmo motivo dos dois acima: o handler é assinado no mount, e um agente
   // que sobe DEPOIS (o `claude` que se digita no shell) precisa chegar aqui.
-  const agentTuiRef = useRef(false);
-  agentTuiRef.current = Boolean(agentTui);
+  const agentTuiRef = useRef<AgentRunner | null>(null);
+  agentTuiRef.current = agentTui ?? null;
   const hoveredLinkRef = useRef<string | null>(null);
   // Dica "⌘+clique para abrir" sobre o link sob o mouse. Própria, e não o
   // `title` do container: com o mouse tracking do Claude o xterm refaz o link a
@@ -748,7 +649,16 @@ export function TerminalView({
       // Caminho de arquivo abre no editor do TYBA, nunca no navegador.
       const file = parsePathUri(uri);
       if (file) {
-        void openEditorTab(file.path, file.line, { session: sessionId }).catch(() => {});
+        void openTerminalPath(file.path, file.line, {
+          openInFiles: (path, line) => openEditorTab(path, line, { session: sessionId }),
+          openExternal: async (path) => {
+            const editor = await getPref(EDITOR_PREF_KEY).catch(() => null);
+            await terminalOpenPathExternal(sessionId, path, editor || undefined);
+          },
+          notify: (input) => void pushToast(input),
+          notifyError: (title, error) => void toastError(title, error),
+          t: (key, options) => i18n.t(key, options),
+        });
         return;
       }
       void openExternalUrl(uri);
@@ -908,20 +818,20 @@ export function TerminalView({
     // decide o que o xterm faz, não `stopPropagation`).
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
-      // Quebra de linha no composer do agente. Antes do resto porque é a
-      // ÚNICA regra que troca os bytes em vez de só decidir se eles saem: o
-      // xterm mandaria `\r` (= enviar) para os três modificadores, e é daí
-      // que vinha o "não dá pra quebrar linha no Claude".
-      const newline = readOnlyRef.current
+      // Enter com modificador no composer do agente (quebra de linha, ou o
+      // Ctrl+Enter "manda já" do Claude). Antes do resto porque é a ÚNICA
+      // regra que troca os bytes em vez de só decidir se eles saem: o xterm
+      // mandaria `\r` (= enviar) para os três modificadores.
+      const enterBytes = readOnlyRef.current
         ? null
-        : ptyNewlineFor(event, agentTuiRef.current);
-      if (newline !== null) {
+        : ptyEnterFor(event, agentTuiRef.current);
+      if (enterBytes !== null) {
         event.preventDefault();
-        // Mesmo caminho do `onData` abaixo, broadcast incluso: a quebra de
-        // linha é digitação como qualquer outra, e num conjunto de sessões
-        // ela tem que chegar a todas.
-        if (!broadcastRef.current?.(newline)) {
-          void writeToSession(sessionId, newline).catch(() => {});
+        // Mesmo caminho do `onData` abaixo, broadcast incluso: é digitação
+        // como qualquer outra, e num conjunto de sessões tem que chegar a
+        // todas.
+        if (!broadcastRef.current?.(enterBytes)) {
+          void writeToSession(sessionId, enterBytes).catch(() => {});
         }
         return false;
       }
@@ -1575,21 +1485,32 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone={remoteNotice.tone}
-        icon={
-          remoteNotice.tone === "amber" ? (
-            <ShieldSlash size={12} weight="fill" />
-          ) : (
-            <Info size={12} weight="fill" />
-          )
-        }
         message={i18n.t(remoteNotice.messageKey, remoteNotice.params)}
+      />
+    )}
+    {tailnetPresence && rect && visible && !exited && (
+      // Aviso de acesso, não dica: sem "Entendi", fica enquanto ele estiver ali.
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        message={tailnetPresence.message}
+        actionLabel={i18n.t("tailnetDrop")}
+        onAction={tailnetPresence.onDrop}
+      />
+    )}
+    {profileLogin && rect && visible && !exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        message={i18n.t("profileLoginNotice", { name: profileLogin.name })}
+        actionLabel={i18n.t("profileBackToSettings")}
+        onAction={profileLogin.onBack}
       />
     )}
     {remoteHost && remoteElsewhere && rect && visible && !exited && (
       <SessionNoticeBar
         rect={rect}
         tone="amber"
-        icon={<Info size={12} weight="fill" />}
         message={i18n.t("remoteElsewhereNotice")}
       />
     )}
@@ -1597,13 +1518,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone={remoteGuard.bar === "hooked" ? "green" : "amber"}
-        icon={
-          remoteGuard.bar === "hooked" ? (
-            <ShieldCheck size={12} weight="fill" />
-          ) : (
-            <ShieldSlash size={12} weight="fill" />
-          )
-        }
         message={i18n.t(
           remoteGuard.bar === "hooked"
             ? "remoteGuardHooked"
@@ -1626,7 +1540,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="cyan"
-        icon={<ArrowCounterClockwise size={12} weight="bold" />}
         message={
           remoteEnded.code === null
             ? i18n.t("remoteEndedNotice", { host: remoteHost })
@@ -1654,9 +1567,8 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="cyan"
-        icon={<ArrowCounterClockwise size={12} weight="bold" />}
         message={i18n.t("shellResumeNotice")}
-        actionLabel={onResumeShell ? i18n.t("agentResume") : undefined}
+        actionLabel={onResumeShell ? i18n.t("shellResume") : undefined}
         onAction={onResumeShell}
         dismissLabel={onDismissShellResume ? i18n.t("agentResumeIgnore") : undefined}
         onDismiss={onDismissShellResume}
@@ -1666,7 +1578,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="amber"
-        icon={<Info size={12} weight="fill" />}
         message={i18n.t("otherInstanceTab")}
       />
     )}
@@ -1674,7 +1585,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="amber"
-        icon={<Info size={12} weight="fill" />}
         message={
           previousError
             ? i18n.t("previousVersionEndFailed", { error: previousError })
@@ -1688,7 +1598,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="cyan"
-        icon={<ArrowCounterClockwise size={12} weight="bold" />}
         message={i18n.t("shellEndedNotice")}
         actionLabel={i18n.t("shellReopen")}
         onAction={onReopenShell}
@@ -1698,13 +1607,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone={exitedNotice.tone}
-        icon={
-          exitedNotice.tone === "red" ? (
-            <WarningOctagon size={12} weight="fill" />
-          ) : (
-            <ArrowCounterClockwise size={12} weight="bold" />
-          )
-        }
         message={i18n.t(exitedNotice.messageKey, exitedNotice.messageParams)}
         actionLabel={
           exitedNotice.showResumeAction && onResumeAgent
@@ -1730,7 +1632,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="red"
-        icon={<WarningOctagon size={12} weight="fill" />}
         message={i18n.t(authAlertMessageKey(authAlert.kind, "runtime"))}
         dismissLabel={
           onDismissAuthAlert ? i18n.t("authAlertDismiss") : undefined

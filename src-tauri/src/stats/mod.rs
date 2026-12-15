@@ -204,6 +204,8 @@ mod tests {
             shell_resume_offer: false,
             epoch: 0,
             agent_conversation_cwd: None,
+            profile: None,
+            login_for: None,
             owner: Default::default(),
         };
         store.upsert_session(&session).unwrap();
@@ -533,6 +535,8 @@ mod tests {
                 shell_resume_offer: false,
                 epoch: 0,
                 agent_conversation_cwd: None,
+                profile: None,
+                login_for: None,
                 owner: Default::default(),
             })
             .unwrap();

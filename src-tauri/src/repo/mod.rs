@@ -126,6 +126,35 @@ pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
 
+/// O processo está parado (Ctrl+Z, `SIGSTOP`)? `None` quando não dá para
+/// saber (pid morto, plataforma sem leitura).
+#[cfg(target_os = "linux")]
+pub fn process_stopped(pid: u32) -> Option<bool> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_stopped(&stat)
+}
+
+/// `T` (parado) e `t` (parado pelo tracer) no campo de estado do
+/// `/proc/<pid>/stat`, o primeiro depois do `)` do comm.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat_stopped(stat: &str) -> Option<bool> {
+    let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
+    Some(matches!(state, "T" | "t"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_stopped(pid: u32) -> Option<bool> {
+    /// `SSTOP` de `<sys/proc.h>`; a `libc` não exporta.
+    const SSTOP: u32 = 4;
+    let info: libc::proc_bsdinfo = proc_pidinfo_struct(pid, libc::PROC_PIDTBSDINFO)?;
+    Some(info.pbi_status == SSTOP)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_stopped(_pid: u32) -> Option<bool> {
+    None
+}
+
 /// Instante de nascimento do processo, em unidade opaca da plataforma.
 /// Igualdade entre dois valores do mesmo pid é a única operação suportada;
 /// pid morto, zumbi ou reusado nunca devolve o valor original.
@@ -634,6 +663,33 @@ mod tests {
         let got = std::fs::canonicalize(&seen).unwrap();
         std::fs::remove_dir_all(repo.parent().unwrap()).ok();
         assert_eq!(got, want, "cwd real divergiu");
+    }
+
+    /// A pasta do pane com agente sai daqui: o leitor tem de dar a mesma
+    /// pasta que o próprio processo vê.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_cwd_of_this_very_process_is_its_current_dir() {
+        let seen = super::process_cwd(std::process::id()).expect("process_cwd devolveu None");
+        let want = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(std::fs::canonicalize(seen).unwrap(), want);
+    }
+
+    #[test]
+    fn proc_stat_state_t_is_stopped() {
+        let stat = |state: &str| format!("4242 (cl aude) x) {state} 1 4242 4242 0 -1");
+        assert_eq!(super::parse_proc_stat_stopped(&stat("T")), Some(true));
+        assert_eq!(super::parse_proc_stat_stopped(&stat("t")), Some(true));
+        assert_eq!(super::parse_proc_stat_stopped(&stat("S")), Some(false));
+        assert_eq!(super::parse_proc_stat_stopped(&stat("R")), Some(false));
+        assert_eq!(super::parse_proc_stat_stopped("lixo"), None);
+    }
+
+    /// Este processo de teste está rodando, não parado.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn this_very_process_is_not_stopped() {
+        assert_eq!(super::process_stopped(std::process::id()), Some(false));
     }
 
     #[test]
