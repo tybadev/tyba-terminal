@@ -32,11 +32,12 @@ use tyba_ptyd::protocol::{
 use tyba_registry::{Layout, Session, Tab};
 use uuid::Uuid;
 
-use tyba_redact::{composes, invisible};
+use tyba_redact::{cap_marks, composes, invisible};
 use tyba_registry::layout::MAX_LABEL_BYTES;
 
 use super::Gate;
 use crate::session::redact::redact;
+use crate::tailnet::identity::PublicKey;
 
 /// O portão pode servir o registro agora? Ver o topo.
 pub type RegistryServe = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -44,6 +45,9 @@ pub type RegistryServe = Arc<dyn Fn() -> bool + Send + Sync>;
 /// O registro deste aparelho não está disponível pelo tailnet (flag
 /// desligada, boot em curso, layout fora do daemon).
 pub const REGISTRY_OFF: &str = "este aparelho não compartilha a lista de sessões agora";
+/// O par pediu a lista acima da taxa ou com leituras demais em curso
+/// ([`super::Limits::read_rate`], T8).
+pub const REGISTRY_BUSY: &str = "pedidos demais da lista de sessões; tente de novo em instantes";
 /// O daemon não respondeu, ou o registro não se lê.
 pub const REGISTRY_FAILED: &str = "a lista de sessões deste aparelho não pôde ser lida";
 
@@ -64,7 +68,8 @@ pub fn view_kind(view: &str) -> Option<String> {
 }
 
 /// O texto que sai na visão do par: sem controle nem formatação invisível
-/// (bidi, largura zero, seletores), redigido pela redação do app e cortado
+/// (bidi, largura zero, seletores, tags), sem pilha de marcas combinantes
+/// acima de [`tyba_redact::MAX_MARKS`], redigido pela redação do app e cortado
 /// em fronteira de caractere no teto do registro. Ao contrário do
 /// `clean_label` (que descarta o texto inteiro, regra dos outros usos dele),
 /// aqui se tiram só os caracteres: `⚙️ infra` e `👩‍💻 api` continuam
@@ -76,7 +81,7 @@ pub fn peer_text(text: Option<String>) -> Option<String> {
         .chars()
         .filter(|c| !c.is_control() && (composes(*c) || !invisible(*c)))
         .collect();
-    let mut out = redact(&shown).into_owned();
+    let mut out = redact(&cap_marks(&shown)).into_owned();
     if out.len() > MAX_LABEL_BYTES {
         let mut end = MAX_LABEL_BYTES;
         while !out.is_char_boundary(end) {
@@ -190,8 +195,8 @@ fn checked(body: &[u8]) -> Option<Layout> {
 }
 
 impl Gate {
-    /// A resposta ao `RegistryGet { seq }` do par. Ver o topo.
-    pub(super) fn registry_reply(&self, seq: u64) -> Frame<Reply> {
+    /// A resposta ao `RegistryGet { seq }` do par `device`. Ver o topo.
+    pub(super) fn registry_reply(&self, seq: u64, device: &PublicKey) -> Frame<Reply> {
         let refuse = |message: &str| {
             Frame::new(Reply::Error {
                 seq,
@@ -201,6 +206,11 @@ impl Gate {
         if !(self.cfg.registry)() {
             return refuse(REGISTRY_OFF);
         }
+        // Cada leitura abre uma conexão com o daemon e relê o arquivo: com
+        // taxa e vagas por aparelho (T8).
+        let Some(_read) = self.side_read(device) else {
+            return refuse(REGISTRY_BUSY);
+        };
         match self.read_registry() {
             Some((version, layout, ptys)) => {
                 let view = peer_layout(layout, &visible_ptys(&ptys));
@@ -423,6 +433,27 @@ mod tests {
             ))
             .as_deref(),
             Some("abcdefg")
+        );
+        // T8: tags (texto escondido) e braille em branco saem; a pilha de
+        // marcas combinantes é cortada no teto.
+        assert_eq!(
+            peer_text(Some("ok\u{E0072}\u{E006D}\u{2800}\u{1D173}x".into())).as_deref(),
+            Some("okx")
+        );
+        // Gate do T8b: com ZWJ no meio, a pilha conta inteira; o birmanês
+        // real fica inteiro.
+        let joined = format!("a{}b", "\u{0301}\u{0301}\u{0301}\u{0301}\u{200D}".repeat(7));
+        let kept = peer_text(Some(joined)).unwrap();
+        assert_eq!(
+            kept.chars().filter(|c| *c == '\u{0301}').count(),
+            tyba_redact::MAX_MARKS
+        );
+        let burmese = "\u{101C}\u{103B}\u{103E}\u{1031}\u{102C}\u{1037}";
+        assert_eq!(peer_text(Some(burmese.into())).as_deref(), Some(burmese));
+        let zalgo = format!("a{}b", "\u{0301}".repeat(30));
+        assert_eq!(
+            peer_text(Some(zalgo)),
+            Some(format!("a{}b", "\u{0301}".repeat(tyba_redact::MAX_MARKS)))
         );
         // O bidi continua saindo limpo.
         assert_eq!(

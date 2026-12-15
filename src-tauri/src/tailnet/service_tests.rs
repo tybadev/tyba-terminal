@@ -1421,3 +1421,23 @@ fn cancel_during_the_dial_ends_at_once_and_the_late_connection_is_dropped() {
         .count();
     assert_eq!(ends, 2, "um fim por tentativa: {:?}", pairing(&b.events));
 }
+
+/// T8: a rajada de mudanças do portão (o laço `Attach`/`Detach`) vira um
+/// aviso por janela, e a mudança de depois da janela arma outro.
+#[test]
+fn here_notices_from_the_gate_are_coalesced() {
+    let n = Arc::new(AtomicUsize::new(0));
+    let count = n.clone();
+    let notify = coalesced(Duration::from_millis(150), move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    for _ in 0..200 {
+        notify();
+    }
+    assert_eq!(n.load(Ordering::SeqCst), 0, "na janela");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(n.load(Ordering::SeqCst), 1, "um só");
+    notify();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(n.load(Ordering::SeqCst), 2, "a de depois");
+}
