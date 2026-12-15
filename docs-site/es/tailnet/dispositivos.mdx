@@ -1,0 +1,126 @@
+---
+title: "Tus dispositivos por Tailscale"
+sidebarTitle: "Dispositivos en el tailnet"
+description: "Experimental: empareja las computadoras de tu cuenta de Tailscale con un código y abre, desde una, las sesiones de la otra, sin SSH. Cómo activarlo, emparejar, ver quién está en una sesión, desconectar y revocar."
+---
+
+Con el tailnet, TYBA en una de tus computadoras abre sesiones en TYBA de otra computadora tuya, por [Tailscale](https://tailscale.com), sin SSH y sin abrir un puerto a internet. Sigues el trabajo del escritorio en la laptop, en la misma pestaña, con el agente que ya estaba corriendo ahí.
+
+<Warning>
+**Experimental y apagado por defecto.** Puede cambiar entre versiones. **Solo macOS y Linux**; en Windows la sección ni aparece. Las dos computadoras necesitan TYBA 2.1 abierto y en el tailnet.
+</Warning>
+
+## Lo que esto le da a un dispositivo
+
+Un dispositivo emparejado **ve la pantalla y escribe** en las sesiones de esta computadora, como una clave SSH sin contraseña. Escribir en un pane es ejecutar; escribir en el prompt de un agente vivo hace que el agente actúe con los permisos que ya le diste. Empareja solo computadoras tuyas, y trata un dispositivo perdido o robado como una clave filtrada: [revócalo](#revocar) enseguida.
+
+Por eso TYBA pone capas además de Tailscale:
+
+- **Estar en el tailnet no da acceso a nada.** Solo entran dispositivos de **tu** cuenta de Tailscale. Los nodos con tag (un runner de CI, un servidor), los nodos compartidos desde otro tailnet y los dispositivos de otra persona se rechazan antes que nada.
+- **Cada dispositivo se empareja a mano**, con un código de 6 dígitos que verificas en las dos pantallas.
+- **Encima del WireGuard de Tailscale**, cada conexión usa una segunda capa de cifrado con las claves fijadas al emparejar. Quien controla el coordinador de Tailscale puede tumbar el servicio, pero no abrir una sesión ni leer la pantalla.
+- **El dispositivo no ejecuta comandos tuyos.** Una sesión nueva pedida desde allá abre aquí tu shell de login, en tu carpeta personal, con la [baranda](/es/seguridad/clasificacion-de-riesgo) de TYBA: un `claude` o `codex` escrito ahí tiene rechazados el push a `main`/`master`, el merge y la aprobación de PR, igual que aquí. No ve las sesiones de Orbit ni el env de la app.
+
+<Tip>
+Activa [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) en tu cuenta. Con él, ni el coordinador puede agregar un nodo nuevo a tu tailnet sin la firma de un dispositivo tuyo.
+</Tip>
+
+## Activar
+
+1. En `~/.tyba/config.toml`, en las dos computadoras:
+
+   ```toml
+   [experimental]
+   tailnet = true
+   ```
+
+   TYBA lee el cambio sin reiniciar. Sin esta línea, nada del tailnet corre: no arranca ningún proceso y no se escribe nada en disco.
+
+2. En **Settings → Integrations** aparece el grupo **Tailscale** (con el sello *Experimental*). Activa **Join the tailnet**. El **Coordinator** es el de Tailscale (`login.tailscale.com`), el único aceptado por ahora.
+
+3. La primera vez, TYBA muestra el enlace de login: **Open in browser** o **Copy**. Entra con **tu** cuenta de Tailscale. *"This link works like a password until you sign in: don't send it to anyone."* Si tu cuenta exige aprobar dispositivos nuevos, el estado queda en *Waiting for approval* hasta que lo apruebes en la consola de Tailscale.
+
+Con el nodo arriba, el grupo muestra **This device**: el nombre, que puedes cambiar con **Rename**, el **Tailnet node**, la **Account**, cuándo **Login expires** y lo que está **Listening**: *one port, only inside the tailnet*. Apagado, nada escucha.
+
+{/* PRINT: tailnet-configuracoes — Settings › Integrations en el tema claro, grupo Tailscale con el sello Experimental, "Join the tailnet" activado y "Connected", tarjeta This device (nombre "studio", nodo "studio", cuenta demo@example.com, coordinador login.tailscale.com, "Listening: one port, only inside the tailnet") y la tabla Paired devices con un dispositivo "laptop". Datos ficticios.
+<Frame>![El grupo Tailscale en Settings](/images/v2/tailnet-configuracoes.png)</Frame> */}
+
+Cuando el login expira, ningún dispositivo conecta hasta que hagas clic en **Sign in again**. Los emparejamientos siguen valiendo.
+
+## Emparejar dos dispositivos
+
+Llama **A** a la computadora cuyas sesiones quieres abrir y **B** a la computadora desde donde las vas a abrir. Las dos ya están en el tailnet.
+
+<Steps>
+  <Step title="En A, abre la ventana de emparejamiento">
+    En **Settings → Integrations → Tailscale**, haz clic en **Pair a device** y en **Open 2-min window**. La pantalla muestra el nombre del nodo de A. La ventana queda abierta 2 minutos y acepta **un solo intento**: fuera de ella, A ni responde a pedidos de emparejamiento.
+  </Step>
+  <Step title="En B, pide el emparejamiento">
+    En la pantalla **Connections**, haz clic en **Pair device**, escribe el **Node name** de A y haz clic en **Pair with …**.
+  </Step>
+  <Step title="Verifica el código en las dos pantallas">
+    Las dos pantallas muestran **Check the code** con 6 dígitos. Si son **iguales**, haz clic en **Confirm** en las dos. Si son distintos, cancela: alguien puede estar intentando hacerse pasar por uno de los dispositivos.
+  </Step>
+</Steps>
+
+Cada lado guarda al otro: una vez emparejados, cualquiera de los dos abre sesiones en el otro. La ventana solo decide quién atiende el pedido esa vez.
+
+Si algo falla, la pantalla dice por qué: la ventana se cerró, ya se usó, el dispositivo es de otra cuenta, es un nodo con tag o compartido. No se guarda nada hasta que los dos confirman.
+
+## Abrir una sesión en el otro dispositivo
+
+En B, la pantalla **Connections** gana el grupo **Tailscale · your devices**, con una tarjeta por dispositivo emparejado. **Connect** (u **Open**, cuando ya hay una pestaña ligada a él) muestra **Sessions on …**:
+
+- **Open there**: las sesiones vivas de A, con nombre y tamaño. Abrir una trae la misma pantalla y el mismo proceso, incluido el agente que corre en ella;
+- **New**: una shell nueva en la carpeta personal de A.
+
+La sesión abre como una pestaña de acá. Las sesiones de Orbit de A no aparecen.
+
+{/* PRINT: tailnet-abrir — diálogo "Sessions on studio" en la pantalla Connections: "Open there" con dos sesiones (claude en ~/tyba-service, zsh) y la línea "New · shell in the home folder there". Datos ficticios.
+<Frame>![El diálogo con las sesiones del otro dispositivo](/images/v2/tailnet-abrir.png)</Frame> */}
+
+Para listar y leer las sesiones del otro dispositivo desde la terminal, la [CLI de TYBA](/es/agente/cli) tiene `tyba hosts` y `-S` en `ls`, `capture`, `wait` y `events`, solo lectura. `-S` solo lee un dispositivo que también tenga `sessions_in_daemon = true` en la sección `[experimental]` (ver [Sesiones que siguen](/es/terminal/sesiones-que-siguen)); las pestañas de la pantalla **Connections** no dependen de eso.
+
+## Quién está aquí
+
+En A, siempre sabes cuándo un dispositivo está en una sesión tuya:
+
+- el pane muestra la barra *"… is in this session: it sees the screen and can type."*, con la hora en que entró y el botón **Drop**. No desaparece mientras el dispositivo siga ahí;
+- la barra de pestañas muestra la píldora **… here**. Al hacer clic se abre **Who's here**: cada dispositivo, desde cuándo y en cuántas sesiones, con **Drop**.
+
+## Desconectar o revocar
+
+Son cosas distintas, y la diferencia importa:
+
+| | **Drop** (desconectar) | **Revoke** (revocar) |
+| --- | --- | --- |
+| Dónde | La barra del pane y **Who's here** | **Settings → Integrations → Tailscale → Paired devices**, o el menú de la tarjeta en **Connections** |
+| Su conexión | Cae ahora | Cae ahora |
+| Las sesiones que abrió aquí | **Siguen abiertas** | Se **cierran** |
+| El emparejamiento | **Sigue**: puede volver con **Reconnect** | Se va: para volver, solo emparejando de nuevo |
+
+<Warning>
+**Drop no saca a nadie.** Corta la conexión de ese dispositivo ahora, pero el dispositivo sigue emparejado y puede conectar de nuevo. Úsalo para terminar una visita tuya (la laptop dejó la pestaña abierta). Si el dispositivo se perdió, te lo robaron o no reconoces la conexión, **revócalo**, y quita también su nodo en la consola de Tailscale.
+</Warning>
+
+### Revocar
+
+**Revoke** borra la clave del dispositivo y corta su conexión en el acto. La confirmación dice cuántas sesiones abiertas por él se cierran, y cuáles. Tus sesiones que él solo estaba viendo siguen abiertas.
+
+TYBA no toca tu cuenta de Tailscale: revocar aquí no saca el nodo del tailnet. Quita el nodo en la consola de Tailscale para que deje de hablar con cualquier dispositivo tuyo.
+
+### Salir del tailnet
+
+**Leave the tailnet** borra la identidad del nodo de esta computadora. Los dispositivos conectados caen en el acto, las sesiones que abrieron aquí se cierran (las tuyas quedan), y todo dispositivo emparejado queda como *needs pairing again*: al entrar otra vez el nodo cambia y cada uno se empareja de nuevo. Si no vas a volver, quita el nodo en la consola de Tailscale.
+
+## Límites
+
+- Como máximo **64 dispositivos** emparejados.
+- Solo Tailscale como coordinador, por ahora. Headscale todavía no.
+- TYBA del otro lado tiene que estar abierto y en el tailnet.
+
+## Ver también
+
+- [Sesiones en el daemon del host](/es/ssh/daemon-en-el-host): el mismo tipo de sesión que sigue, en un servidor Linux por SSH
+- [La baranda](/es/seguridad/clasificacion-de-riesgo): lo que vale en las sesiones abiertas por el tailnet
+- [Configuración de usuario](/es/referencia/config-de-usuario): el `~/.tyba/config.toml`

@@ -48,6 +48,8 @@ notes_dir = ".tyba/notas"
 
 [experimental]
 codex_app_server = false
+tailnet = false
+sessions_in_daemon = false
 ```
 
 | Field | What it does |
@@ -64,6 +66,8 @@ codex_app_server = false
 | `orbit.notes_dir` | The folder for [Orbit notes](/en/orbit/notes), relative to the graph folder. No `..` and no absolute path. |
 | `security.git_jail` | The git TYBA runs on its own (sidebar, diff, history) stays isolated, so a repository you received can't run programs on your computer. On by default; `false` turns it off at your own risk. Also in Settings → Security. |
 | `experimental.codex_app_server` | Experimental, off by default. See its own section below. |
+| `experimental.tailnet` | Experimental, off by default. Turns on the built-in Tailscale to open sessions between your devices; without it, nothing of the tailnet runs. Read without a restart. See [Your devices over Tailscale](/en/tailnet/devices). |
+| `experimental.sessions_in_daemon` | Experimental, off by default. The session list moves into the process that holds the terminals, so the CLI answers with the app closed and another device can read it with `-S`. Read only when TYBA opens; macOS and Linux. See [Quit the app without killing the terminal](/en/terminal/sessions-keep-running). |
 
 ## When the file is wrong
 

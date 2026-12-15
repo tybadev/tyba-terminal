@@ -21,7 +21,7 @@ Clicking the pill opens the drawer, with three tabs:
 {/* PRINT: gaveta-agentes — agent session with the drawer open on the Agents tab: orchestrator "in progress" and three fictitious subagents (two finished, one running with the NOW · Bash · npm test box), pill "Queue · 0 | Agents 2/3" in the corner
 <Frame>![The session drawer on the Agents tab](/images/v2/gaveta-agentes.png)</Frame> */}
 
-The drawer **opens on its own** when a round of subagents starts, and collapses on its own a few seconds after the round ends — only if it opened itself and you didn't touch it. Once you open or collapse it by hand, it's yours and stays as you left it. **Collapse** closes it.
+The drawer **opens on its own** when a round of subagents starts, and the [detail](#the-subagent-detail) opens with it in the side panel. When the round ends, drawer and detail **close on their own 3 seconds later**, even if you touched them. They only wait while you're in one of them: the mouse moving over it or keyboard focus inside, with the TYBA window active. Opened by hand outside a round, the drawer stays until you close it. **Collapse** closes it.
 
 ## The Agents tab
 
@@ -36,9 +36,37 @@ At the root is the **orchestrator** — the session itself —, with session tim
 
 Earlier rounds are grouped below (*Round N*).
 
-Clicking a subagent opens its **detail** in the side panel: the live transcript (the text it writes, each tool it calls and the result), with the scroll following the end like `tail -f` — scroll up to read something that went by, and it stops following until you're back at the end. When it finishes, the **Summary** of what it did is highlighted.
+## The subagent detail
+
+The detail **follows the round**: it opens on its own on the subagent that started last and, when another one starts or the one it follows finishes, it moves to the newest one still running. It only opens on its own when the side panel is free — it never pushes a diff or Files out of the way. **Clicking a subagent pins the detail to it** until the round ends; outside a round, the click opens that subagent's detail and it stays.
+
+{/* PRINT: subagente-detalhe — detail of a fictional subagent in ~/tyba-service: context line (model, worktree, branch tyba/fix-retry, "3 files changed so far"), All · Commands only · Edits only filter, a ⏺ Bash(bun test) with the test list (✗ 1 on top, "+ 4 green files") and a ⏺ Update with a numbered diff
+<Frame>![The subagent detail](/images/v2/subagente-detalhe.png)</Frame> */}
+
+It reads like Claude's own terminal:
+
+| What | How it shows |
+| --- | --- |
+| **Tool call** | `⏺ Tool(argument)`, with the whole argument: the Bash command, the Grep pattern and path, the file Read opened. The result comes below, after `⎿`. |
+| **Output** | The last 6 lines in view; the rest under **+ N lines**, which opens in place. Read shows **Read N lines**; no output shows **(no output)**. |
+| **Edit** | Shows as `Update`, with the diff of the hunk: line number, `+` in green, `−` in red, the `+a −r` count and up to 6 lines before **+ N lines**. |
+| **What the subagent says** | The whole text, with the same `⏺`. |
+
+At the top, **All · Commands only · Edits only** filters the steps, next to the tool count. Right under the title, the context line says where and with what it works: the **model**, the **worktree** or **folder**, the **branch** (read by git in the subagent's folder, not the session's) and **N files changed** — *so far*, while it runs.
+
+The scroll follows the end like `tail -f`: scroll up to read something that went by, and it stops following until you're back at the end. The footer says **Follows the end on its own** while the subagent runs; when it finishes, **Result delivered to the main claude** and **Copy result**, which copies its last message (or the report it handed back). The **Summary** of what it did is highlighted.
+
+**Expand** (`⤢`) takes the detail to the whole pane area, with the trail `claude › Agents › task`. **Back to terminal** (`←`) or `Esc` go back to the terminal; **Reduce** (`⤡`) puts the detail back in the side panel.
+
+### Tests as ✓ and ✗
+
+When a subagent's test command finishes, its step gets a list: how many tests, how many passed (✓) and failed (✗), and the duration. **Failures come first and expanded**, with the test name and the error; green files are folded into **+ N green files** (modules for `cargo test` and `go test`). The raw output is still under **+ N output lines**.
+
+The list understands `cargo test`, `bun test`, `vitest`, `jest`, `pytest` and `go test`; any other output stays as plain output. While the command runs, the step says **running · the list shows when the command ends**: the subagent's transcript only gets the Bash output at the end, so there is no live list.
 
 <Note>
+Everything in the detail goes through the same redaction as the rest of TYBA: keys, tokens and passwords come out masked, even inside a diff or a test output. And TYBA doesn't stop a subagent: it runs inside the agent's process, and the agent decides.
+
 **A subagent follows the session's rules.** Permission for what it runs is asked by the agent itself, in the session's prompt, and the [guardrail](/en/security/risk-classification) applies to it too.
 </Note>
 

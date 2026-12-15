@@ -25,7 +25,7 @@ A barra de topo mostra a raiz, a branch e quantas alterações o repositório te
 
 A raiz da árvore não é escolhida na hora: ela vem do contexto da sessão. Numa sessão em worktree, a raiz é o worktree. Numa sessão dentro de um repositório, é a raiz do repositório. Fora de um repositório, é a pasta onde a sessão estava quando você abriu a tela.
 
-Ela **não segue** o `cd` que você der depois — fica fixa no que era quando abriu. Se a sessão mudou de pasta, a árvore oferece **Re-ancorar no cwd atual**.
+Com a tela aberta, ela **não segue** o `cd` que você der depois — fica fixa no que era. Ao **abrir** a tela de novo, ela segue a pasta onde a sessão está agora. A exceção é quando a sessão ainda tem aba de arquivo aberta na tela: aí a raiz fica onde estava, para a aba não passar a apontar para outro arquivo, e a árvore oferece **Re-ancorar no cwd atual**. Numa sessão SSH, a raiz não muda.
 
 ## As seções
 
@@ -53,7 +53,7 @@ Cada arquivo abre numa aba **da própria tela**, acima do editor.
 
 - **Clique simples abre em pré-visualização**: a aba aparece em itálico, e o próximo arquivo que você abrir toma o lugar dela. Duplo clique, ou começar a editar, fixa a aba.
 - **Código abre direto no editor**, com syntax highlight.
-- **Markdown abre renderizado**, com **Editar** / **Visualizar** no topo e **Ver fonte** para o texto cru. Imagem remota dentro de um markdown não é buscada (o `alt` vira texto) e link não navega sozinho.
+- **Markdown abre renderizado**, com **Editar** / **Visualizar** no topo e **Ver fonte** para o texto cru. Imagem remota dentro de um markdown não é buscada (o `alt` vira texto). Um link para outro arquivo do projeto (`[setup](./docs/setup.md)`, `../README.md`) abre na própria tela, numa aba nova; markdown abre em leitura. Link para fora do projeto e URL (`https:`, `mailto:`) não navegam.
 - **Binário e arquivo acima de 8 MB não abrem no editor**: a aba explica e oferece **Abrir no editor padrão**.
 
 Uma bolinha na aba marca o que não foi salvo. Fechar uma aba suja pede confirmação.

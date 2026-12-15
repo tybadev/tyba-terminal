@@ -25,7 +25,7 @@ The top bar shows the root, the branch and how many changes the repository has, 
 
 The tree's root isn't picked on the spot: it comes from the session's context. In a worktree session, the root is the worktree. In a session inside a repository, it's the repository root. Outside a repository, it's the folder the session was in when you opened the screen.
 
-It **doesn't follow** a later `cd` — it stays pinned to what it was when you opened it. If the session moved to another folder, the tree offers **Re-anchor to current cwd**.
+While the screen is open, it **doesn't follow** a later `cd` — it stays pinned to what it was. When you **open** the screen again, it follows the folder the session is in now. The exception is when the session still has a file tab open in the screen: then the root stays put, so the tab doesn't end up pointing at a different file, and the tree offers **Re-anchor to current cwd**. In an SSH session, the root doesn't change.
 
 ## The sections
 
@@ -53,7 +53,7 @@ Each file opens in a tab **of the screen itself**, above the editor.
 
 - **A single click opens a preview**: the tab shows in italics, and the next file you open takes its place. A double click, or starting to edit, pins the tab.
 - **Code opens straight in the editor**, with syntax highlighting.
-- **Markdown opens rendered**, with **Edit** / **Preview** at the top and **View source** for the raw text. Remote images inside markdown aren't fetched (the `alt` becomes text) and links don't navigate on their own.
+- **Markdown opens rendered**, with **Edit** / **Preview** at the top and **View source** for the raw text. Remote images inside markdown aren't fetched (the `alt` becomes text). A link to another file in the project (`[setup](./docs/setup.md)`, `../README.md`) opens in the screen itself, in a new tab; markdown opens in preview. Links outside the project and URLs (`https:`, `mailto:`) don't navigate.
 - **Binaries and files over 8 MB don't open in the editor**: the tab explains why and offers **Open in default editor**.
 
 A dot on the tab marks what isn't saved. Closing a dirty tab asks for confirmation.

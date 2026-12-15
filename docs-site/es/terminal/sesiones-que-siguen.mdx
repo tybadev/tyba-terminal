@@ -72,6 +72,21 @@ El **End all sessions…** del menú también cuenta y termina las de la versió
 Un agente que quedó en la versión anterior **no va a "Resume"** mientras siga vivo allí: retomar la conversación abriría un segundo agente en la misma conversación. Termina la sesión vieja primero.
 </Warning>
 
+## La lista de sesiones fuera de la app (experimental)
+
+<Warning>
+**Experimental, apagado por defecto.** Para encenderlo, pon `sessions_in_daemon = true` en la sección `[experimental]` de `~/.tyba/config.toml` y vuelve a abrir TYBA: la clave solo se lee al abrir. Solo en macOS y Linux.
+</Warning>
+
+Por defecto, las terminales siguen vivas fuera de la app, pero quien guarda la lista de workspaces, pestañas y paneles de la sidebar es la propia app. Con la clave encendida, esa lista la guarda el mismo proceso que sostiene las terminales. En la primera apertura, TYBA copia allí la lista que ya tenía: nada desaparece, y la copia vieja queda en la base local. Solo va la estructura (nombres ya redactados, ids, la carpeta); la pantalla y el scrollback nunca van al disco.
+
+Lo que eso habilita:
+
+- `tyba session ls`, `tab ls` y `pane ls` responden con la app cerrada ([CLI de TYBA](/es/agente/cli#con-tyba-cerrado)).
+- Un dispositivo emparejado por el tailnet puede leer la lista de sesiones de este ([`-S`](/es/agente/cli#leer-otro-dispositivo-s)).
+
+Si el proceso de las terminales se cae y vuelve, TYBA avisa y relee la lista. Si no puede leerla, muestra la copia de la base local y avisa que lo que cambies ahí no reemplaza la del proceso — nunca una sidebar vacía.
+
 ## Ver también
 
 <CardGroup cols={2}>

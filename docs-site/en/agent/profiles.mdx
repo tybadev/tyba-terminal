@@ -1,0 +1,99 @@
+---
+title: "Profiles"
+sidebarTitle: "Profiles"
+description: "Two Claude, Codex or GitHub accounts in the same TYBA: each profile has its own, and the folder decides which one applies."
+---
+
+A work account and a personal one on the same computer usually goes wrong: `gh auth switch` switches every terminal at once, the push goes out with the wrong SSH key, Claude stays signed in to whichever account logged in last. Profiles fix this by separating accounts **by folder**: every session opened inside a profile's folders starts with that profile's accounts.
+
+If you never create a profile, nothing changes. Everything keeps working as before, in the **Default** profile.
+
+## What a profile separates
+
+| Account | How it is kept apart |
+| --- | --- |
+| **Claude Code** | Its own config folder (`CLAUDE_CONFIG_DIR`). |
+| **Codex** | Its own folder (`CODEX_HOME`). |
+| **GitHub (gh)** | Its own folder (`GH_CONFIG_DIR`), holding a single account. There is no account switch to get wrong. |
+| **Git identity** | A per-profile `.gitconfig` (`GIT_CONFIG_GLOBAL`), with the name and email for commits and how git talks to GitHub. |
+
+Every account **starts empty**: the profile copies nothing from your current accounts. You sign in once to each one, inside the profile.
+
+## Create a profile
+
+<Steps>
+  <Step title="Open the section">
+    **Settings → Profiles**. The first row is **Default**: your current accounts, applying to every folder no profile claims.
+  </Step>
+  <Step title="New profile">
+    Give it a name, pick one of the six colors and add its **Folders**. **Create profile** saves it.
+  </Step>
+  <Step title="Sign in to the accounts">
+    Open the profile details (the arrow on its row) and click **Sign in** on each account. See below.
+  </Step>
+</Steps>
+
+{/* PRINT: configuracoes-perfis — Settings › Profiles in the light theme: Default row, "Acme" row (blue, ~/work/acme-*, "3 of 4 accounts") with details open showing the Accounts table (Claude Code Signed in, Codex Not signed in, GitHub (gh) Signed in, Git identity Set), the "https via gh / SSH key" segment and the "Separates accounts, doesn't isolate" note. Fictitious data.
+<Frame>![Settings › Profiles with a profile's details open](/images/v2/configuracoes-perfis.png)</Frame> */}
+
+### Folders
+
+What you put in **Folders** decides which sessions use the profile:
+
+| Pattern | What it matches |
+| --- | --- |
+| `~/work/acme` or `~/work/acme/*` | `~/work/acme` itself and everything inside it. |
+| `~/clients/acme-*` | Every folder in `~/clients` whose name starts with `acme-`, and everything inside it. |
+
+The `*` only works in the **last** part of the path; in the middle, TYBA refuses it. If two profiles match the same folder, the most specific path wins (the longest prefix) and, on a tie, the profile created first. Symlinks are resolved before comparing, and a session in a [worktree](/en/git/worktrees) counts as the repository it came from.
+
+## Sign in to the accounts
+
+**Sign in** opens a new tab, **Sign in · Claude** (or Codex, or GitHub), with the CLI's own login command already typed: `claude auth login`, `codex login` or `gh auth login`. A bar at the top of the pane reminds you: *what you sign in to here stays in this profile only*. Finish the login, close the tab and click **Back to Profiles**.
+
+The **Accounts** table shows who is in each one and its state: **Signed in**, **Not signed in**, **Not installed** or **Couldn't check**. **Check again** reads it again. **Sign out** signs the account out in this profile only.
+
+The **Git identity** is the name and email for commits made in the profile; you fill it in by hand with **Edit** on its row.
+
+### GitHub access
+
+The **GitHub access** segment chooses how the profile's git pushes and pulls:
+
+- **https via gh** — git uses the profile's `gh` login as its credential. The simplest option.
+- **SSH key** — the profile gets its own key, and TYBA shows the public key with **Copy**. Add that key to **this** profile's GitHub account. The profile's git only offers that key, so the push never goes out through the wrong account.
+
+## Using the profile
+
+There is nothing to pick: open a session in one of the profile's folders and you're done. The pane's shell, the `claude` or `codex` you type in it, the agent TYBA opens and the Orbit agent all start with the profile's accounts.
+
+- The **tab** gets a dot in the profile's color, and the **sidebar** and the pane's path show its name.
+- In `⌘T`, each folder in the list says which profile it will get; your home folder shows as *no profile*.
+- A split inherits the profile of the pane it came from.
+- **New session in this profile**, in the details, opens a shell in the profile's first folder.
+
+<Note>
+**Tokens from your shell don't enter the profile.** If your shell exports `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or a `GIT_SSH_COMMAND`, they would override the profile's account, so TYBA removes them from the profile's sessions. If the profile needs one, set it under **Variable**: only this profile's sessions get it, and the value is not shown again.
+</Note>
+
+## Remove a profile
+
+**Remove profile** deletes the profile folder from this computer, along with the accounts you signed in to there. Your work folders aren't touched, and open sessions stay as they are.
+
+## Separates accounts, doesn't isolate
+
+<Warning>
+**A profile separates accounts; it is not a jail.** Profiles run as your computer user. The personal profile's agent doesn't get the work accounts in its environment, so its push or `gh` goes out through the right account. But an agent that wants to can still read another profile's folder on disk.
+</Warning>
+
+The [guardrail](/en/security/risk-classification) applies the same inside any profile: the profile's `.gitconfig` can't turn off the TYBA hook.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Claude Code and Codex" icon="robot" href="/en/agent/claude-code-and-codex">
+    How TYBA opens and watches the agents.
+  </Card>
+  <Card title="Commit and push" icon="git-commit" href="/en/review/commit-and-push">
+    The push that goes out through the profile's account.
+  </Card>
+</CardGroup>

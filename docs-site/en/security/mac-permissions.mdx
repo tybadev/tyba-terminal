@@ -1,0 +1,88 @@
+---
+title: "Mac permissions"
+sidebarTitle: "Mac permissions"
+description: "What macOS lets TYBA's commands and agents do, where to see the state of each permission and how to turn it on without hunting for the right System Settings pane."
+---
+
+On macOS, it is the **app** that asks the system for permission, not the command. A `claude` reading `~/Library`, a 1Password `op` or an agent taking a screenshot, all running in a pane, go through TYBA as far as macOS is concerned. Without the permission, the system stalls the agent with a prompt per folder, or silently denies it and the command just says it found nothing.
+
+The **Mac permissions** screen puts all of this in one place. It only shows up on macOS.
+
+<Note>
+**TYBA never changes a permission by itself.** Each row opens the right System Settings pane; you are the one who turns it on.
+</Note>
+
+## The screen
+
+**Settings → Mac permissions**. Each row shows the state macOS reports: **Granted**, **Not granted**, **Not asked** or **macOS doesn't say**. The state is read again when the screen opens and when you come back from System Settings.
+
+{/* PRINT: configuracoes-permissoes — Settings › Mac permissions in the light theme: Recommended group with Full Disk Access (Not granted, Open Settings button), Notifications (Granted) and Other apps' data (macOS doesn't say, Open Files and Folders); When you need it group with the other four and the scope note at the end.
+<Frame>![Settings › Mac permissions](/images/v2/configuracoes-permissoes.png)</Frame> */}
+
+**Recommended**
+
+| Permission | What for |
+| --- | --- |
+| **Full Disk Access** | Agents and commands read `~/Library`, Mail, Messages and the protected folders without one prompt per folder. |
+| **Notifications** | The heads-up when the agent finishes or needs you. See [Notifications](/en/agent/notifications). |
+| **Other apps' data** | Commands like `op` (1Password) read the data of their source app. Without it, macOS denies without asking. |
+
+**When you need it**
+
+| Permission | What for |
+| --- | --- |
+| **Screen & system audio recording** | Agents that take a screenshot of the screen or a window, or record system audio. |
+| **Microphone** | Voice mode of the agent CLIs running in the pane. |
+| **Local network** | Commands that talk to devices on your network: printer, home server, another Mac. |
+| **Developer tools** | A freshly built binary runs without the Gatekeeper check on every run, as in Terminal. |
+
+Each row's button is **Open Settings**, which goes to that permission's pane. Two exceptions: for **Microphone** and **Notifications** that haven't been asked yet, the button is **Ask**, and macOS itself asks (before the first request, System Settings doesn't even list the app); for **Other apps' data**, the button is **Open Files and Folders**, which is where that permission lives.
+
+<Note>
+For **Other apps' data**, **Local network** and **Developer tools**, macOS doesn't tell whether the permission was given, and the row shows **macOS doesn't say**. TYBA doesn't guess a state the system didn't give.
+</Note>
+
+## The small window that shows where to click
+
+Full Disk Access, Screen & System Audio Recording and Developer Tools are panes with a list and a **+**, where the app has to be added by hand. For those, TYBA opens the pane and docks a small window next to it with three steps:
+
+<Steps>
+  <Step title="Click + below the list">
+    The button sits at the bottom of the list in the System Settings pane.
+  </Step>
+  <Step title="Drag the icon">
+    The small window holds the TYBA icon, ready to drag into the window the **+** opened.
+  </Step>
+  <Step title="Leave the TYBA switch on">
+    The app joins the list; the switch next to it has to stay on.
+  </Step>
+</Steps>
+
+The window sits at *Waiting for macOS to confirm* and, once the system confirms, shows the check and goes back to TYBA by itself in 3 seconds (**Stay here** holds it). For Developer Tools, which macOS doesn't report, you confirm with **I turned it on**.
+
+## Panes that were already open
+
+**Full Disk Access** applies to **new** commands. A shell that was already open keeps running without it until it is reopened. When the permission has just flipped, the row gets a green outline, says how many panes still run without it and offers **Reopen the N panes**. Panes with a running agent are left out so the work isn't interrupted: reopen them when the agent finishes.
+
+Right below, the **Next recommended** one still missing shows up.
+
+## The first-launch invite
+
+The first time TYBA opens on a Mac, if any of the three recommended ones is missing, an invite shows up over the terminal: *Get your Mac ready for agents*. Each **Turn on** goes to the right pane, the same way the screen does. It shows up **only once**: **Not now** doesn't come back, and the screen is still at **Settings → Mac permissions**.
+
+## Locally signed builds
+
+<Warning>
+On a build with a local signature (one you compiled yourself, for example), macOS ties the permission to that exact binary: **it goes away with the next build**. The Other apps' data row warns you when that is the case. In the signed release, the permission stays across updates.
+</Warning>
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Platforms" icon="monitor" href="/en/security/platforms">
+    What differs between macOS, Linux and Windows.
+  </Card>
+  <Card title="Notifications" icon="bell" href="/en/agent/notifications">
+    When TYBA lets you know.
+  </Card>
+</CardGroup>

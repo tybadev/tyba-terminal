@@ -79,6 +79,8 @@ URLs no output viram links. **`⌘`+clique** (`Ctrl`+clique no Windows e no Linu
 
 Caminho de arquivo também vira link — `src/app.tsx`, `./lib/db.rs:12`. O mesmo `⌘`+clique abre o arquivo na [tela de Arquivos](/pt-br/arquivos/painel), já na linha. Para desligar, use **Configurações → Integrações → Editor → ⌘-clique abre dentro do TYBA** (`Ctrl-clique` fora do macOS).
 
+Um caminho **absoluto** que fica fora da pasta da sessão (`/tmp/build.log`, um arquivo de outro projeto) não cabe na tela de Arquivos. Nesse caso o arquivo abre no seu editor externo — o de **Configurações → Integrações → Editor → Abrir arquivos em** ou, sem um escolhido, o editor de texto padrão do macOS (no Windows e no Linux, escolha um editor ali) — e um aviso diz *Arquivo fora da pasta da sessão: aberto no editor externo*. Ele abre sempre **como texto**: um script ou `.app` deixado no caminho nunca é executado pelo clique. Caminho relativo nunca sai da pasta da sessão, e numa sessão SSH o caminho de fora não abre, porque é do outro host.
+
 <Warning>
 Só `http://` e `https://` abrem. Qualquer outro esquema — `file:`, `javascript:`, um protocolo custom que alguém plantou no output — é **ignorado em silêncio**. URL com usuário e senha embutidos (`https://user:senha@host`) também não abre.
 

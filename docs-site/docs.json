@@ -23,6 +23,7 @@
             "group": "Começando",
             "pages": [
               "pt-br/index",
+              "pt-br/novidades-2-1",
               "pt-br/novidades-2-0",
               "pt-br/instalacao",
               "pt-br/primeira-sessao",
@@ -84,6 +85,7 @@
             "group": "Sessões de agente",
             "pages": [
               "pt-br/agente/claude-code-e-codex",
+              "pt-br/agente/perfis",
               "pt-br/agente/launch-config",
               "pt-br/agente/composer",
               "pt-br/agente/turno-fila-e-handoff",
@@ -142,6 +144,12 @@
             ]
           },
           {
+            "group": "Tailscale (experimental)",
+            "pages": [
+              "pt-br/tailnet/aparelhos"
+            ]
+          },
+          {
             "group": "Docker",
             "pages": [
               "pt-br/docker/containers",
@@ -152,7 +160,8 @@
             "group": "Segurança",
             "pages": [
               "pt-br/seguranca/classificacao-de-risco",
-              "pt-br/seguranca/plataformas"
+              "pt-br/seguranca/plataformas",
+              "pt-br/seguranca/permissoes-do-mac"
             ]
           },
           {
@@ -184,6 +193,7 @@
             "group": "Getting started",
             "pages": [
               "en/index",
+              "en/whats-new-2-1",
               "en/whats-new-2-0",
               "en/installation",
               "en/first-session",
@@ -245,6 +255,7 @@
             "group": "Agent sessions",
             "pages": [
               "en/agent/claude-code-and-codex",
+              "en/agent/profiles",
               "en/agent/launch-config",
               "en/agent/composer",
               "en/agent/turn-queue-and-handoff",
@@ -303,6 +314,12 @@
             ]
           },
           {
+            "group": "Tailscale (experimental)",
+            "pages": [
+              "en/tailnet/devices"
+            ]
+          },
+          {
             "group": "Docker",
             "pages": [
               "en/docker/containers",
@@ -313,7 +330,8 @@
             "group": "Security",
             "pages": [
               "en/security/risk-classification",
-              "en/security/platforms"
+              "en/security/platforms",
+              "en/security/mac-permissions"
             ]
           },
           {
@@ -345,6 +363,7 @@
             "group": "Empezando",
             "pages": [
               "es/index",
+              "es/novedades-2-1",
               "es/novedades-2-0",
               "es/instalacion",
               "es/primera-sesion",
@@ -406,6 +425,7 @@
             "group": "Sesiones de agente",
             "pages": [
               "es/agente/claude-code-y-codex",
+              "es/agente/perfiles",
               "es/agente/launch-config",
               "es/agente/composer",
               "es/agente/turno-cola-y-handoff",
@@ -464,6 +484,12 @@
             ]
           },
           {
+            "group": "Tailscale (experimental)",
+            "pages": [
+              "es/tailnet/dispositivos"
+            ]
+          },
+          {
             "group": "Docker",
             "pages": [
               "es/docker/contenedores",
@@ -474,7 +500,8 @@
             "group": "Seguridad",
             "pages": [
               "es/seguridad/clasificacion-de-riesgo",
-              "es/seguridad/plataformas"
+              "es/seguridad/plataformas",
+              "es/seguridad/permisos-del-mac"
             ]
           },
           {

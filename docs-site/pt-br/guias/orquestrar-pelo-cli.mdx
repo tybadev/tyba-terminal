@@ -44,7 +44,7 @@ echo "$agente"
 Sem `--wait`, o `run` imprime só o id do pane e volta. O `claude` começa o turno com o pedido que veio na linha. Ele roda livre, como o digitado: se pedir permissão, o pedido aparece no prompt dele e no Inbox, e quem responde é você.
 </Step>
 <Step title="Espere o turno do agente acabar">
-O `tyba wait` serve para comando de shell. Para um agente, quem diz que o turno acabou é o `tyba events`: espere a linha em que o agente do pane fica `idle` (o `parado` da saída de texto).
+O `tyba wait` serve para comando de shell. Para um agente, quem diz que o turno acabou é o `tyba events`: espere a linha em que o agente do pane fica `idle` (o mesmo `idle` da saída de texto).
 
 ```bash
 tyba events --json \

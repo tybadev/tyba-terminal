@@ -16,8 +16,8 @@ Assinado e notarizado: abre sem aviso do Gatekeeper.
 Baixe o `.deb`, `.rpm` ou `.AppImage`:
 
 ```bash
-sudo apt install ./Tyba_2.0.0_amd64.deb     # Debian / Ubuntu
-sudo dnf install ./Tyba-2.0.0-1.x86_64.rpm  # Fedora
+sudo apt install ./Tyba_2.1.0_amd64.deb     # Debian / Ubuntu
+sudo dnf install ./Tyba-2.1.0-1.x86_64.rpm  # Fedora
 ```
 
 No Arch e derivadas, use o `.AppImage`: não há pacote no AUR.
@@ -29,6 +29,8 @@ O `.deb` e o `.rpm` já o instalam. Com o AppImage, instale você: `apt install 
 </Warning>
 
 Se a sua distribuição desabilita namespaces de usuário não-privilegiados — alguns kernels endurecidos, ou Debian com `kernel.unprivileged_userns_clone=0` — esses mesmos recursos falham com uma mensagem explicando o motivo. A jaula nunca degrada em silêncio.
+
+Em várias combinações de Wayland e driver de vídeo, o renderer DMABUF do WebKit deixava a janela toda preta. Por isso o TYBA o desliga por padrão no Linux (`WEBKIT_DISABLE_DMABUF_RENDERER=1`), e o WebKit desenha pelo caminho antigo, um pouco mais lento e estável. Se você já define essa variável, o TYBA respeita o seu valor; para ter o DMABUF de volta, abra o app com `WEBKIT_DISABLE_DMABUF_RENDERER=0`.
 </Tab>
 
 <Tab title="Windows">

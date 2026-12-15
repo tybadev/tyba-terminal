@@ -135,6 +135,12 @@ Cor e grupo são só do workspace — a aba não herda nem tem os seus. A cor ap
 
 Criar grupo é digitar um nome que ainda não existe em *Novo grupo…*. **Nome vazio remove do grupo.**
 
+### Várias janelas
+
+`⌘⇧N` / `Ctrl+Alt+Shift+N` abre outra janela. A sidebar das duas lista os mesmos workspaces, mas **cada janela mostra o seu workspace ativo**: clicar num workspace da sidebar troca só a janela do clique. A janela nova começa no workspace de quem a abriu e daí segue sozinha.
+
+Duas janelas no mesmo workspace mostram o mesmo conteúdo; o tamanho do terminal segue a janela com foco. Se o workspace que uma janela mostra é fechado (nela ou em outra), ela passa para o vizinho.
+
 ## O painel lateral
 
 Um painel por workspace que abre **por cima das abas**, deslizando da direita — não dentro de uma aba. Quem ocupa esse lugar:
@@ -147,7 +153,7 @@ Um painel por workspace que abre **por cima das abas**, deslizando da direita �
 | **Docker** | Ícone no cabeçalho (só com Docker) |
 | **Serviços e portas** | Ícone no cabeçalho |
 | **Agentes** (a fila de quem espera) | O rótulo *Agentes* na sidebar, ou `⌘⇧A` / `Ctrl+Alt+Shift+A` |
-| O detalhe de um **subagente** | Clicar num subagente na gaveta da sessão |
+| O detalhe de um **subagente** | Abre sozinho quando começa uma rodada de [subagentes](/pt-br/agente/subagentes), ou clicar num subagente na gaveta da sessão |
 
 <Note>
 É **um por workspace**. Abrir outro troca o que está ali; os que pertencem a uma sessão fecham quando ela termina.

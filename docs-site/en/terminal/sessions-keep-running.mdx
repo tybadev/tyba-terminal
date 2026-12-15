@@ -72,6 +72,21 @@ The **End all sessions…** menu item also counts and ends the ones in the previ
 An agent left in the previous version **doesn't go to "Resume"** while it's alive there: resuming the conversation would open a second agent on the same conversation. End the old session first.
 </Warning>
 
+## The session list outside the app (experimental)
+
+<Warning>
+**Experimental, off by default.** To turn it on, put `sessions_in_daemon = true` under `[experimental]` in `~/.tyba/config.toml` and reopen TYBA: the key is only read at startup. macOS and Linux only.
+</Warning>
+
+By default the terminals stay alive outside the app, but the list of workspaces, tabs and panes in the sidebar is kept by the app itself. With the key on, that list is kept by the same process that holds the terminals. On the first start, TYBA copies the list it already had over there: nothing disappears, and the old copy stays in the local database. Only the structure goes (names already redacted, ids, the folder); the screen and the scrollback never go to disk.
+
+What that unlocks:
+
+- `tyba session ls`, `tab ls` and `pane ls` answer with the app closed ([TYBA CLI](/en/agent/cli#with-tyba-closed)).
+- A device paired over the tailnet can read this one's session list ([`-S`](/en/agent/cli)).
+
+If the terminals' process goes down and comes back, TYBA tells you and rereads the list. If it can't read it, it shows the copy from the local database and warns that what you change there doesn't replace the process's list — never an empty sidebar.
+
 ## See also
 
 <CardGroup cols={2}>
