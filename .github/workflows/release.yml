@@ -265,9 +265,11 @@ jobs:
           sudo apt-get update
           # xdg-utils não é opcional: o bundler do AppImage chama xdg-open e aborta
           # sem ele — o .deb e o .rpm saem, o AppImage não.
-          # cpio: extrair o .rpm na conferência dos sidecars do tailnet.
+          # libarchive-tools (bsdtar) e squashfs-tools: extrair o .rpm e o
+          # AppImage na conferência dos sidecars do tailnet (o rpm2cpio do
+          # 22.04 sai com 1, mudo, no .rpm do Tauri: scripts/check-sidecars.sh).
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
-            librsvg2-dev patchelf libgtk-3-dev rpm xdg-utils cpio
+            librsvg2-dev patchelf libgtk-3-dev rpm xdg-utils libarchive-tools squashfs-tools
 
       - run: bun install --frozen-lockfile
 
@@ -590,50 +592,7 @@ jobs:
       # formato tem de levar os dois hashes.
       - name: Conferir os sidecars do tailnet dentro do bundle
         if: "!startsWith(matrix.os, 'windows')"
-        run: |
-          set -euo pipefail
-          bundle="$GITHUB_WORKSPACE/src-tauri/target/${{ matrix.target }}/release/bundle"
-          check() { # <pasta do executável> <rótulo>
-            local dir=$1 what=$2 pair name want got
-            for pair in "tyba-tailnet:$TYBA_TAILNET_SHA256" "tyba-ptyd-local:$TYBA_LOCAL_PTYD_SHA256"; do
-              name=${pair%%:*}; want=${pair#*:}
-              if [ ! -f "$dir/$name" ] || [ -L "$dir/$name" ]; then
-                echo "::error::$what não leva $name na pasta do executável"; exit 1
-              fi
-              got=$(shasum -a 256 "$dir/$name" | cut -d' ' -f1)
-              if [ "$got" != "$want" ]; then
-                echo "::error::$name em $what ($got) difere do hash compilado ($want)"; exit 1
-              fi
-              echo "ok: $what $name $got"
-            done
-            # E o hash está mesmo compilado no `tyba` deste formato: um env que
-            # não chegou ao cargo do tauri-action daria um app sem hash, que
-            # recusa tudo (`no_hash`) em silêncio na máquina de quem instalou.
-            for want in "$TYBA_TAILNET_SHA256" "$TYBA_LOCAL_PTYD_SHA256"; do
-              if ! grep -qaF "$want" "$dir/tyba"; then
-                echo "::error::o tyba de $what não tem o hash $want compilado"; exit 1
-              fi
-            done
-            echo "ok: $what tyba leva os dois hashes"
-          }
-          if [ "$RUNNER_OS" = macOS ]; then
-            app=$(find "$bundle/macos" -name '*.app' -maxdepth 1 | head -1)
-            check "$app/Contents/MacOS" "$(basename "$app")"
-          else
-            x=$(mktemp -d)
-            dpkg-deb -x "$(find "$bundle/deb" -name '*.deb' | head -1)" "$x/deb"
-            check "$x/deb/usr/bin" deb
-            mkdir "$x/rpm"
-            rpm=$(find "$bundle/rpm" -name '*.rpm' | head -1)
-            (cd "$x/rpm" && rpm2cpio "$rpm" | cpio -idm --quiet)
-            check "$x/rpm/usr/bin" rpm
-            appimage=$(find "$bundle/appimage" -name '*.AppImage' | head -1)
-            (cd "$x" && "$appimage" --appimage-extract >/dev/null)
-            check "$x/squashfs-root/usr/bin" AppImage
-            mkdir "$x/tgz"
-            tar -xzf "$(find "$bundle/tarball" -name '*.tar.gz' | head -1)" -C "$x/tgz"
-            check "$x/tgz/bin" tarball
-          fi
+        run: scripts/check-sidecars.sh "$GITHUB_WORKSPACE/src-tauri/target/${{ matrix.target }}/release/bundle"
 
       - name: Verificar os artefatos do Windows
         if: startsWith(matrix.os, 'windows')
