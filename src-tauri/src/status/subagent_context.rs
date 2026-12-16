@@ -1,10 +1,23 @@
-//! Onde e com quê um subagente roda: o modelo e a pasta (do JSONL dele) e,
-//! pelo git dessa pasta, se é worktree, a branch e quantos arquivos mudaram.
-//! A linha de contexto no topo do detalhe (quadro S1 da 2.1).
+//! Onde e com quê um subagente roda: o modelo (do JSONL dele), a pasta em que
+//! ele trabalha e, pelo git dessa pasta, se é worktree, a branch e quantos
+//! arquivos mudaram. A linha de contexto no topo do detalhe (quadro S1 da 2.1).
+//!
+//! A pasta vem dos sinais de trabalho na cauda do JSONL (256 KiB; o arquivo
+//! inteiro, uma vez, quando a cauda não traz nenhum): o `cd <absoluto>` no
+//! começo de um comando Bash e o caminho de Edit, Write e NotebookEdit. Ler um
+//! arquivo (Read, Grep, Glob) não muda a pasta. Vale o sinal mais recente que
+//! existe e cai num repo git; sem nenhum, o `cwd` do JSONL. Caminho de share de
+//! rede (UNC) ou de ponto de montagem que pode pendurar é descartado antes de
+//! qualquer syscall: o texto vem do transcript, e tocar `\\host\share` faria o
+//! TYBA falar SMB/WebDAV (vazando NTLM no Windows) ou travar a thread num volume
+//! morto.
 //!
 //! A branch vem do git da pasta, não do `gitBranch` do JSONL: aquele campo é a
 //! branch do claude principal. Cada chamada ao git tem prazo; falha ou prazo
-//! estourado viram `None` e a tela só esconde o chip.
+//! estourado viram `None` e a tela só esconde o chip. No Windows o git roda sem
+//! jaula, então num repo com filtro de conteúdo a contagem de arquivos (`git
+//! status`, que roda o filtro) não sai; pasta e branch (`rev-parse`, que não
+//! roda filtro) ficam.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -100,11 +113,25 @@ fn cd_target(command: &str) -> Option<PathBuf> {
     };
     let after = after.trim_start();
     let ends_ok = after.is_empty() || after.starts_with("&&") || after.starts_with(';');
-    (ends_ok && path.starts_with('/')).then(|| PathBuf::from(path))
+    if !ends_ok {
+        return None;
+    }
+    local_path(path)
 }
 
-/// Caminhos absolutos das ferramentas de uma linha `assistant`, do último
-/// bloco para o primeiro.
+/// O caminho, se for absoluto (`/x` ou `C:\x`, conforme a plataforma) e puder
+/// ser tocado: share de rede e ponto de montagem que pode pendurar saem aqui,
+/// só pelo texto, antes de qualquer syscall.
+fn local_path(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    (path.is_absolute() && !crate::session::cwd::may_hang_shared_thread(path))
+        .then(|| path.to_path_buf())
+}
+
+/// Caminhos absolutos dos sinais de trabalho de uma linha `assistant`, do
+/// último bloco para o primeiro: `cd` no começo do Bash, Edit, Write e
+/// NotebookEdit. Leitura (Read, Grep, Glob) não conta: ler outro repo não é
+/// trabalhar nele.
 fn tool_paths(v: &Value) -> Vec<PathBuf> {
     let Some(blocks) = v
         .get("message")
@@ -122,12 +149,11 @@ fn tool_paths(v: &Value) -> Vec<PathBuf> {
             let field = |k: &str| input.get(k).and_then(Value::as_str);
             let path = match b.get("name").and_then(Value::as_str)? {
                 "Bash" => return cd_target(field("command")?),
-                "Edit" | "Write" | "Read" => field("file_path")?,
+                "Edit" | "Write" => field("file_path")?,
                 "NotebookEdit" => field("notebook_path").or_else(|| field("file_path"))?,
-                "Grep" | "Glob" => field("path")?,
                 _ => return None,
             };
-            path.starts_with('/').then(|| PathBuf::from(path))
+            local_path(path)
         })
         .collect()
 }
@@ -168,8 +194,9 @@ fn scan_lines(text: &str) -> TranscriptContext {
 }
 
 /// Modelo, pasta e caminhos de ferramenta do JSONL do subagente. Lê a cauda;
-/// se ela não bastar (uma linha gigante de resultado), lê o arquivo inteiro
-/// uma vez.
+/// se ela não bastar (uma linha gigante de resultado empurrou para fora o
+/// modelo, o `cwd` ou todos os sinais de trabalho), lê o arquivo inteiro uma
+/// vez.
 pub fn transcript_context(path: &Path) -> TranscriptContext {
     let Ok(mut file) = File::open(path) else {
         return TranscriptContext::default();
@@ -181,7 +208,8 @@ pub fn transcript_context(path: &Path) -> TranscriptContext {
         return TranscriptContext::default();
     }
     let found = scan_lines(&String::from_utf8_lossy(&buf));
-    if start == 0 || (found.model.is_some() && found.cwd.is_some()) {
+    if start == 0 || (found.model.is_some() && found.cwd.is_some() && !found.work_paths.is_empty())
+    {
         return found;
     }
     let mut all = Vec::new();
@@ -203,7 +231,8 @@ pub fn transcript_context(path: &Path) -> TranscriptContext {
 /// Onde o subagente está trabalhando: a raiz do repo/worktree do caminho de
 /// ferramenta mais recente que ainda existe e cai dentro de um repo git. O
 /// `cwd` do JSONL fica na pasta em que a sessão começou (o `cd` do Bash não
-/// persiste), então ele só vale quando não há sinal.
+/// persiste), então ele só vale quando não há sinal — e passa pelo mesmo
+/// descarte de share de rede dos caminhos de ferramenta.
 pub fn working_dir(work_paths: &[PathBuf], cwd: Option<&str>) -> Option<PathBuf> {
     work_paths
         .iter()
@@ -218,7 +247,7 @@ pub fn working_dir(work_paths: &[PathBuf], cwd: Option<&str>) -> Option<PathBuf>
             )
             .map(PathBuf::from)
         })
-        .or_else(|| cwd.map(PathBuf::from))
+        .or_else(|| cwd.and_then(local_path))
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -267,7 +296,11 @@ pub fn git_context(cwd: &Path, parent_root: Option<&Path>) -> SubagentContext {
     ctx.branch = git_line(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
         .or_else(|| git_line(cwd, &["rev-parse", "--short", "HEAD"]));
     let same_as_parent = parent_root.is_some_and(|p| crate::repo::canonicalize_or(p) == *top);
-    if !same_as_parent {
+    // Sem jaula (Windows), `git status` num repo com filtro de conteúdo
+    // executaria o filtro do repo: a contagem fica de fora (ver #42 no
+    // SECURITY.md). `rev-parse`/`symbolic-ref` acima não rodam filtro.
+    let unjailed_filter = cfg!(windows) && crate::sandbox::git::repo_uses_content_filter(top);
+    if !same_as_parent && !unjailed_filter {
         ctx.changed_files = git(cwd, &["status", "--porcelain", "-z"])
             .map(|out| crate::repo::count_status_entries(&out));
     }
@@ -416,15 +449,17 @@ mod tests {
     }
 
     #[test]
-    fn tool_paths_newest_first_and_relative_skipped() {
+    fn only_work_signals_count_newest_first_and_relative_skipped() {
         let lines = [
-            tool_line("Read", serde_json::json!({"file_path": "/r/one.rs"})),
+            tool_line("Write", serde_json::json!({"file_path": "/r/one.rs"})),
             tool_line(
                 "Bash",
                 serde_json::json!({"command": "cd \"/r/b c\" && ls"}),
             ),
+            tool_line("Read", serde_json::json!({"file_path": "/outro/a.rs"})),
             tool_line("Grep", serde_json::json!({"pattern": "x", "path": "/r/g"})),
-            tool_line("Glob", serde_json::json!({"pattern": "*", "path": "rel"})),
+            tool_line("Glob", serde_json::json!({"pattern": "*", "path": "/r/h"})),
+            tool_line("Edit", serde_json::json!({"file_path": "rel.rs"})),
             tool_line("Bash", serde_json::json!({"command": "ls -la"})),
             tool_line("Edit", serde_json::json!({"file_path": "/r/two.rs"})),
             tool_line(
@@ -438,11 +473,69 @@ mod tests {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(
-            got,
-            ["/r/n.ipynb", "/r/two.rs", "/r/g", "/r/b c", "/r/one.rs"]
-        );
+        assert_eq!(got, ["/r/n.ipynb", "/r/two.rs", "/r/b c", "/r/one.rs"]);
         assert_eq!(ctx.cwd, None);
+    }
+
+    /// Share de rede e montagem que pode pendurar saem pelo texto, antes de
+    /// qualquer syscall — nas duas grafias de UNC.
+    #[test]
+    fn network_paths_are_dropped_before_touching_disk() {
+        let lines = [
+            tool_line("Edit", serde_json::json!({"file_path": "/r/ok.rs"})),
+            tool_line(
+                "Edit",
+                serde_json::json!({"file_path": "//host/share/a.rs"}),
+            ),
+            tool_line(
+                "Write",
+                serde_json::json!({"file_path": r"\\host\share\b.rs"}),
+            ),
+            tool_line(
+                "Bash",
+                serde_json::json!({"command": "cd //host/share/repo && ls"}),
+            ),
+            tool_line(
+                "Bash",
+                serde_json::json!({"command": r"cd \\host\share\repo && ls"}),
+            ),
+            tool_line(
+                "Edit",
+                serde_json::json!({"file_path": "/Volumes/morto/repo/c.rs"}),
+            ),
+            tool_line("Edit", serde_json::json!({"file_path": "/mnt/nfs/d.rs"})),
+        ];
+        let ctx = scan_lines(&lines.join("\n"));
+        assert_eq!(ctx.work_paths, [PathBuf::from("/r/ok.rs")]);
+        assert_eq!(cd_target("cd //host/share && ls"), None);
+        assert_eq!(cd_target(r"cd \\host\share"), None);
+        // O `cwd` do JSONL passa pelo mesmo descarte.
+        assert_eq!(working_dir(&[], Some("//host/share/repo")), None);
+        assert_eq!(working_dir(&[], Some(r"\\host\share\repo")), None);
+        assert_eq!(working_dir(&[], Some("/net/host/repo")), None);
+    }
+
+    /// Caminho de Windows (`C:\...`) é absoluto lá. Só compila no CI do
+    /// Windows hoje (o binário de teste não sobe, #163).
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_paths_are_work_signals() {
+        let lines = [
+            tool_line(
+                "Bash",
+                serde_json::json!({"command": r#"cd "C:\r\b c" && dir"#}),
+            ),
+            tool_line("Edit", serde_json::json!({"file_path": r"C:\r\two.rs"})),
+            tool_line(
+                "Write",
+                serde_json::json!({"file_path": r"\\?\UNC\host\share\x.rs"}),
+            ),
+        ];
+        let ctx = scan_lines(&lines.join("\n"));
+        assert_eq!(
+            ctx.work_paths,
+            [PathBuf::from(r"C:\r\two.rs"), PathBuf::from(r"C:\r\b c")]
+        );
     }
 
     /// Repo `repo` em `main` e worktree `wt_name` em `fix/sub`.
@@ -571,13 +664,80 @@ mod tests {
                     "Edit",
                     serde_json::json!({"file_path": wt.join("src/lib.rs")}),
                 ),
-                ("Read", serde_json::json!({"file_path": repo.join("a.txt")})),
+                (
+                    "Write",
+                    serde_json::json!({"file_path": repo.join("a.txt")}),
+                ),
             ],
         );
         let dir = resolve(&jsonl).unwrap();
         assert_eq!(crate::repo::canonicalize_or(&dir), repo);
         let ctx = git_context(&dir, Some(&repo));
         assert_eq!(ctx.branch.as_deref(), Some("main"));
+    }
+
+    /// Ler outro repo não é trabalhar nele: o Read mais recente não tira a
+    /// pasta do worktree que o subagente editou.
+    #[test]
+    fn reading_another_repo_does_not_move_the_folder() {
+        let base = TempDir::new().unwrap();
+        let (repo, wt) = repo_with_worktree(base.path(), "wt dir");
+        let jsonl = write_jsonl(
+            base.path(),
+            &repo,
+            &[
+                (
+                    "Edit",
+                    serde_json::json!({"file_path": wt.join("src/lib.rs")}),
+                ),
+                ("Read", serde_json::json!({"file_path": repo.join("a.txt")})),
+                ("Grep", serde_json::json!({"pattern": "x", "path": repo})),
+                ("Glob", serde_json::json!({"pattern": "*", "path": repo})),
+            ],
+        );
+        let dir = resolve(&jsonl).unwrap();
+        assert_eq!(crate::repo::canonicalize_or(&dir), wt);
+    }
+
+    /// Um resultado de ferramenta maior que a cauda empurra o Edit para fora
+    /// dela; a releitura do arquivo inteiro ainda acha o caminho.
+    #[test]
+    fn huge_tool_result_does_not_hide_the_work_path() {
+        let base = TempDir::new().unwrap();
+        let (repo, wt) = repo_with_worktree(base.path(), "wt dir");
+        let jsonl = write_jsonl(
+            base.path(),
+            &repo,
+            &[(
+                "Edit",
+                serde_json::json!({"file_path": wt.join("src/lib.rs")}),
+            )],
+        );
+        let big = serde_json::json!({
+            "type": "user",
+            "cwd": repo,
+            "message": {"content": [{
+                "type": "tool_result",
+                "tool_use_id": "t",
+                "content": "x".repeat(TAIL_BYTES as usize + 1024)
+            }]}
+        });
+        // Modelo e `cwd` ficam na cauda: só a falta de sinal pede a releitura.
+        let model = serde_json::json!({
+            "type": "assistant",
+            "cwd": repo,
+            "message": {"model": "claude-opus-5-5", "content": []}
+        });
+        let mut text = fs::read_to_string(&jsonl).unwrap();
+        text.push_str(&format!("\n{big}\n{model}"));
+        fs::write(&jsonl, text).unwrap();
+
+        let found = transcript_context(&jsonl);
+        assert_eq!(found.model.as_deref(), Some("opus 5.5"));
+        assert!(found.cwd.is_some());
+        assert_eq!(found.work_paths, [wt.join("src/lib.rs")]);
+        let dir = resolve(&jsonl).unwrap();
+        assert_eq!(crate::repo::canonicalize_or(&dir), wt);
     }
 
     #[test]
@@ -595,7 +755,7 @@ mod tests {
                     "Bash",
                     serde_json::json!({"command": format!("cd {} && ls", base.path().join("apagado").display())}),
                 ),
-                ("Read", serde_json::json!({"file_path": loose_file})),
+                ("Edit", serde_json::json!({"file_path": loose_file})),
             ],
         );
         assert_eq!(resolve(&jsonl), Some(repo.clone()));
