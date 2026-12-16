@@ -404,6 +404,9 @@ interface Props {
   /** Perfis (P3): a aba de login de uma conta do perfil. A faixa diz em que
    * perfil o login fica e volta a Configurações › Perfis. */
   profileLogin?: { name: string; onBack: () => void } | null;
+  /** Perfil na sessão (PerfilNaSessao 10): shell sem integração numa pasta
+   * de outro perfil. A faixa oferece reabrir nele ou dispensar. */
+  profileHint?: { name: string; onReopen: () => void; onDismiss: () => void } | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -541,6 +544,7 @@ export function TerminalView({
   remoteInstall = null,
   onOpenSettings,
   profileLogin = null,
+  profileHint = null,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -1505,6 +1509,17 @@ export function TerminalView({
         message={i18n.t("profileLoginNotice", { name: profileLogin.name })}
         actionLabel={i18n.t("profileBackToSettings")}
         onAction={profileLogin.onBack}
+      />
+    )}
+    {profileHint && rect && visible && !exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        message={i18n.t("profileHintNotice", { name: profileHint.name })}
+        actionLabel={i18n.t("profileHintReopen")}
+        onAction={profileHint.onReopen}
+        dismissLabel={i18n.t("profileHintDismiss")}
+        onDismiss={profileHint.onDismiss}
       />
     )}
     {remoteHost && remoteElsewhere && rect && visible && !exited && (

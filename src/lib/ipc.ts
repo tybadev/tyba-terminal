@@ -173,6 +173,10 @@ export interface Session {
   /** Perfis: como a sessão escolhe o perfil (Automático ou fixo). Gravado no
    * store; o split, o restore e o reabrir herdam o modo. */
   profile_mode?: ProfileMode;
+  /** Perfis: shell sem integração (fish) numa pasta de outro perfil — o env
+   * não trocou no `cd`, e a faixa do pane oferece reabrir. Só memória no core
+   * (fatia 2); ausente até lá. */
+  profile_hint?: { id: string } | null;
   /** Perfis: a conta que esta aba de login entra ("claude", "codex", "gh"). */
   login_for?: string | null;
 }

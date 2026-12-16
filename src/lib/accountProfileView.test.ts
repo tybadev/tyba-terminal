@@ -1,12 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
-import type { AccountProfileView, AccountStatus, ProfileRef } from "./accountProfile";
+import type { AccountProfileView, AccountStatus } from "./accountProfile";
 import {
   accountRow,
   accountsSummary,
   accountWho,
-  firstProfile,
   loginAccountKey,
   PROFILE_COLORS,
   profileFill,
@@ -106,21 +105,6 @@ describe("profileStartDir", () => {
   test("sem pasta: nenhuma", () => {
     expect(profileStartDir([])).toBeNull();
     expect(profileStartDir(["  "])).toBeNull();
-  });
-});
-
-describe("firstProfile", () => {
-  const acme: ProfileRef = { id: "acme", name: "Acme", color: "blue" };
-  const byId = new Map<string, { profile?: ProfileRef | null }>([
-    ["a", {}],
-    ["b", { profile: acme }],
-    ["c", { profile: null }],
-  ]);
-  test("o da primeira sessão que tem", () => {
-    expect(firstProfile(["a", "b"], byId)).toBe(acme);
-  });
-  test("sem perfil: null", () => {
-    expect(firstProfile(["a", "c", "zz"], byId)).toBeNull();
   });
 });
 

@@ -8,7 +8,6 @@ import type {
   AccountStatus,
   ProfileAccount,
   ProfileColor,
-  ProfileRef,
 } from "./accountProfile";
 
 /** As seis cores do quadro, na ordem do seletor do Novo perfil. */
@@ -89,19 +88,6 @@ export function profileStartDir(folders: string[]): string | null {
   const parts = first.trim().replace(/\/+$/, "").split("/");
   if (parts.length > 1 && parts[parts.length - 1].includes("*")) parts.pop();
   return parts.join("/") || "/";
-}
-
-/** O perfil de um conjunto de sessões (aba, workspace): o da primeira que
- *  tem, na ordem dada — o pane em foco primeiro, quando o chamador sabe. */
-export function firstProfile(
-  ids: Iterable<string>,
-  byId: { get(id: string): { profile?: ProfileRef | null } | undefined },
-): ProfileRef | null {
-  for (const id of ids) {
-    const p = byId.get(id)?.profile;
-    if (p) return p;
-  }
-  return null;
 }
 
 /** O que gravar a partir do perfil como a tela o vê, com a mudança por cima.

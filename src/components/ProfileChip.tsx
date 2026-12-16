@@ -1,21 +1,30 @@
+import { PushPin } from "@phosphor-icons/react";
+
 import type { ProfileColor } from "../lib/accountProfile";
 import { profileFill } from "../lib/accountProfileView";
+
+/** A cor da etiqueta: a do perfil, ou a neutra (`null`: o "Padrão"). */
+const fillOf = (color: ProfileColor | null) => (color ? profileFill(color) : "var(--tyba-text-faint)");
 
 /**
  * A etiqueta do perfil do quadro Perfis (`.pchip`): ponto da cor e o nome,
  * pílula com o fundo e o contorno inteiros na cor do perfil (nunca barra de um
- * lado só). `sm` é a da lateral, do caminho do pane e do ⌘T.
+ * lado só). `sm` é a da lateral, do caminho do pane e do ⌘T. `pinned`: a
+ * sessão fixada nele, com o PushPin na cor do perfil (quadro PerfilNaSessao);
+ * `color` nulo é a etiqueta neutra do "Padrão".
  */
 export function ProfileChip({
   name,
   color,
   small = false,
+  pinned = false,
 }: {
   name: string;
-  color: ProfileColor;
+  color: ProfileColor | null;
   small?: boolean;
+  pinned?: boolean;
 }) {
-  const fill = profileFill(color);
+  const fill = fillOf(color);
   return (
     <span
       className={`inline-flex shrink-0 items-center rounded-full font-sans whitespace-nowrap text-tyba-text ${
@@ -32,19 +41,40 @@ export function ProfileChip({
         style={{ background: fill }}
       />
       {name}
+      {pinned && (
+        <PushPin
+          aria-hidden
+          size={small ? 9 : 11}
+          weight="bold"
+          // Tamanho na classe: o item do ⌘T (cmdk) força 16px em todo svg sem `size-`.
+          className={`ml-px shrink-0 ${small ? "size-[9px]" : "size-[11px]"}`}
+          style={{ color: fill }}
+        />
+      )}
     </span>
   );
 }
 
-/** O ponto da cor do perfil na aba (quadro P4, `.pdot`). */
-export function ProfileDot({ name, color }: { name: string; color: ProfileColor }) {
+/** O ponto da cor do perfil na aba (quadro P4, `.pdot`). Fixado: um anel em
+ *  volta de um ponto menor (quadro PerfilNaSessao, prancha 8); `color` nulo é
+ *  o perfil removido, cinza. */
+export function ProfileDot({
+  name,
+  color,
+  ring = false,
+}: {
+  name: string;
+  color: ProfileColor | null;
+  ring?: boolean;
+}) {
+  const fill = fillOf(color);
   return (
     <span
       role="img"
       aria-label={name}
       title={name}
-      className="block size-[7px] shrink-0 rounded-full"
-      style={{ background: profileFill(color) }}
+      className={`block shrink-0 rounded-full ${ring ? "mx-[3px] size-[5px]" : "size-[7px]"}`}
+      style={ring ? { background: fill, outline: `1.5px solid ${fill}`, outlineOffset: "1.5px" } : { background: fill }}
     />
   );
 }
