@@ -86,12 +86,37 @@ El segmento **GitHub access** elige cómo el git del perfil hace push y pull:
 
 ## Usar el perfil
 
-No hay nada que elegir: abre una sesión en una carpeta del perfil y listo. El shell del pane, el `claude` o el `codex` que escribas en él, el agente que abre TYBA y el agente del Orbit nacen con las cuentas del perfil.
+Lo predeterminado es **Automatic**: abre una sesión en una carpeta del perfil y listo, nada te pide elegir. El shell del pane, el `claude` o el `codex` que escribas en él, el agente que abre TYBA y el agente del Orbit nacen con las cuentas del perfil de la carpeta.
 
 - La **pestaña** recibe un punto del color del perfil, y la **barra lateral** y la ruta del pane muestran su nombre.
 - En `⌘T`, cada carpeta de la lista dice qué perfil va a tomar; tu carpeta personal aparece como *no profile*.
-- Un split hereda el perfil del pane del que salió.
+- Un split hereda el modo del pane del que salió.
 - **New session in this profile**, en el detalle, abre un shell en la primera carpeta del perfil.
+
+### Elegir el perfil en ⌘T
+
+En la fila del shell de `⌘T`, a la derecha, está el selector de perfil. Siempre abre en **Automatic** y no recuerda la elección de la sesión anterior. Elige un perfil para **fijar** la sesión en él, o **Default (no profile)** para abrir con tus cuentas de siempre incluso en una carpeta de perfil. Con un perfil fijado, cada carpeta de la lista muestra ese perfil con el pin, porque es ahí donde va a nacer la sesión. Si no creaste ningún perfil, el selector no aparece.
+
+### Cambiar en una pestaña abierta
+
+Haz clic en el **punto** de la pestaña (o clic derecho en la pestaña y **Session profile**). El menú dice el estado (*Automatic · now: Acme* o *Pinned to Acme*) y lista **Automatic**, los perfiles, **Default (no profile)** y **Manage profiles…**, que abre **Settings → Profiles**.
+
+- Fijado, el punto se vuelve un **anillo** alrededor de un punto más pequeño, y la etiqueta de la barra lateral y de la ruta recibe el pin.
+- Cambiar a otro perfil **reabre el shell de ese pane** con las cuentas nuevas. Fijar el perfil que ya vale solo lo fija: nada se reabre.
+- Si hay algo corriendo en el pane (un servidor, `claude`, `codex`), TYBA pregunta antes, porque reabrir termina el proceso y limpia el historial del pane. Con el shell en reposo, reabre directo. Volver a **Automatic** sigue la misma regla.
+- Si se quita el perfil en el que la sesión estaba fijada, el punto queda como un anillo gris y la barra lateral dice *profile removed · using Default*. El shell sigue con las cuentas con las que nació hasta que cambies.
+
+### Automatic sigue el `cd`
+
+En **Automatic**, el perfil acompaña a la carpeta: haz `cd` a una carpeta del perfil y el próximo comando ya sale con sus cuentas; sal de ella y vuelve a Default. El punto de la pestaña, la etiqueta de la barra lateral y la de la ruta cambian a la vez, sin aviso. Una sesión fijada no cambia con el `cd`.
+
+El shell solo cambia las cuentas si tiene la integración de TYBA (zsh y bash). En **fish** y otros shells sin ella, el `cd` no cambia nada: una franja arriba del pane avisa *This folder belongs to the Acme profile* y ofrece **Reopen in profile**. **Dismiss** oculta la franja para esa carpeta en ese pane.
+
+**Límites:**
+
+- En bash, `cd x && git push` en la **misma línea** sale con el perfil anterior: el cambio ocurre en el prompt siguiente.
+- Con TYBA cerrado, nada cambia.
+- Un proceso que ya estaba corriendo se queda con las cuentas con las que nació; solo el próximo comando sale en el perfil nuevo.
 
 <Note>
 **Los tokens de tu shell no entran en el perfil.** Si tu shell exporta `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` o un `GIT_SSH_COMMAND`, pasarían por encima de la cuenta del perfil, así que TYBA los quita del entorno de las sesiones del perfil. Si el perfil necesita uno, defínelo en **Variable**: solo las sesiones de este perfil lo reciben, y el valor no vuelve a aparecer en pantalla.

@@ -86,12 +86,37 @@ The **GitHub access** segment chooses how the profile's git pushes and pulls:
 
 ## Using the profile
 
-There is nothing to pick: open a session in one of the profile's folders and you're done. The pane's shell, the `claude` or `codex` you type in it, the agent TYBA opens and the Orbit agent all start with the profile's accounts.
+The default is **Automatic**: open a session in one of the profile's folders and you're done, nothing asks you to pick. The pane's shell, the `claude` or `codex` you type in it, the agent TYBA opens and the Orbit agent all start with the accounts of the folder's profile.
 
 - The **tab** gets a dot in the profile's color, and the **sidebar** and the pane's path show its name.
 - In `⌘T`, each folder in the list says which profile it will get; your home folder shows as *no profile*.
-- A split inherits the profile of the pane it came from.
+- A split inherits the mode of the pane it came from.
 - **New session in this profile**, in the details, opens a shell in the profile's first folder.
+
+### Pick the profile in ⌘T
+
+On the shell row of `⌘T`, to the right, sits the profile picker. It always opens on **Automatic** and doesn't remember the previous session's choice. Pick a profile to **pin** the session to it, or **Default (no profile)** to open with your everyday accounts even in a profile folder. With a profile pinned, every folder in the list shows that profile with the pin, because that's where the session will start. With no profile created, the picker doesn't show.
+
+### Switch on an open tab
+
+Click the tab's **dot** (or right-click the tab and choose **Session profile**). The menu shows the state (*Automatic · now: Acme* or *Pinned to Acme*) and lists **Automatic**, the profiles, **Default (no profile)** and **Manage profiles…**, which opens **Settings → Profiles**.
+
+- Pinned, the dot becomes a **ring** around a smaller dot, and the sidebar and path labels get the pin.
+- Switching to another profile **reopens that pane's shell** with the new accounts. Pinning the profile already in effect just pins it: nothing reopens.
+- If something is running in the pane (a server, `claude`, `codex`), TYBA asks first, because reopening ends the process and clears the pane's history. With the shell idle, it reopens right away. Going back to **Automatic** follows the same rule.
+- If the profile a session is pinned to is removed, the dot turns into a grey ring and the sidebar says *profile removed · using Default*. The shell keeps the accounts it started with until you switch.
+
+### Automatic follows `cd`
+
+In **Automatic**, the profile follows the folder: `cd` into a profile folder and the next command already runs with its accounts; step back out and it returns to Default. The tab's dot, the sidebar label and the path label change along, with no notice. A pinned session doesn't change on `cd`.
+
+The shell only switches accounts if it has TYBA's integration (zsh and bash). In **fish** and other shells without it, `cd` switches nothing: a banner at the top of the pane says *This folder belongs to the Acme profile* and offers **Reopen in profile**. **Dismiss** hides the banner for that folder in that pane.
+
+**Limits:**
+
+- In bash, `cd x && git push` on the **same line** runs with the previous profile: the switch happens at the next prompt.
+- With TYBA closed, nothing switches.
+- A process that was already running keeps the accounts it started with; only the next command runs in the new profile.
 
 <Note>
 **Tokens from your shell don't enter the profile.** If your shell exports `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or a `GIT_SSH_COMMAND`, they would override the profile's account, so TYBA removes them from the profile's sessions. If the profile needs one, set it under **Variable**: only this profile's sessions get it, and the value is not shown again.

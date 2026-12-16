@@ -86,12 +86,37 @@ O segmento **Acesso ao GitHub** escolhe como o git do perfil faz push e pull:
 
 ## Usar o perfil
 
-Não há o que escolher: abra uma sessão numa pasta do perfil e pronto. O shell do pane, o `claude` ou o `codex` que você digitar nele, o agente que o TYBA abre e o agente do Orbit nascem com as contas do perfil.
+O padrão é **Automático**: abra uma sessão numa pasta do perfil e pronto, nada pede escolha. O shell do pane, o `claude` ou o `codex` que você digitar nele, o agente que o TYBA abre e o agente do Orbit nascem com as contas do perfil da pasta.
 
 - A **aba** ganha um ponto na cor do perfil, e a **barra lateral** e o caminho do pane mostram o nome dele.
 - No `⌘T`, cada pasta da lista diz qual perfil vai pegar; a sua pasta pessoal aparece como *sem perfil*.
-- Um split herda o perfil do pane de onde saiu.
+- Um split herda o modo do pane de onde saiu.
 - **Nova sessão neste perfil**, no detalhe, abre um shell na primeira pasta do perfil.
+
+### Escolher o perfil no ⌘T
+
+Na linha do shell do `⌘T`, à direita, fica o seletor de perfil. Ele abre sempre em **Automático** e não lembra a escolha da sessão anterior. Escolha um perfil para **fixar** a sessão nele, ou **Padrão (sem perfil)** para abrir com as suas contas de hoje mesmo numa pasta de perfil. Com um perfil fixado, toda pasta da lista mostra esse perfil com o pino, porque é nele que a sessão vai nascer. Sem nenhum perfil criado, o seletor não aparece.
+
+### Trocar numa aba aberta
+
+Clique no **ponto** da aba (ou use o clique direito na aba e **Perfil da sessão**). O menu diz o estado (*Automático · agora: Acme* ou *Fixado em Acme*) e lista **Automático**, os perfis, **Padrão (sem perfil)** e **Gerenciar perfis…**, que abre **Configurações → Perfis**.
+
+- Fixado, o ponto vira um **anel** em volta de um ponto menor, e a etiqueta da barra lateral e do caminho ganha o pino.
+- Trocar para outro perfil **reabre o shell daquele pane** com as contas novas. Fixar o perfil que já vale só fixa: nada reabre.
+- Se há algo rodando no pane (um servidor, o `claude`, o `codex`), o TYBA pergunta antes, porque reabrir encerra o processo e limpa o histórico do pane. Com o shell parado, reabre direto. Voltar a **Automático** segue a mesma regra.
+- Se o perfil em que a sessão estava fixada for removido, o ponto fica cinza com o anel e a barra lateral diz *perfil removido · usando Padrão*. O shell segue com as contas com que nasceu até você trocar.
+
+### Automático segue o `cd`
+
+Em **Automático**, o perfil acompanha a pasta: dê `cd` para uma pasta do perfil e o próximo comando já sai com as contas dele; volte para fora e ele volta para o Padrão. O ponto da aba, a etiqueta da barra lateral e a do caminho mudam junto, sem aviso. Sessão fixada não muda no `cd`.
+
+O shell só troca as contas se tiver a integração do TYBA (zsh e bash). No **fish** e em outros shells sem ela, o `cd` não troca nada: uma faixa no topo do pane avisa *Esta pasta é do perfil Acme* e oferece **Reabrir no perfil**. **Dispensar** esconde a faixa para aquela pasta naquele pane.
+
+**Limites:**
+
+- No bash, `cd x && git push` na **mesma linha** sai com o perfil anterior: a troca acontece no prompt seguinte.
+- Com o TYBA fechado, nada troca.
+- Um processo que já estava rodando fica com as contas de quando nasceu; só o próximo comando sai no perfil novo.
 
 <Note>
 **Tokens do seu shell não entram no perfil.** Se o seu shell exporta `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` ou um `GIT_SSH_COMMAND`, eles passariam por cima da conta do perfil, então o TYBA os tira do ambiente das sessões do perfil. Se o perfil precisa de um, defina em **Variável**: só as sessões deste perfil recebem, e o valor não aparece de novo na tela.
