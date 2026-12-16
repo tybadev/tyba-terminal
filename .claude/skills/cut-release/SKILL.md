@@ -140,7 +140,16 @@ Disparar **na tag** faz `github.ref` ser `refs/tags/v0.1.0`: assina, verifica e 
 
 ## Fechar
 
-- Publicar o rascunho no GitHub (o dono decide o momento).
+A partir da v2.2.0 (a primeira com auto-update), a ordem é fixa:
+
+1. **CI cria o rascunho** (passo 5 de "Cortar").
+2. **O dono assina, no Mac dele, no Terminal.app (fora do TYBA), a partir de uma cópia limpa da main:** `scripts/sign-release.sh vX.Y.Z`. O script recusa rodar em pane do TYBA ou dentro de agente, exige que a tag aponte para um commit da `origin/main`, confere `SHA256SUMS.txt` e a procedência presa a esse commit, e assina com o `tauri` de um checkout limpo da tag. A chave vem do 1Password (`op read`, a digital é pedida) e a senha é digitada; nada fica em disco. Monta o `latest.json`, confere contra `src-tauri/update-key.pub` (e a continuidade da chave) e sobe tudo para o rascunho. **Nunca** assinar em agente ou no CI: a chave e a senha são só do dono. Trocar de chave: commitar `src-tauri/update-key.rotated-from` com a chave antiga e rodar com `--rotate-key` (docs/SECURITY.md, "Canal de atualização").
+3. **Publicar o rascunho** (o dono decide o momento) — o script imprime o comando: `gh release edit vX.Y.Z -R tybadev/tyba-terminal --draft=false --latest`.
+4. **A trava confere** (`update-gate.yml`, dispara sozinha na publicação, em toda edição do release e uma vez por dia): sem `latest.json` válido, o release **volta a rascunho** e o run fica vermelho. Aí é rodar o passo 2 de novo e republicar — não há o que afrouxar.
+
+Antes da v2.2.0 a trava não se aplica (não há updater) e o passo 2 não existe. O ensaio `dry-v*` não publica, então não dispara a trava; o verificador roda nele pelo `bun test` dos gates, com chave descartável.
+
+- Publicar o rascunho no GitHub (passo 3 acima).
 - **Acrescentar a versão em `tyba-site/src/lib/versions.ts`** — a página de versões antigas (`/{locale}/versions`) é **estática, mantida à mão**, exatamente como o changelog: sem fetch, sem rate limit, sem fallback para manter. Gere a entrada do release **que já existe**, nunca derive URL por padrão de nome:
 
   ```bash
