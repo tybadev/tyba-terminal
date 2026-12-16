@@ -43,6 +43,7 @@ fn session(kind: SessionKind, title: &str) -> Session {
         agent_conversation_cwd: None,
         profile: None,
         login_for: None,
+        profile_mode: Default::default(),
         owner: Default::default(),
     }
 }

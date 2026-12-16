@@ -2450,13 +2450,58 @@ pub fn prepare_hosted_agent(
     .map_err(|e| format!("socket de hooks: {e}"))?;
     ctx.servers.insert(id, server);
 
-    let plan = hosted_plan_from(&cmd, &cwd);
+    let mut plan = hosted_plan_from(&cmd, &cwd);
+    if let Some(profile) = hosted_profile(ctx, id, &cwd) {
+        plan = plan_with_profile(plan, &profile);
+    }
     let plan_body = serde_json::to_vec(&plan).map_err(|e| format!("serialização do plano: {e}"))?;
     if let Err(e) = crate::session::write_private_bytes(&runtime, LAUNCH_PLAN_FILE, &plan_body) {
         ctx.servers.shutdown(id);
         return Err(format!("escrita do plano de execução: {e}"));
     }
     Ok(runtime.join(LAUNCH_PLAN_FILE))
+}
+
+/// [`hosted_profile_env`] para o pane `id`, com o perfil resolvido pela
+/// pasta `cwd` (a do processo, lida do kernel pelo canal).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hosted_profile(
+    ctx: &AgentSessionCtx,
+    id: SessionId,
+    cwd: &Path,
+) -> Option<crate::account_profile::env::ProfileEnv> {
+    let session = ctx.sessions.get(id)?;
+    if session.profile_mode != crate::session::ProfileMode::Auto {
+        return None;
+    }
+    let target = ctx
+        .sessions
+        .account_profile_for(&session.profile_mode, &agent_profile_folder(cwd));
+    let effective_id = session.profile.as_ref().map(|p| p.id.as_str());
+    if target.as_ref().map(|p| p.id.as_str()) == effective_id {
+        return None;
+    }
+    let effective = effective_id.and_then(|id| {
+        ctx.sessions.account_profile_for(
+            &crate::session::ProfileMode::Manual {
+                id: Some(id.to_string()),
+            },
+            cwd,
+        )
+    });
+    let base = crate::shell_path::login_shell_vars().unwrap_or_else(|| std::env::vars().collect());
+    if let Some(p) = &target {
+        crate::account_profile::shared::prepare(p, &|k| {
+            crate::account_profile::shared::env_lookup(&base, k, cfg!(windows))
+        });
+    }
+    hosted_profile_env(
+        &session.profile_mode,
+        effective.as_ref(),
+        effective_id,
+        target.as_ref(),
+        &base,
+    )
 }
 
 /// D5: onde religar o socket de hooks de um agente hospedado que seguiu vivo
@@ -2897,9 +2942,11 @@ pub fn spawn_free_agent(
     let exe = std::env::current_exe().map_err(|e| format!("exe do Tyba: {e}"))?;
     let hook_cmd = observer_hook_command(&exe);
     let base = crate::shell_path::login_shell_vars().unwrap_or_else(|| std::env::vars().collect());
-    let profile = ctx
-        .sessions
-        .account_profile_for(None, &agent_profile_folder(&spec.cwd));
+    // O agente do Orbit não tem aba nem escolha: Automático, pela pasta.
+    let profile = ctx.sessions.account_profile_for(
+        &crate::session::ProfileMode::Auto,
+        &agent_profile_folder(&spec.cwd),
+    );
     let profile_env = profile.as_ref().map(|p| {
         crate::account_profile::shared::prepare(p, &|k| {
             crate::account_profile::shared::env_lookup(&base, k, cfg!(windows))
@@ -3036,6 +3083,7 @@ pub fn spawn_free_agent(
         crate::session::ProfileMark {
             profile: profile.as_ref().map(|p| p.to_ref()),
             login_for: None,
+            profile_mode: crate::session::ProfileMode::Auto,
         },
     );
     let session = ctx
@@ -3108,6 +3156,7 @@ pub fn resume_agent_session(
         agent_command: None,
         prepared_worktree: None,
         account_profile: None,
+        profile_mode: None,
     };
     spawn_prepared(
         ctx,
@@ -3236,6 +3285,113 @@ fn agent_home(env: &HashMap<String, String>) -> Option<PathBuf> {
     env.get("HOME")
         .map(PathBuf::from)
         .filter(|h| h.is_absolute())
+}
+
+/// O modo de perfil de um agente aberto pelo TYBA e o modo pelo qual o
+/// perfil dele se resolve agora. Retomar (`existing`) mantém o modo da
+/// sessão e o perfil efetivo que ela tinha — a conversa mora na pasta de
+/// config dele. Sessão nova: a ordem de [`crate::session::decide_profile_mode`]
+/// (sem split: agente não herda de pane).
+fn agent_profile_mode(
+    existing: Option<&Session>,
+    core: Option<&crate::session::ProfilePick>,
+    requested: Option<crate::session::ProfileMode>,
+) -> (crate::session::ProfileMode, crate::session::ProfileMode) {
+    match existing {
+        Some(s) => (
+            s.profile_mode.clone(),
+            crate::session::ProfileMode::Manual {
+                id: s.profile.as_ref().map(|p| p.id.clone()),
+            },
+        ),
+        None => {
+            let mode = crate::session::decide_profile_mode(core, requested, None);
+            (mode.clone(), mode)
+        }
+    }
+}
+
+/// O env de perfil que o `claude`/`codex` digitado num pane recebe por cima
+/// do env do shell. Só no Automático: o perfil sai da pasta do processo
+/// (`target`, resolvido pela cwd do kernel), não de `Session.profile`. Se ele
+/// é o que o shell já tem (`effective`), nada; se é outro, desfaz o efetivo
+/// (de volta aos valores do env de login, `base`) e aplica o novo. Manual:
+/// o shell já tem o perfil fixo, nada.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hosted_profile_env(
+    mode: &crate::session::ProfileMode,
+    effective: Option<&crate::account_profile::AccountProfile>,
+    effective_id: Option<&str>,
+    target: Option<&crate::account_profile::AccountProfile>,
+    base: &HashMap<String, String>,
+) -> Option<crate::account_profile::env::ProfileEnv> {
+    use crate::account_profile::env::{profile_env, ProfileEnv, PROFILE_VAR, SET_NAMES, UNSET};
+    if *mode != crate::session::ProfileMode::Auto || target.map(|p| p.id.as_str()) == effective_id {
+        return None;
+    }
+    let lookup = |k: &str| base.get(k).cloned();
+    // O que o perfil efetivo pôs no shell; perfil apagado desde então, os
+    // nomes fixos de todo perfil.
+    let previous: Vec<String> = match (effective, effective_id) {
+        (Some(p), _) => {
+            let env = profile_env(p, &lookup);
+            env.set
+                .into_iter()
+                .map(|(k, _)| k)
+                .chain(env.unset)
+                .collect()
+        }
+        (None, Some(_)) => SET_NAMES
+            .iter()
+            .chain([PROFILE_VAR].iter())
+            .chain(UNSET.iter())
+            .map(|s| s.to_string())
+            .collect(),
+        (None, None) => Vec::new(),
+    };
+    let mut out = ProfileEnv::default();
+    for name in previous {
+        match base.get(&name) {
+            Some(v) => out.set.push((name, v.clone())),
+            None => out.unset.push(name),
+        }
+    }
+    if let Some(p) = target {
+        let env = profile_env(p, &lookup);
+        let touched: Vec<&str> = env
+            .set
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .chain(env.unset.iter().map(String::as_str))
+            .collect();
+        out.set.retain(|(k, _)| !touched.contains(&k.as_str()));
+        out.unset.retain(|k| !touched.contains(&k.as_str()));
+        out.set.extend(env.set);
+        out.unset.extend(env.unset);
+    }
+    Some(out)
+}
+
+/// Põe o env de perfil no plano do agente hospedado. O que o TYBA já põe no
+/// plano vence: o perfil nunca troca hook, socket nem guarda-corpo (e o
+/// cliente reaplica o guarda-corpo depois, em `hosted_child_env`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn plan_with_profile(
+    mut plan: crate::hook_ipc::channel::HostedPlan,
+    profile: &crate::account_profile::env::ProfileEnv,
+) -> crate::hook_ipc::channel::HostedPlan {
+    let ours =
+        |k: &str| plan.env.iter().any(|(n, _)| n == k) || plan.env_remove.iter().any(|n| n == k);
+    let set: Vec<(String, String)> = profile
+        .set
+        .iter()
+        .filter(|(k, _)| !ours(k))
+        .cloned()
+        .collect();
+    let unset: Vec<String> = profile.unset.iter().filter(|k| !ours(k)).cloned().collect();
+    plan.env.extend(set);
+    plan.env_remove.extend(unset);
+    plan
 }
 
 /// A pasta que decide o perfil do agente: a pedida, e o repo só quando ela é
@@ -3383,16 +3539,18 @@ fn spawn_prepared(
 
     let user_env: HashMap<String, String> = std::env::vars().collect();
     // Perfil de conta, só no agente livre (o runner custom é o modo de jaula,
-    // com env por allowlist): o que a sessão já tinha (retomar é a mesma
-    // sessão e não troca de perfil), senão o da pasta pedida.
-    let pick = ctx.sessions.get(id).map(|s| crate::session::ProfilePick {
-        id: s.profile.map(|p| p.id),
-        login_for: None,
-    });
+    // com env por allowlist). Retomar é a mesma sessão: o perfil que ela já
+    // tinha, e o modo dela. Sessão nova: o modo pedido (o webview manda o
+    // da aba), senão Automático, pela pasta pedida.
+    let (profile_mode, resolve_by) = agent_profile_mode(
+        ctx.sessions.get(id).as_ref(),
+        opts.account_profile.as_ref(),
+        opts.profile_mode.clone(),
+    );
     let profile = free
         .then(|| {
             ctx.sessions.account_profile_for(
-                pick.as_ref(),
+                &resolve_by,
                 &agent_profile_folder(&crate::session::resolve_cwd(opts.cwd.as_deref())),
             )
         })
@@ -3604,6 +3762,7 @@ fn spawn_prepared(
         crate::session::ProfileMark {
             profile: profile.as_ref().map(|p| p.to_ref()),
             login_for: None,
+            profile_mode,
         },
     );
     // O id da conversa não é repassado aqui: `spawn_session` o herda da sessão
@@ -4225,6 +4384,186 @@ mod build_hosted_command_tests {
         );
         assert!(!env.contains_key("CLAUDE_CODE_SAFE_MODE"));
         assert_eq!(env["TYBA_IN"], "/r/in");
+    }
+
+    fn profile_with(id: &str, vars: &[(&str, &str)]) -> crate::account_profile::AccountProfile {
+        crate::account_profile::AccountProfile {
+            id: id.into(),
+            name: id.into(),
+            color: crate::account_profile::ProfileColor::Blue,
+            folders: vec![],
+            git_access: crate::account_profile::GitAccess::HttpsGh,
+            git_name: None,
+            git_email: None,
+            vars: vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    /// O agente aberto pelo TYBA: retomar mantém o modo e o perfil efetivo
+    /// da sessão; sessão nova segue a ordem (core, pedido, Automático).
+    #[test]
+    fn agent_profile_mode_keeps_the_resumed_session_and_orders_the_new_one() {
+        use crate::session::{ProfileMode, ProfilePick};
+        let acme = ProfileMode::Manual {
+            id: Some("acme".into()),
+        };
+        let mut existing = crate::session::tests::make(SessionKind::Shell, SessionStatus::Running);
+        existing.profile_mode = ProfileMode::Auto;
+        existing.profile = Some(profile_with("acme", &[]).to_ref());
+        assert_eq!(
+            agent_profile_mode(
+                Some(&existing),
+                None,
+                Some(ProfileMode::Manual { id: None })
+            ),
+            (ProfileMode::Auto, acme.clone())
+        );
+        let pick = ProfilePick {
+            id: Some("pessoal".into()),
+            login_for: None,
+        };
+        let pessoal = ProfileMode::Manual {
+            id: Some("pessoal".into()),
+        };
+        assert_eq!(
+            agent_profile_mode(None, Some(&pick), Some(acme.clone())),
+            (pessoal.clone(), pessoal)
+        );
+        assert_eq!(
+            agent_profile_mode(None, None, Some(acme.clone())),
+            (acme.clone(), acme)
+        );
+        assert_eq!(
+            agent_profile_mode(None, None, None),
+            (ProfileMode::Auto, ProfileMode::Auto)
+        );
+    }
+
+    fn value<'a>(env: &'a crate::account_profile::env::ProfileEnv, k: &str) -> Option<&'a str> {
+        env.set
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// `claude` digitado num pane Automático: o perfil sai da pasta do
+    /// processo. Mesmo perfil do shell, nada; outro, desfaz o do shell (de
+    /// volta ao env de login) e aplica o novo; Manual, nada.
+    #[test]
+    fn hosted_profile_env_follows_the_folder_only_in_auto() {
+        use crate::session::ProfileMode;
+        let acme = profile_with("acme", &[("ACME_ONLY", "fixture-a")]);
+        let pessoal = profile_with("pessoal", &[]);
+        let base = HashMap::from([
+            ("HOME".to_string(), "/home/fixture".to_string()),
+            ("GH_TOKEN".to_string(), "fixture-login".to_string()),
+        ]);
+        let manual = ProfileMode::Manual {
+            id: Some("acme".into()),
+        };
+        // Manual: o shell já tem o perfil fixo.
+        assert_eq!(
+            hosted_profile_env(&manual, Some(&acme), Some("acme"), Some(&pessoal), &base),
+            None
+        );
+        // Mesmo perfil: nada.
+        let auto = ProfileMode::Auto;
+        assert_eq!(
+            hosted_profile_env(&auto, Some(&acme), Some("acme"), Some(&acme), &base),
+            None
+        );
+        assert_eq!(hosted_profile_env(&auto, None, None, None, &base), None);
+
+        // Saiu da pasta do perfil: volta ao env de login.
+        let out = hosted_profile_env(&auto, Some(&acme), Some("acme"), None, &base).unwrap();
+        assert_eq!(value(&out, "GH_TOKEN"), Some("fixture-login"));
+        for gone in [
+            "CLAUDE_CONFIG_DIR",
+            "TYBA_PROFILE",
+            "ACME_ONLY",
+            "ANTHROPIC_API_KEY",
+        ] {
+            assert!(out.unset.iter().any(|k| k == gone), "{gone}");
+        }
+
+        // Sem perfil no shell, entrou na pasta de um: o env dele.
+        let out = hosted_profile_env(&auto, None, None, Some(&pessoal), &base).unwrap();
+        assert_eq!(
+            out,
+            crate::account_profile::env::profile_env(&pessoal, &|k| base.get(k).cloned())
+        );
+
+        // De um perfil para outro: o novo vence, e o que só o antigo punha sai.
+        let out =
+            hosted_profile_env(&auto, Some(&acme), Some("acme"), Some(&pessoal), &base).unwrap();
+        assert_eq!(value(&out, "TYBA_PROFILE"), Some("pessoal"));
+        assert!(value(&out, "CLAUDE_CONFIG_DIR")
+            .unwrap()
+            .contains("pessoal"));
+        assert!(out.unset.iter().any(|k| k == "ACME_ONLY"));
+        assert!(out.unset.iter().any(|k| k == "GH_TOKEN"));
+        assert!(
+            out.set.iter().all(|(k, _)| !out.unset.contains(k)),
+            "set e unset disjuntos"
+        );
+
+        // Perfil efetivo apagado desde o spawn: sai o que todo perfil põe.
+        let out = hosted_profile_env(&auto, None, Some("apagado"), None, &base).unwrap();
+        assert!(out.unset.iter().any(|k| k == "CLAUDE_CONFIG_DIR"));
+        assert_eq!(value(&out, "GH_TOKEN"), Some("fixture-login"));
+    }
+
+    /// O perfil no plano nunca troca o que o TYBA põe (socket, hooks) nem
+    /// religa o que ele tira, e o guarda-corpo do git continua no env final.
+    #[test]
+    fn plan_with_profile_never_beats_the_tyba_env_or_the_guard() {
+        let plan = crate::hook_ipc::channel::HostedPlan {
+            argv: vec!["claude".into()],
+            env: vec![
+                ("TYBA_HOOK_SOCKET".into(), "/r/hook.sock".into()),
+                (
+                    crate::agent::git_hooks::HOOKS_DIR_ENV.into(),
+                    "/dados/git-hooks".into(),
+                ),
+            ],
+            env_remove: vec!["CLAUDE_CODE_SIMPLE".into()],
+            cwd: "/w".into(),
+        };
+        let profile = crate::account_profile::env::ProfileEnv {
+            set: vec![
+                ("TYBA_HOOK_SOCKET".into(), "/outro".into()),
+                ("CLAUDE_CODE_SIMPLE".into(), "1".into()),
+                ("CLAUDE_CONFIG_DIR".into(), "/p/claude".into()),
+            ],
+            unset: vec!["GH_TOKEN".into(), "TYBA_HOOK_SOCKET".into()],
+        };
+        let plan = plan_with_profile(plan, &profile);
+        let child = crate::hook_ipc::channel::hosted_child_env(
+            [
+                ("GH_TOKEN".into(), "fixture-x".into()),
+                ("GIT_CONFIG_COUNT".into(), "0".into()),
+            ],
+            &plan.env_remove,
+            &plan.env,
+        );
+        let get = |k: &str| {
+            child
+                .iter()
+                .rev()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("TYBA_HOOK_SOCKET").as_deref(), Some("/r/hook.sock"));
+        assert_eq!(get("CLAUDE_CODE_SIMPLE"), None);
+        assert_eq!(get("CLAUDE_CONFIG_DIR").as_deref(), Some("/p/claude"));
+        assert_eq!(get("GH_TOKEN"), None);
+        assert!(child.iter().any(
+            |(k, v)| k.to_string_lossy().starts_with("GIT_CONFIG_VALUE_")
+                && v == "/dados/git-hooks"
+        ));
     }
 
     /// S2 do gate: o perfil do agente sai da pasta pedida, não do
