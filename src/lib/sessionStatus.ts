@@ -282,7 +282,12 @@ export const mergeSessionUpdate = (
     (current.paused_at_ms ?? null) === (incoming.paused_at_ms ?? null) &&
     (current.paused_ms ?? 0) === (incoming.paused_ms ?? 0) &&
     (current.waiting_since_ms ?? null) === (incoming.waiting_since_ms ?? null) &&
-    Boolean(current.shell_resume_offer) === Boolean(incoming.shell_resume_offer)
+    Boolean(current.shell_resume_offer) === Boolean(incoming.shell_resume_offer) &&
+    // Perfis: o `cd` (gancho) e o fixar sem reabrir mudam só o perfil; sem
+    // a comparação o evento era descartado e a aba não mostrava o perfil.
+    sameJson(current.profile, incoming.profile) &&
+    sameJson(current.profile_mode, incoming.profile_mode) &&
+    sameJson(current.profile_hint, incoming.profile_hint)
   ) {
     return null;
   }
@@ -305,8 +310,15 @@ export const mergeSessionUpdate = (
     connection: incoming.connection,
     connection_failure: incoming.connection_failure ?? null,
     epoch: incoming.epoch ?? current.epoch,
+    profile: incoming.profile ?? null,
+    profile_mode: incoming.profile_mode ?? current.profile_mode,
+    profile_hint: incoming.profile_hint ?? null,
   };
 };
+
+/** Igualdade de campo pequeno vindo do core (perfil, modo, dica). */
+const sameJson = (a: unknown, b: unknown): boolean =>
+  JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 /**
  * Hosts com alguma SSH Session ainda em `connecting`. O card mostra
