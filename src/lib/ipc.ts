@@ -3834,9 +3834,19 @@ export interface UpdateInfo {
   published_at: string | null;
 }
 
+/** F2: o download em fundo onde o app instala no clique (o core decide
+ * onde). `seq` ordena evento e resposta de comando. */
+export type UpdateInstall = { seq: number } & (
+  | { state: "none" }
+  | { state: "downloading"; version: string }
+  | { state: "ready"; version: string; terminals: "closed" | "not_restored" }
+  | { state: "error"; version: string; message: string }
+);
+
 export interface UpdateStatus {
   info: UpdateInfo;
   dismissed: boolean;
+  install: UpdateInstall;
 }
 
 export const appVersion = () => invoke<string>("app_version");
@@ -3856,6 +3866,13 @@ export const updateCheck = () => invoke<UpdateStatus | null>("update_check");
 
 export const updateDismiss = (version: string) =>
   invoke<void>("update_dismiss", { version });
+
+export const updateInstallAndRestart = () => invoke<void>("update_install_and_restart");
+
+export const onUpdateInstall = (
+  handler: (install: UpdateInstall) => void,
+): Promise<UnlistenFn> =>
+  listen<UpdateInstall>("update://install", (e) => handler(e.payload));
 
 export type FilesKind = "agent_worktree" | "repo" | "outside_repo";
 
