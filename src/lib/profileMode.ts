@@ -102,6 +102,18 @@ export function tabProfileSession<S extends Pick<Session, "profile" | "profile_m
   return first;
 }
 
+/** A sessão cujo perfil o menu da aba troca: só o pane em foco (o primeiro
+ *  de `ids`), e só se ele for shell local. Aba de agente, SSH, remota ou de
+ *  container não tem menu: o core recusaria a troca. */
+export function tabProfileMenuSession<S extends Pick<Session, "kind">>(
+  ids: readonly string[],
+  byId: { get(id: string): S | undefined },
+): { id: string; session: S } | null {
+  const id = ids[0];
+  const session = id === undefined ? undefined : byId.get(id);
+  return session && session.kind.type === "shell" ? { id: id!, session } : null;
+}
+
 /** Chave do "Dispensar" da faixa do shell sem integração: aquela pasta,
  *  naquele pane. Outra pasta mostra de novo. */
 export function hintKey(sessionId: string, cwd: string | null | undefined): string {

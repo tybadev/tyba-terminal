@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { ProfileRef } from "./accountProfile";
+import type { Session } from "./ipc";
 import {
   AUTO_MODE,
   checkedChoice,
@@ -10,6 +11,7 @@ import {
   profileHint,
   sameMode,
   sessionProfileView,
+  tabProfileMenuSession,
   tabProfileSession,
 } from "./profileMode";
 
@@ -130,5 +132,35 @@ describe("profileHint (faixa do shell sem integração)", () => {
     expect(profileHint(s, "~/work/acme-api", ALL, dismissed)).toBeNull();
     expect(profileHint(s, "~/work/acme-web", ALL, dismissed)).toEqual(ACME);
     expect(profileHint({ ...s, id: "s2" }, "~/work/acme-api", ALL, dismissed)).toEqual(ACME);
+  });
+});
+
+describe("tabProfileMenuSession", () => {
+  const byId = new Map<string, Pick<Session, "kind">>([
+    ["shell", { kind: { type: "shell" } }],
+    ["agent", { kind: { type: "agent", runner: "claude_code" } }],
+    ["ssh", { kind: { type: "ssh", host_id: "h" } }],
+    ["remote", { kind: { type: "remote", host_id: "h" } }],
+    ["container", { kind: { type: "container", host_id: null, container_id: "c" } }],
+  ]);
+  const menu = (ids: string[]) => tabProfileMenuSession(ids, byId)?.id ?? null;
+
+  test("shell local em foco: o menu troca o perfil dele", () => {
+    expect(menu(["shell"])).toBe("shell");
+    expect(menu(["shell", "agent"])).toBe("shell");
+  });
+
+  test("agente, SSH, remota ou container: sem menu", () => {
+    for (const id of ["agent", "ssh", "remote", "container"]) expect(menu([id])).toBeNull();
+  });
+
+  test("split com o foco fora do shell: sem menu, mesmo com um shell ao lado", () => {
+    expect(menu(["agent", "shell"])).toBeNull();
+    expect(menu(["ssh", "shell"])).toBeNull();
+  });
+
+  test("aba vazia ou sessão sumida: sem menu", () => {
+    expect(menu([])).toBeNull();
+    expect(menu(["sumiu"])).toBeNull();
   });
 });

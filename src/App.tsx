@@ -1186,6 +1186,9 @@ export default function App() {
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionIsolate, setNewSessionIsolate] = useState(false);
   const [worktreeDir, setWorktreeDir] = useState<string | null>(null);
+  // O modo de perfil escolhido no ⌘T antes de "Isolar em git worktree": vai
+  // até a sessão do worktree.
+  const [worktreeProfileMode, setWorktreeProfileMode] = useState<ProfileMode | undefined>(undefined);
   const [worktreeDefault, setWorktreeDefault] = useState(false);
   const [focusHud, setFocusHud] = useState(false);
   const [launchConfigs, setLaunchConfigs] = useState<LaunchConfig[]>([]);
@@ -4870,6 +4873,7 @@ export default function App() {
       group: string | null | undefined,
       prompt: string,
       runner: AgentRunnerId = "claude_code",
+      profileMode?: ProfileMode,
     ) => {
       const readyEarly = new Set<string>();
       let onEarlyReady: ((id: string) => void) | null = null;
@@ -4891,7 +4895,7 @@ export default function App() {
       let session: Session;
       try {
         session = await createSession(
-          buildAgentSessionOpts({ cwd, task: name, runner }),
+          buildAgentSessionOpts({ cwd, task: name, runner, profileMode }),
         );
       } catch (e) {
         disposeEarly();
@@ -8388,6 +8392,7 @@ export default function App() {
         onIsolateChange={setNewSessionIsolate}
         onCreate={(cwd, name, isolate, shell, profileMode) => {
           if (isolate && cwd) {
+            setWorktreeProfileMode(profileMode);
             setWorktreeDir(cwd);
             return;
           }
@@ -8398,6 +8403,7 @@ export default function App() {
         dir={worktreeDir}
         onClose={() => {
           setWorktreeDir(null);
+          setWorktreeProfileMode(undefined);
           setPendingGroup(null);
         }}
         onCreate={async (task, agent) => {
@@ -8410,12 +8416,14 @@ export default function App() {
                 pendingGroup,
                 agent.prompt,
                 agent.runner,
+                worktreeProfileMode,
               );
             } else {
-              await newSession(dir, task, pendingGroup, task);
+              await newSession(dir, task, pendingGroup, task, undefined, worktreeProfileMode);
             }
           }
           setWorktreeDir(null);
+          setWorktreeProfileMode(undefined);
           setPendingGroup(null);
         }}
       />

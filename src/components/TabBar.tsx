@@ -43,7 +43,13 @@ import {
 import { zoomCapsule } from "../lib/panes";
 import { loginAccountKey } from "../lib/accountProfileView";
 import type { ProfileRef } from "../lib/accountProfile";
-import { choiceMode, sessionProfileView, tabProfileSession, type SessionProfileView } from "../lib/profileMode";
+import {
+  choiceMode,
+  sessionProfileView,
+  tabProfileMenuSession,
+  tabProfileSession,
+  type SessionProfileView,
+} from "../lib/profileMode";
 import { ProfileDot } from "./ProfileChip";
 import { ProfileMenu } from "./ProfileMenu";
 import { tabAttention } from "../lib/sessionStatus";
@@ -228,11 +234,15 @@ function paneGlyphs(
 
 /** Perfis (P4): a sessão que o ponto da aba de terminal representa, a do
  *  pane em foco primeiro. */
-function tabProfile(tab: Tab, sessions: Map<SessionId, Session>) {
-  if (!tab.root || tab.view) return null;
+function tabPanes(tab: Tab): SessionId[] {
+  if (!tab.root || tab.view) return [];
   const leaves = leafSessions(tab.root);
   const focused = tab.active_pane ? paneSession(tab.root, tab.active_pane) : null;
-  return tabProfileSession(focused ? [focused, ...leaves.filter((id) => id !== focused)] : leaves, sessions);
+  return focused ? [focused, ...leaves.filter((id) => id !== focused)] : leaves;
+}
+
+function tabProfile(tab: Tab, sessions: Map<SessionId, Session>) {
+  return tabProfileSession(tabPanes(tab), sessions);
 }
 
 /** O ponto da aba (PerfilNaSessao, prancha 8): cheio em Automático, anel em
@@ -448,15 +458,18 @@ export function TabBar({
         const icon = tabIcon(tab, byId, hostColors, agentOf, visited);
         const profileOf = tabProfile(tab, byId);
         const profileView = profileOf ? sessionProfileView(profileOf.session, profiles) : null;
+        // O menu troca o perfil do pane em foco, e só se for shell local.
+        const menuOf = tabProfileMenuSession(tabPanes(tab), byId);
+        const menuView = menuOf ? sessionProfileView(menuOf.session, profiles) : null;
         // Sem perfil criado, nada de menu: o perfil não vira atrito.
         const profileMenu =
-          profileOf && profileView && onPickProfile && profiles && profiles.length > 0
+          menuOf && menuView && onPickProfile && profiles && profiles.length > 0
             ? (parts: Parameters<typeof ProfileMenu>[0]["parts"]) => (
                 <ProfileMenu
                   parts={parts}
-                  view={profileView}
+                  view={menuView}
                   profiles={profiles}
-                  onPick={(choice) => onPickProfile(profileOf.id, choiceMode(choice))}
+                  onPick={(choice) => onPickProfile(menuOf.id, choiceMode(choice))}
                   onManage={onManageProfiles}
                 />
               )
