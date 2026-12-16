@@ -1,0 +1,152 @@
+name: Update gate
+
+# Trava do auto-update: release publicado sem latest.json válido volta a
+# rascunho. "Válido" = version igual à tag, cada URL apontando para um asset
+# DESTE release, e cada assinatura conferindo com a chave pública versionada
+# (src-tauri/update-key.pub). A chave privada nunca entra no CI — a assinatura
+# é feita offline pelo dono com scripts/sign-release.sh; aqui só se confere.
+#
+# Arquivo próprio, fora do release.yml: o gatilho é outro (release publicado,
+# não push de tag) e assim nenhum job do pipeline de build ganha permissão de
+# escrita nem `if` novo.
+#
+# Quando roda: na publicação, em toda edição do release (trocar o latest.json
+# ou o texto depois de publicar) e uma vez por dia sobre o release mais
+# recente — o diário pega asset trocado sem evento "edited". Entre a mudança
+# e a próxima conferência há uma janela (docs/SECURITY.md).
+#
+# O verificador e a regra vêm SEMPRE da main (checkout da main); o que é da
+# tag (chave pública, tauri.conf.json, marcador de rotação) é lido do commit
+# da tag com `git show`. Num evento de release o próprio arquivo de workflow
+# vem do commit da tag; o agendamento roda o da main.
+#
+# Falha fechado: tag fora do formato vX.Y.Z é erro, não "não se aplica"; só
+# tag válida anterior à v2.2.0 pula. Falhou ou foi cancelado: volta a rascunho.
+#
+# O ensaio `dry-v*` nunca publica (é rascunho apagado no fim), então não
+# dispara esta trava; o verificador é exercitado no ensaio pelo `bun test` dos
+# gates (scripts/update-manifest.test.ts, com chave descartável).
+
+on:
+  release:
+    types: [published, edited]
+  schedule:
+    - cron: "23 7 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-gate-${{ github.event.release.tag_name || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Release a conferir
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            tag="$EVENT_TAG"
+          else
+            tag=$(gh release view --json tagName --jq .tagName)
+          fi
+          if ! [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::tag de release vazia ou com caracteres inesperados"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Só `node` (vem no runner) e módulos embutidos: nenhuma dependência de
+      # terceiro roda sobre o que foi baixado do release.
+      - name: Conferir a tag, a chave e o latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          applies=$(node scripts/update-manifest.mjs applies --tag "$TAG")
+          if [ "$applies" != sim ]; then
+            echo "trava não se aplica a $TAG: só tags vX.Y.Z a partir da v2.2.0 (a primeira com updater)"
+            exit 0
+          fi
+
+          sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::$TAG aponta para $sha, fora da main"
+            exit 1
+          fi
+
+          k="$RUNNER_TEMP/key"
+          mkdir -p "$k"
+          if ! git show "$sha:src-tauri/update-key.pub" > "$k/update-key.pub"; then
+            echo "::error::$TAG sem src-tauri/update-key.pub"
+            exit 1
+          fi
+          git show "$sha:src-tauri/tauri.conf.json" > "$k/tauri.conf.json"
+          keyargs=(--pubkey "$k/update-key.pub" --conf "$k/tauri.conf.json" --allow-rotation 1)
+          if git cat-file -e "$sha:src-tauri/update-key.rotated-from" 2>/dev/null; then
+            git show "$sha:src-tauri/update-key.rotated-from" > "$k/rotated-from"
+            keyargs+=(--rotated-from "$k/rotated-from")
+          fi
+          gh release list --exclude-drafts -L 1000 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/tags.txt"
+          prev=$(node scripts/update-manifest.mjs previous --tag "$TAG" --tags "$RUNNER_TEMP/tags.txt")
+          if [ -n "$prev" ]; then
+            prev_sha=$(git rev-parse --verify "refs/tags/$prev^{commit}")
+            if git cat-file -e "$prev_sha:src-tauri/update-key.pub" 2>/dev/null; then
+              git show "$prev_sha:src-tauri/update-key.pub" > "$k/prev.pub"
+              keyargs+=(--prev "$k/prev.pub")
+            fi
+          fi
+          node scripts/update-manifest.mjs keycheck "${keyargs[@]}"
+
+          dir="$RUNNER_TEMP/release"
+          mkdir -p "$dir"
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets.txt"
+          if ! grep -qx latest.json "$RUNNER_TEMP/assets.txt"; then
+            echo "::error::$TAG publicado sem latest.json — rode scripts/sign-release.sh $TAG antes de publicar"
+            exit 1
+          fi
+          # Os instaladores que se atualizam sozinhos. URL do manifesto que
+          # aponte para outro asset não é baixada e o verificador recusa.
+          gh release download "$TAG" -D "$dir" \
+            -p latest.json -p '*.AppImage' -p '*-setup.exe'
+
+          node scripts/update-manifest.mjs verify --tag "$TAG" --dir "$dir" \
+            --pubkey "$k/update-key.pub" --assets "$RUNNER_TEMP/assets.txt"
+
+  # Único job com escrita, e só roda se a conferência falhar ou for cancelada.
+  revert:
+    needs: verify
+    if: (failure() || cancelled()) && needs.verify.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Devolver o release a rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=true
+          echo "::error::latest.json de $TAG não validou — o release voltou a rascunho. Rode scripts/sign-release.sh $TAG e publique de novo."
+          exit 1
