@@ -674,9 +674,12 @@ mod tests {
             .collect();
         assert_eq!(asides.len(), 1);
         assert_eq!(std::fs::read_to_string(&asides[0]).unwrap(), old);
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&asides[0]).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&asides[0]).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         // Atual: fica como está, sem nova cópia.
         let current = text.replace("[credential]", "# mexido\n[credential]");
         std::fs::write(dir.join(GITCONFIG), &current).unwrap();
