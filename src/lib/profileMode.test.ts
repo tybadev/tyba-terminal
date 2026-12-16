@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { ProfileRef } from "./accountProfile";
-import type { Session } from "./ipc";
+import type { Session, Workspace } from "./ipc";
 import {
   AUTO_MODE,
   checkedChoice,
@@ -13,6 +13,7 @@ import {
   sessionProfileView,
   tabProfileMenuSession,
   tabProfileSession,
+  workspaceProfileSession,
 } from "./profileMode";
 
 // Dados fictícios, como no quadro: Acme e Personal.
@@ -126,6 +127,11 @@ describe("profileHint (faixa do shell sem integração)", () => {
     expect(profileHint({ id: "s1", profile_hint: { id: "gone" } }, "~/x", ALL, new Set())).toBeNull();
   });
 
+  test("aba fixada também recebe a faixa (o core só manda dica de outro perfil)", () => {
+    const pinned = { id: "s1", profile_mode: { mode: "manual", id: "personal" } as const, profile_hint: { id: "acme" } };
+    expect(profileHint(pinned, "~/work/acme-api", ALL, new Set())).toEqual(ACME);
+  });
+
   test("Dispensar vale para aquela pasta naquele pane", () => {
     const dismissed = new Set([hintKey("s1", "~/work/acme-api")]);
     const s = { id: "s1", profile_hint: { id: "acme" } };
@@ -162,5 +168,42 @@ describe("tabProfileMenuSession", () => {
   test("aba vazia ou sessão sumida: sem menu", () => {
     expect(menu([])).toBeNull();
     expect(menu(["sumiu"])).toBeNull();
+  });
+});
+
+describe("workspaceProfileSession (etiqueta do cartão da lateral)", () => {
+  const leaf = (id: string, session_id: string) => ({ type: "leaf" as const, id, session_id });
+  const ws = (active_tab: string, active_pane: string | null): Pick<Workspace, "tabs" | "active_tab"> =>
+    ({
+      active_tab,
+      tabs: [
+        {
+          id: "t1",
+          active_pane,
+          root: { type: "split", id: "sp", split: "v", ratio: 0.5, first: leaf("p1", "a"), second: leaf("p2", "b") },
+        },
+        { id: "t2", active_pane: "p3", root: leaf("p3", "c") },
+      ],
+    }) as unknown as Pick<Workspace, "tabs" | "active_tab">;
+  const byId = new Map<string, { profile: ProfileRef | null }>([
+    ["a", { profile: null }],
+    ["b", { profile: ACME }],
+    ["c", { profile: PERSONAL }],
+  ]);
+
+  test("o pane em foco da aba ativa", () => {
+    expect(workspaceProfileSession(ws("t1", "p2"), byId)?.id).toBe("b");
+    expect(workspaceProfileSession(ws("t2", "p2"), byId)?.id).toBe("c");
+  });
+
+  test("outra aba ou outro pane com perfil não emprestam o dele", () => {
+    const got = workspaceProfileSession(ws("t1", "p1"), byId);
+    expect(got?.id).toBe("a");
+    expect(got?.session.profile).toBeNull();
+  });
+
+  test("sem pane em foco: a primeira folha; sem aba: nada", () => {
+    expect(workspaceProfileSession(ws("t1", null), byId)?.id).toBe("a");
+    expect(workspaceProfileSession({ active_tab: "t1", tabs: [] } as unknown as Workspace, byId)).toBeNull();
   });
 });
