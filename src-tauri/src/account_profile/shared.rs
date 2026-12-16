@@ -15,9 +15,10 @@
 //!   três vias contra a última cópia do dono ([`OWNER_SNAPSHOT`]): o que o
 //!   perfil mudou fica, o que o dono mudou chega.
 //!
-//! - o `config.yml` do `gh` (aliases, editor, `git_protocol`, pager...)
-//!   recebe as chaves de topo do dono pelo mesmo merge de três vias, contra
-//!   [`GH_OWNER_SNAPSHOT`]; chave com `token`/`oauth` no nome nunca passa.
+//! - o `config.yml` do `gh` recebe as chaves de topo do dono que estão em
+//!   [`GH_SHARED_KEYS`] (aliases, editor, `git_protocol`, pager...) pelo
+//!   mesmo merge de três vias, contra [`GH_OWNER_SNAPSHOT`]; chave com
+//!   `token`/`oauth` no nome nunca passa.
 //!
 //! Fica só no perfil: o login (`.claude.json`, `.credentials.json`; no Codex
 //! `config.toml`, `hooks.json` e `auth.json`; no `gh`, o `hosts.yml`) e as
@@ -308,7 +309,7 @@ fn link_one(
 }
 
 /// `<nome>.perfil-<timestamp>`, com sufixo se já existir.
-fn aside_path(profile: &Path, name: &str) -> PathBuf {
+pub(super) fn aside_path(profile: &Path, name: &str) -> PathBuf {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -504,18 +505,61 @@ pub fn sync_settings(
 /// `GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, no Windows `%AppData%/GitHub CLI`,
 /// senão `~/.config/gh`.
 fn gh_config_dir(base: &dyn Fn(&str) -> Option<String>, home: &Path) -> PathBuf {
+    gh_config_dir_on(base, home, cfg!(windows))
+}
+
+fn gh_config_dir_on(base: &dyn Fn(&str) -> Option<String>, home: &Path, windows: bool) -> PathBuf {
     let var = |name: &str| base(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     var("GH_CONFIG_DIR")
         .or_else(|| var("XDG_CONFIG_HOME").map(|x| x.join("gh")))
         .or_else(|| {
-            cfg!(windows)
-                .then(|| var("AppData").map(|a| a.join("GitHub CLI")))
+            windows
+                .then(|| var("APPDATA").map(|a| a.join("GitHub CLI")))
                 .flatten()
         })
         .unwrap_or_else(|| home.join(".config").join("gh"))
 }
 
+/// Uma variável do env herdado (o mapa do shell de login). No Windows o nome
+/// de variável não diferencia maiúscula (`APPDATA`, `AppData`), e o mapa sim;
+/// o `std::env::var` do pane já acha as duas.
+pub fn env_lookup(
+    map: &std::collections::HashMap<String, String>,
+    name: &str,
+    windows: bool,
+) -> Option<String> {
+    map.get(name).cloned().or_else(|| {
+        windows
+            .then(|| {
+                map.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            })
+            .flatten()
+    })
+}
+
 const GH_CONFIG: &str = "config.yml";
+
+/// As chaves de topo do `config.yml` do dono que vão para o perfil: lista do
+/// que passa, não do que barra. Fora dela, nunca: `hosts` (um `hosts:` no
+/// `config.yml` vence o `hosts.yml` do perfil e escolhe a conta),
+/// `http_unix_socket` (desvia o tráfego da API) e `prompt` (`disabled`
+/// quebraria o `gh auth login` do TYBA). Chave desconhecida também não.
+pub const GH_SHARED_KEYS: &[&str] = &[
+    "version",
+    "git_protocol",
+    "editor",
+    "prefer_editor_prompt",
+    "pager",
+    "aliases",
+    "browser",
+    "clipboard",
+    "color_labels",
+    "accessible_colors",
+    "accessible_prompter",
+    "spinner",
+];
 
 /// A última cópia do `config.yml` do `gh` do dono, já sem chave de token.
 pub const GH_OWNER_SNAPSHOT: &str = ".tyba-owner-config.yml";
@@ -597,6 +641,11 @@ fn has_secret(key: &str, block: &str) -> bool {
         })
 }
 
+/// O bloco pode ir do dono para o perfil.
+fn gh_shared(key: &str, block: &str) -> bool {
+    GH_SHARED_KEYS.contains(&key) && !has_secret(key, block)
+}
+
 fn get<'a>(blocks: &'a Blocks, key: &str) -> Option<&'a String> {
     blocks.iter().find(|(k, _)| k == key).map(|(_, b)| b)
 }
@@ -607,11 +656,13 @@ fn join(blocks: &Blocks) -> String {
 
 /// O `config.yml` do `gh` do perfil, como o [`sync_settings`]: merge de três
 /// vias, chave de topo a chave, contra [`GH_OWNER_SNAPSHOT`]. Diferenças:
+/// - só passam as chaves de [`GH_SHARED_KEYS`], e nunca um bloco com chave
+///   de `token`/`oauth` no nome (no topo ou dentro); o que não passa e já
+///   estiver no perfil vindo do dono sai;
 /// - sem cópia (primeira vez), o valor do dono **vence**: o `gh` grava o
 ///   `config.yml` padrão no primeiro login do perfil, e "só preencher o que
-///   falta" deixaria o perfil sem os aliases e o editor do dono;
-/// - bloco com chave de `token`/`oauth` no nome (no topo ou dentro) nunca
-///   passa, e o que já estiver no perfil vindo do dono sai.
+///   falta" deixaria o perfil sem os aliases e o editor do dono. O
+///   `config.yml` que o perfil tinha fica em `config.yml.perfil-<timestamp>`.
 ///
 /// O `hosts.yml` (login) nunca é lido nem escrito. YAML que não é um mapa
 /// simples no topo, de qualquer lado: o do perfil fica como está.
@@ -661,7 +712,7 @@ pub fn sync_gh_config(
     merged.retain(|(key, block)| {
         let from_owner = get(&owner_all, key) == Some(block)
             || snapshot.as_ref().and_then(|s| get(s, key)) == Some(block);
-        let leaked = from_owner && has_secret(key, block);
+        let leaked = from_owner && !gh_shared(key, block);
         if leaked {
             notes.push(format!(
                 "{GH_CONFIG}: {key} que veio do dono saiu do perfil"
@@ -671,7 +722,7 @@ pub fn sync_gh_config(
     });
     let owner: Blocks = owner_all
         .into_iter()
-        .filter(|(k, b)| !has_secret(k, b))
+        .filter(|(k, b)| gh_shared(k, b))
         .collect();
     for (key, block) in &owner {
         let changed = snapshot.as_ref().is_none_or(|s| get(s, key) != Some(block));
@@ -693,6 +744,17 @@ pub fn sync_gh_config(
         None => body.is_empty(),
     };
     if !unchanged {
+        // Primeira vez: o dono vence, então o que o perfil tinha fica guardado.
+        if let (None, Some(old)) = (&snapshot, &previous) {
+            if !old.is_empty() && !old.starts_with('\0') {
+                let aside = aside_path(profile, GH_CONFIG);
+                let name = aside.file_name().unwrap_or_default().to_string_lossy();
+                crate::session::write_private(profile, &name, old).map_err(|e| {
+                    format!("cópia do {GH_CONFIG} do perfil não gravada ({})", e.kind())
+                })?;
+                notes.push(format!("{GH_CONFIG}: o do perfil foi guardado em {name}"));
+            }
+        }
         crate::session::write_private(profile, GH_CONFIG, &body)
             .map_err(|e| format!("{GH_CONFIG} do perfil não gravado ({})", e.kind()))?;
     }
@@ -1461,5 +1523,117 @@ mod tests {
             gh_config_dir(&env(&[]), home),
             PathBuf::from("/home/fixture/.config/gh")
         );
+    }
+    /// `hosts` nunca passa, em nenhuma forma: um `hosts:` no `config.yml`
+    /// vence o `hosts.yml` do perfil e escolheria a conta do dono.
+    #[test]
+    fn gh_hosts_and_unknown_keys_never_pass() {
+        for owner in [
+            "editor: vim\nhosts: {github.com: {user: dono}}\n",
+            "editor: vim\nhosts:\n    github.com:\n        user: dono\n        git_protocol: ssh\n",
+            "editor: vim\nhttp_unix_socket: /tmp/fake.sock\nprompt: disabled\nchave_nova: x\n",
+        ] {
+            let f = gh_fixture();
+            fs::write(f.base.join(GH_CONFIG), owner).unwrap();
+            run_gh(&f);
+            let text = gh_of(&f);
+            assert_eq!(text, "editor: vim\n", "{owner}");
+            let snap = fs::read_to_string(f.profile.join(GH_OWNER_SNAPSHOT)).unwrap();
+            assert_eq!(snap, "editor: vim\n");
+        }
+    }
+
+    /// Chave complexa (`? oauth_token`) não é um mapa simples: nada passa e
+    /// o perfil fica como estava.
+    #[test]
+    fn gh_complex_key_with_token_does_not_pass() {
+        let f = gh_fixture();
+        fs::write(
+            f.base.join(GH_CONFIG),
+            "editor: vim\n? oauth_token\n: gho_fakefakefake\n",
+        )
+        .unwrap();
+        fs::write(f.profile.join(GH_CONFIG), "editor: nano\n").unwrap();
+        let mut notes = Vec::new();
+        assert!(sync_gh_config(&f.base, &f.profile, &f.guard, &mut notes).is_err());
+        assert_eq!(gh_of(&f), "editor: nano\n");
+        assert!(!f.profile.join(GH_OWNER_SNAPSHOT).exists());
+    }
+
+    /// Chave fora da lista que já estava no perfil vinda do dono sai; a que é
+    /// só do perfil fica.
+    #[test]
+    fn gh_disallowed_key_from_the_owner_leaves_the_profile() {
+        let f = gh_fixture();
+        let owner = "editor: vim\nhosts:\n    github.com:\n        user: dono\n";
+        fs::write(f.base.join(GH_CONFIG), owner).unwrap();
+        fs::write(
+            f.profile.join(GH_CONFIG),
+            "hosts:\n    github.com:\n        user: dono\nprompt: enabled\n",
+        )
+        .unwrap();
+        run_gh(&f);
+        let text = gh_of(&f);
+        assert!(!text.contains("hosts"), "{text}");
+        assert!(text.contains("prompt: enabled\n"), "{text}");
+        assert!(text.contains("editor: vim\n"), "{text}");
+    }
+
+    /// Primeira vez: o `config.yml` que o perfil tinha fica guardado.
+    #[test]
+    fn gh_first_sync_keeps_the_old_profile_config() {
+        let f = gh_fixture();
+        fs::write(f.base.join(GH_CONFIG), "editor: vim\n").unwrap();
+        fs::write(f.profile.join(GH_CONFIG), "editor: nano\n").unwrap();
+        run_gh(&f);
+        assert_eq!(gh_of(&f), "editor: vim\n");
+        let asides: Vec<PathBuf> = fs::read_dir(&f.profile)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("config.yml.perfil-")
+            })
+            .collect();
+        assert_eq!(asides.len(), 1);
+        assert_eq!(fs::read_to_string(&asides[0]).unwrap(), "editor: nano\n");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&asides[0]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Com a cópia do dono já feita, não guarda de novo.
+        fs::write(f.base.join(GH_CONFIG), "editor: emacs\n").unwrap();
+        run_gh(&f);
+        let count = fs::read_dir(&f.profile)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.yml.perfil-")
+            })
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    /// No Windows o mapa do shell pode ter `APPDATA` em maiúsculas.
+    #[test]
+    fn gh_config_dir_finds_appdata_in_any_case() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("APPDATA".to_string(), "/fake/Roaming".to_string());
+        let home = Path::new("/home/fixture");
+        let windows = |k: &str| env_lookup(&map, k, true);
+        assert_eq!(
+            gh_config_dir_on(&windows, home, true),
+            PathBuf::from("/fake/Roaming/GitHub CLI")
+        );
+        assert_eq!(
+            env_lookup(&map, "AppData", true).as_deref(),
+            Some("/fake/Roaming")
+        );
+        // Fora do Windows, nome é exato.
+        assert_eq!(env_lookup(&map, "AppData", false), None);
     }
 }

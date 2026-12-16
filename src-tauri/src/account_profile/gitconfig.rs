@@ -23,6 +23,10 @@ pub const GITCONFIG: &str = "gitconfig";
 pub const SSH_CONFIG: &str = "ssh_config";
 pub const SSH_KEY: &str = "id_ed25519";
 
+/// Segunda linha do `gitconfig` gerado. Arquivo do TYBA sem ela é de uma
+/// versão anterior (sem a assinatura e a identidade fechadas) e é regravado.
+pub const VERSION_MARK: &str = "# tyba-gitconfig v2";
+
 /// Os três jeitos de escrever um remote do GitHub.
 const GITHUB_PREFIXES: &[&str] = &[
     "https://github.com/",
@@ -44,7 +48,7 @@ fn sh_word(value: &str) -> String {
 /// (ou só `gh`, se não achado).
 pub fn render_gitconfig(profile: &AccountProfile, home: &Path, dir: &Path, gh: &str) -> String {
     let mut out = format!(
-        "# Gerado pelo TYBA para o perfil {}. Mudanças aqui se perdem.\n",
+        "# Gerado pelo TYBA para o perfil {}. Mudanças aqui se perdem.\n{VERSION_MARK}\n",
         quoted(&profile.name)
     );
     // Todo remote do GitHub vai pela via do perfil (https com o `gh`, ou a
@@ -62,13 +66,7 @@ pub fn render_gitconfig(profile: &AccountProfile, home: &Path, dir: &Path, gh: &
     for path in [home.join(".gitconfig"), home.join(".config/git/config")] {
         out.push_str(&format!("\tpath = {}\n", quoted(&path.to_string_lossy())));
     }
-    out.push_str("[user]\n");
-    if let Some(name) = &profile.git_name {
-        out.push_str(&format!("\tname = {}\n", quoted(name)));
-    }
-    if let Some(email) = &profile.git_email {
-        out.push_str(&format!("\temail = {}\n", quoted(email)));
-    }
+    out.push_str(&render_identity(profile));
     out.push_str(&render_signing(profile, dir));
     out.push_str("[credential]\n\thelper =\n");
     match profile.git_access {
@@ -83,6 +81,26 @@ pub fn render_gitconfig(profile: &AccountProfile, home: &Path, dir: &Path, gh: &
             out.push_str(&format!("[core]\n\tsshCommand = {}\n", quoted(&command)));
         }
     }
+    out
+}
+
+/// A identidade do perfil em `user`, `author` e `committer`: o `[author]` ou
+/// o `[committer]` do dono, vindos do include, venceriam o `user` do perfil.
+/// Sem nome **e** e-mail no perfil, tudo vazio, e o git recusa o commit
+/// (`empty ident`) em vez de usar a identidade do dono. Termina dentro do
+/// `[user]`, para a [`render_signing`] seguir nele.
+fn render_identity(profile: &AccountProfile) -> String {
+    let (name, email) = match (&profile.git_name, &profile.git_email) {
+        (Some(name), Some(email)) => (quoted(name), quoted(email)),
+        _ => (String::new(), String::new()),
+    };
+    let mut out = String::new();
+    for section in ["author", "committer", "user"] {
+        out.push_str(&format!(
+            "[{section}]\n\tname = {name}\n\temail = {email}\n"
+        ));
+    }
+    out.push_str("\tuseConfigOnly = true\n");
     out
 }
 
@@ -187,22 +205,30 @@ pub fn write_files(profile: &AccountProfile, home: &Path) -> std::io::Result<Pat
 /// regravar o que já existe: um `git config --global` feito no pane fica até
 /// o perfil ser salvo de novo. Só gera os arquivos que faltam.
 ///
-/// Exceção: o arquivo gerado por uma versão anterior, sem a assinatura do
-/// perfil, é regravado uma vez; senão os commits do perfil seguiriam
-/// assinados com a chave do dono até alguém salvar o perfil.
+/// Exceção: o arquivo gerado por uma versão anterior (sem [`VERSION_MARK`])
+/// é regravado uma vez; senão os commits do perfil seguiriam com a
+/// assinatura e a identidade do dono até alguém salvar o perfil. O antigo
+/// fica guardado em `gitconfig.perfil-<timestamp>` (0600).
 pub fn ensure_files(profile: &AccountProfile, home: &Path) -> std::io::Result<PathBuf> {
     let dir = profile.dir(home);
     let file = dir.join(GITCONFIG);
-    if file.is_file() && !predates_signing(&file) {
-        return Ok(dir);
+    if file.is_file() {
+        let Some(old) = outdated(&file) else {
+            return Ok(dir);
+        };
+        let aside = super::shared::aside_path(&dir, GITCONFIG);
+        let name = aside.file_name().unwrap_or_default().to_string_lossy();
+        crate::session::write_private(&dir, &name, &old)?;
     }
     write_files(profile, home)
 }
 
-/// Gerado pelo TYBA antes da assinatura do perfil existir.
-fn predates_signing(file: &Path) -> bool {
-    std::fs::read_to_string(file)
-        .is_ok_and(|text| text.starts_with("# Gerado pelo TYBA") && !text.contains("\tgpgsign = "))
+/// O texto de um `gitconfig` gerado pelo TYBA numa versão anterior.
+fn outdated(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let generated = text.starts_with("# Gerado pelo TYBA");
+    let current = text.lines().nth(1) == Some(VERSION_MARK);
+    (generated && !current).then_some(text)
 }
 
 /// A chave pública do perfil. Com acesso por SSH e sem chave, gera uma
@@ -623,17 +649,112 @@ mod tests {
         ]);
     }
 
-    /// Perfil gerado antes da assinatura: o `ensure_files` regrava uma vez.
+    /// Perfil gerado por versão anterior: o `ensure_files` regrava uma vez e
+    /// guarda o antigo (0600); o atual não é regravado.
     #[test]
-    fn ensure_files_upgrades_a_file_without_signing() {
+    fn ensure_files_upgrades_an_old_file_and_keeps_it() {
         let tmp = tempfile::tempdir().unwrap();
         let p = profile(GitAccess::HttpsGh);
         let dir = write_files(&p, tmp.path()).unwrap();
-        let old = "# Gerado pelo TYBA para o perfil \"Acme\".\n[include]\n\tpath = x\n";
+        // Versão anterior, já com `gpgsign`: o marcador decide, não a chave.
+        let old = "# Gerado pelo TYBA para o perfil \"Acme\".\n[commit]\n\tgpgsign = false\n";
         std::fs::write(dir.join(GITCONFIG), old).unwrap();
         ensure_files(&p, tmp.path()).unwrap();
         let text = std::fs::read_to_string(dir.join(GITCONFIG)).unwrap();
-        assert!(text.contains("\tgpgsign = false\n"), "{text}");
+        assert_eq!(text.lines().nth(1), Some(VERSION_MARK), "{text}");
+        let asides: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("gitconfig.perfil-")
+            })
+            .collect();
+        assert_eq!(asides.len(), 1);
+        assert_eq!(std::fs::read_to_string(&asides[0]).unwrap(), old);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&asides[0]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Atual: fica como está, sem nova cópia.
+        let current = text.replace("[credential]", "# mexido\n[credential]");
+        std::fs::write(dir.join(GITCONFIG), &current).unwrap();
+        ensure_files(&p, tmp.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(GITCONFIG)).unwrap(),
+            current
+        );
+    }
+
+    /// Commit real com o `gitconfig` do perfil, sob um `.gitconfig` do dono
+    /// dado; devolve o `git cat-file -p HEAD`, ou o stderr se o commit falhou.
+    fn commit_with(p: &AccountProfile, owner: &str) -> Result<String, String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = home.join(".tyba/profiles/acme");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(home.join(".gitconfig"), owner).unwrap();
+        let global = dir.join(GITCONFIG);
+        std::fs::write(&global, render_gitconfig(p, &home, &dir, "/opt/bin/gh")).unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_AUTHOR_NAME")
+                .env_remove("GIT_AUTHOR_EMAIL")
+                .env_remove("GIT_COMMITTER_NAME")
+                .env_remove("GIT_COMMITTER_EMAIL")
+                .env_remove("EMAIL")
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        let out = git(&["commit", "-q", "--allow-empty", "-m", "t"]);
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        Ok(String::from_utf8_lossy(&git(&["cat-file", "-p", "HEAD"]).stdout).into_owned())
+    }
+
+    /// O `[author]`/`[committer]` do dono não vencem a identidade do perfil.
+    #[test]
+    fn owner_author_does_not_beat_the_profile_identity() {
+        let owner = "[user]\n\tname = Dono\n\temail = dono@example.invalid\n\
+            [author]\n\tname = Autor Falso\n\temail = autor@example.invalid\n\
+            [committer]\n\tname = Committer Falso\n\temail = committer@example.invalid\n";
+        let head = commit_with(&profile(GitAccess::HttpsGh), owner).unwrap();
+        assert!(
+            head.contains("\nauthor Fixture Dev <dev@example.invalid>"),
+            "{head}"
+        );
+        assert!(
+            head.contains("\ncommitter Fixture Dev <dev@example.invalid>"),
+            "{head}"
+        );
+        assert!(!head.contains("Falso") && !head.contains("Dono"), "{head}");
+    }
+
+    /// Sem identidade no perfil (ou só metade), o git recusa o commit em vez
+    /// de usar a do dono.
+    #[test]
+    fn profile_without_identity_cannot_commit() {
+        let owner = "[user]\n\tname = Dono\n\temail = dono@example.invalid\n\
+            [author]\n\tname = Autor Falso\n\temail = autor@example.invalid\n";
+        let mut p = profile(GitAccess::HttpsGh);
+        p.git_name = None;
+        p.git_email = None;
+        let err = commit_with(&p, owner).unwrap_err();
+        assert!(err.contains("empty ident"), "{err}");
+        p.git_name = Some("Só Nome".into());
+        assert!(commit_with(&p, owner).is_err());
     }
 
     #[test]
