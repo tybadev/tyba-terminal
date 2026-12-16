@@ -159,10 +159,11 @@ fn run_with(
             let Some(path) = host.identity_file.as_deref() else {
                 return false;
             };
-            let fingerprints: Vec<String> = crate::ssh::agent_keys::list_from_ssh_g(&resolved())
-                .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
-                .unwrap_or_default();
-            needs_passphrase(&crate::session::expand_home(Path::new(path)), &fingerprints)
+            needs_passphrase(&crate::session::expand_home(Path::new(path)), || {
+                crate::ssh::agent_keys::list_from_ssh_g(&resolved())
+                    .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
+                    .unwrap_or_default()
+            })
         },
     )
 }
@@ -267,8 +268,12 @@ fn elapsed_ms(d: Duration) -> u64 {
 }
 
 /// Regra 25. `-y -P ""` só diz se a chave abre sem passphrase; o que ele
-/// imprime (a pública) é descartado sem ler.
-fn needs_passphrase(path: &Path, agent_fingerprints: &[String]) -> bool {
+/// imprime (a pública) é descartado sem ler. O agente só é consultado quando a
+/// chave é cifrada.
+pub(crate) fn needs_passphrase(
+    path: &Path,
+    agent_fingerprints: impl FnOnce() -> Vec<String>,
+) -> bool {
     let opens = crate::ssh::command::keygen_command()
         .args(["-y", "-P", "", "-f"])
         .arg(path)
@@ -279,7 +284,7 @@ fn needs_passphrase(path: &Path, agent_fingerprints: &[String]) -> bool {
     if !matches!(opens, Ok(s) if !s.success()) {
         return false;
     }
-    key_fingerprint(path).is_some_and(|fp| !agent_fingerprints.contains(&fp))
+    key_fingerprint(path).is_some_and(|fp| !agent_fingerprints().contains(&fp))
 }
 
 /// `ssh-keygen -l` lê a digital da parte pública, que o formato OpenSSH guarda
@@ -619,18 +624,18 @@ mod tests {
         };
         let open = keygen(dir.path(), "aberta", "").unwrap();
 
-        assert!(needs_passphrase(&locked, &[]));
+        assert!(needs_passphrase(&locked, Vec::new));
         assert!(
-            !needs_passphrase(&open, &[]),
+            !needs_passphrase(&open, || panic!("chave aberta não consulta o agente")),
             "chave sem passphrase não é esse o motivo"
         );
         let fp = key_fingerprint(&locked).expect("digital da privada cifrada");
         assert!(fp.starts_with("SHA256:"), "{fp}");
         assert!(
-            !needs_passphrase(&locked, &[fp]),
+            !needs_passphrase(&locked, || vec![fp.clone()]),
             "no agente a chave já está destravada: o motivo da recusa é outro"
         );
-        assert!(!needs_passphrase(&dir.path().join("nao-existe"), &[]));
+        assert!(!needs_passphrase(&dir.path().join("nao-existe"), Vec::new));
     }
 
     #[test]

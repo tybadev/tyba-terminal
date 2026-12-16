@@ -4,7 +4,7 @@
 //! o app lançado pelo Dock herda o ambiente do launchd, e sem isso o `ssh` do
 //! TYBA não enxerga o agente que o `ssh` digitado à mão enxerga.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -139,12 +139,23 @@ pub fn set_password_aliases(aliases: impl IntoIterator<Item = String>) {
     *password_aliases().write() = aliases.into_iter().collect();
 }
 
+/// Hosts de chave em arquivo, com o caminho da chave: quem abre conexão de
+/// fundo só sabe o alias. Atualizado a cada materialização, como o de senha.
+fn key_files() -> &'static RwLock<HashMap<String, PathBuf>> {
+    static FILES: OnceLock<RwLock<HashMap<String, PathBuf>>> = OnceLock::new();
+    FILES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn set_key_files(files: impl IntoIterator<Item = (String, PathBuf)>) {
+    *key_files().write() = files.into_iter().collect();
+}
+
 fn require_session_with(
     alias: &str,
-    is_password: bool,
+    needs_session: impl FnOnce() -> bool,
     master_alive: impl FnOnce(&str) -> bool,
 ) -> Result<(), AppError> {
-    if !is_password || master_alive(alias) {
+    if !needs_session() || master_alive(alias) {
         return Ok(());
     }
     Err(AppError::new("ssh.password_needs_session").with("alias", alias))
@@ -153,9 +164,28 @@ fn require_session_with(
 /// Regra 27: conexão de fundo (SFTP, docker, túnel) não tem onde pedir senha.
 /// Host de senha só serve por cima do master de uma sessão aberta; sem ele,
 /// falha na hora em vez de esperar o timeout.
+///
+/// Chave com passphrase fora do agente é o mesmo caso: em `BatchMode` cada
+/// conexão de fundo é uma autenticação recusada, e o servidor conta as
+/// recusas (`PerSourcePenalties` do OpenSSH, fail2ban) até derrubar a do pane
+/// — a única que pediria a passphrase.
 pub fn require_session_if_password(alias: &str) -> Result<(), AppError> {
     let is_password = password_aliases().read().contains(alias);
-    require_session_with(alias, is_password, master_alive)
+    let key = key_files().read().get(alias).cloned();
+    require_session_with(
+        alias,
+        || is_password || key.is_some_and(|path| key_locked(alias, &path)),
+        master_alive,
+    )
+}
+
+/// A chave do Host é cifrada e o agente dele não a tem.
+fn key_locked(alias: &str, path: &Path) -> bool {
+    crate::ssh::test_conn::needs_passphrase(&crate::session::expand_home(path), || {
+        crate::ssh::agent_keys::list(Some(alias))
+            .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
+            .unwrap_or_default()
+    })
 }
 
 #[cfg(test)]
@@ -216,18 +246,22 @@ mod tests {
 
     #[test]
     fn host_de_senha_sem_master_falha_na_hora() {
-        let err = require_session_with("vps-senha", true, |_| false).unwrap_err();
+        let err = require_session_with("vps-senha", || true, |_| false).unwrap_err();
         assert_eq!(err.code, "ssh.password_needs_session");
         assert_eq!(
             err.params.get("alias").map(String::as_str),
             Some("vps-senha")
         );
-        assert!(require_session_with("vps-senha", true, |_| true).is_ok());
+        assert!(require_session_with("vps-senha", || true, |_| true).is_ok());
         let mut asked = false;
-        assert!(require_session_with("vps-chave", false, |_| {
-            asked = true;
-            false
-        })
+        assert!(require_session_with(
+            "vps-chave",
+            || false,
+            |_| {
+                asked = true;
+                false
+            }
+        )
         .is_ok());
         assert!(!asked, "host de chave não paga um `ssh -O check`");
     }
@@ -242,6 +276,109 @@ mod tests {
             "alias sem master vivo (nome que não existe) com método senha"
         );
         assert!(require_session_if_password("tyba-test-registro-senha").is_ok());
+    }
+
+    /// Chave sintética num tempdir; `None` sem `ssh-keygen` na máquina.
+    #[cfg(unix)]
+    fn synthetic_key(dir: &Path, name: &str, passphrase: &str) -> Option<PathBuf> {
+        let path = dir.join(name);
+        let status = Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-C",
+                "descartavel",
+                "-N",
+                passphrase,
+                "-f",
+            ])
+            .arg(&path)
+            .status()
+            .ok()?;
+        assert!(status.success());
+        Some(path)
+    }
+
+    /// O bug do usuário: chave com passphrase fora do agente recebe o mesmo
+    /// tratamento do Host de senha — sem master, conexão de fundo falha aqui,
+    /// sem gastar uma autenticação no servidor.
+    #[cfg(unix)]
+    #[test]
+    fn chave_com_passphrase_fora_do_agente_e_tratada_como_host_de_senha() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(locked) = synthetic_key(dir.path(), "cifrada", "senha-descartavel-de-teste")
+        else {
+            eprintln!("ssh-keygen ausente: teste pulado");
+            return;
+        };
+        let open = synthetic_key(dir.path(), "aberta", "").unwrap();
+        let locked_out = |path: &Path, agent: Vec<String>| {
+            let path = path.to_path_buf();
+            move || crate::ssh::test_conn::needs_passphrase(&path, move || agent)
+        };
+
+        let err = require_session_with("vps-cifrada", locked_out(&locked, vec![]), |_| false)
+            .unwrap_err();
+        assert_eq!(err.code, "ssh.password_needs_session");
+        assert!(
+            require_session_with("vps-cifrada", locked_out(&locked, vec![]), |_| true).is_ok(),
+            "com a sessão aberta o master já autenticou"
+        );
+
+        let fp = String::from_utf8(
+            Command::new("ssh-keygen")
+                .args(["-l", "-E", "sha256", "-f"])
+                .arg(&locked)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+        let mut asked = false;
+        assert!(
+            require_session_with("vps-cifrada", locked_out(&locked, vec![fp]), |_| {
+                asked = true;
+                false
+            })
+            .is_ok(),
+            "no agente a chave autentica sozinha"
+        );
+        assert!(!asked);
+        assert!(
+            require_session_with("vps-aberta", locked_out(&open, vec![]), |_| false).is_ok(),
+            "chave sem passphrase segue livre"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registro_de_chaves_segue_a_materializacao() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(locked) = synthetic_key(dir.path(), "cifrada", "senha-descartavel-de-teste")
+        else {
+            eprintln!("ssh-keygen ausente: teste pulado");
+            return;
+        };
+        let open = synthetic_key(dir.path(), "aberta", "").unwrap();
+        set_key_files([
+            ("tyba-test-registro-cifrada".to_string(), locked),
+            ("tyba-test-registro-aberta".to_string(), open),
+        ]);
+        let locked_err = require_session_if_password("tyba-test-registro-cifrada");
+        let open_ok = require_session_if_password("tyba-test-registro-aberta");
+        set_key_files(Vec::new());
+        assert_eq!(
+            locked_err.unwrap_err().code,
+            "ssh.password_needs_session",
+            "alias sem master vivo com a chave sintética cifrada, fora de qualquer agente"
+        );
+        assert!(open_ok.is_ok());
+        assert!(require_session_if_password("tyba-test-registro-cifrada").is_ok());
     }
 
     fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

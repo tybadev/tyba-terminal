@@ -3121,7 +3121,7 @@ fn notify_hosts_changed(app: &AppHandle) {
 }
 
 /// Derivados do banco: `tyba.conf`, `.pub` das chaves de agente e o registro
-/// de Hosts de senha que as conexões de fundo consultam.
+/// de Hosts de senha e de chave em arquivo que as conexões de fundo consultam.
 fn install_hosts(
     home: Option<&std::path::Path>,
     hosts: &[crate::ssh::Host],
@@ -3132,6 +3132,14 @@ fn install_hosts(
             .filter(|h| h.auth_method == crate::ssh::AuthMethod::Password)
             .map(|h| h.alias.clone()),
     );
+    crate::ssh::command::set_key_files(hosts.iter().filter_map(|h| {
+        let path = h
+            .identity_file
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())?;
+        (h.auth_method == crate::ssh::AuthMethod::File)
+            .then(|| (h.alias.clone(), std::path::PathBuf::from(path)))
+    }));
     if let Some(home) = home {
         crate::ssh::config::materialize(home, hosts)?;
     }
