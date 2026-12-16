@@ -17,7 +17,29 @@ If you never create a profile, nothing changes. Everything keeps working as befo
 | **GitHub (gh)** | Its own folder (`GH_CONFIG_DIR`), holding a single account. There is no account switch to get wrong. |
 | **Git identity** | A per-profile `.gitconfig` (`GIT_CONFIG_GLOBAL`), with the name and email for commits and how git talks to GitHub. |
 
-Every account **starts empty**: the profile copies nothing from your current accounts. You sign in once to each one, inside the profile.
+Every account **starts empty**: the profile copies no sign-in from your current accounts. You sign in once to each one, inside the profile.
+
+## What a profile shares
+
+A profile separates the **account**, not the way you work. Every session in the profile sees your Claude and Codex instructions and tools: each time a session opens, TYBA links the profile folder to your config folder (`~/.claude` and `~/.codex`, or the `CLAUDE_CONFIG_DIR`/`CODEX_HOME` your shell sets).
+
+| | Shared with the profile | Profile only |
+| --- | --- | --- |
+| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins` (linked; includes `plugins/data`) | Sign-in (`.claude.json`, `.credentials.json`) and conversations (`projects/`) |
+| **Claude `settings.json`** | Your keys, carried into the profile's file | The account keys, which never go in: `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `proxyAuthHelper`, `forceLoginMethod`, `forceLoginOrgUUID`, `forceLoginGatewayUrl`, `gatewayInternalNetworks`, `inferenceIdpOidc`, `allowNestedModelAccessUnderForceLogin` |
+| **Codex** | `AGENTS.md`, `prompts`, `skills`, `rules` (linked) | `auth.json`, `config.toml`, `hooks.json` |
+| **GitHub (gh)** | From your `config.yml`, only: `version`, `git_protocol`, `editor`, `prefer_editor_prompt`, `pager`, `aliases`, `browser`, `clipboard`, `color_labels`, `accessible_colors`, `accessible_prompter`, `spinner` | The sign-in (`hosts.yml`); `hosts`, `http_unix_socket`, `prompt`, keys TYBA doesn't know and any key with `token` or `oauth` in its name |
+| **git** | Everything in your `.gitconfig` (included) | Name, email, how it talks to GitHub and **commit signing** |
+
+The profile's `settings.json` is not a blind copy: what you change inside the profile (`/model`, the theme, a plugin you turned on) stays, and what you change in your own config reaches the profile on the next session. A key you remove from your config is removed from the profile too. The `gh` `config.yml` follows the same rule; only the first time, yours wins over the default `gh` wrote in the profile, and what the profile had is kept in `config.yml.perfil-<date>`. Your aliases run inside the profile, with the profile's account: a shell alias (`!`) is your command running there.
+
+**Git identity:** the profile's name and email apply to author and committer, even if your `.gitconfig` has `[author]` or `[committer]`. A profile without a **Git identity** (name and email) can't commit until you fill it in: git refuses the commit instead of using your identity. A repository's local config (`.git/config`) wins over the profile's, as it wins over your global one.
+
+**Commit signing:** your signing setup (`commit.gpgsign`, `user.signingkey`, `gpg.format`) never signs a profile commit. In **SSH key** mode the profile signs with its own key; in **https via gh** mode the profile's commits are unsigned.
+
+If the profile already had a folder with one of these names (say, a `plugins/` Claude created inside the profile), TYBA doesn't delete it: it renames it to `plugins.perfil-<date>` and puts the link in its place.
+
+**What doesn't reach the profile yet:** Claude's user MCP servers live in `.claude.json`, next to the sign-in, so they aren't shared; add the ones you want again inside the profile. Codex's `config.toml` (MCP, plugins, model) also stays separate, because it can hold a token.
 
 ## Create a profile
 
@@ -60,7 +82,7 @@ The **Git identity** is the name and email for commits made in the profile; you 
 The **GitHub access** segment chooses how the profile's git pushes and pulls:
 
 - **https via gh** — git uses the profile's `gh` login as its credential. The simplest option.
-- **SSH key** — the profile gets its own key, and TYBA shows the public key with **Copy**. Add that key to **this** profile's GitHub account. The profile's git only offers that key, so the push never goes out through the wrong account.
+- **SSH key** — the profile gets its own key, and TYBA shows the public key with **Copy**. Add that key to **this** profile's GitHub account. The profile's git only offers that key, so the push never goes out through the wrong account. The profile's commits are signed with it: for them to show as **Verified**, add the same public key to the profile's GitHub **also as a Signing key** (**SSH and GPG keys**, **New SSH key**, type **Signing Key**).
 
 ## Using the profile
 

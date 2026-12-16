@@ -2900,9 +2900,12 @@ pub fn spawn_free_agent(
     let profile = ctx
         .sessions
         .account_profile_for(None, &agent_profile_folder(&spec.cwd));
-    let profile_env = profile
-        .as_ref()
-        .map(|p| crate::account_profile::env::profile_env(p, &|k| base.get(k).cloned()));
+    let profile_env = profile.as_ref().map(|p| {
+        crate::account_profile::shared::prepare(p, &|k| {
+            crate::account_profile::shared::env_lookup(&base, k, cfg!(windows))
+        });
+        crate::account_profile::env::profile_env(p, &|k| base.get(k).cloned())
+    });
     let mut env = node_agent_env(
         free_agent_env(
             base,
@@ -3399,9 +3402,12 @@ fn spawn_prepared(
     } else {
         user_env.clone()
     };
-    let profile_env = profile
-        .as_ref()
-        .map(|p| crate::account_profile::env::profile_env(p, &|k| base.get(k).cloned()));
+    let profile_env = profile.as_ref().map(|p| {
+        crate::account_profile::shared::prepare(p, &|k| {
+            crate::account_profile::shared::env_lookup(&base, k, cfg!(windows))
+        });
+        crate::account_profile::env::profile_env(p, &|k| base.get(k).cloned())
+    });
     let mut env = if free {
         free_agent_env(
             base,
