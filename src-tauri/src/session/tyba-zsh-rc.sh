@@ -342,3 +342,183 @@ if [ -n "${TYBA_PROFILE_SET+x}${TYBA_PROFILE_UNSET+x}" ]; then
 else
   unfunction __tyba_profile_reapply __tyba_profile_done 2>/dev/null
 fi
+
+# --- Perfil que segue o cd (sessao Automatica) ---------------------------------
+# So instala com TYBA_PROFILE_FOLLOW=1 (o core so liga em sessao Auto com
+# integracao) e com TYBA_BIN absoluto e executavel. O caminho fica travado
+# (readonly) aqui: o gancho nunca procura o binario no PATH.
+#
+# A cada `cd` (chpwd) e no primeiro prompt, o caminho rapido decide so com
+# builtins: dentro do escopo estavel da ultima resposta, nada; fora de toda
+# ancora e sem perfil aplicado, nada; fora de toda ancora com snapshot, o
+# snapshot volta. So no resto roda `tyba _profile-env`, que responde em
+# registros NUL lidos com `read -r -d ''`.
+#
+# SEM eval: o valor vai inteiro como argumento do `typeset -gx --`, entao
+# `$(...)`, crase e `;` num token sao texto. O nome passa pelo `case` abaixo
+# (o core ja filtrou; esta e a segunda linha). Resposta incompleta, sem `end`,
+# com op desconhecida ou nome recusado: jogada fora inteira. O xtrace fica
+# desligado dentro do gancho, para `set -x` nao imprimir um token.
+#
+# Snapshot: o que o perfil troca fica em __tyba_o_<NOME> (valor) e
+# __tyba_ou_<NOME> (estava sem valor), sem export. Shell que nasceu num perfil
+# nao tem snapshot: o core manda os valores do env de login.
+if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
+  && [[ ${TYBA_BIN:-} == /* && -f ${TYBA_BIN} && -x ${TYBA_BIN} ]] \
+  && (( ! ${+__tyba_pbin} )) && autoload -Uz add-zsh-hook 2>/dev/null; then
+  typeset -gr __tyba_pbin=$TYBA_BIN
+  typeset -gr __tyba_pgenf=${TYBA_PROFILE_GEN_FILE:-}
+  typeset -g __tyba_pgen= __tyba_pscope= __tyba_pcur=${TYBA_PROFILE:-} __tyba_pborn=
+  typeset -g __tyba_pknown=0
+  typeset -g __tyba_rgen= __tyba_rprof= __tyba_rscope=
+  typeset -ga __tyba_panch __tyba_psnap __tyba_ranch __tyba_rset __tyba_runset
+  [[ -n ${TYBA_PROFILE:-} ]] && __tyba_pborn=1
+
+  __tyba_pname_ok() {
+    case $1 in
+      ''|[0-9]*|*[!A-Za-z0-9_]*) return 1 ;;
+      TYBA_PROFILE|GIT_CONFIG_GLOBAL) return 0 ;;
+      PATH|HOME|IFS|PS[0-4]|PROMPT|PROMPT[234]|RPROMPT|RPROMPT2|RPS[12]) return 1 ;;
+      PROMPT_COMMAND|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|FPATH|ZDOTDIR) return 1 ;;
+      NULLCMD|READNULLCMD|MODULE_PATH|MAILPATH|_) return 1 ;;
+      path|fpath|cdpath|module_path|mailpath|prompt|psvar) return 1 ;;
+      LD_*|DYLD_*|GIT_CONFIG*|TYBA*|__tyba*|__TYBA*) return 1 ;;
+    esac
+    return 0
+  }
+
+  # Le a resposta inteira antes de aplicar qualquer coisa.
+  __tyba_pread() {
+    local LC_ALL=C __tyba_r __tyba_rest __tyba_nm
+    local -i __tyba_cnt=0 __tyba_len=0
+    local -a __tyba_recs
+    __tyba_rgen= __tyba_rprof= __tyba_rscope=
+    __tyba_ranch=() __tyba_rset=() __tyba_runset=()
+    local __tyba_hasprof=0
+    while IFS= read -r -d '' __tyba_r; do
+      (( ++__tyba_cnt > 256 )) && return 1
+      (( __tyba_len += ${#__tyba_r} + 1 ))
+      (( __tyba_len > 65536 )) && return 1
+      __tyba_recs+=("$__tyba_r")
+    done < <("$__tyba_pbin" _profile-env "$__tyba_pgen" 2>/dev/null)
+    (( __tyba_cnt >= 2 )) || return 1
+    [[ ${__tyba_recs[1]} == 'TYBA-PENV 1' && ${__tyba_recs[-1]} == end ]] || return 1
+    for __tyba_r in "${(@)__tyba_recs[2,-2]}"; do
+      case $__tyba_r in
+        'gen '*)
+          __tyba_rgen=${__tyba_r#gen }
+          [[ $__tyba_rgen == <-> ]] || return 1 ;;
+        'profile '*) __tyba_rprof=${__tyba_r#profile }; __tyba_hasprof=1 ;;
+        'scope '*) __tyba_rscope=${__tyba_r#scope } ;;
+        'anchor '*) __tyba_ranch+=("${__tyba_r#anchor }") ;;
+        'set '*)
+          __tyba_rest=${__tyba_r#set }
+          [[ $__tyba_rest == *' '* ]] || return 1
+          __tyba_nm=${__tyba_rest%% *}
+          __tyba_pname_ok "$__tyba_nm" || return 1
+          __tyba_rset+=("$__tyba_nm" "${__tyba_rest#* }") ;;
+        'unset '*)
+          __tyba_nm=${__tyba_r#unset }
+          __tyba_pname_ok "$__tyba_nm" || return 1
+          __tyba_runset+=("$__tyba_nm") ;;
+        *) return 1 ;;
+      esac
+    done
+    [[ -n $__tyba_rgen && $__tyba_hasprof == 1 ]]
+  }
+
+  __tyba_psnap_take() {
+    [[ -n $__tyba_pborn ]] && return 0
+    (( ${__tyba_psnap[(Ie)$1]} )) && return 0
+    if [[ -n ${(P)1+x} ]]; then
+      typeset -g -- "__tyba_o_$1=${(P)1}" "__tyba_ou_$1=0"
+    else
+      typeset -g -- "__tyba_ou_$1=1"
+    fi
+    __tyba_psnap+=("$1")
+  }
+
+  __tyba_prestore() {
+    local __tyba_n __tyba_ref
+    for __tyba_n in "${__tyba_psnap[@]}"; do
+      __tyba_ref=__tyba_ou_$__tyba_n
+      unset -- "$__tyba_n" 2>/dev/null
+      if [[ ${(P)__tyba_ref} != 1 ]]; then
+        __tyba_ref=__tyba_o_$__tyba_n
+        typeset -gx -- "$__tyba_n=${(P)__tyba_ref}" 2>/dev/null
+      fi
+      unset -- "__tyba_o_$__tyba_n" "__tyba_ou_$__tyba_n"
+    done
+    __tyba_psnap=()
+  }
+
+  __tyba_papply() {
+    local -i __tyba_i
+    local __tyba_n
+    [[ -z $__tyba_pborn ]] && __tyba_prestore
+    for (( __tyba_i = 1; __tyba_i < ${#__tyba_rset}; __tyba_i += 2 )); do
+      __tyba_n=${__tyba_rset[__tyba_i]}
+      __tyba_psnap_take "$__tyba_n"
+      # Sem o unset, um `typeset -i` do dono faria conta com o valor.
+      unset -- "$__tyba_n" 2>/dev/null
+      typeset -gx -- "$__tyba_n=${__tyba_rset[__tyba_i+1]}" 2>/dev/null
+    done
+    for __tyba_n in "${__tyba_runset[@]}"; do
+      __tyba_psnap_take "$__tyba_n"
+      unset -- "$__tyba_n" 2>/dev/null
+    done
+  }
+
+  __tyba_pask() {
+    local __tyba_old=$__tyba_pgen
+    __tyba_pread || return 0
+    __tyba_papply
+    [[ $__tyba_rgen != "$__tyba_old" ]] && __tyba_panch=("${__tyba_ranch[@]}")
+    __tyba_pgen=$__tyba_rgen
+    __tyba_pscope=$__tyba_rscope
+    __tyba_pcur=$__tyba_rprof
+    __tyba_pknown=1
+  }
+
+  __tyba_pfollow() {
+    emulate -L zsh
+    setopt no_xtrace
+    local __tyba_p=${PWD:A} __tyba_g= __tyba_a
+    local -i __tyba_in=0
+    if [[ -n $__tyba_pgenf ]]; then
+      { read -r __tyba_g < "$__tyba_pgenf" } 2>/dev/null
+    fi
+    [[ ${__tyba_g:-0} == "$__tyba_pgen" ]] || __tyba_pknown=0
+    if (( __tyba_pknown )); then
+      if [[ -n $__tyba_pscope ]] \
+        && [[ $__tyba_p == "$__tyba_pscope" || $__tyba_p == "${__tyba_pscope%/}"/* ]]; then
+        return 0
+      fi
+      for __tyba_a in "${__tyba_panch[@]}"; do
+        __tyba_a=${__tyba_a%/}
+        if [[ $__tyba_p == "$__tyba_a" || $__tyba_p == "$__tyba_a"/* ]]; then
+          __tyba_in=1
+          break
+        fi
+      done
+      if (( ! __tyba_in )); then
+        [[ -z $__tyba_pcur ]] && return 0
+        if [[ -z $__tyba_pborn ]]; then
+          __tyba_prestore
+          __tyba_pcur= __tyba_pscope=
+          return 0
+        fi
+      fi
+    fi
+    __tyba_pask
+    return 0
+  }
+
+  __tyba_pfollow_first() {
+    add-zsh-hook -d precmd __tyba_pfollow_first
+    __tyba_pfollow
+  }
+
+  add-zsh-hook chpwd __tyba_pfollow
+  add-zsh-hook precmd __tyba_pfollow_first
+fi

@@ -1031,6 +1031,7 @@ mod tests {
                         profile: None,
                         login_for: None,
                         profile_mode: Default::default(),
+                        profile_hint: None,
                         owner: Default::default(),
                     },
                 );

@@ -228,6 +228,11 @@ export interface CreateSessionOpts {
    * senão Automático. Perfil fixo que não existe: erro
    * `account_profile.not_found`. */
   profile_mode?: ProfileMode;
+  /** Perfis: o perfil que a pasta pediria quando difere do efetivo e a
+   * sessão não troca sozinha (Automático sem o gancho do shell).
+   * `{ id }` para um perfil, `{ default: true }` para o Padrão, `null` sem
+   * dica. Só em memória no core. */
+  profile_hint?: { id: string } | { default: true } | null;
 }
 
 /** Um shell disponível para abrir uma sessão (ver `listShells`). */

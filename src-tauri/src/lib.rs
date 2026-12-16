@@ -2817,7 +2817,43 @@ fn load_profile(
 }
 
 fn notify_account_profiles_changed(app: &AppHandle) {
+    // Os shells que seguem o `cd` refazem a pergunta no próximo prompt.
+    if let Some(file) = app.state::<AppState>().sessions.gen_file() {
+        if let Err(e) = account_profile::follow::bump_gen(file) {
+            eprintln!("[tyba] geração dos perfis não subiu ({e})");
+        }
+    }
     let _ = app.emit(account_profile::EVENT_CHANGED, ());
+}
+
+/// O lado do core do gancho que segue o `cd`
+/// ([`account_profile::follow::FollowHost`]): o pane do token, se o peer
+/// descende do líder dele, e os perfis do banco.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct CoreFollowHost {
+    sessions: SharedSessionManager,
+    pool: SharedPtyPool,
+    store: Arc<Store>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl account_profile::follow::FollowHost for CoreFollowHost {
+    fn session_for_token(
+        &self,
+        token: &str,
+        peer_pid: u32,
+    ) -> Option<account_profile::follow::FollowSession> {
+        self.sessions.follow_session(
+            token,
+            peer_pid,
+            |id| self.pool.leader_pid(id),
+            repo::process_parent,
+        )
+    }
+
+    fn profiles(&self) -> Vec<account_profile::AccountProfile> {
+        self.store.load_account_profiles().unwrap_or_default()
+    }
 }
 
 #[tauri::command]
@@ -16235,6 +16271,12 @@ pub fn run() {
             agent::turn::sweep(&agent::turn::private_root());
             let sessions: SharedSessionManager =
                 Arc::new(session::SessionManager::new(Arc::clone(&store)));
+            // Antes de qualquer spawn: sem o contador, nenhum shell ganha o
+            // gancho que segue o `cd`.
+            match account_profile::follow::gen_file() {
+                Ok(file) => sessions.set_gen_file(file),
+                Err(e) => eprintln!("[tyba] perfil que segue o cd desligado ({e})"),
+            }
             let host_queries: crate::ssh::query::SharedHostQueries =
                 Arc::new(crate::ssh::query::HostQueries::new());
             // Quem morre é a sessão, e quem sabe disso é o `SessionManager`: o
@@ -16486,8 +16528,28 @@ pub fn run() {
                         )
                     });
                 let channel_socket_path = hook_ipc::channel::resolve_channel_socket_path();
-                match hook_ipc::channel::ChannelServer::bind(&channel_socket_path, channel_handler)
-                {
+                let follow_state = app.state::<AppState>();
+                let profile_env: Option<hook_ipc::channel::ProfileEnvHandler> =
+                    follow_state.sessions.gen_file().map(|file| {
+                        let follow = account_profile::follow::ProfileFollow::new(
+                            Box::new(CoreFollowHost {
+                                sessions: Arc::clone(&follow_state.sessions),
+                                pool: Arc::clone(&follow_state.pty_pool),
+                                store: Arc::clone(&follow_state.store),
+                            }),
+                            file.to_path_buf(),
+                        );
+                        let handler: hook_ipc::channel::ProfileEnvHandler =
+                            Arc::new(move |pid, token, gen| {
+                                follow.handle_profile_env(token, pid, gen)
+                            });
+                        handler
+                    });
+                match hook_ipc::channel::ChannelServer::bind_with(
+                    &channel_socket_path,
+                    channel_handler,
+                    profile_env,
+                ) {
                     Ok(server) => {
                         app.manage(server);
                     }
@@ -16632,9 +16694,6 @@ pub fn run() {
             let chips_handle = app.handle().clone();
             app.listen_any(pty::EVENT_CWD_CHANGED, move |event| {
                 let _ = cwd_tx.send(());
-                // TODO(fatia2): resolver o perfil pela cwd do kernel (o OSC é
-                // só gatilho): em Automático com gancho, atualizar
-                // `Session.profile`; sem gancho, o `profile_hint`.
                 // A pasta mudou — numa sessão SSH os chips do servidor mudaram
                 // junto (regra 23). O teto de 2 s por sessão mora no canal, não
                 // aqui: aqui o evento é barato e a recusa é dele.
@@ -16645,10 +16704,15 @@ pub fn run() {
                 // muda a cada prompt, e uma thread por prompt só para descobrir
                 // que não há nada a fazer é custo no caminho quente.
                 let state = chips_handle.state::<AppState>();
-                if !matches!(
-                    state.sessions.get(id).map(|s| s.kind),
-                    Some(SessionKind::Ssh { .. })
-                ) {
+                let kind = state.sessions.get(id).map(|s| s.kind);
+                // Shell local: o perfil pela cwd do kernel, a do líder (o OSC
+                // é só gatilho e nunca vale como pasta).
+                if matches!(kind, Some(SessionKind::Shell)) {
+                    if let Some(cwd) = state.pty_pool.leader_pid(id).and_then(repo::process_cwd) {
+                        state.sessions.set_cwd_profile(&chips_handle, id, &cwd);
+                    }
+                }
+                if !matches!(kind, Some(SessionKind::Ssh { .. })) {
                     return;
                 }
                 let app = chips_handle.clone();
@@ -18938,7 +19002,147 @@ mod tests {
         pool.kill_all();
     }
 
-    /// Agente na frente (turno aberto) conta como algo rodando, com o
+    /// O host do gancho com o pane de verdade e a home e o `prepare` de
+    /// teste: nada toca a home de quem roda a suíte.
+    #[cfg(unix)]
+    struct TestFollowHost {
+        core: CoreFollowHost,
+        home: std::path::PathBuf,
+        leader: u32,
+    }
+
+    #[cfg(unix)]
+    impl account_profile::follow::FollowHost for TestFollowHost {
+        fn session_for_token(
+            &self,
+            token: &str,
+            peer_pid: u32,
+        ) -> Option<account_profile::follow::FollowSession> {
+            // O mesmo caminho do `CoreFollowHost`, com o líder fixo: o peer
+            // aqui é o próprio processo da suíte, filho do líder escolhido.
+            self.core.sessions.follow_session(
+                token,
+                peer_pid,
+                |_| Some(self.leader),
+                repo::process_parent,
+            )
+        }
+        fn profiles(&self) -> Vec<account_profile::AccountProfile> {
+            self.core.profiles()
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            Some(self.home.clone())
+        }
+        fn login_env(&self) -> std::collections::HashMap<String, String> {
+            std::collections::HashMap::new()
+        }
+        fn prepare(&self, _profile: &account_profile::AccountProfile) {}
+    }
+
+    /// Ponta a ponta no canal, com o `ProfileFollow` de verdade: o cliente
+    /// (`profile_env_records`, o mesmo do `tyba _profile-env`) pergunta com o
+    /// token de um pane Automático e recebe o perfil da pasta do processo,
+    /// lida do kernel. Token desconhecido, pane Manual e peer que não
+    /// descende do líder são recusados. Mede o p95 do pedido.
+    #[cfg(unix)]
+    #[test]
+    fn profile_env_end_to_end_with_the_real_follow() {
+        use session::ProfileMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let here = repo::canonicalize_or(&std::env::current_dir().unwrap());
+        let store = Arc::new(session::store::Store::open_in_memory().unwrap());
+        // O perfil pega a pasta em que a suíte roda (a cwd do peer).
+        store
+            .upsert_account_profile(&profile_in("acme", &here), 0)
+            .unwrap();
+        let shell = |mode: ProfileMode| {
+            let mut s = agent_session(uuid::Uuid::new_v4(), None);
+            s.kind = SessionKind::Shell;
+            s.profile_mode = mode;
+            s
+        };
+        let autos: Vec<Session> = (0..3).map(|_| shell(ProfileMode::Auto)).collect();
+        let manual = shell(ProfileMode::Manual { id: None });
+        for s in autos.iter().chain([&manual]) {
+            store.upsert_session(s).unwrap();
+        }
+        let sessions: SharedSessionManager =
+            Arc::new(session::SessionManager::new(Arc::clone(&store)));
+        sessions.restore().unwrap();
+        for (i, s) in autos.iter().chain([&manual]).enumerate() {
+            sessions.restore_pane_token(s.id, &format!("tok{i}"));
+        }
+        let gen_file = tmp.path().join("profiles.gen");
+        let server_for = |leader: u32, sock: &str| {
+            let follow = account_profile::follow::ProfileFollow::new(
+                Box::new(TestFollowHost {
+                    core: CoreFollowHost {
+                        sessions: Arc::clone(&sessions),
+                        pool: Arc::new(pty::PtyPool::new()),
+                        store: Arc::clone(&store),
+                    },
+                    home: tmp.path().to_path_buf(),
+                    leader,
+                }),
+                gen_file.clone(),
+            );
+            let path = tmp.path().join(sock);
+            let server = hook_ipc::channel::ChannelServer::bind_with(
+                &path,
+                Arc::new(|_pid, _req| hook_ipc::channel::ChannelResponse::Plugin),
+                Some(Arc::new(move |pid, token: &str, gen| {
+                    follow.handle_profile_env(token, pid, gen)
+                })),
+            )
+            .unwrap();
+            (path, server)
+        };
+        let timeout = Duration::from_millis(500);
+        let ask = |path: &std::path::Path, token: &str| {
+            hook_ipc::channel::profile_env_records(path, token, None, timeout)
+        };
+
+        // O líder do pane é o pai da suíte: o peer descende dele.
+        let parent = repo::process_parent(std::process::id()).unwrap();
+        let (path, server) = server_for(parent, "a.sock");
+        let reply = account_profile::hook::parse(&ask(&path, "tok0").expect("resposta")).unwrap();
+        assert_eq!(reply.profile.as_deref(), Some("acme"));
+        assert!(reply
+            .set
+            .iter()
+            .any(|(k, v)| k == "TYBA_PROFILE" && v == "acme"));
+        assert_eq!(ask(&path, "desconhecido"), None);
+        assert_eq!(ask(&path, "tok3"), None, "pane Manual não segue o cd");
+
+        // p95 do pedido inteiro (conectar, pedir, resolver, responder), em
+        // três panes para não bater no teto por token.
+        let mut took: Vec<Duration> = Vec::new();
+        for token in ["tok0", "tok1", "tok2"] {
+            for _ in 0..60 {
+                let at = std::time::Instant::now();
+                assert!(ask(&path, token).is_some());
+                took.push(at.elapsed());
+            }
+        }
+        took.sort();
+        let p95 = took[took.len() * 95 / 100];
+        eprintln!("profile_env p50 {:?} p95 {:?}", took[took.len() / 2], p95);
+        assert!(p95 < Duration::from_millis(10), "p95 {p95:?}");
+        server.shutdown();
+
+        // O mesmo token, mas o líder não é ancestral do peer: recusado.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (path, server) = server_for(child.id(), "b.sock");
+        assert_eq!(ask(&path, "tok0"), None);
+        server.shutdown();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Agente na frente (turno aberto) conta como algo rodando, com o    /// Agente na frente (turno aberto) conta como algo rodando, com o
     /// comando redigido.
     #[test]
     fn an_agent_in_front_counts_as_running() {
@@ -19037,6 +19241,7 @@ mod tests {
             profile: None,
             login_for: None,
             profile_mode: Default::default(),
+            profile_hint: None,
             owner: Default::default(),
         }
     }

@@ -3084,6 +3084,7 @@ pub fn spawn_free_agent(
             profile: profile.as_ref().map(|p| p.to_ref()),
             login_for: None,
             profile_mode: crate::session::ProfileMode::Auto,
+            follows_cd: false,
         },
     );
     let session = ctx
@@ -3763,6 +3764,7 @@ fn spawn_prepared(
             profile: profile.as_ref().map(|p| p.to_ref()),
             login_for: None,
             profile_mode,
+            follows_cd: false,
         },
     );
     // O id da conversa não é repassado aqui: `spawn_session` o herda da sessão
