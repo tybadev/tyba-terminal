@@ -112,6 +112,8 @@ pub fn applies(os: Os, kind: InstallKind, appimage_ok: bool, is_dev: bool, pubke
 /// `.mount_*` do runtime) e `APPIMAGE` um arquivo comum — não link —
 /// terminado em `.AppImage`. Sem isso, um TYBA fora do runtime, aberto de um
 /// shell que herdou o `APPIMAGE` de outro app, sobrescreveria esse arquivo.
+/// A pasta dele também tem de aceitar escrita (ex.: não `/opt` do root nem
+/// pendrive só de leitura); senão fica só o aviso, igual a .deb/.rpm.
 pub fn checked_appimage(
     appimage: Option<&OsStr>,
     appdir: Option<&OsStr>,
@@ -131,7 +133,25 @@ pub fn checked_appimage(
         return None;
     }
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    meta.file_type().is_file().then_some(path)
+    if !meta.file_type().is_file() || !dir_accepts_writes(path.parent()?) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Confere de verdade: cria e apaga um arquivo de prova na pasta.
+fn dir_accepts_writes(dir: &Path) -> bool {
+    let probe = dir.join(".tyba-update-probe");
+    let _ = std::fs::remove_file(&probe);
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
+    if created {
+        let _ = std::fs::remove_file(&probe);
+    }
+    created
 }
 
 pub fn terminals_on_restart(os: Os) -> Terminals {
@@ -622,12 +642,20 @@ fn replace_appimage(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .write(true)
         .create_new(true)
         .open(&part)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, bytes)?;
+            f.sync_all()
+        })
         .and_then(|_| std::fs::set_permissions(&part, permissions))
         .and_then(|_| std::fs::rename(&part, target));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&part);
         return Err(e.to_string());
+    }
+    // O rename já aconteceu: o fsync da pasta só o torna durável, e a falha
+    // dele não desfaz a troca nem vira erro de instalação.
+    if let Some(dir) = target.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     }
     Ok(())
 }
@@ -1029,6 +1057,34 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appimage_in_read_only_dir_is_refused() {
+        // SAFETY: geteuid não tem pré-condição nem falha.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("pulado: root escreve em pasta sem permissão");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("opt");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("Tyba_2.1.0_amd64.AppImage");
+        std::fs::write(&file, b"x").unwrap();
+        let mount = Path::new("/tmp/.mount_TybaAb12");
+        let exe = mount.join("usr/bin/tyba");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let got = checked_appimage(Some(file.as_os_str()), Some(mount.as_os_str()), &exe);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(got, None);
+        // A mesma pasta, com escrita de volta, vale; e a prova não fica.
+        assert_eq!(
+            checked_appimage(Some(file.as_os_str()), Some(mount.as_os_str()), &exe),
+            Some(file.clone())
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
