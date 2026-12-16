@@ -61,7 +61,7 @@ export function UpdateToast({ view, onDismiss, onRestart }: Props) {
                       ? "updateRestartClosesTerminals"
                       : "updateRestartLeavesTerminals",
                   )
-                : t("updateHint")}
+                : t(view.kind === "notice" && view.failed ? "updateFailedHint" : "updateHint")}
             </ToastDescription>
             {view.kind === "ready" ? (
               // Botões comuns, não `ToastAction`: a ação do Radix fecha o

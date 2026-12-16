@@ -98,7 +98,7 @@ import {
   workspaceRunningAgent,
 } from "./lib/closeGuard";
 import { pushToast, toastError } from "./lib/toast";
-import { newerInstall, updateToastView } from "./lib/updateToast";
+import { listenThenRead, newerInstall, updateToastView } from "./lib/updateToast";
 import {
   hostingIntroToastInput,
   shouldShowHostingIntroToast,
@@ -1483,26 +1483,22 @@ export default function App() {
     void appVersion()
       .then(setVersion)
       .catch(() => {});
-    void updateCheck()
-      .then(applyUpdate)
-      .catch(() => {});
-  }, [applyUpdate]);
-  // F2: o download em fundo (onde o core instala no clique) avisa quando fica
-  // pronto ou falha.
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    void onUpdateInstall((next) => {
-      if (!cancelled) setUpdateInstall((prev) => newerInstall(prev, next));
-    }).then((un) => {
-      if (cancelled) un();
-      else unlisten = un;
-    });
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
   }, []);
+  // F2: o download em fundo (onde o core instala no clique) avisa quando fica
+  // pronto ou falha. O check sai depois do `listen`: um evento que saísse
+  // antes de o front escutar vem na resposta dele.
+  useEffect(
+    () =>
+      listenThenRead(
+        () =>
+          onUpdateInstall((next) => setUpdateInstall((prev) => newerInstall(prev, next))),
+        () =>
+          void updateCheck()
+            .then(applyUpdate)
+            .catch(() => {}),
+      ),
+    [applyUpdate],
+  );
   const booted = useRef(false);
 
   // A decisão nasce em dois pontos — no snapshot, quando ele já vem pronto, e

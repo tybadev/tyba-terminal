@@ -122,6 +122,8 @@ const resources = {
       updateRestartClosesTerminals: "Ao reiniciar, os terminais abertos serão fechados.",
       updateRestartLeavesTerminals: "Ao reiniciar, os terminais abertos não voltam na versão nova.",
       updateInstallFailed: "Não deu para instalar a atualização",
+      updateFailedHint:
+        "Não deu para baixar a atualização; o TYBA tenta de novo depois. O link abre o changelog, de onde dá para baixar a versão nova.",
       settingsAbout: "Sobre",
       aboutHint: "A versão que você está rodando e o que colar num report.",
       aboutTagline: "Seu ambiente, tudo conectado.",
@@ -4008,6 +4010,8 @@ const resources = {
       updateRestartClosesTerminals: "Restarting closes the open terminals.",
       updateRestartLeavesTerminals: "Open terminals won't come back in the new version.",
       updateInstallFailed: "Couldn't install the update",
+      updateFailedHint:
+        "Couldn't download the update; TYBA will try again later. The link opens the changelog, where you can get the new version.",
       settingsAbout: "About",
       aboutHint: "The version you are running, and what to paste into a report.",
       aboutTagline: "Your environment, all connected.",

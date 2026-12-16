@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { UpdateInstall, UpdateStatus } from "./ipc";
-import { newerInstall, updateToastView } from "./updateToast";
+import { listenThenRead, newerInstall, updateToastView } from "./updateToast";
 
 const none: UpdateInstall = { seq: 0, state: "none" };
 
@@ -21,8 +21,16 @@ describe("updateToastView", () => {
   });
 
   test("onde só há aviso: o toast de sempre", () => {
-    expect(updateToastView(status(), none)).toEqual({ kind: "notice", version: "2.2.0" });
-    expect(updateToastView(status(), null)).toEqual({ kind: "notice", version: "2.2.0" });
+    expect(updateToastView(status(), none)).toEqual({
+      kind: "notice",
+      version: "2.2.0",
+      failed: false,
+    });
+    expect(updateToastView(status(), null)).toEqual({
+      kind: "notice",
+      version: "2.2.0",
+      failed: false,
+    });
   });
 
   test("baixando: silencioso", () => {
@@ -44,9 +52,13 @@ describe("updateToastView", () => {
     });
   });
 
-  test("download falhou: volta o aviso", () => {
+  test("download falhou: volta o aviso, com o texto da falha", () => {
     const failed: UpdateInstall = { seq: 2, state: "error", version: "2.2.0", message: "rede" };
-    expect(updateToastView(status(), failed)).toEqual({ kind: "notice", version: "2.2.0" });
+    expect(updateToastView(status(), failed)).toEqual({
+      kind: "notice",
+      version: "2.2.0",
+      failed: true,
+    });
   });
 });
 
@@ -57,5 +69,55 @@ describe("newerInstall", () => {
     expect(newerInstall(null, downloading)).toBe(downloading);
     expect(newerInstall(downloading, ready)).toBe(ready);
     expect(newerInstall(ready, downloading)).toBe(ready);
+  });
+});
+
+describe("listenThenRead", () => {
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  test("lê só depois de o listen estar de pé", async () => {
+    const order: string[] = [];
+    let resolveListen: (un: () => void) => void = () => {};
+    const cleanup = listenThenRead(
+      () =>
+        new Promise((r) => {
+          resolveListen = r;
+        }),
+      () => order.push("read"),
+    );
+    await tick();
+    expect(order).toEqual([]);
+    order.push("listening");
+    resolveListen(() => order.push("unlisten"));
+    await tick();
+    expect(order).toEqual(["listening", "read"]);
+    cleanup();
+    expect(order).toEqual(["listening", "read", "unlisten"]);
+  });
+
+  test("desmontado antes do listen: solta a escuta e não lê", async () => {
+    const order: string[] = [];
+    let resolveListen: (un: () => void) => void = () => {};
+    const cleanup = listenThenRead(
+      () =>
+        new Promise((r) => {
+          resolveListen = r;
+        }),
+      () => order.push("read"),
+    );
+    cleanup();
+    resolveListen(() => order.push("unlisten"));
+    await tick();
+    expect(order).toEqual(["unlisten"]);
+  });
+
+  test("listen falhou: ainda lê o estado", async () => {
+    const order: string[] = [];
+    listenThenRead(
+      () => Promise.reject(new Error("sem ipc")),
+      () => order.push("read"),
+    );
+    await tick();
+    expect(order).toEqual(["read"]);
   });
 });

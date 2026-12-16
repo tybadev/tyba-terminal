@@ -7,16 +7,22 @@
 //! .rpm, tar.gz, macOS, TYBA Dev ou chave vazia — fica o aviso de sempre.
 //!
 //! O fluxo: o `update_check` de sempre acha versão nova e não dispensada → o
-//! `latest.json` é consultado pelo plugin, o arquivo é baixado uma vez por
-//! versão para a pasta de cache e conferido (assinatura do plugin + o nome
-//! assinado tem de ser o desta versão e desta plataforma) → "pronta". Só o
-//! clique em "Reiniciar" lê o arquivo, confere de novo e instala.
+//! `latest.json` é consultado (no Windows pelo plugin; no Linux por aqui, sem
+//! o `check()` do plugin, que faz `setenv` de `SSL_CERT_*`), o arquivo é
+//! baixado uma vez por versão, com prazo e teto, para a pasta de cache e
+//! conferido (assinatura + o nome assinado tem de ser o desta versão e desta
+//! plataforma) → "pronta". Só o clique em "Reiniciar" lê o arquivo, confere
+//! de novo e instala.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use base64::Engine;
 use minisign_verify::{PublicKey, Signature};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -24,6 +30,16 @@ use super::parse_version;
 
 pub const EVENT: &str = "update://install";
 const CACHE_DIR: &str = "update";
+
+/// Prazo da consulta ao `latest.json`.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Download parado (nenhum byte nesse tempo) vira erro e volta o aviso.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
+const DOWNLOAD_TOTAL: Duration = Duration::from_secs(30 * 60);
+/// Teto do pacote, que vem todo para a memória (a AppImage e o setup têm
+/// bem menos que isso).
+const MAX_PACKAGE_BYTES: u64 = 400 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -79,15 +95,43 @@ pub struct Snapshot {
     pub state: InstallState,
 }
 
-pub fn applies(os: Os, kind: InstallKind, appimage_env: bool, is_dev: bool, pubkey: &str) -> bool {
+/// `appimage_ok`: a AppImage conferida por [`checked_appimage`].
+pub fn applies(os: Os, kind: InstallKind, appimage_ok: bool, is_dev: bool, pubkey: &str) -> bool {
     if is_dev || pubkey.trim().is_empty() {
         return false;
     }
     match (os, kind) {
-        (Os::Linux, InstallKind::AppImage) => appimage_env,
+        (Os::Linux, InstallKind::AppImage) => appimage_ok,
         (Os::Windows, InstallKind::Nsis) => true,
         _ => false,
     }
+}
+
+/// O arquivo que a instalação sobrescreve, só se o app roda mesmo de dentro
+/// de uma AppImage: o executável sob a montagem dela (`APPDIR`, a pasta
+/// `.mount_*` do runtime) e `APPIMAGE` um arquivo comum — não link —
+/// terminado em `.AppImage`. Sem isso, um TYBA fora do runtime, aberto de um
+/// shell que herdou o `APPIMAGE` de outro app, sobrescreveria esse arquivo.
+pub fn checked_appimage(
+    appimage: Option<&OsStr>,
+    appdir: Option<&OsStr>,
+    exe: &Path,
+) -> Option<PathBuf> {
+    let appdir = Path::new(appdir?);
+    let mount = appdir.file_name()?.to_str()?;
+    if !mount.starts_with(".mount_") || !exe.starts_with(appdir) {
+        return None;
+    }
+    let path = PathBuf::from(appimage?);
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".AppImage"));
+    if !path.is_absolute() || !named {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    meta.file_type().is_file().then_some(path)
 }
 
 pub fn terminals_on_restart(os: Os) -> Terminals {
@@ -104,6 +148,17 @@ pub fn should_download(current: &InstallState, version: &str) -> bool {
             v != version
         }
         InstallState::None | InstallState::Error { .. } => true,
+    }
+}
+
+/// A versão do `latest.json` tem de ser a mesma que a API do GitHub anunciou
+/// (a do aviso): o pacote baixado é o da versão que o dono vê.
+pub fn same_version(manifest: &str, notice: &str) -> Result<(), String> {
+    match (parse_version(manifest), parse_version(notice)) {
+        (Some(a), Some(b)) if a == b => Ok(()),
+        _ => Err(format!(
+            "o latest.json anuncia a versão {manifest}, e o GitHub, a {notice}"
+        )),
     }
 }
 
@@ -159,6 +214,104 @@ pub fn verify(
     Ok(())
 }
 
+/// O que o `latest.json` anuncia para esta plataforma.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    pub url: String,
+    pub signature: String,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    version: String,
+    #[serde(default)]
+    platforms: HashMap<String, ManifestPlatform>,
+}
+
+#[derive(Deserialize)]
+struct ManifestPlatform {
+    url: String,
+    signature: String,
+}
+
+/// A primeira das chaves de plataforma (na ordem do plugin) que o
+/// `latest.json` traz.
+pub fn pick_release(json: &str, keys: &[String]) -> Result<Release, String> {
+    let manifest: Manifest =
+        serde_json::from_str(json).map_err(|e| format!("latest.json inválido: {e}"))?;
+    let platform = keys
+        .iter()
+        .find_map(|key| manifest.platforms.get(key))
+        .ok_or_else(|| format!("o latest.json não traz {}", keys.join(" nem ")))?;
+    Ok(Release {
+        version: manifest.version,
+        url: platform.url.clone(),
+        signature: platform.signature.clone(),
+    })
+}
+
+fn linux_platform_keys() -> Vec<String> {
+    let arch = std::env::consts::ARCH;
+    vec![format!("linux-{arch}-appimage"), format!("linux-{arch}")]
+}
+
+/// Acrescenta o pedaço só se o total segue dentro do teto.
+fn push_capped(body: &mut Vec<u8>, chunk: &[u8], max: u64) -> Result<(), String> {
+    if (body.len() + chunk.len()) as u64 > max {
+        return Err(format!("o download passou do teto de {max} bytes"));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// O cliente do download: conexão, parada e total com prazo.
+fn http_client(stall: Duration, total: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(format!("tyba/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(stall)
+        .timeout(total)
+}
+
+/// Baixa tudo para a memória, recusando o que passar de `max` bytes (pelo
+/// `Content-Length` antes de começar e pela contagem durante).
+async fn download(client: &reqwest::Client, url: &str, max: u64) -> Result<Vec<u8>, String> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("download: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("download: HTTP {}", response.status()));
+    }
+    if response.content_length().is_some_and(|len| len > max) {
+        return Err(format!("o download passou do teto de {max} bytes"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("download: {e}"))?
+    {
+        push_capped(&mut body, &chunk, max)?;
+    }
+    Ok(body)
+}
+
+/// Só a janela principal instala (não a de permissões nem outra qualquer).
+pub fn is_main_window(label: &str) -> bool {
+    label == "main"
+}
+
+/// O aviso quando o setup do Windows não abriu depois que o fim do app já
+/// fechou os terminais: o TYBA reinicia na versão atual.
+pub fn failed_setup_message(version: &str, error: &str) -> String {
+    format!(
+        "Não deu para abrir o instalador da versão {version} ({error}). Os terminais já tinham sido fechados; o TYBA vai reiniciar na versão atual."
+    )
+}
+
 fn current_os() -> Os {
     if cfg!(target_os = "linux") {
         Os::Linux
@@ -178,36 +331,63 @@ fn current_kind() -> InstallKind {
     }
 }
 
-/// A chave de `plugins.updater.pubkey`, se a instalação no app vale aqui.
-fn enabled_pubkey(app: &AppHandle) -> Option<String> {
-    let pubkey = app
-        .config()
+fn updater_config<'a>(app: &'a AppHandle, key: &str) -> Option<&'a serde_json::Value> {
+    app.config()
         .plugins
         .0
         .get("updater")
-        .and_then(|u| u.get("pubkey"))
+        .and_then(|u| u.get(key))
+}
+
+/// Onde a instalação no app vale: a chave e, no Linux, a AppImage conferida.
+struct Enabled {
+    pubkey: String,
+    appimage: Option<PathBuf>,
+}
+
+fn enabled(app: &AppHandle) -> Option<Enabled> {
+    let pubkey = updater_config(app, "pubkey")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .trim()
         .to_string();
-    let appimage = std::env::var_os("APPIMAGE").is_some();
+    let appimage = match std::env::current_exe() {
+        Ok(exe) => checked_appimage(
+            std::env::var_os("APPIMAGE").as_deref(),
+            std::env::var_os("APPDIR").as_deref(),
+            &exe,
+        ),
+        Err(_) => None,
+    };
     applies(
         current_os(),
         current_kind(),
-        appimage,
+        appimage.is_some(),
         crate::profile::IS_DEV,
         &pubkey,
     )
-    .then_some(pubkey)
+    .then_some(Enabled { pubkey, appimage })
+}
+
+/// O que o clique precisa para instalar: a assinatura anunciada e, no
+/// Windows, o `Update` do plugin (que abre o setup).
+struct Pending {
+    signature: String,
+    update: Option<Update>,
 }
 
 #[derive(Default)]
 struct Slot {
     snapshot: Snapshot,
-    update: Option<Update>,
+    /// Uma por download: o resultado de uma geração velha é descartado.
+    generation: u64,
+    pending: Option<Pending>,
 }
 
 static SLOT: parking_lot::Mutex<Option<Slot>> = parking_lot::Mutex::new(None);
+
+/// O fim do app já rodou (Windows, antes de abrir o setup).
+static SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
 
 fn with_slot<T>(f: impl FnOnce(&mut Slot) -> T) -> T {
     let mut guard = SLOT.lock();
@@ -251,91 +431,205 @@ fn store_cache(dir: &Path, file: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&part, file).map_err(|e| e.to_string())
 }
 
+/// Um download pronto e conferido. `bytes`: os que ainda não estão no cache.
+struct Prepared {
+    version: String,
+    pending: Pending,
+    bytes: Option<Vec<u8>>,
+}
+
+/// Começa uma geração nova se a versão não está baixando nem pronta.
+fn claim(slot: &mut Slot, version: &str) -> Option<u64> {
+    if !should_download(&slot.snapshot.state, version) {
+        return None;
+    }
+    slot.generation += 1;
+    slot.pending = None;
+    set_state(
+        slot,
+        InstallState::Downloading {
+            version: version.to_string(),
+        },
+    );
+    Some(slot.generation)
+}
+
+/// Fecha o download da geração `generation`. De uma geração velha, nada muda
+/// (nem o cache) e volta `false`. `store` grava os bytes novos no cache.
+fn finish(
+    slot: &mut Slot,
+    generation: u64,
+    notice_version: &str,
+    outcome: Result<Prepared, String>,
+    store: impl FnOnce(&str, &[u8]) -> Result<(), String>,
+) -> bool {
+    if slot.generation != generation {
+        return false;
+    }
+    let outcome = outcome.and_then(|prepared| {
+        if let Some(bytes) = &prepared.bytes {
+            store(&prepared.version, bytes)?;
+        }
+        Ok(prepared)
+    });
+    match outcome {
+        Ok(prepared) => {
+            slot.pending = Some(prepared.pending);
+            set_state(
+                slot,
+                InstallState::Ready {
+                    version: prepared.version,
+                    terminals: terminals_on_restart(current_os()),
+                },
+            );
+        }
+        Err(message) => {
+            eprintln!("[update] baixar a versão {notice_version}: {message}");
+            set_state(
+                slot,
+                InstallState::Error {
+                    version: notice_version.to_string(),
+                    message,
+                },
+            );
+        }
+    }
+    true
+}
+
 /// Chamado pelo `update_check` com a versão nova não dispensada do aviso.
 /// Fora de onde vale, não faz nada (fica o aviso). Uma vez por versão.
 pub fn start(app: &AppHandle, notice_version: &str) {
-    let Some(pubkey) = enabled_pubkey(app) else {
+    let Some(enabled) = enabled(app) else {
         return;
     };
-    let claimed = with_slot(|slot| {
-        if !should_download(&slot.snapshot.state, notice_version) {
-            return false;
-        }
-        slot.update = None;
-        set_state(
-            slot,
-            InstallState::Downloading {
-                version: notice_version.to_string(),
-            },
-        );
-        true
-    });
-    if !claimed {
+    let Some(generation) = with_slot(|slot| claim(slot, notice_version)) else {
         return;
-    }
+    };
     let app = app.clone();
     let notice_version = notice_version.to_string();
     tauri::async_runtime::spawn(async move {
-        let outcome = prepare(&app, &pubkey).await;
-        with_slot(|slot| match outcome {
-            Ok(update) => {
-                let version = update.version.clone();
-                slot.update = Some(update);
-                set_state(
-                    slot,
-                    InstallState::Ready {
-                        version,
-                        terminals: terminals_on_restart(current_os()),
-                    },
-                );
-            }
-            Err(message) => {
-                eprintln!("[update] baixar a versão {notice_version}: {message}");
-                set_state(
-                    slot,
-                    InstallState::Error {
-                        version: notice_version,
-                        message,
-                    },
-                );
-            }
+        let outcome = prepare(&app, &enabled.pubkey, &notice_version).await;
+        let current = with_slot(|slot| {
+            finish(
+                slot,
+                generation,
+                &notice_version,
+                outcome,
+                |version, bytes| {
+                    let dir = cache_dir(&app)?;
+                    store_cache(&dir, &cache_file(&dir, version)?, bytes)
+                },
+            )
         });
-        emit(&app);
+        if current {
+            emit(&app);
+        }
     });
 }
 
-async fn prepare(app: &AppHandle, pubkey: &str) -> Result<Update, String> {
+/// Windows: o `check()` do plugin, com prazo. Só roda no Windows — no Linux
+/// ele faz `setenv` de `SSL_CERT_FILE`/`SSL_CERT_DIR` com threads vivas, e
+/// os filhos herdariam um caminho que nem existe em toda distro.
+async fn plugin_check(app: &AppHandle) -> Result<Update, String> {
     let handle = app.clone();
-    let updater = app
-        .updater_builder()
-        // Windows: o plugin sai com `process::exit` logo depois de abrir o
-        // setup, sem `RunEvent::Exit` — o fim de sempre do app roda aqui.
+    app.updater_builder()
+        .timeout(CHECK_TIMEOUT)
+        // O plugin sai com `process::exit` logo depois de abrir o setup, sem
+        // `RunEvent::Exit` — o fim de sempre do app roda aqui.
         .on_before_exit(move || {
+            SHUTDOWN_RAN.store(true, Ordering::SeqCst);
             crate::shutdown_for_exit(&handle);
             handle.cleanup_before_exit();
         })
         .build()
-        .map_err(|e| e.to_string())?;
-    let update = updater
+        .map_err(|e| e.to_string())?
         .check()
         .await
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "o latest.json não traz versão mais nova".to_string())?;
+        .ok_or_else(|| "o latest.json não traz versão mais nova".to_string())
+}
+
+/// Linux: o `latest.json` lido por aqui, com prazo e teto.
+async fn fetch_release(app: &AppHandle) -> Result<Release, String> {
+    let endpoint = updater_config(app, "endpoints")
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.as_str())
+        .ok_or("sem endpoint do updater")?;
+    let client = http_client(CHECK_TIMEOUT, CHECK_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let body = download(&client, endpoint, super::MAX_BODY_BYTES as u64).await?;
+    let text = String::from_utf8(body).map_err(|_| "latest.json não é texto".to_string())?;
+    pick_release(&text, &linux_platform_keys())
+}
+
+async fn prepare(app: &AppHandle, pubkey: &str, notice_version: &str) -> Result<Prepared, String> {
     let os = current_os();
-    let dir = cache_dir(app)?;
-    let file = cache_file(&dir, &update.version)?;
+    let (release, update) = if os == Os::Windows {
+        let update = plugin_check(app).await?;
+        let release = Release {
+            version: update.version.clone(),
+            url: update.download_url.to_string(),
+            signature: update.signature.clone(),
+        };
+        (release, Some(update))
+    } else {
+        (fetch_release(app).await?, None)
+    };
+    same_version(&release.version, notice_version)?;
+    let version = notice_version.to_string();
+    let pending = Pending {
+        signature: release.signature,
+        update,
+    };
+    let file = cache_file(&cache_dir(app)?, &version)?;
     if let Ok(bytes) = std::fs::read(&file) {
-        if verify(&bytes, &update.signature, pubkey, &update.version, os).is_ok() {
-            return Ok(update);
+        if verify(&bytes, &pending.signature, pubkey, &version, os).is_ok() {
+            return Ok(Prepared {
+                version,
+                pending,
+                bytes: None,
+            });
         }
     }
-    let bytes = update
-        .download(|_, _| {}, || {})
-        .await
+    let client = http_client(DOWNLOAD_STALL, DOWNLOAD_TOTAL)
+        .build()
         .map_err(|e| e.to_string())?;
-    verify(&bytes, &update.signature, pubkey, &update.version, os)?;
-    store_cache(&dir, &file, &bytes)?;
-    Ok(update)
+    let bytes = download(&client, &release.url, MAX_PACKAGE_BYTES).await?;
+    verify(&bytes, &pending.signature, pubkey, &version, os)?;
+    Ok(Prepared {
+        version,
+        pending,
+        bytes: Some(bytes),
+    })
+}
+
+/// Troca a AppImage pelo pacote novo: escreve ao lado e renomeia por cima
+/// (o runtime em execução segue com o arquivo antigo aberto), com as mesmas
+/// permissões.
+fn replace_appimage(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let permissions = std::fs::metadata(target)
+        .map_err(|e| e.to_string())?
+        .permissions();
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("AppImage sem nome")?;
+    let part = target.with_file_name(format!(".{name}.tyba-update"));
+    let _ = std::fs::remove_file(&part);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
+        .and_then(|_| std::fs::set_permissions(&part, permissions))
+        .and_then(|_| std::fs::rename(&part, target));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// O clique em "Reiniciar". Windows: o plugin abre o setup NSIS e sai (o
@@ -349,7 +643,7 @@ pub fn install_and_restart(app: &AppHandle) -> Result<(), String> {
                 InstallState::Ready { version, .. } => version.clone(),
                 _ => String::new(),
             };
-            slot.update = None;
+            slot.pending = None;
             set_state(
                 slot,
                 InstallState::Error {
@@ -364,27 +658,58 @@ pub fn install_and_restart(app: &AppHandle) -> Result<(), String> {
 }
 
 fn install(app: &AppHandle) -> Result<(), String> {
-    let pubkey = enabled_pubkey(app).ok_or("atualização pelo app desligada aqui")?;
-    let (update, version) = with_slot(|slot| match (&slot.snapshot.state, &slot.update) {
-        (InstallState::Ready { version, .. }, Some(update)) => {
-            Some((update.clone(), version.clone()))
-        }
-        _ => None,
-    })
-    .ok_or("nenhuma atualização pronta")?;
+    let enabled = enabled(app).ok_or("atualização pelo app desligada aqui")?;
+    let (signature, update, version) =
+        with_slot(|slot| match (&slot.snapshot.state, &slot.pending) {
+            (InstallState::Ready { version, .. }, Some(pending)) => Some((
+                pending.signature.clone(),
+                pending.update.clone(),
+                version.clone(),
+            )),
+            _ => None,
+        })
+        .ok_or("nenhuma atualização pronta")?;
     let file = cache_file(&cache_dir(app)?, &version)?;
     let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-    verify(&bytes, &update.signature, &pubkey, &version, current_os())?;
-    update.install(&bytes).map_err(|e| e.to_string())?;
+    verify(&bytes, &signature, &enabled.pubkey, &version, current_os())?;
+    match update {
+        // Windows: só volta daqui se falhou.
+        Some(update) => {
+            SHUTDOWN_RAN.store(false, Ordering::SeqCst);
+            if let Err(e) = update.install(&bytes) {
+                if SHUTDOWN_RAN.load(Ordering::SeqCst) {
+                    restart_after_failed_setup(app, &version, &e.to_string());
+                }
+                return Err(e.to_string());
+            }
+        }
+        None => {
+            let target = enabled.appimage.ok_or("AppImage não conferida")?;
+            replace_appimage(&target, &bytes)?;
+        }
+    }
     app.request_restart();
     Ok(())
+}
+
+/// Windows: o fim do app já fechou os terminais e o setup não abriu. Ficar
+/// aberto sem terminais não serve: avisa e reinicia na versão atual.
+fn restart_after_failed_setup(app: &AppHandle, version: &str, error: &str) -> ! {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    eprintln!("[update] o setup da versão {version} não abriu: {error}");
+    app.dialog()
+        .message(failed_setup_message(version, error))
+        .title("Atualização")
+        .kind(MessageDialogKind::Error)
+        .blocking_show();
+    app.restart()
 }
 
 /// O dono dispensou a versão: o pacote baixado sai do disco.
 pub fn dismiss(app: &AppHandle, version: &str) {
     let dropped = with_slot(|slot| match &slot.snapshot.state {
         InstallState::Ready { version: v, .. } if v == version => {
-            slot.update = None;
+            slot.pending = None;
             set_state(slot, InstallState::None);
             true
         }
@@ -628,5 +953,320 @@ mod tests {
         assert!(!old.exists());
         assert_eq!(std::fs::read(&new).unwrap(), BYTES);
         assert!(!new.with_extension("part").exists());
+    }
+
+    #[test]
+    fn appimage_only_from_inside_its_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Tyba_2.1.0_amd64.AppImage");
+        std::fs::write(&file, b"x").unwrap();
+        let mount = Path::new("/tmp/.mount_TybaAb12");
+        let exe = mount.join("usr/bin/tyba");
+        let ok = checked_appimage(Some(file.as_os_str()), Some(mount.as_os_str()), &exe);
+        assert_eq!(ok, Some(file.clone()));
+        // Executável fora da montagem: um TYBA aberto de um shell que herdou
+        // o `APPIMAGE`/`APPDIR` de outro app.
+        assert_eq!(
+            checked_appimage(
+                Some(file.as_os_str()),
+                Some(mount.as_os_str()),
+                Path::new("/usr/bin/tyba")
+            ),
+            None
+        );
+        // Sem `APPDIR`, ou `APPDIR` que não é a montagem do runtime.
+        assert_eq!(checked_appimage(Some(file.as_os_str()), None, &exe), None);
+        let other = Path::new("/opt/tyba");
+        assert_eq!(
+            checked_appimage(
+                Some(file.as_os_str()),
+                Some(other.as_os_str()),
+                &other.join("tyba")
+            ),
+            None
+        );
+        // Sem `APPIMAGE`, relativo, com outro nome, ou inexistente.
+        assert_eq!(checked_appimage(None, Some(mount.as_os_str()), &exe), None);
+        let relative = OsStr::new("Tyba_2.1.0_amd64.AppImage");
+        assert_eq!(
+            checked_appimage(Some(relative), Some(mount.as_os_str()), &exe),
+            None
+        );
+        let bashrc = tmp.path().join(".bashrc");
+        std::fs::write(&bashrc, b"x").unwrap();
+        assert_eq!(
+            checked_appimage(Some(bashrc.as_os_str()), Some(mount.as_os_str()), &exe),
+            None
+        );
+        let missing = tmp.path().join("Outro.AppImage");
+        assert_eq!(
+            checked_appimage(Some(missing.as_os_str()), Some(mount.as_os_str()), &exe),
+            None
+        );
+        // Uma pasta com o nome certo não é arquivo comum.
+        let dir = tmp.path().join("Pasta.AppImage");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(
+            checked_appimage(Some(dir.as_os_str()), Some(mount.as_os_str()), &exe),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appimage_symlink_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("alvo");
+        std::fs::write(&target, b"x").unwrap();
+        let link = tmp.path().join("Tyba.AppImage");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mount = Path::new("/tmp/.mount_TybaAb12");
+        assert_eq!(
+            checked_appimage(
+                Some(link.as_os_str()),
+                Some(mount.as_os_str()),
+                &mount.join("tyba")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn replace_appimage_swaps_bytes_and_keeps_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Tyba_2.1.0_amd64.AppImage");
+        std::fs::write(&file, b"velho").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        replace_appimage(&file, BYTES).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), BYTES);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        // Nada fica para trás na pasta.
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn manifest_and_api_must_announce_the_same_version() {
+        assert_eq!(same_version("2.2.0", "2.2.0"), Ok(()));
+        assert_eq!(same_version("v2.2.0", "2.2.0"), Ok(()));
+        let err = same_version("2.2.1", "2.2.0").unwrap_err();
+        assert!(err.contains("2.2.1") && err.contains("2.2.0"), "{err}");
+        assert!(same_version("2.1.0", "2.2.0").is_err());
+        assert!(same_version("lixo", "2.2.0").is_err());
+        assert!(same_version("2.2.0-rc1", "2.2.0").is_err());
+    }
+
+    #[test]
+    fn picks_the_platform_in_the_plugin_order() {
+        let keys = vec![
+            "linux-x86_64-appimage".to_string(),
+            "linux-x86_64".to_string(),
+        ];
+        let json = r#"{"version":"2.2.0","platforms":{
+            "linux-x86_64":{"url":"https://example.test/a.AppImage","signature":"sig-a"},
+            "windows-x86_64":{"url":"https://example.test/b.exe","signature":"sig-b"}}}"#;
+        assert_eq!(
+            pick_release(json, &keys).unwrap(),
+            Release {
+                version: "2.2.0".into(),
+                url: "https://example.test/a.AppImage".into(),
+                signature: "sig-a".into(),
+            }
+        );
+        let specific = r#"{"version":"2.2.0","platforms":{
+            "linux-x86_64":{"url":"https://example.test/a","signature":"a"},
+            "linux-x86_64-appimage":{"url":"https://example.test/b","signature":"b"}}}"#;
+        assert_eq!(pick_release(specific, &keys).unwrap().signature, "b");
+        assert!(pick_release(r#"{"version":"2.2.0","platforms":{}}"#, &keys).is_err());
+        assert!(pick_release("<html>", &keys).is_err());
+    }
+
+    fn prepared(version: &str) -> Prepared {
+        Prepared {
+            version: version.into(),
+            pending: Pending {
+                signature: format!("sig-{version}"),
+                update: None,
+            },
+            bytes: Some(version.as_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn an_old_generation_never_overwrites_a_newer_download() {
+        let mut slot = Slot::default();
+        let old = claim(&mut slot, "2.2.0").unwrap();
+        // Mesma versão baixando: não começa outra.
+        assert_eq!(claim(&mut slot, "2.2.0"), None);
+        let new = claim(&mut slot, "2.2.1").unwrap();
+        assert!(new > old);
+        let mut stored = Vec::new();
+        assert!(finish(
+            &mut slot,
+            new,
+            "2.2.1",
+            Ok(prepared("2.2.1")),
+            |v, _| {
+                stored.push(v.to_string());
+                Ok(())
+            }
+        ));
+        let ready = slot.snapshot.clone();
+        // O download velho e lento termina depois: descartado, cache intacto.
+        assert!(!finish(
+            &mut slot,
+            old,
+            "2.2.0",
+            Ok(prepared("2.2.0")),
+            |v, _| {
+                stored.push(v.to_string());
+                Ok(())
+            }
+        ));
+        assert!(!finish(
+            &mut slot,
+            old,
+            "2.2.0",
+            Err("rede".into()),
+            |_, _| Ok(())
+        ));
+        assert_eq!(stored, vec!["2.2.1".to_string()]);
+        assert_eq!(slot.snapshot, ready);
+        assert!(matches!(
+            &slot.snapshot.state,
+            InstallState::Ready { version, .. } if version == "2.2.1"
+        ));
+        assert_eq!(slot.pending.as_ref().unwrap().signature, "sig-2.2.1");
+    }
+
+    #[test]
+    fn a_failed_store_turns_into_an_error() {
+        let mut slot = Slot::default();
+        let generation = claim(&mut slot, "2.2.0").unwrap();
+        assert!(finish(
+            &mut slot,
+            generation,
+            "2.2.0",
+            Ok(prepared("2.2.0")),
+            |_, _| { Err("disco cheio".into()) }
+        ));
+        assert!(matches!(
+            &slot.snapshot.state,
+            InstallState::Error { version, message } if version == "2.2.0" && message == "disco cheio"
+        ));
+        assert!(slot.pending.is_none());
+    }
+
+    #[test]
+    fn download_is_capped() {
+        let mut body = Vec::new();
+        push_capped(&mut body, b"12345", 8).unwrap();
+        push_capped(&mut body, b"678", 8).unwrap();
+        assert!(push_capped(&mut body, b"9", 8).is_err());
+        assert_eq!(body, b"12345678");
+    }
+
+    /// Um servidor HTTP de um pedido só, em 127.0.0.1, que responde `head` +
+    /// `body` e depois fica parado (`hold`) sem fechar.
+    fn serve_once(head: &'static str, body: &'static [u8], hold: Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+                std::thread::sleep(hold);
+            }
+        });
+        format!("http://{addr}/pacote")
+    }
+
+    fn test_client(stall: Duration) -> reqwest::Client {
+        http_client(stall, Duration::from_secs(10))
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn download_reads_a_small_package() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n",
+            b"tyba fixture",
+            Duration::ZERO,
+        );
+        let bytes = download(&test_client(Duration::from_secs(5)), &url, 100)
+            .await
+            .unwrap();
+        assert_eq!(bytes, BYTES);
+    }
+
+    #[tokio::test]
+    async fn download_refuses_an_announced_size_over_the_cap() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n",
+            b"tyba fixture",
+            Duration::ZERO,
+        );
+        let err = download(&test_client(Duration::from_secs(5)), &url, 8)
+            .await
+            .unwrap_err();
+        assert!(err.contains("teto"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_refuses_an_unannounced_body_over_the_cap() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+            b"tyba fixture",
+            Duration::ZERO,
+        );
+        let err = download(&test_client(Duration::from_secs(5)), &url, 8)
+            .await
+            .unwrap_err();
+        assert!(err.contains("teto"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_turns_into_an_error() {
+        // Promete 100 bytes, manda 12 e para.
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+            b"tyba fixture",
+            Duration::from_secs(5),
+        );
+        let started = std::time::Instant::now();
+        let result = download(&test_client(Duration::from_millis(300)), &url, 1000).await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn only_the_main_window_installs() {
+        assert!(is_main_window("main"));
+        assert!(!is_main_window("permission-helper"));
+        assert!(!is_main_window("settings"));
+        assert!(!is_main_window(""));
+    }
+
+    #[test]
+    fn failed_setup_says_the_terminals_were_closed() {
+        let message = failed_setup_message("2.2.0", "acesso negado");
+        assert!(message.contains("2.2.0"));
+        assert!(message.contains("acesso negado"));
+        assert!(message.contains("terminais já tinham sido fechados"));
+        assert!(message.contains("reiniciar"));
     }
 }

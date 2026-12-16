@@ -8580,9 +8580,13 @@ fn update_dismiss(
     update::dismiss(&state.store, &version)
 }
 
-/// Só o clique em "Reiniciar" do toast chega aqui: nada instala sozinho.
+/// Só o clique em "Reiniciar" do toast chega aqui: nada instala sozinho. E só
+/// da janela principal (não da de permissões nem de outra).
 #[tauri::command]
-async fn update_install_and_restart(app: AppHandle) -> Result<(), String> {
+async fn update_install_and_restart(app: AppHandle, window: tauri::Window) -> Result<(), String> {
+    if !update::install::is_main_window(window.label()) {
+        return Err("só a janela principal instala a atualização".into());
+    }
     tauri::async_runtime::spawn_blocking(move || update::install::install_and_restart(&app))
         .await
         .map_err(|e| e.to_string())?
