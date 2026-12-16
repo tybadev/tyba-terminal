@@ -79,6 +79,9 @@ export const state = {
   snapshots: [] as RepoSnapshot[],
   /** Perfis (quadro Perfis): só nos cenários que pedem; nos outros, nenhum. */
   profiles: [] as AccountProfileView[],
+  /** Perfil na sessão: o que roda no pane ao trocar de perfil (a confirmação
+   *  da prancha 7); nulo, reabre direto. */
+  profileRunning: null as string | null,
 };
 
 // Quadro Perfis: dados fictícios do próprio quadro (Acme e Pessoal).
@@ -440,7 +443,13 @@ const handlers: Record<string, Handler> = {
   update_check: () => null,
   config_warnings: () => [],
   list_hosts: () => HOSTS,
+  // T4g: ninguém do tailnet aqui (sem a lista, o app caía no boot).
+  tailnet_here: () => [],
   list_account_profiles: () => state.profiles,
+  set_session_profile: ({ force }) =>
+    state.profileRunning && !force
+      ? { outcome: "needs_confirm", running: state.profileRunning }
+      : { outcome: "unchanged" },
   account_profile_status: ({ id }) => PROFILE_STATUS[String(id)],
   account_profile_public_key: () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE Acme (TYBA)",
   // ⌘T: a pasta padrão do preview pega o Acme; a pessoal, nenhum.
@@ -812,8 +821,11 @@ export function setup(opts: {
   notifications?: typeof NOTIFICATIONS;
   /** Perfis do quadro Perfis (Acme e Pessoal). */
   profiles?: boolean;
+  /** O processo que roda no pane ao trocar de perfil (prancha 7). */
+  profileRunning?: string;
 }): void {
   if (opts.profiles) state.profiles = PREVIEW_PROFILES;
+  if (opts.profileRunning) state.profileRunning = opts.profileRunning;
   if (opts.remoteElsewhere) REMOTE_ELSEWHERE.push(...opts.remoteElsewhere);
   if (opts.notifications) NOTIFICATIONS.unshift(...opts.notifications);
   if (opts.remoteDaemons) Object.assign(REMOTE_DAEMON_STATES, opts.remoteDaemons);

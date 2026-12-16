@@ -447,6 +447,8 @@ import {
   endPreviousSession,
   onPreviousVersionChanged,
   reopenShellTab,
+  setSessionProfile,
+  type ProfileMode,
 } from "./lib/ipc";
 import { useDaemonLabels } from "./lib/daemonLabels";
 import { bootFailureTitleKey } from "./lib/bootFailure";
@@ -457,8 +459,17 @@ import {
   withoutResolved,
 } from "./lib/approvalPanel";
 import { basename } from "@/lib/utils";
-import { accountProfileLogin, type AccountProfileView, type ProfileAccount } from "./lib/accountProfile";
-import { firstProfile, loginAccountKey, profileStartDir } from "./lib/accountProfileView";
+import {
+  accountProfileLogin,
+  listAccountProfiles,
+  onAccountProfilesChanged,
+  resolveAccountProfiles,
+  type AccountProfileView,
+  type ProfileAccount,
+  type ProfileRef,
+} from "./lib/accountProfile";
+import { loginAccountKey, profileStartDir } from "./lib/accountProfileView";
+import { hintKey, profileHint, sessionProfileView, tabProfileSession } from "./lib/profileMode";
 import { ProfileChip } from "./components/ProfileChip";
 import {
   SESSION_FILTER_KEYS,
@@ -1175,6 +1186,9 @@ export default function App() {
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionIsolate, setNewSessionIsolate] = useState(false);
   const [worktreeDir, setWorktreeDir] = useState<string | null>(null);
+  // O modo de perfil escolhido no ⌘T antes de "Isolar em git worktree": vai
+  // até a sessão do worktree.
+  const [worktreeProfileMode, setWorktreeProfileMode] = useState<ProfileMode | undefined>(undefined);
   const [worktreeDefault, setWorktreeDefault] = useState(false);
   const [focusHud, setFocusHud] = useState(false);
   const [launchConfigs, setLaunchConfigs] = useState<LaunchConfig[]>([]);
@@ -4319,6 +4333,7 @@ export default function App() {
       group?: string | null,
       worktreeTask?: string,
       shell?: string,
+      profileMode?: ProfileMode,
     ) => {
       const session = await createSession({
         kind: { type: "shell" },
@@ -4327,6 +4342,7 @@ export default function App() {
         rows: 30,
         worktree_task: worktreeTask,
         shell,
+        profile_mode: profileMode,
       });
       setSessions((prev) => upsertSession(prev, session));
       try {
@@ -4424,6 +4440,68 @@ export default function App() {
       },
     }),
     [newSession, t],
+  );
+
+  // Perfil na sessão (quadro PerfilNaSessao): a lista de perfis, para o menu
+  // do ponto da aba e para dizer "perfil removido". Nula até chegar.
+  const [accountProfiles, setAccountProfiles] = useState<ProfileRef[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      void listAccountProfiles()
+        .then((list) => {
+          if (alive) setAccountProfiles(list.map(({ id, name, color }) => ({ id, name, color })));
+        })
+        .catch(() => {});
+    load();
+    const un = onAccountProfilesChanged(load);
+    return () => {
+      alive = false;
+      void un.then((f) => f());
+    };
+  }, []);
+  // "Dispensar" da faixa do shell sem integração: aquela pasta naquele pane.
+  // Só estado de tela.
+  const [dismissedHints, setDismissedHints] = useState<ReadonlySet<string>>(() => new Set());
+
+  /** Troca o perfil de uma aba de shell. O core decide se reabre, se não muda
+   *  nada ou se precisa confirmar (algo rodando); aqui só se pergunta e se
+   *  foca a sessão nova. */
+  const switchSessionProfile = useCallback(
+    async (id: SessionId, mode: ProfileMode) => {
+      const location = findSessionLocation(layoutRef.current.workspaces, id);
+      try {
+        let outcome = await setSessionProfile(id, mode);
+        if (outcome.outcome === "needs_confirm") {
+          let name = t("profileDefault");
+          if (mode.mode === "manual" && mode.id) {
+            name = accountProfiles?.find((p) => p.id === mode.id)?.name ?? name;
+          } else if (mode.mode === "auto") {
+            const cwd = sessionCwds[id]?.cwd;
+            const [ref] = cwd ? await resolveAccountProfiles([cwd]).catch(() => [null]) : [null];
+            if (ref) name = ref.name;
+          }
+          const ok = await requestConfirm({
+            title: t("profileReopenTitle", { name }),
+            detail: t("profileReopenBody", { name, running: outcome.running }),
+            confirmLabel: t("profileReopenConfirm", { name }),
+            destructive: true,
+          });
+          if (!ok) return;
+          outcome = await setSessionProfile(id, mode, true);
+        }
+        if (outcome.outcome === "reopened") {
+          await refreshSessions();
+          if (location) {
+            void activateWorkspace(location.workspaceId);
+            void activateTab(location.tabId);
+          }
+        }
+      } catch (e) {
+        toastError(t("profileSwitchFailed"), translateError(e, t));
+      }
+    },
+    [accountProfiles, refreshSessions, sessionCwds, t],
   );
 
   /** `replace`: o shell do `ssh` digitado que a sessão integrada substitui. */
@@ -4795,6 +4873,7 @@ export default function App() {
       group: string | null | undefined,
       prompt: string,
       runner: AgentRunnerId = "claude_code",
+      profileMode?: ProfileMode,
     ) => {
       const readyEarly = new Set<string>();
       let onEarlyReady: ((id: string) => void) | null = null;
@@ -4816,7 +4895,7 @@ export default function App() {
       let session: Session;
       try {
         session = await createSession(
-          buildAgentSessionOpts({ cwd, task: name, runner }),
+          buildAgentSessionOpts({ cwd, task: name, runner, profileMode }),
         );
       } catch (e) {
         disposeEarly();
@@ -7087,8 +7166,23 @@ export default function App() {
     );
     const ports = workspacePorts(sessionPorts, workspaceSessions);
     const portsChip = chipText(ports);
-    // Perfis (P4): a etiqueta do perfil na linha de estado.
-    const wsProfile = isConfig || isWtView ? null : firstProfile(workspaceSessions, sessionById);
+    // Perfis (P4): a etiqueta do perfil na linha de estado; fixado leva o
+    // pino, e fixado num perfil removido diz o que vale (PerfilNaSessao 11).
+    const wsProfileOf = isConfig || isWtView ? null : tabProfileSession([...workspaceSessions], sessionById);
+    const wsProfileView = wsProfileOf ? sessionProfileView(wsProfileOf.session, accountProfiles) : null;
+    const wsProfile =
+      wsProfileView?.kind === "gone" ? (
+        <span className="shrink-0 text-tyba-text-faint" title={t("profileRemovedUsingDefault")}>
+          {t("profileRemovedUsingDefault")}
+        </span>
+      ) : wsProfileView && (wsProfileView.kind === "pinned" || wsProfileView.kind === "auto") && wsProfileView.profile ? (
+        <ProfileChip
+          name={wsProfileView.profile.name}
+          color={wsProfileView.profile.color}
+          small
+          pinned={wsProfileView.kind === "pinned"}
+        />
+      ) : null;
     // T4g: o aparelho do tailnet numa sessão daqui, como etiqueta azul.
     const wsVisitors =
       isConfig || isWtView
@@ -7191,7 +7285,7 @@ export default function App() {
               )}
               {!isConfig && !isWtView && (agentLine || runningCmd || branch || showDetails || wsProfile || wsVisitor) && (
                 <span className="flex w-full min-w-0 items-center gap-1.5 font-mono text-[10.5px] font-medium leading-4">
-                  {wsProfile && <ProfileChip name={wsProfile.name} color={wsProfile.color} small />}
+                  {wsProfile}
                   {wsVisitor && (
                     <span className="inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded-[5px] bg-tyba-blue/12 px-1.5 text-tyba-blue">
                       <Laptop size={11} className="shrink-0" />
@@ -7772,6 +7866,18 @@ export default function App() {
                 ? { name: s.profile.name, onBack: openProfileSettings }
                 : null
             }
+            profileHint={(() => {
+              const cwd = sessionCwds[s.id]?.cwd ?? null;
+              const hint = bare ? null : profileHint(s, cwd, accountProfiles ?? [], dismissedHints);
+              return hint
+                ? {
+                    name: hint.name,
+                    onReopen: () => void switchSessionProfile(s.id, { mode: "auto" }),
+                    onDismiss: () =>
+                      setDismissedHints((prev) => new Set(prev).add(hintKey(s.id, cwd))),
+                  }
+                : null;
+            })()}
             knownHostsCommand={
               sshHostId ? knownHostsCommandFor(sshHostId) : null
             }
@@ -7979,7 +8085,14 @@ export default function App() {
               key={`${s.id}:line`}
               sessionId={s.id}
               cwd={cwdKeyOf(s.id)}
-              profile={s.profile ?? null}
+              {...(() => {
+                // Perfil na sessão: fixado leva o pino; fixado num perfil
+                // removido vale o Padrão, sem etiqueta.
+                const view = sessionProfileView(s, accountProfiles);
+                return view.kind === "pinned"
+                  ? { profile: view.profile, profilePinned: true }
+                  : { profile: view.kind === "auto" ? view.profile : null };
+              })()}
               program={programName(
                 sessionCommands[s.id]?.command,
               )}
@@ -8277,18 +8390,20 @@ export default function App() {
         }}
         isolate={newSessionIsolate}
         onIsolateChange={setNewSessionIsolate}
-        onCreate={(cwd, name, isolate, shell) => {
+        onCreate={(cwd, name, isolate, shell, profileMode) => {
           if (isolate && cwd) {
+            setWorktreeProfileMode(profileMode);
             setWorktreeDir(cwd);
             return;
           }
-          void newSession(cwd, name, pendingGroup, undefined, shell ?? undefined);
+          void newSession(cwd, name, pendingGroup, undefined, shell ?? undefined, profileMode);
         }}
       />
       <WorktreeCreateDialog
         dir={worktreeDir}
         onClose={() => {
           setWorktreeDir(null);
+          setWorktreeProfileMode(undefined);
           setPendingGroup(null);
         }}
         onCreate={async (task, agent) => {
@@ -8301,12 +8416,14 @@ export default function App() {
                 pendingGroup,
                 agent.prompt,
                 agent.runner,
+                worktreeProfileMode,
               );
             } else {
-              await newSession(dir, task, pendingGroup, task);
+              await newSession(dir, task, pendingGroup, task, undefined, worktreeProfileMode);
             }
           }
           setWorktreeDir(null);
+          setWorktreeProfileMode(undefined);
           setPendingGroup(null);
         }}
       />
@@ -8409,6 +8526,9 @@ export default function App() {
                   }
                   hostColors={hostColors}
                   onDetach={(id) => void detachRemote(id)}
+                  profiles={accountProfiles}
+                  onPickProfile={(id, mode) => void switchSessionProfile(id, mode)}
+                  onManageProfiles={openProfileSettings}
                   tabs={activeWorkspace.tabs}
                   activeTab={activeWorkspace.active_tab}
                   sessions={sessions}

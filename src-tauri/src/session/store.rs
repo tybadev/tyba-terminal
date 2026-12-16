@@ -28,7 +28,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     ssh_logged_in INTEGER NOT NULL DEFAULT 0,
     ssh_integration TEXT,
     profile TEXT,
-    login_for TEXT
+    login_for TEXT,
+    profile_mode TEXT,
+    follows_cd INTEGER NOT NULL DEFAULT 0,
+    profile_born_in TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -666,6 +669,13 @@ pub enum StoreError {
 ///     perfil de conta em que a sessão nasceu e a conta da aba de login.
 ///     Nascem vazias: sessão de antes não tem perfil. Conferido em
 ///     2026-12-11: nenhuma branch remota usava 16.
+/// 17 — `sessions.profile_mode` entra (perfil na sessão, v2.1.2): o JSON do
+///     [`crate::session::ProfileMode`]. NULL vale Automático, salvo a aba de
+///     login, que sempre foi fixa ([`legacy_profile_mode`]). Junto,
+///     `sessions.follows_cd` (o shell nasceu com o gancho que segue o `cd`) e
+///     `sessions.profile_born_in` (o perfil do spawn): o shell religado do
+///     daemon depois de reabrir o app continua seguindo o `cd`. Conferido em
+///     2026-12-15: nenhuma branch remota usava 17.
 ///
 /// Degrau próprio para cada um, e nunca linha nova na [`BASELINE_COLUMNS`]: a
 /// base só roda em banco na versão 0, então quem já subiu de versão nunca mais
@@ -677,7 +687,7 @@ pub enum StoreError {
 /// `from >= SCHEMA_VERSION` antes de olhar degrau nenhum. O teste discriminante
 /// de cada um passa isolado, porque simula o banco na versão anterior, que é
 /// justamente o caso em que ambos rodam.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 /// Colunas da versão 1, na ordem em que nasceram. Guardadas por `table_info` em
 /// vez de tentadas às cegas porque os três estados possíveis convergem aqui: o
@@ -907,6 +917,24 @@ fn migrate_profile_columns(conn: &Connection) -> Result<(), StoreError> {
             let _ = conn.execute_batch("ROLLBACK");
             return Err(e);
         }
+    }
+    Ok(())
+}
+
+/// Degrau 17: o modo de perfil da sessão (NULL = Automático), o gancho e o
+/// perfil de nascimento. Nascem vazios: sessão de antes não tem gancho.
+fn migrate_profile_mode_column(conn: &Connection) -> Result<(), StoreError> {
+    if !has_column(conn, "sessions", "profile_mode")? {
+        conn.execute("ALTER TABLE sessions ADD COLUMN profile_mode TEXT", [])?;
+    }
+    if !has_column(conn, "sessions", "follows_cd")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN follows_cd INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_column(conn, "sessions", "profile_born_in")? {
+        conn.execute("ALTER TABLE sessions ADD COLUMN profile_born_in TEXT", [])?;
     }
     Ok(())
 }
@@ -1355,6 +1383,18 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
         true
     };
 
+    let profile_mode_applied = if from < 17 {
+        match migrate_profile_mode_column(conn) {
+            Ok(()) => true,
+            Err(e) => {
+                skipped.push(format!("sessions.profile_mode (degrau 17): {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
     let reached = match (
         baseline_applied,
         scrollback_applied,
@@ -1371,8 +1411,10 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
         launch_slot_options_applied,
         orbit_tables_applied,
         profile_columns_applied,
+        profile_mode_applied,
     ) {
         (
+            true,
             true,
             true,
             true,
@@ -1404,7 +1446,26 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
             true,
             true,
             true,
+            true,
             false,
+        ) => 16,
+        (
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            _,
         ) => 15,
         (
             true,
@@ -1422,20 +1483,38 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
             true,
             false,
             _,
+            _,
         ) => 14,
-        (true, true, true, true, true, true, true, true, true, true, true, true, false, _, _) => 13,
-        (true, true, true, true, true, true, true, true, true, true, true, false, _, _, _) => 12,
-        (true, true, true, true, true, true, true, true, true, true, false, _, _, _, _) => 11,
-        (true, true, true, true, true, true, true, true, true, false, _, _, _, _, _) => 10,
-        (true, true, true, true, true, true, true, true, false, _, _, _, _, _, _) => 9,
-        (true, true, true, true, true, true, true, false, _, _, _, _, _, _, _) => 8,
-        (true, true, true, true, true, true, false, _, _, _, _, _, _, _, _) => 7,
-        (true, true, true, true, true, false, _, _, _, _, _, _, _, _, _) => 5,
-        (true, true, true, true, false, _, _, _, _, _, _, _, _, _, _) => 4,
-        (true, true, true, false, _, _, _, _, _, _, _, _, _, _, _) => 3,
-        (true, true, false, _, _, _, _, _, _, _, _, _, _, _, _) => 2,
-        (true, false, _, _, _, _, _, _, _, _, _, _, _, _, _) => 1,
-        (false, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => from,
+        (
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            _,
+            _,
+            _,
+        ) => 13,
+        (true, true, true, true, true, true, true, true, true, true, true, false, _, _, _, _) => 12,
+        (true, true, true, true, true, true, true, true, true, true, false, _, _, _, _, _) => 11,
+        (true, true, true, true, true, true, true, true, true, false, _, _, _, _, _, _) => 10,
+        (true, true, true, true, true, true, true, true, false, _, _, _, _, _, _, _) => 9,
+        (true, true, true, true, true, true, true, false, _, _, _, _, _, _, _, _) => 8,
+        (true, true, true, true, true, true, false, _, _, _, _, _, _, _, _, _) => 7,
+        (true, true, true, true, true, false, _, _, _, _, _, _, _, _, _, _) => 5,
+        (true, true, true, true, false, _, _, _, _, _, _, _, _, _, _, _) => 4,
+        (true, true, true, false, _, _, _, _, _, _, _, _, _, _, _, _) => 3,
+        (true, true, false, _, _, _, _, _, _, _, _, _, _, _, _, _) => 2,
+        (true, false, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 1,
+        (false, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => from,
     };
     if reached > from {
         conn.pragma_update(None, "user_version", reached)?;
@@ -1839,16 +1918,18 @@ impl Store {
             Some(p) => Some(serde_json::to_string(p)?),
             None => None,
         };
+        let profile_mode = serde_json::to_string(&s.profile_mode)?;
 
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO sessions (id, kind, title, repo_root, worktree, status, created_at, cwd,
                                    agent_conversation_id, agent_conversation_cwd, profile,
-                                   login_for)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                   login_for, profile_mode, follows_cd, profile_born_in)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 kind = ?2, title = ?3, repo_root = ?4, worktree = ?5, status = ?6, cwd = ?8,
-                profile = ?11, login_for = ?12,
+                profile = ?11, login_for = ?12, profile_mode = ?13, follows_cd = ?14,
+                profile_born_in = ?15,
                 -- Nunca apaga um id já gravado: o upsert corre a cada troca de
                 -- status, e a `Session` em memória pode ainda não ter lido o
                 -- transcript. Quem esquece a conversa é o descarte da sessão.
@@ -1872,6 +1953,9 @@ impl Store {
                 conversation_cwd,
                 profile,
                 s.login_for,
+                profile_mode,
+                s.follows_cd,
+                s.profile_born_in,
             ],
         )?;
         Ok(())
@@ -4560,7 +4644,8 @@ impl Store {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, kind, title, repo_root, worktree, status, created_at, cwd,
-                    agent_conversation_id, agent_conversation_cwd, profile, login_for
+                    agent_conversation_id, agent_conversation_cwd, profile, login_for,
+                    profile_mode, follows_cd, profile_born_in
              FROM sessions ORDER BY created_at",
         )?;
         let raw = stmt
@@ -4578,6 +4663,9 @@ impl Store {
                     agent_conversation_cwd: row.get(9)?,
                     profile: row.get(10)?,
                     login_for: row.get(11)?,
+                    profile_mode: row.get(12)?,
+                    follows_cd: row.get(13)?,
+                    profile_born_in: row.get(14)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -5085,6 +5173,25 @@ struct RawSession {
     agent_conversation_cwd: Option<String>,
     profile: Option<String>,
     login_for: Option<String>,
+    profile_mode: Option<String>,
+    follows_cd: bool,
+    profile_born_in: Option<String>,
+}
+
+/// O modo de uma linha sem `profile_mode` (gravada antes do degrau 17, ou
+/// ilegível): Automático, salvo a aba de login, que sempre nasceu fixa no
+/// perfil dela — em Automático, a pasta de login não casaria com perfil
+/// nenhum e a aba restaurada perderia a conta.
+fn legacy_profile_mode(
+    profile: Option<&crate::account_profile::ProfileRef>,
+    login_for: Option<&str>,
+) -> crate::session::ProfileMode {
+    match (profile, login_for) {
+        (Some(p), Some(_)) => crate::session::ProfileMode::Manual {
+            id: Some(p.id.clone()),
+        },
+        _ => crate::session::ProfileMode::Auto,
+    }
 }
 
 impl RawSession {
@@ -5105,6 +5212,10 @@ impl RawSession {
             .as_ref()
             .and(self.agent_conversation_cwd)
             .map(PathBuf::from);
+        // Marca que não lê (banco editado, formato futuro) some, não
+        // derruba a sessão. O mesmo vale para o modo.
+        let profile: Option<crate::account_profile::ProfileRef> =
+            self.profile.and_then(|p| serde_json::from_str(&p).ok());
 
         Ok(Session {
             id: SessionId::parse_str(&self.id)?,
@@ -5140,10 +5251,17 @@ impl RawSession {
             shell_resume_offer: false,
             epoch: 0,
             agent_conversation_cwd: conversation_cwd,
-            // Marca que não lê (banco editado, formato futuro) some, não
-            // derruba a sessão.
-            profile: self.profile.and_then(|p| serde_json::from_str(&p).ok()),
+            profile: profile.clone(),
+            profile_mode: self
+                .profile_mode
+                .and_then(|m| serde_json::from_str(&m).ok())
+                .unwrap_or_else(|| {
+                    legacy_profile_mode(profile.as_ref(), self.login_for.as_deref())
+                }),
             login_for: self.login_for,
+            profile_hint: None,
+            follows_cd: self.follows_cd,
+            profile_born_in: self.profile_born_in,
             owner: Default::default(),
         })
     }
@@ -5292,6 +5410,10 @@ mod tests {
             agent_conversation_cwd: None,
             profile: None,
             login_for: None,
+            profile_mode: Default::default(),
+            profile_hint: None,
+            follows_cd: false,
+            profile_born_in: None,
             owner: Default::default(),
         }
     }
@@ -5351,6 +5473,120 @@ mod tests {
         assert_eq!(
             store.load_sessions().unwrap()[0].login_for.as_deref(),
             Some("claude")
+        );
+    }
+
+    /// O modo de perfil volta com a sessão, nos três formatos.
+    #[test]
+    fn session_profile_mode_round_trip() {
+        use crate::session::ProfileMode;
+        let store = Store::open_in_memory().unwrap();
+        for mode in [
+            ProfileMode::Auto,
+            ProfileMode::Manual {
+                id: Some("acme".into()),
+            },
+            ProfileMode::Manual { id: None },
+        ] {
+            let mut s = sample("zsh");
+            s.profile_mode = mode.clone();
+            store.upsert_session(&s).unwrap();
+            let loaded = store.load_sessions().unwrap();
+            let got = loaded.iter().find(|l| l.id == s.id).unwrap();
+            assert_eq!(got.profile_mode, mode);
+        }
+        // Trocar o modo regrava a linha.
+        let mut s = sample("zsh");
+        store.upsert_session(&s).unwrap();
+        s.profile_mode = ProfileMode::Manual { id: None };
+        store.upsert_session(&s).unwrap();
+        let loaded = store.load_sessions().unwrap();
+        assert_eq!(
+            loaded.iter().find(|l| l.id == s.id).unwrap().profile_mode,
+            ProfileMode::Manual { id: None }
+        );
+        // O gancho e o perfil de nascimento voltam do banco.
+        s.follows_cd = true;
+        s.profile_born_in = Some("acme".into());
+        store.upsert_session(&s).unwrap();
+        let back = store.load_sessions().unwrap();
+        let got = back.iter().find(|l| l.id == s.id).unwrap();
+        assert!(got.follows_cd);
+        assert_eq!(got.profile_born_in.as_deref(), Some("acme"));
+    }
+
+    /// Banco na 16 ganha `profile_mode` no degrau 17. As linhas que já
+    /// existiam voltam Automáticas, salvo a aba de login, que era fixa.
+    #[test]
+    fn step_17_adds_the_profile_mode_column() {
+        use crate::session::ProfileMode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let (plain, login) = (sample("zsh"), sample("acme · gh"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions DROP COLUMN profile_mode;
+                 ALTER TABLE sessions DROP COLUMN follows_cd;
+                 ALTER TABLE sessions DROP COLUMN profile_born_in;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 16).unwrap();
+            let profile = r#"{"id":"acme","name":"Acme","color":"violet"}"#;
+            for (s, login_for) in [(&plain, None), (&login, Some("gh"))] {
+                conn.execute(
+                    "INSERT INTO sessions (id, kind, title, status, created_at, profile, login_for)
+                     VALUES (?1, '{\"type\":\"shell\"}', ?2, '{\"state\":\"running\"}', ?3, ?4, ?5)",
+                    params![s.id.to_string(), s.title, s.created_at.to_rfc3339(), profile, login_for],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert!(store.degraded().is_none());
+        assert!(column_exists(&store, "sessions", "profile_mode"));
+        assert!(column_exists(&store, "sessions", "follows_cd"));
+        assert!(column_exists(&store, "sessions", "profile_born_in"));
+        assert!(store
+            .load_sessions()
+            .unwrap()
+            .iter()
+            .all(|s| !s.follows_cd && s.profile_born_in.is_none()));
+        let loaded = store.load_sessions().unwrap();
+        let mode = |id| {
+            loaded
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .profile_mode
+                .clone()
+        };
+        assert_eq!(mode(plain.id), ProfileMode::Auto);
+        assert_eq!(
+            mode(login.id),
+            ProfileMode::Manual {
+                id: Some("acme".into())
+            }
+        );
+        // Modo ilegível (banco editado à mão) vale o de antes do degrau.
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE sessions SET profile_mode = '{\"mode\":\"x\"}' WHERE id = ?1",
+                params![plain.id.to_string()],
+            )
+            .unwrap();
+        let loaded = store.load_sessions().unwrap();
+        assert_eq!(
+            loaded
+                .iter()
+                .find(|s| s.id == plain.id)
+                .unwrap()
+                .profile_mode,
+            ProfileMode::Auto
         );
     }
 
@@ -5886,6 +6122,7 @@ mod tests {
         (12, "sessions", "agent_conversation_cwd"),
         (14, "launch_config_slot", "model"),
         (16, "sessions", "profile"),
+        (17, "sessions", "profile_mode"),
     ];
 
     /// Colunas que nascem num degrau que já tem linha em [`STEP_COLUMNS`]. Lista
@@ -5899,6 +6136,8 @@ mod tests {
         (10, "approval_history", "status"),
         (14, "launch_config_slot", "run_on_open"),
         (16, "sessions", "login_for"),
+        (17, "sessions", "follows_cd"),
+        (17, "sessions", "profile_born_in"),
     ];
 
     /// Degraus que nascem uma TABELA em vez de uma coluna, e em qual número.

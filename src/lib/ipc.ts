@@ -167,11 +167,24 @@ export interface Session {
    * de uma de host desanexada). Só ela deixa a tela trocar o "encerrada"
    * pelo vivo. */
   epoch?: number;
-  /** Perfis: o perfil com que a sessão nasceu (não troca). Gravado no store. */
+  /** Perfis: o perfil efetivo da sessão (o que o env do processo tem agora).
+   * Gravado no store. */
   profile?: ProfileRef | null;
+  /** Perfis: como a sessão escolhe o perfil (Automático ou fixo). Gravado no
+   * store; o split, o restore e o reabrir herdam o modo. */
+  profile_mode?: ProfileMode;
+  /** Perfis: o perfil que a pasta pediria quando difere do efetivo e a
+   * sessão não troca sozinha (Automático sem o gancho do shell, como o fish).
+   * `{ id }` para um perfil, `{ default: true }` para o Padrão, `null` sem
+   * dica. Só em memória no core. */
+  profile_hint?: { id: string } | { default: true } | null;
   /** Perfis: a conta que esta aba de login entra ("claude", "codex", "gh"). */
   login_for?: string | null;
 }
+
+/** Espelha `session::ProfileMode`. `manual` com `id: null` é o "Padrão":
+ * fixo em nenhum perfil. */
+export type ProfileMode = { mode: "auto" } | { mode: "manual"; id: string | null };
 
 export interface RateWindow {
   pct: number;
@@ -212,6 +225,10 @@ export interface CreateSessionOpts {
   /** "Comando do agente" das Configurações, cru: o core divide em argv (sem
    * shell) e valida os argumentos. */
   agent_command?: string;
+  /** Modo de perfil da sessão nova. Ausente: o da sessão de origem no split,
+   * senão Automático. Perfil fixo que não existe: erro
+   * `account_profile.not_found`. */
+  profile_mode?: ProfileMode;
 }
 
 /** Um shell disponível para abrir uma sessão (ver `listShells`). */
@@ -1207,6 +1224,19 @@ export const otherInstanceSessions = () =>
  * todas as sessões" a deixa mostrando o fim). */
 export const reopenShellTab = (id: SessionId) =>
   invoke<void>("reopen_shell_tab", { id });
+
+/** O que `setSessionProfile` devolve: a aba reabriu num shell novo; há algo
+ * rodando (`running`, já redigido) e é preciso confirmar com `force`; ou o
+ * perfil efetivo não mudou e só o modo foi gravado. */
+export type SetProfileOutcome =
+  | { outcome: "reopened"; session_id: SessionId }
+  | { outcome: "needs_confirm"; running: string }
+  | { outcome: "unchanged" };
+
+/** Troca o modo de perfil de uma aba de shell. Aba de agente: erro
+ * `session.profile_agent`. */
+export const setSessionProfile = (id: SessionId, mode: ProfileMode, force = false) =>
+  invoke<SetProfileOutcome>("set_session_profile", { id, mode, force });
 
 /** Encerra a sessão da aba no daemon antigo e reabre um shell novo nela. */
 export const endPreviousSession = (id: SessionId) =>

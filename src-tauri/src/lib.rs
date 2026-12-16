@@ -1497,8 +1497,10 @@ fn cli_run(
             agent_model: None,
             agent_command: None,
             prepared_worktree: None,
-            // `--split`: o perfil de quem chamou, não o da pasta.
-            account_profile: split_source.map(|origin| session::inherited_profile(origin.as_ref())),
+            account_profile: None,
+            // `--split`: o modo de perfil de quem chamou (Manual mantém a
+            // escolha; Automático resolve pela pasta).
+            profile_mode: split_source.map(|origin| session::inherited_mode(origin.as_ref())),
         },
         session::SessionOwner::Grid,
         &env,
@@ -2359,9 +2361,10 @@ fn resume_startup(
             agent_model: None,
             agent_command: None,
             prepared_worktree: None,
-            // A sessão restaurada mantém o perfil em que nasceu (a pasta de
-            // agora pode ser outra).
-            account_profile: Some(session::inherited_profile(Some(&old))),
+            account_profile: None,
+            // A sessão restaurada mantém o modo de perfil: Manual, a escolha;
+            // Automático, o da pasta em que ela reabre.
+            profile_mode: Some(session::inherited_mode(Some(&old))),
         };
         match sessions.create_shell_session(app.clone(), pty_pool, opts, move |id| {
             session_exited(&handle, id)
@@ -2718,6 +2721,14 @@ async fn create_session(
         .is_none()
         .then(|| (opts.kind.clone(), opts.cwd.clone()));
 
+    // O modo de perfil vem do webview: perfil fixo tem de existir.
+    if let Some(mode) = &opts.profile_mode {
+        state
+            .sessions
+            .check_profile_mode(mode)
+            .map_err(|e| e.json())?;
+    }
+
     let handle = app.clone();
     let session = match &opts.kind {
         SessionKind::Agent { .. } => {
@@ -2806,7 +2817,49 @@ fn load_profile(
 }
 
 fn notify_account_profiles_changed(app: &AppHandle) {
+    // Os shells que seguem o `cd` refazem a pergunta no próximo prompt.
+    if let Some(file) = app.state::<AppState>().sessions.gen_file() {
+        if let Err(e) = account_profile::follow::bump_gen(file) {
+            eprintln!("[tyba] geração dos perfis não subiu ({e})");
+        }
+    }
+    // O perfil novo ou editado já preparado: o gancho só lê o cache.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(follow) = app.try_state::<Arc<account_profile::follow::ProfileFollow>>() {
+        let follow = Arc::clone(&follow);
+        std::thread::spawn(move || follow.warm());
+    }
     let _ = app.emit(account_profile::EVENT_CHANGED, ());
+}
+
+/// O lado do core do gancho que segue o `cd`
+/// ([`account_profile::follow::FollowHost`]): o pane do token, se o peer
+/// descende do líder dele, e os perfis do banco.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct CoreFollowHost {
+    sessions: SharedSessionManager,
+    pool: SharedPtyPool,
+    store: Arc<Store>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl account_profile::follow::FollowHost for CoreFollowHost {
+    fn session_for_token(
+        &self,
+        token: &str,
+        peer_pid: u32,
+    ) -> Option<account_profile::follow::FollowSession> {
+        self.sessions.follow_session(
+            token,
+            peer_pid,
+            |id| self.pool.leader_pid(id),
+            repo::process_parent,
+        )
+    }
+
+    fn profiles(&self) -> Vec<account_profile::AccountProfile> {
+        self.store.load_account_profiles().unwrap_or_default()
+    }
 }
 
 #[tauri::command]
@@ -2942,6 +2995,7 @@ async fn account_profile_login(
             id: Some(profile.id.clone()),
             login_for: Some(account.as_str().into()),
         }),
+        profile_mode: None,
     };
     let handle = app.clone();
     let session = state
@@ -6385,6 +6439,7 @@ async fn forge_pr_open_session(
                 agent_command: None,
                 prepared_worktree: Some(prepared),
                 account_profile: None,
+                profile_mode: None,
             },
             move |sid| session_exited(&handle, sid),
         )
@@ -7805,6 +7860,7 @@ async fn spawn_slot(
                 agent_command: None,
                 prepared_worktree: None,
                 account_profile: None,
+                profile_mode: None,
             },
         )
         .await;
@@ -7856,6 +7912,7 @@ async fn spawn_slot(
             agent_command: None,
             prepared_worktree: None,
             account_profile: None,
+            profile_mode: None,
         },
     )
     .await
@@ -10472,6 +10529,7 @@ fn docker_open_project(
                 agent_command: None,
                 prepared_worktree: None,
                 account_profile: None,
+                profile_mode: None,
             },
             move |id| session_exited(&handle, id),
         )
@@ -11175,6 +11233,7 @@ async fn session_handoff_open(
             agent_command: None,
             prepared_worktree: None,
             account_profile: None,
+            profile_mode: None,
         },
     )
     .await?;
@@ -15638,15 +15697,19 @@ fn swap_or_discard<E: std::fmt::Display>(
 /// [`reopen_tab_shell`] numa pasta dada (a do processo do pane); sem ela,
 /// ou se não existe mais, a da sessão.
 fn reopen_tab_shell_in(app: &AppHandle, old: SessionId, cwd: Option<std::path::PathBuf>) -> bool {
-    let state = app.state::<AppState>();
-    let Some(session) = state.sessions.get(old) else {
-        return false;
-    };
-    if !matches!(session.kind, SessionKind::Shell) {
-        return false;
-    }
-    let handle = app.clone();
-    let opts = CreateSessionOpts {
+    reopen_tab_shell_as(app, old, cwd, None).is_some()
+}
+
+/// O pedido do shell novo que toma a aba de `session`: mesma pasta (a dada,
+/// senão a da sessão) e o modo de perfil `mode`; sem ele, o da aba
+/// ([`session::inherited_mode`]: Manual mantém a escolha, Automático resolve
+/// pela pasta).
+fn reopen_opts(
+    session: &Session,
+    cwd: Option<std::path::PathBuf>,
+    mode: Option<session::ProfileMode>,
+) -> CreateSessionOpts {
+    CreateSessionOpts {
         kind: SessionKind::Shell,
         title: Some(session.title.clone()),
         cwd: first_dir([cwd, session.cwd.clone()]),
@@ -15660,9 +15723,26 @@ fn reopen_tab_shell_in(app: &AppHandle, old: SessionId, cwd: Option<std::path::P
         agent_model: None,
         agent_command: None,
         prepared_worktree: None,
-        // O shell novo da aba continua no perfil da aba.
-        account_profile: Some(session::inherited_profile(Some(&session))),
-    };
+        account_profile: None,
+        profile_mode: Some(mode.unwrap_or_else(|| session::inherited_mode(Some(session)))),
+    }
+}
+
+/// [`reopen_tab_shell_in`] com o modo de perfil do shell novo (`None`: o da
+/// aba). Devolve a sessão nova, se ela tomou o pane.
+fn reopen_tab_shell_as(
+    app: &AppHandle,
+    old: SessionId,
+    cwd: Option<std::path::PathBuf>,
+    mode: Option<session::ProfileMode>,
+) -> Option<SessionId> {
+    let state = app.state::<AppState>();
+    let session = state.sessions.get(old)?;
+    if !matches!(session.kind, SessionKind::Shell) {
+        return None;
+    }
+    let handle = app.clone();
+    let opts = reopen_opts(&session, cwd, mode);
     match state
         .sessions
         .create_shell_session(app.clone(), &state.pty_pool, opts, move |id| {
@@ -15677,13 +15757,178 @@ fn reopen_tab_shell_in(app: &AppHandle, old: SessionId, cwd: Option<std::path::P
                 || state.sessions.dispose(&state.pty_pool, fresh.id),
             );
             emit_layout(app, &state);
-            swapped
+            swapped.then_some(fresh.id)
         }
         Err(e) => {
             eprintln!("tyba: shell novo na aba {old} não abriu: {e}");
-            false
+            None
         }
     }
+}
+
+/// O que o [`set_session_profile`] devolve ao webview.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum SetProfileOutcome {
+    /// A aba ganhou um shell novo, no modo novo.
+    Reopened { session_id: SessionId },
+    /// Há algo rodando no pane: reabrir o mataria. `running` é o comando,
+    /// redigido. O webview pergunta e chama de novo com `force`.
+    NeedsConfirm { running: String },
+    /// O perfil efetivo não muda: só o modo foi gravado, sem reabrir.
+    Unchanged,
+}
+
+/// A decisão do [`set_session_profile`], antes de mexer em qualquer coisa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileSwitch {
+    Unchanged,
+    NeedsConfirm { running: String },
+    Reopen,
+}
+
+/// Decide a troca de modo de perfil da aba `id` para `mode`. Só aba de
+/// shell; o perfil fixo tem de existir. `cwd`: a pasta real do processo do
+/// pane, que decide o Automático (sem ela, a da sessão).
+fn plan_profile_switch(
+    sessions: &session::SessionManager,
+    pool: &pty::PtyPool,
+    id: SessionId,
+    mode: &session::ProfileMode,
+    force: bool,
+    cwd: Option<&std::path::Path>,
+) -> Result<ProfileSwitch, crate::error::AppError> {
+    let s = sessions
+        .get(id)
+        .ok_or_else(|| crate::error::AppError::new("session.not_found"))?;
+    match s.kind {
+        SessionKind::Shell => {}
+        SessionKind::Agent { .. } => {
+            return Err(crate::error::AppError::new("session.profile_agent"))
+        }
+        _ => return Err(crate::error::AppError::new("session.kind_unsupported")),
+    }
+    sessions.check_profile_mode(mode)?;
+    let here = cwd
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| s.cwd.clone())
+        .unwrap_or_else(|| session::resolve_cwd(None));
+    let folder = account_profile::resolve::folder_for(&here, None);
+    let target = sessions.account_profile_for(mode, &folder).map(|p| p.id);
+    // Manual → Automático reabre mesmo com o mesmo perfil efetivo: o shell
+    // fixado não tem o gancho que segue o `cd` (nunca teve, ou recebeu o
+    // `stop`), e sem reabrir ele não volta.
+    let gains_auto = *mode == session::ProfileMode::Auto && s.profile_mode != *mode;
+    if !gains_auto && target.as_deref() == s.profile.as_ref().map(|p| p.id.as_str()) {
+        return Ok(ProfileSwitch::Unchanged);
+    }
+    if !force {
+        if let Some(running) = running_in_pane(pool, &s) {
+            return Ok(ProfileSwitch::NeedsConfirm { running });
+        }
+    }
+    Ok(ProfileSwitch::Reopen)
+}
+
+/// O que reabrir o pane mataria: o comando em curso (redigido), ou vazio
+/// quando se sabe que há algo e não o quê. `None`: o shell está sozinho.
+/// Conta o grupo da frente diferente do líder (um `vim`, um job), um filho
+/// do líder (o job em segundo plano, `npm run dev &`), um agente na frente e
+/// o OSC 133 com `C` sem `D`. Filho que o próprio prompt sobe (o `gitstatusd`
+/// do powerlevel10k) também conta: na dúvida, pergunta.
+fn running_in_pane(pool: &pty::PtyPool, s: &Session) -> Option<String> {
+    let command = pool.command_state(s.id).unwrap_or_default();
+    #[cfg(unix)]
+    let job_in_front = {
+        let leader = pool.leader_pid(s.id);
+        matches!(
+            (pool.foreground_group(s.id), leader),
+            (Some(front), Some(leader)) if front != leader
+        ) || leader.is_some_and(has_children)
+    };
+    #[cfg(not(unix))]
+    let job_in_front = false;
+    (job_in_front || command.running || s.has_foreground_agent()).then(|| {
+        session::redact::redact(command.command.as_deref().unwrap_or_default()).into_owned()
+    })
+}
+
+/// O processo tem algum filho vivo.
+#[cfg(unix)]
+fn has_children(pid: u32) -> bool {
+    agent::process_probe::snapshot()
+        .iter()
+        .any(|row| row.ppid == pid)
+}
+
+/// Troca o modo de perfil de uma aba de shell (Automático ou um perfil
+/// fixo). O perfil efetivo que não muda só grava o modo; o que muda reabre
+/// o shell da aba na mesma pasta ([`reopen_tab_shell_as`]), o que perde o
+/// scrollback — com algo rodando, só com `force`.
+#[tauri::command]
+async fn set_session_profile(
+    app: AppHandle,
+    id: SessionId,
+    mode: session::ProfileMode,
+    force: bool,
+) -> Result<SetProfileOutcome, String> {
+    off_main(app, move |app, state| {
+        // As guardas do `reopen_shell_tab`: a sessão que vive noutro TYBA
+        // ou numa versão anterior não troca daqui, nem grava o modo.
+        reopen_refusal(app, &state.sessions, id).map_err(str::to_string)?;
+        // A pasta real do processo (kernel), nunca o OSC 7.
+        let cwd = state.pty_pool.leader_pid(id).and_then(repo::process_cwd);
+        let plan = plan_profile_switch(
+            &state.sessions,
+            &state.pty_pool,
+            id,
+            &mode,
+            force,
+            cwd.as_deref(),
+        )
+        .map_err(|e| e.json())?;
+        match plan {
+            ProfileSwitch::Unchanged => {
+                state.sessions.set_profile_mode(app, id, mode);
+                Ok(SetProfileOutcome::Unchanged)
+            }
+            ProfileSwitch::NeedsConfirm { running } => {
+                Ok(SetProfileOutcome::NeedsConfirm { running })
+            }
+            ProfileSwitch::Reopen => reopen_tab_shell_as(app, id, cwd, Some(mode))
+                .map(|session_id| SetProfileOutcome::Reopened { session_id })
+                .ok_or_else(|| crate::error::AppError::new("session.reopen_failed").json()),
+        }
+    })
+    .await?
+}
+
+/// A aba cuja sessão segue viva numa versão anterior do TYBA.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PREVIOUS_VERSION_REFUSAL: &str =
+    "a sessão desta aba segue numa versão anterior: encerre-a antes";
+
+/// O que impede reabrir o shell da aba daqui: a sessão segue aberta em outro
+/// TYBA, ou viva num daemon de versão anterior. Vale para o "Abrir shell" e
+/// para a troca de perfil, que também reabre.
+fn reopen_refusal<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sessions: &session::SessionManager,
+    id: SessionId,
+) -> Result<(), &'static str> {
+    if sessions.is_elsewhere(id) {
+        return Err(ELSEWHERE_REFUSAL);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if app
+        .try_state::<daemon::previous::Left>()
+        .is_some_and(|left| left.tabs().contains(&id))
+    {
+        return Err(PREVIOUS_VERSION_REFUSAL);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = app;
+    Ok(())
 }
 
 /// "Abrir shell" na aba de shell que acabou sem fechar (D6: o "Encerrar
@@ -15701,16 +15946,7 @@ async fn reopen_shell_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
     {
         return Err("só a aba de shell que acabou reabre".into());
     }
-    if state.sessions.is_elsewhere(id) {
-        return Err(ELSEWHERE_REFUSAL.into());
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if app
-        .try_state::<daemon::previous::Left>()
-        .is_some_and(|left| left.tabs().contains(&id))
-    {
-        return Err("a sessão desta aba segue numa versão anterior: encerre-a antes".into());
-    }
+    reopen_refusal(&app, &state.sessions, id)?;
     let reopened = tauri::async_runtime::spawn_blocking(move || reopen_tab_shell(&app, id))
         .await
         .map_err(|e| e.to_string())?;
@@ -16080,6 +16316,12 @@ pub fn run() {
             agent::turn::sweep(&agent::turn::private_root());
             let sessions: SharedSessionManager =
                 Arc::new(session::SessionManager::new(Arc::clone(&store)));
+            // Antes de qualquer spawn: sem o contador, nenhum shell ganha o
+            // gancho que segue o `cd`.
+            match account_profile::follow::gen_file() {
+                Ok(file) => sessions.set_gen_file(file),
+                Err(e) => eprintln!("[tyba] perfil que segue o cd desligado ({e})"),
+            }
             let host_queries: crate::ssh::query::SharedHostQueries =
                 Arc::new(crate::ssh::query::HostQueries::new());
             // Quem morre é a sessão, e quem sabe disso é o `SessionManager`: o
@@ -16331,8 +16573,32 @@ pub fn run() {
                         )
                     });
                 let channel_socket_path = hook_ipc::channel::resolve_channel_socket_path();
-                match hook_ipc::channel::ChannelServer::bind(&channel_socket_path, channel_handler)
-                {
+                let follow_state = app.state::<AppState>();
+                let profile_env: Option<hook_ipc::channel::ProfileEnvHandler> =
+                    follow_state.sessions.gen_file().map(|file| {
+                        let follow = Arc::new(account_profile::follow::ProfileFollow::new(
+                            Box::new(CoreFollowHost {
+                                sessions: Arc::clone(&follow_state.sessions),
+                                pool: Arc::clone(&follow_state.pty_pool),
+                                store: Arc::clone(&follow_state.store),
+                            }),
+                            file.to_path_buf(),
+                        ));
+                        // Aquece as pastas dos perfis fora do pedido.
+                        app.manage(Arc::clone(&follow));
+                        let warm = Arc::clone(&follow);
+                        std::thread::spawn(move || warm.warm());
+                        let handler: hook_ipc::channel::ProfileEnvHandler =
+                            Arc::new(move |pid, token, gen, admit| {
+                                follow.handle_profile_env(token, pid, gen, admit)
+                            });
+                        handler
+                    });
+                match hook_ipc::channel::ChannelServer::bind_with(
+                    &channel_socket_path,
+                    channel_handler,
+                    profile_env,
+                ) {
                     Ok(server) => {
                         app.manage(server);
                     }
@@ -16487,10 +16753,15 @@ pub fn run() {
                 // muda a cada prompt, e uma thread por prompt só para descobrir
                 // que não há nada a fazer é custo no caminho quente.
                 let state = chips_handle.state::<AppState>();
-                if !matches!(
-                    state.sessions.get(id).map(|s| s.kind),
-                    Some(SessionKind::Ssh { .. })
-                ) {
+                let kind = state.sessions.get(id).map(|s| s.kind);
+                // Shell local: o perfil pela cwd do kernel, a do líder (o OSC
+                // é só gatilho e nunca vale como pasta).
+                if matches!(kind, Some(SessionKind::Shell)) {
+                    if let Some(cwd) = state.pty_pool.leader_pid(id).and_then(repo::process_cwd) {
+                        state.sessions.set_cwd_profile(&chips_handle, id, &cwd);
+                    }
+                }
+                if !matches!(kind, Some(SessionKind::Ssh { .. })) {
                     return;
                 }
                 let app = chips_handle.clone();
@@ -16821,6 +17092,7 @@ pub fn run() {
             other_instance_sessions,
             end_previous_session,
             reopen_shell_tab,
+            set_session_profile,
             agents_drawer_list,
             agents_drawer_open,
             agents_drawer_collapse,
@@ -18637,6 +18909,409 @@ mod tests {
         repo
     }
 
+    /// Um processo de verdade no pool, no id da sessão: `sh -c script`.
+    #[cfg(unix)]
+    fn pane_running(
+        pool: &pty::PtyPool,
+        app: &tauri::App<tauri::test::MockRuntime>,
+        id: SessionId,
+        script: &str,
+    ) {
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(script);
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+    }
+
+    fn profile_in(id: &str, dir: &std::path::Path) -> account_profile::AccountProfile {
+        account_profile::AccountProfile {
+            id: id.into(),
+            name: id.into(),
+            color: account_profile::ProfileColor::Green,
+            folders: vec![format!("{}/*", dir.display())],
+            git_access: account_profile::GitAccess::HttpsGh,
+            git_name: None,
+            git_email: None,
+            vars: vec![],
+        }
+    }
+
+    /// `set_session_profile`, a decisão: perfil que já vale só troca o modo
+    /// (`Unchanged`), com algo rodando no pane pergunta (`NeedsConfirm`),
+    /// `force` reabre, aba de agente e perfil que não existe são recusados.
+    /// Processos de verdade num PTY; pastas e perfis sintéticos num temp.
+    #[cfg(unix)]
+    #[test]
+    fn set_session_profile_decides_unchanged_confirm_and_force() {
+        use session::ProfileMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = Arc::new(session::store::Store::open_in_memory().unwrap());
+        for (i, id) in ["acme", "pessoal"].iter().enumerate() {
+            std::fs::create_dir_all(root.join(id).join("app")).unwrap();
+            store
+                .upsert_account_profile(&profile_in(id, &root.join(id)), i as i64)
+                .unwrap();
+        }
+        let acme_app = root.join("acme/app");
+        let shell = |profile: &str| {
+            let mut s = agent_session(uuid::Uuid::new_v4(), None);
+            s.kind = SessionKind::Shell;
+            s.cwd = Some(acme_app.clone());
+            s.profile = store
+                .load_account_profiles()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.id == profile)
+                .map(|p| p.to_ref());
+            s
+        };
+        let (idle, busy, background) = (shell("acme"), shell("acme"), shell("acme"));
+        let fixed = session::Session {
+            profile_mode: ProfileMode::Manual {
+                id: Some("acme".into()),
+            },
+            ..shell("acme")
+        };
+        let agent = agent_session(uuid::Uuid::new_v4(), None);
+        for s in [&idle, &busy, &background, &fixed, &agent] {
+            store.upsert_session(s).unwrap();
+        }
+        let sessions = session::SessionManager::new(Arc::clone(&store));
+        sessions.restore().unwrap();
+
+        let app = tauri::test::mock_app();
+        let pool = pty::PtyPool::new();
+        // `exec`: o dash do Ubuntu deixaria o `sleep` como filho do `sh`, e
+        // filho do líder conta como job em segundo plano.
+        pane_running(&pool, &app, idle.id, "exec sleep 60");
+        // Com controle de job, o `sleep` toma o terminal: um `vim` na frente.
+        pane_running(&pool, &app, busy.id, "set -m; sleep 60; sleep 60");
+        // O job em segundo plano (`npm run dev &`): o líder tem um filho.
+        pane_running(&pool, &app, background.id, "sleep 60 & sleep 60");
+        pane_running(&pool, &app, fixed.id, "exec sleep 60");
+        let leader = pool.leader_pid(busy.id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while pool.foreground_group(busy.id) == leader && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let manual = |id: &str| ProfileMode::Manual {
+            id: Some(id.into()),
+        };
+        let plan = |id, mode: &ProfileMode, force| {
+            plan_profile_switch(&sessions, &pool, id, mode, force, Some(&acme_app))
+        };
+        // O perfil que já vale: fixo nele, ou Automático na pasta dele.
+        for id in [idle.id, busy.id] {
+            assert_eq!(
+                plan(id, &manual("acme"), false).unwrap(),
+                ProfileSwitch::Unchanged
+            );
+            assert_eq!(
+                plan(id, &ProfileMode::Auto, false).unwrap(),
+                ProfileSwitch::Unchanged
+            );
+        }
+        // Outro perfil: o shell sozinho reabre; com um job na frente, pergunta.
+        assert_eq!(
+            plan(idle.id, &manual("pessoal"), false).unwrap(),
+            ProfileSwitch::Reopen
+        );
+        assert_eq!(
+            plan(idle.id, &ProfileMode::Manual { id: None }, false).unwrap(),
+            ProfileSwitch::Reopen
+        );
+        assert!(matches!(
+            plan(busy.id, &manual("pessoal"), false).unwrap(),
+            ProfileSwitch::NeedsConfirm { .. }
+        ));
+        assert_eq!(
+            plan(busy.id, &manual("pessoal"), true).unwrap(),
+            ProfileSwitch::Reopen
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !pool.leader_pid(background.id).is_some_and(has_children)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(
+            plan(background.id, &manual("pessoal"), false).unwrap(),
+            ProfileSwitch::NeedsConfirm { .. }
+        ));
+        // Manual → Automático reabre mesmo com o mesmo perfil efetivo: sem
+        // reabrir, o gancho não existe.
+        assert_eq!(
+            plan(fixed.id, &ProfileMode::Auto, false).unwrap(),
+            ProfileSwitch::Reopen
+        );
+        assert_eq!(
+            plan(fixed.id, &manual("acme"), false).unwrap(),
+            ProfileSwitch::Unchanged
+        );
+        // Recusas.
+        let code = |r: Result<ProfileSwitch, AppError>| r.unwrap_err().code;
+        assert_eq!(
+            code(plan(agent.id, &manual("acme"), false)),
+            "session.profile_agent"
+        );
+        assert_eq!(
+            code(plan(idle.id, &manual("sumiu"), true)),
+            "account_profile.not_found"
+        );
+        assert_eq!(
+            code(plan(idle.id, &manual("../acme"), true)),
+            "account_profile.not_found"
+        );
+        assert_eq!(
+            code(plan(uuid::Uuid::new_v4(), &ProfileMode::Auto, false)),
+            "session.not_found"
+        );
+        pool.kill_all();
+    }
+
+    /// A troca de perfil recusa como o "Abrir shell": sessão noutro TYBA ou
+    /// numa versão anterior, com os mesmos erros.
+    #[test]
+    fn profile_switch_refuses_like_reopen_shell_tab() {
+        let store = Arc::new(session::store::Store::open_in_memory().unwrap());
+        let sessions = session::SessionManager::new(store);
+        let app = tauri::test::mock_app();
+        let (here, elsewhere, previous) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        sessions.set_elsewhere([elsewhere].into_iter().collect());
+        assert_eq!(reopen_refusal(app.handle(), &sessions, here), Ok(()));
+        assert_eq!(
+            reopen_refusal(app.handle(), &sessions, elsewhere),
+            Err(ELSEWHERE_REFUSAL)
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let left = daemon::previous::Left::default();
+            left.set(Vec::new(), [previous].into_iter().collect());
+            app.manage(left);
+            assert_eq!(
+                reopen_refusal(app.handle(), &sessions, previous),
+                Err(PREVIOUS_VERSION_REFUSAL)
+            );
+        }
+        let _ = previous;
+    }
+
+    /// O host do gancho com o pane de verdade e a home e o `prepare` de
+    /// teste: nada toca a home de quem roda a suíte.
+    #[cfg(unix)]
+    struct TestFollowHost {
+        core: CoreFollowHost,
+        home: std::path::PathBuf,
+        leader: u32,
+    }
+
+    #[cfg(unix)]
+    impl account_profile::follow::FollowHost for TestFollowHost {
+        fn session_for_token(
+            &self,
+            token: &str,
+            peer_pid: u32,
+        ) -> Option<account_profile::follow::FollowSession> {
+            // O mesmo caminho do `CoreFollowHost`, com o líder fixo: o peer
+            // aqui é o próprio processo da suíte, filho do líder escolhido.
+            self.core.sessions.follow_session(
+                token,
+                peer_pid,
+                |_| Some(self.leader),
+                repo::process_parent,
+            )
+        }
+        fn profiles(&self) -> Vec<account_profile::AccountProfile> {
+            self.core.profiles()
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            Some(self.home.clone())
+        }
+        fn login_env(&self) -> std::collections::HashMap<String, String> {
+            std::collections::HashMap::new()
+        }
+        fn prepare(&self, _profile: &account_profile::AccountProfile) {}
+    }
+
+    /// Ponta a ponta no canal, com o `ProfileFollow` de verdade: o cliente
+    /// (`profile_env_records`, o mesmo do `tyba _profile-env`) pergunta com o
+    /// token de um pane Automático e recebe o perfil da pasta do processo,
+    /// lida do kernel. Token desconhecido, pane Manual e peer que não
+    /// descende do líder são recusados. Mede o p95 do pedido.
+    #[cfg(unix)]
+    #[test]
+    fn profile_env_end_to_end_with_the_real_follow() {
+        use session::ProfileMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let here = repo::canonicalize_or(&std::env::current_dir().unwrap());
+        let store = Arc::new(session::store::Store::open_in_memory().unwrap());
+        // O perfil pega a pasta em que a suíte roda (a cwd do peer).
+        store
+            .upsert_account_profile(&profile_in("acme", &here), 0)
+            .unwrap();
+        let shell = |mode: ProfileMode| {
+            let mut s = agent_session(uuid::Uuid::new_v4(), None);
+            s.kind = SessionKind::Shell;
+            s.profile_mode = mode;
+            s
+        };
+        let autos: Vec<Session> = (0..3).map(|_| shell(ProfileMode::Auto)).collect();
+        let manual = shell(ProfileMode::Manual { id: None });
+        for s in autos.iter().chain([&manual]) {
+            store.upsert_session(s).unwrap();
+        }
+        let sessions: SharedSessionManager =
+            Arc::new(session::SessionManager::new(Arc::clone(&store)));
+        sessions.restore().unwrap();
+        for (i, s) in autos.iter().chain([&manual]).enumerate() {
+            sessions.restore_pane_token(s.id, &format!("tok{i}"));
+        }
+        let gen_file = tmp.path().join("profiles.gen");
+        let server_for = |leader: u32, sock: &str| {
+            let follow = account_profile::follow::ProfileFollow::new(
+                Box::new(TestFollowHost {
+                    core: CoreFollowHost {
+                        sessions: Arc::clone(&sessions),
+                        pool: Arc::new(pty::PtyPool::new()),
+                        store: Arc::clone(&store),
+                    },
+                    home: tmp.path().to_path_buf(),
+                    leader,
+                }),
+                gen_file.clone(),
+            );
+            let path = tmp.path().join(sock);
+            let server = hook_ipc::channel::ChannelServer::bind_with(
+                &path,
+                Arc::new(|_pid, _req| hook_ipc::channel::ChannelResponse::Plugin),
+                Some(Arc::new(
+                    move |pid, token: &str, gen, admit: &dyn Fn() -> bool| {
+                        follow.handle_profile_env(token, pid, gen, admit)
+                    },
+                )),
+            )
+            .unwrap();
+            (path, server)
+        };
+        let timeout = Duration::from_millis(500);
+        let ask = |path: &std::path::Path, token: &str| {
+            hook_ipc::channel::profile_env_records(path, token, None, timeout)
+        };
+
+        // O líder do pane é o pai da suíte: o peer descende dele.
+        let parent = repo::process_parent(std::process::id()).unwrap();
+        let (path, server) = server_for(parent, "a.sock");
+        let reply = account_profile::hook::parse(&ask(&path, "tok0").expect("resposta")).unwrap();
+        assert_eq!(reply.profile.as_deref(), Some("acme"));
+        assert!(reply
+            .set
+            .iter()
+            .any(|(k, v)| k == "TYBA_PROFILE" && v == "acme"));
+        assert_eq!(ask(&path, "desconhecido"), None);
+        assert_eq!(ask(&path, "tok3"), None, "pane Manual não segue o cd");
+
+        // p95 do pedido inteiro (conectar, pedir, resolver, responder), em
+        // três panes para não bater no teto por token.
+        let mut took: Vec<Duration> = Vec::new();
+        for token in ["tok0", "tok1", "tok2"] {
+            for _ in 0..60 {
+                let at = std::time::Instant::now();
+                assert!(ask(&path, token).is_some());
+                took.push(at.elapsed());
+            }
+        }
+        took.sort();
+        let p95 = took[took.len() * 95 / 100];
+        eprintln!("profile_env p50 {:?} p95 {:?}", took[took.len() / 2], p95);
+        // Teto folgado para a suíte paralela não ficar instável; o número
+        // real sai no `eprintln` acima.
+        assert!(p95 < Duration::from_millis(50), "p95 {p95:?}");
+        server.shutdown();
+
+        // O mesmo token, mas o líder não é ancestral do peer: recusado.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (path, server) = server_for(child.id(), "b.sock");
+        assert_eq!(ask(&path, "tok0"), None);
+        server.shutdown();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Agente na frente (turno aberto) conta como algo rodando, com o    /// Agente na frente (turno aberto) conta como algo rodando, com o
+    /// comando redigido.
+    #[test]
+    fn an_agent_in_front_counts_as_running() {
+        let pool = pty::PtyPool::new();
+        let mut s = agent_session(uuid::Uuid::new_v4(), None);
+        s.kind = SessionKind::Shell;
+        assert_eq!(running_in_pane(&pool, &s), None);
+        s.turn_open = true;
+        assert_eq!(running_in_pane(&pool, &s).as_deref(), Some(""));
+    }
+
+    /// O reabrir leva o modo pedido; sem pedido, o da aba (Manual mantém a
+    /// escolha, Automático segue Automático). Nunca a escolha do core.
+    #[test]
+    fn reopen_opts_carry_the_mode() {
+        use session::ProfileMode;
+        let mut s = agent_session(uuid::Uuid::new_v4(), None);
+        s.kind = SessionKind::Shell;
+        s.profile_mode = ProfileMode::Manual {
+            id: Some("acme".into()),
+        };
+        let opts = reopen_opts(&s, None, None);
+        assert_eq!(opts.profile_mode, Some(s.profile_mode.clone()));
+        assert!(opts.account_profile.is_none());
+        let opts = reopen_opts(&s, None, Some(ProfileMode::Auto));
+        assert_eq!(opts.profile_mode, Some(ProfileMode::Auto));
+        s.profile_mode = ProfileMode::Auto;
+        assert_eq!(
+            reopen_opts(&s, None, None).profile_mode,
+            Some(ProfileMode::Auto)
+        );
+    }
+
+    /// O que o webview recebe.
+    #[test]
+    fn set_profile_outcome_serde() {
+        let id = uuid::Uuid::nil();
+        assert_eq!(
+            serde_json::to_value(SetProfileOutcome::Reopened { session_id: id }).unwrap(),
+            serde_json::json!({"outcome": "reopened", "session_id": id.to_string()})
+        );
+        assert_eq!(
+            serde_json::to_value(SetProfileOutcome::NeedsConfirm {
+                running: "vim".into()
+            })
+            .unwrap(),
+            serde_json::json!({"outcome": "needs_confirm", "running": "vim"})
+        );
+        assert_eq!(
+            serde_json::to_value(SetProfileOutcome::Unchanged).unwrap(),
+            serde_json::json!({"outcome": "unchanged"})
+        );
+    }
+
     fn agent_session(id: SessionId, worktree: Option<std::path::PathBuf>) -> Session {
         Session {
             id,
@@ -18680,6 +19355,10 @@ mod tests {
             agent_conversation_cwd: None,
             profile: None,
             login_for: None,
+            profile_mode: Default::default(),
+            profile_hint: None,
+            follows_cd: false,
+            profile_born_in: None,
             owner: Default::default(),
         }
     }

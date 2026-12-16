@@ -1136,6 +1136,70 @@ mod tests {
         assert_eq!(link_of(&dir.join("skills")), Some(user.join("skills")));
     }
 
+    /// O `prepare` real, numa home sintética (settings, CLAUDE.md, skills,
+    /// agents, o `config.toml` do codex e o `config.yml` do gh). A primeira
+    /// vez num processo resolve o PATH do shell de login (medido: ~600 ms),
+    /// por isso o gancho aquece fora do pedido ([`super::follow::ProfileFollow::warm`]);
+    /// aquecido, cabe com folga nos 50 ms do cliente. Imprime o medido.
+    #[test]
+    fn prepare_fits_the_hook_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let claude = home.join(".claude");
+        for sub in ["skills/a", "skills/b", "agents", "commands", "plugins"] {
+            fs::create_dir_all(claude.join(sub)).unwrap();
+        }
+        fs::write(claude.join("CLAUDE.md"), "frase\n").unwrap();
+        fs::write(
+            claude.join(SETTINGS),
+            r#"{"model":"opus","theme":"dark","enabledPlugins":{"a":true}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(home.join(".codex/config.toml"), "model = \"x\"\n").unwrap();
+        fs::create_dir_all(home.join(".config/gh")).unwrap();
+        fs::write(home.join(".config/gh/config.yml"), "git_protocol: https\n").unwrap();
+        let profile = AccountProfile {
+            id: "acme".into(),
+            name: "Acme".into(),
+            color: super::super::ProfileColor::Green,
+            folders: vec![],
+            git_access: super::super::GitAccess::HttpsGh,
+            git_name: None,
+            git_email: None,
+            vars: vec![],
+        };
+        let home_s = home.to_string_lossy().into_owned();
+        let base = |k: &str| (k == "HOME").then(|| home_s.clone());
+        let at = std::time::Instant::now();
+        prepare(&profile, &base);
+        let cold = at.elapsed();
+        // Outro perfil, com o processo já aquecido: a primeira resposta dele.
+        let other = AccountProfile {
+            id: "beta".into(),
+            ..profile.clone()
+        };
+        let at = std::time::Instant::now();
+        prepare(&other, &base);
+        let first = at.elapsed();
+        let mut again = Vec::new();
+        for _ in 0..20 {
+            let at = std::time::Instant::now();
+            prepare(&profile, &base);
+            again.push(at.elapsed());
+        }
+        again.sort();
+        let warm = again[again.len() / 2];
+        eprintln!(
+            "shared::prepare processo frio {cold:?}, primeira de um perfil {first:?}, seguintes p50 {warm:?}"
+        );
+        // Folga larga para a suíte paralela; o número real vai no relatório.
+        // A primeira de cada perfil (medido: ~20 ms, a pasta nasce) e a do
+        // processo frio ficam fora do pedido, no `warm`; o pedido aquecido
+        // é o que conta.
+        assert!(warm < std::time::Duration::from_millis(25), "{warm:?}");
+    }
+
     fn settings_of(f: &Fixture) -> Value {
         serde_json::from_str(&fs::read_to_string(f.profile.join(SETTINGS)).unwrap()).unwrap()
     }

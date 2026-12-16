@@ -86,12 +86,45 @@ The **GitHub access** segment chooses how the profile's git pushes and pulls:
 
 ## Using the profile
 
-There is nothing to pick: open a session in one of the profile's folders and you're done. The pane's shell, the `claude` or `codex` you type in it, the agent TYBA opens and the Orbit agent all start with the profile's accounts.
+The default is **Automatic**: open a session in one of the profile's folders and you're done, nothing asks you to pick. The pane's shell, the `claude` or `codex` you type in it, the agent TYBA opens and the Orbit agent all start with the accounts of the folder's profile.
 
 - The **tab** gets a dot in the profile's color, and the **sidebar** and the pane's path show its name.
 - In `⌘T`, each folder in the list says which profile it will get; your home folder shows as *no profile*.
-- A split inherits the profile of the pane it came from.
+- A split inherits the mode of the pane it came from.
 - **New session in this profile**, in the details, opens a shell in the profile's first folder.
+
+### Pick the profile in ⌘T
+
+On the shell row of `⌘T`, to the right, sits the profile picker. It always opens on **Automatic** and doesn't remember the previous session's choice. Pick a profile to **pin** the session to it, or **Default (no profile)** to open with your everyday accounts even in a profile folder. With a profile pinned, every folder in the list shows that profile with the pin, because that's where the session will start. With no profile created, the picker doesn't show.
+
+### Switch on an open tab
+
+Click the tab's **dot** (or right-click the tab and choose **Session profile**). The menu shows the state (*Automatic · now: Acme* or *Pinned to Acme*) and lists **Automatic**, the profiles, **Default (no profile)** and **Manage profiles…**, which opens **Settings → Profiles**.
+
+- Pinned, the dot becomes a **ring** around a smaller dot, and the sidebar and path labels get the pin.
+- The menu only shows on a **local shell** tab. Agent, SSH and remote tabs have no menu; in a split, the focused pane counts.
+- Switching to another profile **reopens that pane's shell** with the new accounts. Pinning the profile already in effect just pins it: nothing reopens. In a shell that was following `cd`, pinning also turns that off: the shell keeps the accounts it has and stops switching when you leave the folder.
+- Going back to **Automatic** from a pinned profile **always reopens** the shell, even if the profile is the same: only the new shell follows `cd`.
+- If something is running in the pane (a server, `claude`, `codex`, a background job like `npm run dev &`), TYBA asks first, because reopening ends the process and clears the pane's history. With the shell idle, it reopens right away.
+- If the profile a session is pinned to is removed, the dot turns into a grey ring and the sidebar says *profile removed · using Default*. The shell keeps the accounts it started with until you switch.
+
+### Automatic follows `cd`
+
+In **Automatic**, the profile follows the folder: `cd` into a profile folder and the next command already runs with its accounts; step back out and it returns to Default. The tab's dot, the sidebar label and the path label change along, with no notice. A pinned session doesn't change on `cd`.
+
+The shell only switches accounts if it has TYBA's integration (zsh and bash). In **fish** and other shells without it, `cd` switches nothing: a banner at the top of the pane says *This folder belongs to the Acme profile* and offers **Reopen in profile**. **Dismiss** hides the banner for that folder in that pane.
+
+With no profile created, the shell doesn't even turn this on: if you don't use profiles, you pay nothing. A shell opened **before** the first profile doesn't follow `cd` until it's reopened; the same banner applies to it.
+
+**direnv and the like:** TYBA switches accounts **before** the shell's other `cd` hooks. Inside a project with an `.envrc`, what the `.envrc` exports wins over the profile; outside it, the `.envrc` value goes away. In zsh TYBA puts itself first in the list when the shell opens and again at the first prompt; a plugin loaded after that which puts itself in front (deferred loading) runs before it again.
+
+**Limits:**
+
+- In bash, `cd x && git push` on the **same line** runs with the previous profile: the switch happens at the next prompt.
+- Leaving a folder with an `.envrc` **straight** out of the profile, direnv sets the variable the `.envrc` changed back to the value it had on entering, which is the profile's. If the `.envrc` touches a profile token, step out to another profile folder first, or reopen the pane.
+- A `cd` inside a subshell (`( cd x; … )`) switches nothing: the subshell's environment ends with it.
+- With TYBA closed, nothing switches.
+- A process that was already running keeps the accounts it started with; only the next command runs in the new profile.
 
 <Note>
 **Tokens from your shell don't enter the profile.** If your shell exports `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or a `GIT_SSH_COMMAND`, they would override the profile's account, so TYBA removes them from the profile's sessions. If the profile needs one, set it under **Variable**: only this profile's sessions get it, and the value is not shown again.
