@@ -845,9 +845,10 @@ impl SessionManager {
             repo_root.as_deref(),
         );
         let profile = self.account_profile_for(pick.as_ref(), &folder);
-        let profile_env = profile
-            .as_ref()
-            .map(|p| crate::account_profile::env::profile_env(p, &|k| std::env::var(k).ok()));
+        let profile_env = profile.as_ref().map(|p| {
+            crate::account_profile::shared::prepare(p, &|k| std::env::var(k).ok());
+            crate::account_profile::env::profile_env(p, &|k| std::env::var(k).ok())
+        });
         if let Some(env) = &profile_env {
             crate::account_profile::env::apply_to_cmd(&mut cmd, env);
         }
