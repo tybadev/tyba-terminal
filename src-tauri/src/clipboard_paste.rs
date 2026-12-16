@@ -10,6 +10,7 @@
 //! Texto ganha sempre: imagem só entra quando não há texto nenhum.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
@@ -77,6 +78,35 @@ pub fn save_png(dir: &Path, image: &Rgba) -> Result<PathBuf, String> {
         .map_err(|e| format!("gravar a imagem: {e}"))?;
     w.finish().map_err(|e| format!("gravar a imagem: {e}"))?;
     Ok(path)
+}
+
+/// Quanto um PNG colado vive antes da limpeza da abertura: o agente já leu o
+/// caminho há muito tempo, e sem isto o cache só cresce.
+pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Apaga os `*.png` comuns direto em `dir` com mtime mais velho que `max_age`.
+/// Não segue symlink nem desce em subpasta; o resto fica. Erro em qualquer
+/// passo só pula o arquivo: limpeza nunca derruba nada.
+pub fn sweep_old(dir: &Path, now: SystemTime, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // `file_type` do `DirEntry` não segue symlink.
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        let path = entry.path();
+        if !is_file || path.extension().and_then(|e| e.to_str()) != Some("png") {
+            continue;
+        }
+        let old = std::fs::symlink_metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > max_age);
+        if old {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), String> {
@@ -220,5 +250,46 @@ mod tests {
         };
         assert!(save_png(tmp.path(), &bad).is_err());
         assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
+    }
+
+    fn file_with_age(path: &Path, now: SystemTime, age: Duration) {
+        let f = std::fs::File::create(path).unwrap();
+        f.set_modified(now - age).unwrap();
+    }
+
+    #[test]
+    fn sweep_removes_only_old_plain_pngs_in_the_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        let old = MAX_AGE + Duration::from_secs(60);
+        let new = Duration::from_secs(60);
+
+        file_with_age(&dir.join("old.png"), now, old);
+        file_with_age(&dir.join("new.png"), now, new);
+        file_with_age(&dir.join("old.txt"), now, old);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        file_with_age(&dir.join("sub").join("old.png"), now, old);
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.png");
+        file_with_age(&target, now, old);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dir.join("link.png")).unwrap();
+
+        sweep_old(dir, now, MAX_AGE);
+
+        assert!(!dir.join("old.png").exists());
+        assert!(dir.join("new.png").exists());
+        assert!(dir.join("old.txt").exists());
+        assert!(dir.join("sub").join("old.png").exists());
+        assert!(target.exists());
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(dir.join("link.png")).is_ok());
+    }
+
+    #[test]
+    fn sweep_of_a_missing_dir_is_a_no_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        sweep_old(&tmp.path().join("nope"), SystemTime::now(), MAX_AGE);
     }
 }

@@ -16331,6 +16331,16 @@ pub fn run() {
             // `docker logs -f` órfãos de uma execução que não saiu direito
             // (crash, kill, reinício do dev): sem isto se acumulavam.
             std::thread::spawn(docker::logs::reap_orphan_followers);
+            // PNGs colados com mais de 7 dias (ver `clipboard_paste`).
+            if let Ok(dir) = clipboard_paste::paste_dir(app.handle()) {
+                std::thread::spawn(move || {
+                    clipboard_paste::sweep_old(
+                        &dir,
+                        std::time::SystemTime::now(),
+                        clipboard_paste::MAX_AGE,
+                    )
+                });
+            }
             splash::arm_ceiling(app.handle().clone());
             let (opened_store, store_degraded) = open_store(app.handle());
             let store = Arc::new(opened_store);
