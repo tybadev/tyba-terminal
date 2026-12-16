@@ -158,6 +158,8 @@ if [ -z "${TYBA_BASH_HOOKS:-}" ] && case "$-" in *i*) true ;; *) false ;; esac; 
     fi
     __tyba_osc7
     __tyba_esc "633;P;tyba-prompt=$__tyba_prompt_mode"
+    # Perfil que segue o cd (bloco 4, so em sessao Automatica).
+    [ -n "${__tyba_pfollow_on:-}" ] && __tyba_pfollow_tick
     return 0
   }
 
@@ -316,4 +318,275 @@ if [ -n "${TYBA_PROFILE_SET+x}${TYBA_PROFILE_UNSET+x}" ]; then
     unset "$__tyba_n"
   done
   unset TYBA_PROFILE_SET TYBA_PROFILE_UNSET __tyba_n __tyba_ref
+fi
+
+# --- 4. Perfil que segue o cd (sessao Automatica) ---
+# So instala com TYBA_PROFILE_FOLLOW=1 (o core so liga em sessao Auto com
+# integracao), com os hooks do bloco 2 e com TYBA_BIN absoluto e executavel. O
+# caminho fica travado (readonly) aqui: o gancho nunca procura o binario no
+# PATH.
+#
+# Roda no PROMPT_COMMAND (pelo __tyba_precmd), so quando o PWD ou a geracao
+# mudaram desde o ultimo prompt. O caminho rapido decide com builtins (o
+# caminho fisico sai de `builtin pwd -P` num subshell, sem exec): dentro do
+# escopo estavel da ultima resposta, nada; fora de toda ancora e sem perfil
+# aplicado, nada; fora de toda ancora com snapshot, o snapshot volta. So no
+# resto roda `tyba _profile-env`, que responde em registros NUL lidos com
+# `read -r -d ''` (bash 3.2 tambem).
+#
+# SEM eval: o valor vai inteiro como argumento do `export --`, entao `$(...)`,
+# crase e `;` num token sao texto. O nome passa pelo `case` abaixo (o core ja
+# filtrou; esta e a segunda linha). Resposta incompleta, sem `end`, com op
+# desconhecida ou nome recusado: jogada fora inteira. xtrace, errexit e
+# nounset ficam desligados dentro do gancho, para `set -x` nao imprimir um
+# token e `set -eu` do dono nao derrubar o shell.
+#
+# `stop`: o dono fixou o pane num perfil. O gancho desliga e o shell fica com
+# o env que tem; o snapshot e apagado, nunca restaurado. A geracao e conferida
+# antes de qualquer decisao local (inclusive o restore).
+#
+# Ordem: o __tyba_precmd e o primeiro do PROMPT_COMMAND (bloco 2, depois do rc
+# do usuario), entao o gancho roda antes do `_direnv_hook` e afins.
+#
+# `set -a` do dono: desligado dentro do gancho, e o snapshot leva `export -n`.
+#
+# Limite conhecido: `cd x && git push` na mesma linha sai com o perfil
+# anterior; o gancho so roda no prompt seguinte.
+if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
+  && [ -z "${__tyba_pbin+x}" ] \
+  && case "${TYBA_BIN:-}" in /*) true ;; *) false ;; esac \
+  && [ -f "$TYBA_BIN" ] && [ -x "$TYBA_BIN" ]; then
+  __tyba_pbin=$TYBA_BIN
+  __tyba_pgenf=${TYBA_PROFILE_GEN_FILE:-}
+  readonly __tyba_pbin __tyba_pgenf
+  __tyba_pgen=
+  __tyba_pscope=
+  __tyba_pcur=${TYBA_PROFILE:-}
+  __tyba_pborn=
+  __tyba_pknown=0
+  __tyba_plast=
+  __tyba_pgseen=
+  __tyba_psnap=
+  __tyba_panch=()
+  __tyba_rgen=
+  __tyba_rprof=
+  __tyba_rscope=
+  __tyba_rstop=
+  __tyba_ranch=()
+  __tyba_rsetn=()
+  __tyba_rsetv=()
+  __tyba_runset=()
+  [ -n "${TYBA_PROFILE:-}" ] && __tyba_pborn=1
+
+  __tyba_pname_ok() {
+    case $1 in
+      ''|[0-9]*|*[!A-Za-z0-9_]*) return 1 ;;
+      TYBA_PROFILE|GIT_CONFIG_GLOBAL) return 0 ;;
+      PATH|HOME|IFS|PS[0-4]|PROMPT|PROMPT[234]|RPROMPT|RPROMPT2|RPS[12]) return 1 ;;
+      PROMPT_COMMAND|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|FPATH|ZDOTDIR) return 1 ;;
+      NULLCMD|READNULLCMD|MODULE_PATH|MAILPATH|_) return 1 ;;
+      path|fpath|cdpath|module_path|mailpath|prompt|psvar) return 1 ;;
+      LD_*|DYLD_*|GIT_CONFIG*|TYBA*|__tyba*|__TYBA*) return 1 ;;
+      # Especiais do shell (a lista do core, `SHELL_SPECIAL`).
+      PROMPT_EOL_MARK|SPROMPT|POSTEDIT|SECONDS|COLUMNS|LINES|HISTSIZE) return 1 ;;
+      SAVEHIST|HISTFILE|HISTCMD|HISTCHARS|HISTCONTROL|HISTIGNORE|HISTFILESIZE) return 1 ;;
+      HISTTIMEFORMAT|RANDOM|SRANDOM|SHLVL|LINENO|EPOCHREALTIME|EPOCHSECONDS) return 1 ;;
+      TMOUT|KEYTIMEOUT|OPTIND|OPTARG|REPLY|UID|EUID|GID|EGID|USERNAME) return 1 ;;
+      PPID|PWD|OLDPWD|TTYIDLE|ERRNO|WORDCHARS|ZSH_SUBSHELL|ZBEEP|TMPPREFIX) return 1 ;;
+      BASH_XTRACEFD|BASH_COMPAT|BASH_LOADABLES_PATH|BASH_COMMAND|BASH_SUBSHELL) return 1 ;;
+      BASHPID|GLOBIGNORE|EXECIGNORE|INPUTRC|IGNOREEOF|TIMEFORMAT|FUNCNEST) return 1 ;;
+      PROMPT_DIRTRIM|COMP_WORDBREAKS|MAILCHECK|LANG|LC_ALL|LC_CTYPE) return 1 ;;
+      LC_COLLATE|LC_MESSAGES|LC_NUMERIC|LC_TIME|TERM|TERMINFO|TERMCAP) return 1 ;;
+      MANPATH|FIGNORE|ARGC|ARGV|KEYBOARD_HACK|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT) return 1 ;;
+      WATCH|LOGCHECK|LISTMAX|ZSH_EVAL_CONTEXT|ZSH_SCHEDULED_EVENTS|ALIASES) return 1 ;;
+      BUILTINS|COMMANDS|DIRSTACK|FUNCTIONS|FUNCSTACK|HISTORY|HISTORYWORDS) return 1 ;;
+      JOBDIRS|JOBSTATES|JOBTEXTS|KEYMAPS|MODULES|NAMEDDIRS|OPTIONS|PARAMETERS) return 1 ;;
+      PATCHARS|PIPESTATUS|RESWORDS|STATUS|USERDIRS|USERGROUPS|WIDGETS) return 1 ;;
+    esac
+    return 0
+  }
+
+  # Le a resposta inteira antes de aplicar qualquer coisa.
+  __tyba_pread() {
+    local LC_ALL=C __tyba_r __tyba_rest __tyba_nm __tyba_cnt=0 __tyba_len=0
+    local __tyba_i=1 __tyba_hasprof=0
+    local -a __tyba_recs
+    __tyba_rgen=
+    __tyba_rprof=
+    __tyba_rscope=
+    __tyba_rstop=
+    __tyba_ranch=()
+    __tyba_rsetn=()
+    __tyba_rsetv=()
+    __tyba_runset=()
+    while IFS= read -r -d '' __tyba_r; do
+      __tyba_cnt=$((__tyba_cnt + 1))
+      [ "$__tyba_cnt" -gt 256 ] && return 1
+      __tyba_len=$((__tyba_len + ${#__tyba_r} + 1))
+      [ "$__tyba_len" -gt 65536 ] && return 1
+      __tyba_recs[${#__tyba_recs[@]}]=$__tyba_r
+    done < <("$__tyba_pbin" _profile-env "$__tyba_pgen" 2>/dev/null)
+    [ "$__tyba_cnt" -ge 2 ] || return 1
+    [ "${__tyba_recs[0]}" = 'TYBA-PENV 1' ] || return 1
+    [ "${__tyba_recs[$((__tyba_cnt - 1))]}" = end ] || return 1
+    while [ "$__tyba_i" -lt $((__tyba_cnt - 1)) ]; do
+      __tyba_r=${__tyba_recs[$__tyba_i]}
+      __tyba_i=$((__tyba_i + 1))
+      case $__tyba_r in
+        'gen '*)
+          __tyba_rgen=${__tyba_r#gen }
+          case $__tyba_rgen in ''|*[!0-9]*) return 1 ;; esac ;;
+        'profile '*) __tyba_rprof=${__tyba_r#profile }; __tyba_hasprof=1 ;;
+        'stop 1') __tyba_rstop=1 ;;
+        'scope '*) __tyba_rscope=${__tyba_r#scope } ;;
+        'anchor '*) __tyba_ranch[${#__tyba_ranch[@]}]=${__tyba_r#anchor } ;;
+        'set '*)
+          __tyba_rest=${__tyba_r#set }
+          case $__tyba_rest in *' '*) ;; *) return 1 ;; esac
+          __tyba_nm=${__tyba_rest%% *}
+          __tyba_pname_ok "$__tyba_nm" || return 1
+          __tyba_rsetn[${#__tyba_rsetn[@]}]=$__tyba_nm
+          __tyba_rsetv[${#__tyba_rsetv[@]}]=${__tyba_rest#* } ;;
+        'unset '*)
+          __tyba_nm=${__tyba_r#unset }
+          __tyba_pname_ok "$__tyba_nm" || return 1
+          __tyba_runset[${#__tyba_runset[@]}]=$__tyba_nm ;;
+        *) return 1 ;;
+      esac
+    done
+    [ -n "$__tyba_rgen" ] || return 1
+    # O `stop` vem sozinho: TYBA-PENV, gen, stop, end.
+    if [ "$__tyba_rstop" = 1 ]; then
+      [ "$__tyba_cnt" = 4 ]
+      return
+    fi
+    [ "$__tyba_hasprof" = 1 ]
+  }
+
+  __tyba_psnap_take() {
+    [ -n "$__tyba_pborn" ] && return 0
+    case " $__tyba_psnap " in *" $1 "*) return 0 ;; esac
+    if [ -n "${!1+x}" ]; then
+      printf -v "__tyba_o_$1" '%s' "${!1}"
+      printf -v "__tyba_ou_$1" '%s' 0
+      export -n -- "__tyba_o_$1" 2>/dev/null
+    else
+      printf -v "__tyba_ou_$1" '%s' 1
+    fi
+    export -n -- "__tyba_ou_$1" 2>/dev/null
+    __tyba_psnap="$__tyba_psnap $1"
+  }
+
+  __tyba_prestore() {
+    local __tyba_n __tyba_ref IFS=' '
+    for __tyba_n in $__tyba_psnap; do
+      __tyba_ref=__tyba_ou_$__tyba_n
+      unset -v -- "$__tyba_n" 2>/dev/null
+      if [ "${!__tyba_ref}" != 1 ]; then
+        __tyba_ref=__tyba_o_$__tyba_n
+        export -- "$__tyba_n=${!__tyba_ref}" 2>/dev/null
+      fi
+      unset -v -- "__tyba_o_$__tyba_n" "__tyba_ou_$__tyba_n"
+    done
+    __tyba_psnap=
+  }
+
+  __tyba_papply() {
+    local __tyba_i=0 __tyba_n
+    [ -z "$__tyba_pborn" ] && __tyba_prestore
+    while [ "$__tyba_i" -lt "${#__tyba_rsetn[@]}" ]; do
+      __tyba_n=${__tyba_rsetn[$__tyba_i]}
+      __tyba_psnap_take "$__tyba_n"
+      # Sem o unset, um `declare -i` do dono faria conta com o valor, e a
+      # conta do bash roda `$(...)` dentro de um indice.
+      unset -v -- "$__tyba_n" 2>/dev/null
+      export -- "$__tyba_n=${__tyba_rsetv[$__tyba_i]}" 2>/dev/null
+      __tyba_i=$((__tyba_i + 1))
+    done
+    __tyba_i=0
+    while [ "$__tyba_i" -lt "${#__tyba_runset[@]}" ]; do
+      __tyba_n=${__tyba_runset[$__tyba_i]}
+      __tyba_psnap_take "$__tyba_n"
+      unset -v -- "$__tyba_n" 2>/dev/null
+      __tyba_i=$((__tyba_i + 1))
+    done
+  }
+
+  # Fixado: o gancho desliga e o env fica como esta; o snapshot some sem voltar.
+  __tyba_pstop() {
+    local __tyba_n IFS=' '
+    for __tyba_n in $__tyba_psnap; do
+      unset -v -- "__tyba_o_$__tyba_n" "__tyba_ou_$__tyba_n"
+    done
+    __tyba_psnap=
+    __tyba_pfollow_on=
+  }
+
+  __tyba_pask() {
+    local __tyba_old=$__tyba_pgen
+    __tyba_pread || return 0
+    if [ "$__tyba_rstop" = 1 ]; then
+      __tyba_pstop
+      return 0
+    fi
+    __tyba_papply
+    if [ "$__tyba_rgen" != "$__tyba_old" ]; then
+      __tyba_panch=()
+      local __tyba_i=0
+      while [ "$__tyba_i" -lt "${#__tyba_ranch[@]}" ]; do
+        __tyba_panch[$__tyba_i]=${__tyba_ranch[$__tyba_i]}
+        __tyba_i=$((__tyba_i + 1))
+      done
+    fi
+    __tyba_pgen=$__tyba_rgen
+    __tyba_pscope=$__tyba_rscope
+    __tyba_pcur=$__tyba_rprof
+    __tyba_pknown=1
+  }
+
+  __tyba_pfollow_run() {
+    local __tyba_g= __tyba_p __tyba_a __tyba_in=0 __tyba_i=0
+    if [ -n "$__tyba_pgenf" ]; then
+      { read -r __tyba_g < "$__tyba_pgenf"; } 2>/dev/null
+    fi
+    __tyba_g=${__tyba_g:-0}
+    [ "$PWD" = "$__tyba_plast" ] && [ "$__tyba_g" = "$__tyba_pgseen" ] && return 0
+    __tyba_plast=$PWD
+    __tyba_pgseen=$__tyba_g
+    [ "$__tyba_g" = "$__tyba_pgen" ] || __tyba_pknown=0
+    __tyba_p=$(builtin pwd -P 2>/dev/null) || __tyba_p=$PWD
+    if [ "$__tyba_pknown" = 1 ]; then
+      if [ -n "$__tyba_pscope" ]; then
+        case $__tyba_p in "$__tyba_pscope"|"${__tyba_pscope%/}"/*) return 0 ;; esac
+      fi
+      while [ "$__tyba_i" -lt "${#__tyba_panch[@]}" ]; do
+        __tyba_a=${__tyba_panch[$__tyba_i]%/}
+        __tyba_i=$((__tyba_i + 1))
+        case $__tyba_p in "$__tyba_a"|"$__tyba_a"/*) __tyba_in=1; break ;; esac
+      done
+      if [ "$__tyba_in" = 0 ]; then
+        [ -z "$__tyba_pcur" ] && return 0
+        if [ -z "$__tyba_pborn" ]; then
+          __tyba_prestore
+          __tyba_pcur=
+          __tyba_pscope=
+          return 0
+        fi
+      fi
+    fi
+    __tyba_pask
+  }
+
+  __tyba_pfollow_tick() {
+    local __tyba_fl=$-
+    { set +xeua; } 2>/dev/null
+    __tyba_pfollow_run
+    case $__tyba_fl in *a*) set -a ;; esac
+    case $__tyba_fl in *u*) set -u ;; esac
+    case $__tyba_fl in *e*) set -e ;; esac
+    case $__tyba_fl in *x*) set -x ;; esac
+    return 0
+  }
+
+  __tyba_pfollow_on=1
 fi

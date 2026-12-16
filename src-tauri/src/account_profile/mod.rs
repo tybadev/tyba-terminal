@@ -17,7 +17,9 @@
 
 pub mod accounts;
 pub mod env;
+pub mod follow;
 pub mod gitconfig;
+pub mod hook;
 pub mod resolve;
 pub mod shared;
 

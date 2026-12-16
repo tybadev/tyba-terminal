@@ -185,6 +185,49 @@ pub fn process_start_time(_pid: u32) -> Option<u64> {
     None
 }
 
+/// O pai de `pid`; `None` para pid morto ou plataforma sem leitura.
+#[cfg(target_os = "linux")]
+pub fn process_parent(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_parent(pid: u32) -> Option<u32> {
+    let info: libc::proc_bsdinfo = proc_pidinfo_struct(pid, libc::PROC_PIDTBSDINFO)?;
+    Some(info.pbi_ppid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_parent(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// `pid` é `ancestor` ou desce dele, subindo pelos pais (com teto). O pid 1
+/// nunca é ancestral de ninguém para este teste: um processo órfão,
+/// adotado pelo init, não pertence a pane nenhum.
+pub fn descends_from(pid: u32, ancestor: u32, parent_of: impl Fn(u32) -> Option<u32>) -> bool {
+    if ancestor <= 1 {
+        return false;
+    }
+    let mut at = pid;
+    for _ in 0..64 {
+        if at == ancestor {
+            return true;
+        }
+        match parent_of(at) {
+            Some(p) if p > 1 && p != at => at = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn canonicalize_or(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -607,6 +650,39 @@ mod canonicalize_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::{descends_from, process_parent};
+
+    #[test]
+    fn descends_from_walks_up_the_parents() {
+        let parents = std::collections::HashMap::from([(30, 20), (20, 10), (10, 1), (7, 7)]);
+        let parent_of = |pid: u32| parents.get(&pid).copied();
+        assert!(descends_from(30, 10, parent_of));
+        assert!(descends_from(10, 10, parent_of));
+        assert!(!descends_from(10, 30, parent_of));
+        assert!(
+            !descends_from(30, 1, parent_of),
+            "o init não é dono de pane"
+        );
+        assert!(!descends_from(7, 3, parent_of), "laço não trava");
+        assert!(!descends_from(99, 10, parent_of));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_test_process_descends_from_its_parent() {
+        let me = std::process::id();
+        let parent = process_parent(me).expect("pai");
+        assert!(descends_from(me, parent, process_parent));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(!descends_from(me, child.id(), process_parent));
+        assert!(descends_from(child.id(), me, process_parent));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     use super::{count_status_entries, is_watched_event_path, watch_dirs};
     use std::path::{Path, PathBuf};
     use std::process::Command;

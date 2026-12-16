@@ -1,4 +1,4 @@
-import type { AgentRepoConfig, CreateSessionOpts } from "./ipc";
+import type { AgentRepoConfig, CreateSessionOpts, ProfileMode } from "./ipc";
 
 /** O `.tyba/config.toml` do repo pede consentimento: ele escolhe o agente
  * padrão e põe snippets (comandos) na paleta. Sem nada disso, ou já
@@ -52,6 +52,8 @@ export interface AgentSessionParams {
   runner?: AgentRunnerId;
   cols?: number;
   rows?: number;
+  /** O modo de perfil escolhido no ⌘T, quando a sessão nasce de lá. */
+  profileMode?: ProfileMode;
 }
 
 export function buildAgentSessionOpts(
@@ -64,6 +66,7 @@ export function buildAgentSessionOpts(
     cols: params.cols ?? 100,
     rows: params.rows ?? 30,
     worktree_task: params.task,
+    ...(params.profileMode ? { profile_mode: params.profileMode } : {}),
   };
 }
 

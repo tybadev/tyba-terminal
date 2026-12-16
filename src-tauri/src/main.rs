@@ -2,6 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // Primeiro de todos: o gancho do perfil roda a cada `cd`, inline no
+    // prompt, e não pode pagar por nada do resto do binário.
+    if let Some(code) = tyba_lib::hook_ipc::channel::maybe_run_profile_env_mode() {
+        std::process::exit(code);
+    }
     if let Some(code) = tyba_lib::cli::maybe_run_cli_mode() {
         std::process::exit(code);
     }
