@@ -98,6 +98,7 @@ import {
   workspaceRunningAgent,
 } from "./lib/closeGuard";
 import { pushToast, toastError } from "./lib/toast";
+import { listenThenRead, newerInstall, updateToastView } from "./lib/updateToast";
 import {
   hostingIntroToastInput,
   shouldShowHostingIntroToast,
@@ -415,6 +416,8 @@ import {
   onHostsChanged,
   appVersion,
   updateCheck,
+  updateInstallAndRestart,
+  onUpdateInstall,
   setAppMenu,
   setNotificationDenyLabel,
   onMenuAction,
@@ -441,6 +444,7 @@ import {
   updateDismiss,
   writeToSession,
   type UpdateStatus,
+  type UpdateInstall,
   type BootFailure,
   previousVersionSessions,
   otherInstanceSessions,
@@ -1469,15 +1473,32 @@ export default function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const [updateInstall, setUpdateInstall] = useState<UpdateInstall | null>(null);
+  const applyUpdate = useCallback((status: UpdateStatus | null) => {
+    setUpdate(status);
+    if (status) setUpdateInstall((prev) => newerInstall(prev, status.install));
+  }, []);
 
   useEffect(() => {
     void appVersion()
       .then(setVersion)
       .catch(() => {});
-    void updateCheck()
-      .then(setUpdate)
-      .catch(() => {});
   }, []);
+  // F2: o download em fundo (onde o core instala no clique) avisa quando fica
+  // pronto ou falha. O check sai depois do `listen`: um evento que saísse
+  // antes de o front escutar vem na resposta dele.
+  useEffect(
+    () =>
+      listenThenRead(
+        () =>
+          onUpdateInstall((next) => setUpdateInstall((prev) => newerInstall(prev, next))),
+        () =>
+          void updateCheck()
+            .then(applyUpdate)
+            .catch(() => {}),
+      ),
+    [applyUpdate],
+  );
   const booted = useRef(false);
 
   // A decisão nasce em dois pontos — no snapshot, quando ele já vem pronto, e
@@ -6493,7 +6514,7 @@ export default function App() {
       } else if (id === "menu:checkUpdates") {
         // Abre as Configurações junto: sem versão nova o toast não aparece, e
         // um item de menu que não responde parece quebrado.
-        void updateCheck().then(setUpdate).catch(() => {});
+        void updateCheck().then(applyUpdate).catch(() => {});
         void openViewTab("settings").catch(() => {});
       } else if (id === "menu:docs") {
         void openExternalUrl(docsUrl(i18n.language)).catch(() => {});
@@ -6505,7 +6526,7 @@ export default function App() {
         if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
       }
     },
-    [i18n.language, openViewTab, fileSessionId],
+    [i18n.language, openViewTab, fileSessionId, applyUpdate],
   );
 
   // O menu nativo espelha os atalhos e o idioma correntes: rebind e troca de
@@ -8229,12 +8250,17 @@ export default function App() {
         )}
         <HandoffSheet onOpened={adoptHandoffSession} />
         <UpdateToast
-          status={update}
-          onDismiss={() => {
+          view={updateToastView(update, updateInstall)}
+          onDismiss={(version) => {
             if (!update) return;
-            void updateDismiss(update.info.version).catch(() => {});
+            void updateDismiss(version).catch(() => {});
             setUpdate({ ...update, dismissed: true });
           }}
+          onRestart={() =>
+            updateInstallAndRestart().catch((e) => {
+              toastError(t("updateInstallFailed"), e);
+            })
+          }
         />
         <NotificationToaster
           sessions={sessions}

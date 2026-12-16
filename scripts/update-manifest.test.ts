@@ -3,7 +3,7 @@
 // nunca passa por aqui (nem pelo CI).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -233,6 +233,26 @@ describe("continuidade da chave pública", () => {
     expect(keyContinuityErrors({ pub: K2, prevPub: K1, allowRotation: true }).join()).toContain("marcador");
     expect(keyContinuityErrors({ pub: K2, prevPub: K1, rotatedFrom: K2, allowRotation: true }).length).toBe(1);
     expect(keyContinuityErrors({ pub: K2, prevPub: K1, rotatedFrom: `${K1}\n`, allowRotation: true })).toEqual([]);
+  });
+});
+
+describe("chave do app (F2)", () => {
+  const PUB = join(ROOT, "src-tauri", "update-key.pub");
+  const CONF = join(ROOT, "src-tauri", "tauri.conf.json");
+  test("plugins.updater.pubkey é a de update-key.pub; sem ela, vazia (o app só avisa)", () => {
+    const conf = confPubkeyOf(JSON.parse(readFileSync(CONF, "utf8")));
+    if (!existsSync(PUB)) {
+      // Nunca uma chave de mentira: vazia, o core não liga o updater.
+      expect(conf).toBe("");
+      return;
+    }
+    const r = spawnSync(
+      "node",
+      [SCRIPT, "keycheck", "--pubkey", PUB, "--conf", CONF, "--allow-rotation", "0"],
+      { encoding: "utf8" },
+    );
+    expect(r.stderr).toBe("");
+    expect(r.status).toBe(0);
   });
 });
 

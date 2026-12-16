@@ -8557,14 +8557,42 @@ fn app_build_info() -> BuildInfo {
 }
 
 #[tauri::command]
-async fn update_check(state: State<'_, AppState>) -> Result<Option<update::UpdateStatus>, String> {
+async fn update_check(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<update::UpdateStatus>, String> {
     let now = chrono::Utc::now().timestamp();
-    Ok(update::check(&state.store, env!("CARGO_PKG_VERSION"), now).await)
+    let mut status = update::check(&state.store, env!("CARGO_PKG_VERSION"), now).await;
+    if let Some(status) = status.as_mut() {
+        // F2: onde vale, baixa no fundo (uma vez por versão); fora, nada.
+        if !status.dismissed {
+            update::install::start(&app, &status.info.version);
+        }
+        status.install = update::install::snapshot();
+    }
+    Ok(status)
 }
 
 #[tauri::command]
-fn update_dismiss(state: State<'_, AppState>, version: String) -> Result<(), String> {
+fn update_dismiss(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version: String,
+) -> Result<(), String> {
+    update::install::dismiss(&app, &version);
     update::dismiss(&state.store, &version)
+}
+
+/// Só o clique em "Reiniciar" do toast chega aqui: nada instala sozinho. E só
+/// da janela principal (não da de permissões nem de outra).
+#[tauri::command]
+async fn update_install_and_restart(app: AppHandle, window: tauri::Window) -> Result<(), String> {
+    if !update::install::is_main_window(window.label()) {
+        return Err("só a janela principal instala a atualização".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || update::install::install_and_restart(&app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Fatia 5: os pedidos de permissão em aberto (o card "pedindo algo"), mais
@@ -16237,6 +16265,8 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        // Sem permissão no webview: só `update::install` (core) o usa.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             // Clicar no aviso do sistema traz a janela: a primeira volta de
             // foco depois dele vai ao nó do Orbit que ainda espera o dono.
@@ -17275,6 +17305,7 @@ pub fn run() {
             app_build_info,
             update_check,
             update_dismiss,
+            update_install_and_restart,
             set_pref,
             list_editors,
             list_shells,
@@ -17338,50 +17369,57 @@ pub fn run() {
                 }
             }
             if matches!(event, tauri::RunEvent::Exit) {
-                // Antes do `kill_all`: o run fecha como "o TYBA fechou", e a
-                // saída dos processos mortos aqui não vira "falhou". O run com
-                // agente que segue no daemon fica aberto: o boot o religa.
-                // D6: o contêiner que o Orbit subiu só fica de pé se alguma
-                // sessão do Orbit segue viva no daemon (sem ele, nenhuma).
-                let orbit_survives = app_handle
-                    .try_state::<orbit::run::SharedRuns>()
-                    .is_some_and(|runs| runs.close_for_quit());
-                if let Some(state) = app_handle.try_state::<AppState>() {
-                    // S3b: a gravação do layout em segundo plano não
-                    // sobrevive ao processo — o que está à espera vai agora.
-                    state.layout.flush_now();
-                    // D4: o que mora no daemon só desliga — o processo segue
-                    // lá e o próximo boot o religa (as do Orbit também, ao
-                    // nó delas: D5).
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    state
-                        .pty_pool
-                        .detach_daemon(std::time::Duration::from_millis(500));
-                    state.pty_pool.kill_all();
-                    state.docker_logs.stop_all();
-                }
-                // Spike da proposta 13: nenhum `codex app-server` fica órfão.
-                #[cfg(unix)]
-                agent::codex_app_server::stop_all();
-                if let Some(logs) = app_handle.try_state::<orbit::service::ServiceLogs>() {
-                    logs.0.stop_all();
-                }
-                // ⌘Q com nada do Orbit vivo: o contêiner que o Orbit subiu
-                // nesta execução do TYBA para; o que já rodava antes não é
-                // tocado.
-                if let (Some(started), Some(state)) = (
-                    app_handle.try_state::<orbit::service::StartedContainers>(),
-                    app_handle.try_state::<AppState>(),
-                ) {
-                    let ids = started.take_for_quit(orbit_survives);
-                    if !ids.is_empty() {
-                        if let Err(e) = state.docker.stop_many(&ids) {
-                            eprintln!("[orbit] parar contêineres do Orbit na saída: {e}");
-                        }
-                    }
-                }
+                shutdown_for_exit(app_handle);
             }
         });
+}
+
+/// O fim do app (`RunEvent::Exit`). Também roda antes do setup NSIS do
+/// auto-update no Windows, que sai com `process::exit` sem esse evento
+/// ([`update::install`]).
+fn shutdown_for_exit(app_handle: &AppHandle) {
+    // Antes do `kill_all`: o run fecha como "o TYBA fechou", e a
+    // saída dos processos mortos aqui não vira "falhou". O run com
+    // agente que segue no daemon fica aberto: o boot o religa.
+    // D6: o contêiner que o Orbit subiu só fica de pé se alguma
+    // sessão do Orbit segue viva no daemon (sem ele, nenhuma).
+    let orbit_survives = app_handle
+        .try_state::<orbit::run::SharedRuns>()
+        .is_some_and(|runs| runs.close_for_quit());
+    if let Some(state) = app_handle.try_state::<AppState>() {
+        // S3b: a gravação do layout em segundo plano não
+        // sobrevive ao processo — o que está à espera vai agora.
+        state.layout.flush_now();
+        // D4: o que mora no daemon só desliga — o processo segue
+        // lá e o próximo boot o religa (as do Orbit também, ao
+        // nó delas: D5).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        state
+            .pty_pool
+            .detach_daemon(std::time::Duration::from_millis(500));
+        state.pty_pool.kill_all();
+        state.docker_logs.stop_all();
+    }
+    // Spike da proposta 13: nenhum `codex app-server` fica órfão.
+    #[cfg(unix)]
+    agent::codex_app_server::stop_all();
+    if let Some(logs) = app_handle.try_state::<orbit::service::ServiceLogs>() {
+        logs.0.stop_all();
+    }
+    // ⌘Q com nada do Orbit vivo: o contêiner que o Orbit subiu
+    // nesta execução do TYBA para; o que já rodava antes não é
+    // tocado.
+    if let (Some(started), Some(state)) = (
+        app_handle.try_state::<orbit::service::StartedContainers>(),
+        app_handle.try_state::<AppState>(),
+    ) {
+        let ids = started.take_for_quit(orbit_survives);
+        if !ids.is_empty() {
+            if let Err(e) = state.docker.stop_many(&ids) {
+                eprintln!("[orbit] parar contêineres do Orbit na saída: {e}");
+            }
+        }
+    }
 }
 
 /// Todo `git` que a suíte dispara — helper de teste ou builder de produção
