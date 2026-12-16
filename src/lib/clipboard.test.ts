@@ -11,6 +11,7 @@ import {
   sanitizePaste,
   stripTrailingNewline,
 } from "./clipboard";
+import { dropText } from "./fileDrop";
 
 describe("isSafeExternalUrl", () => {
   test("accepts http and https", () => {
@@ -282,6 +283,23 @@ describe("clipboardDelivery", () => {
   test("área de transferência vazia não cola nada", () => {
     expect(clipboardDelivery({ kind: "empty" })).toBeNull();
     expect(clipboardDelivery({ kind: "text", text: "" })).toBeNull();
+  });
+
+  test("arquivos copiados viram os caminhos, igual ao drag", () => {
+    const paths = ["/Users/dev/My File.txt", "/tmp/it's.png"];
+    expect(clipboardDelivery({ kind: "files", paths })).toEqual({
+      text: dropText(paths)!,
+      insert: true,
+    });
+    expect(clipboardDelivery({ kind: "files", paths })?.text).toBe(
+      "'/Users/dev/My File.txt' '/tmp/it'\\''s.png' ",
+    );
+  });
+
+  test("lista só com caminho recusado não cola nada", () => {
+    expect(
+      clipboardDelivery({ kind: "files", paths: ["/tmp/a\nrm"] }),
+    ).toBeNull();
   });
 
   test("caminho com quebra de linha é recusado", () => {

@@ -14,6 +14,7 @@ export async function readClipboardText(): Promise<string> {
 
 /** O que o core leu da área de transferência (`read_clipboard_paste`). */
 export type ClipboardPaste =
+  | { kind: "files"; paths: string[] }
   | { kind: "text"; text: string }
   | { kind: "image"; path: string }
   | { kind: "empty" };
@@ -22,6 +23,9 @@ export type ClipboardPaste =
 export type ClipboardDelivery = { text: string; insert: boolean };
 
 /**
+ * Arquivos copiados no gerenciador de arquivos chegam como os caminhos, do
+ * mesmo jeito que arrastá-los (`dropText`).
+ *
  * Imagem sem texto chega como o caminho do PNG que o core gravou, igual a
  * soltar o arquivo no painel: entre aspas, com espaço no fim, sem Enter. O
  * Claude Code e o Codex anexam a imagem de um caminho colado.
@@ -31,6 +35,10 @@ export function clipboardDelivery(
 ): ClipboardDelivery | null {
   if (paste.kind === "text") {
     return paste.text ? { text: paste.text, insert: false } : null;
+  }
+  if (paste.kind === "files") {
+    const text = dropText(paste.paths);
+    return text ? { text, insert: true } : null;
   }
   if (paste.kind === "image") {
     const text = dropText([paste.path]);

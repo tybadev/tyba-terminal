@@ -1,4 +1,4 @@
-//! O que o ⌘V / Ctrl+V cola num painel: texto ou imagem.
+//! O que o ⌘V / Ctrl+V cola num painel: arquivos, texto ou imagem.
 //!
 //! Com só uma imagem na área de transferência (print, imagem copiada do
 //! navegador) não há texto para colar, e o paste morria vazio — nada chegava
@@ -7,7 +7,12 @@
 //! Aqui a imagem vira um PNG num diretório temporário do TYBA e o paste segue
 //! o caminho do drop: o painel recebe o caminho, sem Enter.
 //!
-//! Texto ganha sempre: imagem só entra quando não há texto nenhum.
+//! Arquivos copiados no gerenciador de arquivos (⌘C no Finder, Ctrl+C no
+//! Explorer, no Nautilus ou no Dolphin) colam os caminhos, igual a arrastá-los.
+//!
+//! Ordem: lista de arquivos, depois texto, depois imagem. A lista ganha do
+//! texto porque o Finder põe também o NOME do arquivo como texto; texto
+//! copiado de um editor não traz lista nenhuma e segue texto.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -20,6 +25,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ClipboardPaste {
+    Files { paths: Vec<String> },
     Text { text: String },
     Image { path: String },
     Empty,
@@ -35,9 +41,14 @@ pub struct Rgba {
 /// A regra de decisão. A imagem só é lida (e gravada) quando não há texto:
 /// ler e codificar um print grande custa, e o caso comum é texto.
 pub fn decide(
+    files: Vec<PathBuf>,
     text: Option<String>,
     image: impl FnOnce() -> Option<Result<String, String>>,
 ) -> Result<ClipboardPaste, String> {
+    let paths = local_paths(files);
+    if !paths.is_empty() {
+        return Ok(ClipboardPaste::Files { paths });
+    }
     if let Some(text) = text.filter(|t| !t.is_empty()) {
         return Ok(ClipboardPaste::Text { text });
     }
@@ -45,6 +56,25 @@ pub fn decide(
         Some(path) => Ok(ClipboardPaste::Image { path: path? }),
         None => Ok(ClipboardPaste::Empty),
     }
+}
+
+/// Só caminhos locais absolutos. O `arboard` já decodifica o percent-encoding
+/// do `text/uri-list` do Linux e descarta o que não é `file://`, mas só corta
+/// o prefixo `file://`: sobra o `\r` do fim de linha CRLF (que a RFC 2483
+/// manda) e o host de `file://host/...`. `localhost` é local; outro host vira
+/// caminho relativo e fica de fora. Caminho fora de UTF-8 também fica: o
+/// webview só recebe texto.
+fn local_paths(files: Vec<PathBuf>) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|p| p.to_str())
+        .map(|p| p.strip_suffix('\r').unwrap_or(p))
+        .map(|p| match p.strip_prefix("localhost/") {
+            Some(rest) => format!("/{rest}"),
+            None => p.to_owned(),
+        })
+        .filter(|p| Path::new(p).is_absolute())
+        .collect()
 }
 
 /// Onde os PNGs colados ficam: `<cache do app>/paste`. O cache é do usuário
@@ -126,7 +156,11 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
 /// PNG): chamar fora da main thread.
 pub fn read(app: &AppHandle) -> Result<ClipboardPaste, String> {
     let clipboard = app.clipboard();
-    decide(clipboard.read_text().ok(), || {
+    // O plugin não expõe a lista de arquivos; o `arboard` dele, sim.
+    let files = arboard::Clipboard::new()
+        .and_then(|mut c| c.get().file_list())
+        .unwrap_or_default();
+    decide(files, clipboard.read_text().ok(), || {
         let image = clipboard.read_image().ok()?;
         let rgba = Rgba {
             width: image.width(),
@@ -152,7 +186,7 @@ mod tests {
 
     #[test]
     fn text_wins_and_the_image_is_never_read() {
-        let got = decide(Some("git status".into()), || {
+        let got = decide(Vec::new(), Some("git status".into()), || {
             panic!("a imagem não deveria ser lida com texto presente")
         });
         assert_eq!(
@@ -165,7 +199,9 @@ mod tests {
 
     #[test]
     fn image_without_text_becomes_a_path() {
-        let got = decide(None, || Some(Ok("/tmp/tyba-paste/a.png".into())));
+        let got = decide(Vec::new(), None, || {
+            Some(Ok("/tmp/tyba-paste/a.png".into()))
+        });
         assert_eq!(
             got,
             Ok(ClipboardPaste::Image {
@@ -177,7 +213,9 @@ mod tests {
     #[test]
     fn empty_text_counts_as_no_text() {
         // O macOS devolve "" (e não erro) em alguns casos de imagem pura.
-        let got = decide(Some(String::new()), || Some(Ok("/x.png".into())));
+        let got = decide(Vec::new(), Some(String::new()), || {
+            Some(Ok("/x.png".into()))
+        });
         assert_eq!(
             got,
             Ok(ClipboardPaste::Image {
@@ -188,12 +226,12 @@ mod tests {
 
     #[test]
     fn nothing_at_all_is_empty() {
-        assert_eq!(decide(None, || None), Ok(ClipboardPaste::Empty));
+        assert_eq!(decide(Vec::new(), None, || None), Ok(ClipboardPaste::Empty));
     }
 
     #[test]
     fn a_failed_save_is_an_error_not_a_silent_empty() {
-        let got = decide(None, || Some(Err("disco cheio".into())));
+        let got = decide(Vec::new(), None, || Some(Err("disco cheio".into())));
         assert_eq!(got, Err("disco cheio".into()));
     }
 
@@ -250,6 +288,82 @@ mod tests {
         };
         assert!(save_png(tmp.path(), &bad).is_err());
         assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_file_list_wins_over_the_name_the_finder_puts_as_text() {
+        let got = decide(
+            vec!["/Users/dev/My File.txt".into(), "/tmp/b.png".into()],
+            Some("My File.txt".into()),
+            || panic!("a imagem não deveria ser lida com arquivos presentes"),
+        );
+        assert_eq!(
+            got,
+            Ok(ClipboardPaste::Files {
+                paths: vec!["/Users/dev/My File.txt".into(), "/tmp/b.png".into()]
+            })
+        );
+    }
+
+    #[test]
+    fn plain_text_without_a_file_list_stays_text() {
+        let got = decide(Vec::new(), Some("src/main.rs".into()), || None);
+        assert_eq!(
+            got,
+            Ok(ClipboardPaste::Text {
+                text: "src/main.rs".into()
+            })
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn uri_list_leftovers_become_local_paths() {
+        // O que o `arboard` devolve de um `text/uri-list` CRLF já decodificado
+        // (`file:///tmp/white%20space.txt`, `file://localhost/tmp/a.png`).
+        let got = local_paths(vec![
+            "/tmp/white space.txt\r".into(),
+            "localhost/tmp/a.png\r".into(),
+            "/tmp/last.txt".into(),
+        ]);
+        assert_eq!(
+            got,
+            vec!["/tmp/white space.txt", "/tmp/a.png", "/tmp/last.txt"]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_remote_host_or_relative_path_is_refused() {
+        // `file://server/share/x` vira `server/share/x` no `arboard`.
+        let got = decide(
+            vec!["server/share/x.txt".into(), "relative.txt".into()],
+            Some("texto".into()),
+            || None,
+        );
+        assert_eq!(
+            got,
+            Ok(ClipboardPaste::Text {
+                text: "texto".into()
+            })
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_paths_from_hdrop_pass() {
+        let got = local_paths(vec![r"C:\Users\dev\a.txt".into()]);
+        assert_eq!(got, vec![r"C:\Users\dev\a.txt"]);
+    }
+
+    #[test]
+    fn files_serialize_with_a_kind_tag() {
+        let json = serde_json::to_string(&ClipboardPaste::Files {
+            paths: vec!["/a".into()],
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"kind":"files","paths":["/a"]}"#);
     }
 
     fn file_with_age(path: &Path, now: SystemTime, age: Duration) {
