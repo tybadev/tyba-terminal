@@ -9,7 +9,11 @@
 //! - o include do `.gitconfig` do dono (sempre: o git ignora arquivo ausente);
 //! - as trocas do perfil depois (a última vence). `helper =` vazio zera a
 //!   lista herdada (inclusive o `osxkeychain` da config de sistema da Apple),
-//!   e a senha https de um perfil nunca cai no item do Keychain de outro.
+//!   e a senha https de um perfil nunca cai no item do Keychain de outro;
+//! - a assinatura de commit é sempre a do perfil: com Chave SSH, a chave do
+//!   perfil; sem ela, desligada. Sem isso o `commit.gpgsign` e a
+//!   `user.signingkey` do dono, vindos do include, assinariam os commits do
+//!   perfil com a chave pessoal.
 
 use std::path::{Path, PathBuf};
 
@@ -58,15 +62,14 @@ pub fn render_gitconfig(profile: &AccountProfile, home: &Path, dir: &Path, gh: &
     for path in [home.join(".gitconfig"), home.join(".config/git/config")] {
         out.push_str(&format!("\tpath = {}\n", quoted(&path.to_string_lossy())));
     }
-    if profile.git_name.is_some() || profile.git_email.is_some() {
-        out.push_str("[user]\n");
-        if let Some(name) = &profile.git_name {
-            out.push_str(&format!("\tname = {}\n", quoted(name)));
-        }
-        if let Some(email) = &profile.git_email {
-            out.push_str(&format!("\temail = {}\n", quoted(email)));
-        }
+    out.push_str("[user]\n");
+    if let Some(name) = &profile.git_name {
+        out.push_str(&format!("\tname = {}\n", quoted(name)));
     }
+    if let Some(email) = &profile.git_email {
+        out.push_str(&format!("\temail = {}\n", quoted(email)));
+    }
+    out.push_str(&render_signing(profile, dir));
     out.push_str("[credential]\n\thelper =\n");
     match profile.git_access {
         GitAccess::HttpsGh => {
@@ -81,6 +84,32 @@ pub fn render_gitconfig(profile: &AccountProfile, home: &Path, dir: &Path, gh: &
         }
     }
     out
+}
+
+/// A assinatura do perfil, logo depois do `name`/`email` (ainda no
+/// `[user]`). Com Chave SSH, o caminho da chave privada do perfil: o perfil
+/// roda sem ssh-agent, e a pública sem agente só assina nos OpenSSH que acham
+/// a privada ao lado sozinhos. `ssh-keygen` troca o `gpg.ssh.program` do dono (1Password e afins),
+/// que assinaria com outra chave. Tag não assina (o `tag.gpgsign` do dono
+/// pediria a chave em todo `git tag`).
+fn render_signing(profile: &AccountProfile, dir: &Path) -> String {
+    match profile.git_access {
+        GitAccess::Ssh => {
+            let key = dir.join("ssh").join(SSH_KEY);
+            format!(
+                "\tsigningkey = {}\n\
+                 [gpg]\n\tformat = ssh\n\
+                 [gpg \"ssh\"]\n\tprogram = ssh-keygen\n\
+                 [commit]\n\tgpgsign = true\n\
+                 [tag]\n\tgpgsign = false\n",
+                quoted(&key.to_string_lossy())
+            )
+        }
+        GitAccess::HttpsGh => "\tsigningkey =\n\
+             [commit]\n\tgpgsign = false\n\
+             [tag]\n\tgpgsign = false\n"
+            .to_string(),
+    }
 }
 
 /// Argumento do `ssh_config` entre aspas.
@@ -157,12 +186,23 @@ pub fn write_files(profile: &AccountProfile, home: &Path) -> std::io::Result<Pat
 /// A pasta do perfil pronta para uso (consulta, login, logout) **sem**
 /// regravar o que já existe: um `git config --global` feito no pane fica até
 /// o perfil ser salvo de novo. Só gera os arquivos que faltam.
+///
+/// Exceção: o arquivo gerado por uma versão anterior, sem a assinatura do
+/// perfil, é regravado uma vez; senão os commits do perfil seguiriam
+/// assinados com a chave do dono até alguém salvar o perfil.
 pub fn ensure_files(profile: &AccountProfile, home: &Path) -> std::io::Result<PathBuf> {
     let dir = profile.dir(home);
-    if dir.join(GITCONFIG).is_file() {
+    let file = dir.join(GITCONFIG);
+    if file.is_file() && !predates_signing(&file) {
         return Ok(dir);
     }
     write_files(profile, home)
+}
+
+/// Gerado pelo TYBA antes da assinatura do perfil existir.
+fn predates_signing(file: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .is_ok_and(|text| text.starts_with("# Gerado pelo TYBA") && !text.contains("\tgpgsign = "))
 }
 
 /// A chave pública do perfil. Com acesso por SSH e sem chave, gera uma
@@ -446,6 +486,154 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/outro");
+    }
+
+    /// O `.gitconfig` sintético do dono, com a assinatura pessoal ligada.
+    const OWNER_SIGNING: &str =
+        "[user]\n\tname = Dono\n\tsigningkey = /home/dono/.ssh/pessoal.pub\n\
+        [gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = /opt/fake-signer\n\
+        [commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n";
+
+    /// Pasta com o `.gitconfig` do dono e o `gitconfig` do perfil; devolve
+    /// `(tmp, home, dir, gitconfig do perfil)`.
+    fn signing_fixture(access: GitAccess) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = home.join(".tyba/profiles/acme");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(home.join(".gitconfig"), OWNER_SIGNING).unwrap();
+        let global = dir.join(GITCONFIG);
+        std::fs::write(
+            &global,
+            render_gitconfig(&profile(access), &home, &dir, "/opt/bin/gh"),
+        )
+        .unwrap();
+        (tmp, home, dir, global)
+    }
+
+    fn resolved(global: &Path, key: &str) -> String {
+        let out = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(global)
+            .args(["--includes", "--get", key])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    }
+
+    /// A assinatura do dono não chega ao perfil https: tudo desligado e sem
+    /// chave, mesmo com o include trazendo a do dono.
+    #[test]
+    fn https_profile_turns_the_owner_signing_off() {
+        let (_tmp, _, _, global) = signing_fixture(GitAccess::HttpsGh);
+        assert_eq!(resolved(&global, "commit.gpgsign"), "false");
+        assert_eq!(resolved(&global, "tag.gpgsign"), "false");
+        assert_eq!(resolved(&global, "user.signingkey"), "");
+        assert_eq!(resolved(&global, "user.name"), "Fixture Dev");
+    }
+
+    /// Com Chave SSH, assina com a chave do perfil, pelo `ssh-keygen`.
+    #[test]
+    fn ssh_profile_signs_with_its_own_key() {
+        let (_tmp, _, dir, global) = signing_fixture(GitAccess::Ssh);
+        assert_eq!(resolved(&global, "commit.gpgsign"), "true");
+        assert_eq!(resolved(&global, "tag.gpgsign"), "false");
+        assert_eq!(resolved(&global, "gpg.format"), "ssh");
+        assert_eq!(resolved(&global, "gpg.ssh.program"), "ssh-keygen");
+        assert_eq!(
+            resolved(&global, "user.signingkey"),
+            dir.join("ssh").join(SSH_KEY).to_string_lossy()
+        );
+    }
+
+    /// Commit de verdade num repo sintético: o perfil https não assina (sem
+    /// `gpgsig`), embora o dono tenha `commit.gpgsign` com um assinador falso
+    /// que falharia o commit se fosse chamado.
+    #[test]
+    fn https_profile_commit_is_not_signed() {
+        let (tmp, home, _, global) = signing_fixture(GitAccess::HttpsGh);
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env_remove("GIT_CONFIG_COUNT")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "t"]);
+        let head = git(&["cat-file", "-p", "HEAD"]);
+        assert!(!head.contains("gpgsig"), "{head}");
+        assert!(head.contains("author Fixture Dev <dev@example.invalid>"));
+    }
+
+    /// Commit de verdade com Chave SSH: assinado (o assinador falso do dono
+    /// falharia o commit), sem ssh-agent, e a assinatura confere com a chave
+    /// pública do perfil.
+    #[test]
+    fn ssh_profile_commit_is_signed_by_the_profile_key() {
+        let (tmp, home, dir, global) = signing_fixture(GitAccess::Ssh);
+        let key = dir.join("ssh").join(SSH_KEY);
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        let Ok(made) = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f"])
+            .arg(&key)
+            .status()
+        else {
+            return; // sem `ssh-keygen` na máquina
+        };
+        assert!(made.success());
+        let public =
+            std::fs::read_to_string(dir.join("ssh").join(format!("{SSH_KEY}.pub"))).unwrap();
+        let signers = tmp.path().join("allowed_signers");
+        std::fs::write(&signers, format!("dev@example.invalid {public}")).unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("SSH_AUTH_SOCK")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "t"]);
+        assert!(git(&["cat-file", "-p", "HEAD"]).contains("gpgsig"));
+        git(&[
+            "-c",
+            &format!("gpg.ssh.allowedSignersFile={}", signers.display()),
+            "verify-commit",
+            "HEAD",
+        ]);
+    }
+
+    /// Perfil gerado antes da assinatura: o `ensure_files` regrava uma vez.
+    #[test]
+    fn ensure_files_upgrades_a_file_without_signing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = profile(GitAccess::HttpsGh);
+        let dir = write_files(&p, tmp.path()).unwrap();
+        let old = "# Gerado pelo TYBA para o perfil \"Acme\".\n[include]\n\tpath = x\n";
+        std::fs::write(dir.join(GITCONFIG), old).unwrap();
+        ensure_files(&p, tmp.path()).unwrap();
+        let text = std::fs::read_to_string(dir.join(GITCONFIG)).unwrap();
+        assert!(text.contains("\tgpgsign = false\n"), "{text}");
     }
 
     #[test]

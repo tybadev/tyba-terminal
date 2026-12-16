@@ -15,8 +15,13 @@
 //!   três vias contra a última cópia do dono ([`OWNER_SNAPSHOT`]): o que o
 //!   perfil mudou fica, o que o dono mudou chega.
 //!
+//! - o `config.yml` do `gh` (aliases, editor, `git_protocol`, pager...)
+//!   recebe as chaves de topo do dono pelo mesmo merge de três vias, contra
+//!   [`GH_OWNER_SNAPSHOT`]; chave com `token`/`oauth` no nome nunca passa.
+//!
 //! Fica só no perfil: o login (`.claude.json`, `.credentials.json`; no Codex
-//! `config.toml`, `hooks.json` e `auth.json`) e as conversas (`projects/`).
+//! `config.toml`, `hooks.json` e `auth.json`; no `gh`, o `hosts.yml`) e as
+//! conversas (`projects/`).
 
 use std::path::{Path, PathBuf};
 
@@ -95,9 +100,10 @@ pub fn prepare(profile: &AccountProfile, base: &dyn Fn(&str) -> Option<String>) 
     let guard = super::profiles_root(&home);
     let claude = inherited("CLAUDE_CONFIG_DIR", ".claude");
     let codex = inherited("CODEX_HOME", ".codex");
+    let gh = gh_config_dir(base, &home);
     let mut notes = Vec::new();
     let claude_dir = dir.join("claude");
-    for sub in [&claude_dir, &dir.join("codex")] {
+    for sub in [&claude_dir, &dir.join("codex"), &dir.join("gh")] {
         if let Err(e) = crate::session::create_private_dir(sub) {
             notes.push(format!("{}: {e}", sub.display()));
         }
@@ -106,6 +112,7 @@ pub fn prepare(profile: &AccountProfile, base: &dyn Fn(&str) -> Option<String>) 
         sync(&claude, &claude_dir, &guard, CLAUDE_LINKS, &mut notes),
         sync_settings(&claude, &claude_dir, &guard, &mut notes),
         sync(&codex, &dir.join("codex"), &guard, CODEX_LINKS, &mut notes),
+        sync_gh_config(&gh, &dir.join("gh"), &guard, &mut notes),
     ];
     for err in results.into_iter().filter_map(Result::err) {
         notes.push(err);
@@ -489,6 +496,210 @@ pub fn sync_settings(
     if snapshot.as_ref().map(pretty).as_deref() != Some(copy.as_str()) {
         crate::session::write_private(profile, OWNER_SNAPSHOT, &copy)
             .map_err(|e| format!("{OWNER_SNAPSHOT} não gravado ({})", e.kind()))?;
+    }
+    Ok(())
+}
+
+/// A pasta de config do `gh` do dono, na ordem do próprio `gh`:
+/// `GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, no Windows `%AppData%/GitHub CLI`,
+/// senão `~/.config/gh`.
+fn gh_config_dir(base: &dyn Fn(&str) -> Option<String>, home: &Path) -> PathBuf {
+    let var = |name: &str| base(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("GH_CONFIG_DIR")
+        .or_else(|| var("XDG_CONFIG_HOME").map(|x| x.join("gh")))
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| var("AppData").map(|a| a.join("GitHub CLI")))
+                .flatten()
+        })
+        .unwrap_or_else(|| home.join(".config").join("gh"))
+}
+
+const GH_CONFIG: &str = "config.yml";
+
+/// A última cópia do `config.yml` do `gh` do dono, já sem chave de token.
+pub const GH_OWNER_SNAPSHOT: &str = ".tyba-owner-config.yml";
+
+/// Um YAML partido nas chaves de topo: `(chave, bloco)`, com o bloco
+/// guardado como texto (comentários de cima, a linha da chave e as linhas
+/// indentadas que seguem). Sem crate de YAML no projeto, o merge é só neste
+/// nível, e o texto de cada bloco passa intacto (aliases com `|`, comentários).
+type Blocks = Vec<(String, String)>;
+
+/// A chave de uma linha `chave: ...` (ou `"chave": ...`), ou `None`.
+fn yaml_key(line: &str) -> Option<String> {
+    let line = line.trim_end_matches(['\n', '\r']);
+    let (key, rest) = match line.chars().next()? {
+        q @ ('"' | '\'') => {
+            let end = line[1..].find(q)? + 1;
+            (&line[1..end], &line[end + 1..])
+        }
+        '{' | '[' | '#' | ' ' | '\t' | '-' | '?' | '&' | '*' | '!' | '|' | '>' => return None,
+        _ => {
+            let at = line
+                .match_indices(':')
+                .map(|(i, _)| i)
+                .find(|&i| matches!(line[i + 1..].chars().next(), None | Some(' ' | '\t')))?;
+            (line[..at].trim_end(), &line[at..])
+        }
+    };
+    let rest = rest.strip_prefix(':')?;
+    if key.is_empty() || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+/// Parte o YAML; `None` se não for um mapa simples no topo (documento
+/// múltiplo, fluxo `{...}`, chave repetida). O que sobra depois do último
+/// bloco (comentários soltos) volta em separado.
+fn split_yaml(text: &str) -> Option<(Blocks, String)> {
+    let mut blocks: Blocks = Vec::new();
+    let mut pending = String::new();
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        if bare.trim().is_empty() || bare.starts_with('#') {
+            pending.push_str(line);
+        } else if bare.starts_with([' ', '\t']) || bare == "-" || bare.starts_with("- ") {
+            let (_, block) = blocks.last_mut()?;
+            block.push_str(&pending);
+            pending.clear();
+            block.push_str(line);
+        } else {
+            let key = yaml_key(bare)?;
+            if blocks.iter().any(|(k, _)| *k == key) {
+                return None;
+            }
+            pending.push_str(line);
+            blocks.push((key, std::mem::take(&mut pending)));
+        }
+    }
+    for (_, block) in &mut blocks {
+        if !block.ends_with('\n') {
+            block.push('\n');
+        }
+    }
+    Some((blocks, pending))
+}
+
+fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("token") || name.contains("oauth")
+}
+
+/// O bloco tem chave com `token`/`oauth` no nome, no topo ou dentro.
+fn has_secret(key: &str, block: &str) -> bool {
+    is_secret_name(key)
+        || block.lines().any(|line| {
+            let line = line.trim_start();
+            let line = line.strip_prefix("- ").unwrap_or(line);
+            yaml_key(line).is_some_and(|k| is_secret_name(&k))
+        })
+}
+
+fn get<'a>(blocks: &'a Blocks, key: &str) -> Option<&'a String> {
+    blocks.iter().find(|(k, _)| k == key).map(|(_, b)| b)
+}
+
+fn join(blocks: &Blocks) -> String {
+    blocks.iter().map(|(_, b)| b.as_str()).collect()
+}
+
+/// O `config.yml` do `gh` do perfil, como o [`sync_settings`]: merge de três
+/// vias, chave de topo a chave, contra [`GH_OWNER_SNAPSHOT`]. Diferenças:
+/// - sem cópia (primeira vez), o valor do dono **vence**: o `gh` grava o
+///   `config.yml` padrão no primeiro login do perfil, e "só preencher o que
+///   falta" deixaria o perfil sem os aliases e o editor do dono;
+/// - bloco com chave de `token`/`oauth` no nome (no topo ou dentro) nunca
+///   passa, e o que já estiver no perfil vindo do dono sai.
+///
+/// O `hosts.yml` (login) nunca é lido nem escrito. YAML que não é um mapa
+/// simples no topo, de qualquer lado: o do perfil fica como está.
+pub fn sync_gh_config(
+    base: &Path,
+    profile: &Path,
+    guard: &Path,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(base) = canonical_base(base, guard)? else {
+        return Ok(());
+    };
+    check_profile_dir(profile)?;
+    let owner = match std::fs::read_to_string(base.join(GH_CONFIG)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{GH_CONFIG} do dono ilegível ({})", e.kind())),
+    };
+    let Some((owner_all, _)) = split_yaml(&owner) else {
+        return Err(format!(
+            "{GH_CONFIG} do dono não é um YAML que o TYBA entende; o do perfil ficou como estava"
+        ));
+    };
+    let ((mut merged, tail), previous) = match read_own(&profile.join(GH_CONFIG))
+        .map_err(|e| format!("{GH_CONFIG} do perfil ilegível ({})", e.kind()))?
+    {
+        Own::Missing => ((Vec::new(), String::new()), None),
+        // Link nunca é lido; a escrita (sempre, mesmo vazia) troca por arquivo.
+        Own::Link => {
+            notes.push(format!("{GH_CONFIG}: link trocado por arquivo do perfil"));
+            ((Vec::new(), String::new()), Some("\0link".to_string()))
+        }
+        Own::Text(text) => match split_yaml(&text) {
+            Some(parts) => (parts, Some(text)),
+            None => {
+                return Err(format!(
+                    "{GH_CONFIG} do perfil não é um YAML que o TYBA entende; ficou como estava"
+                ))
+            }
+        },
+    };
+    let snapshot = match read_own(&profile.join(GH_OWNER_SNAPSHOT)) {
+        Ok(Own::Text(text)) => split_yaml(&text).map(|(b, _)| b),
+        _ => None,
+    };
+
+    merged.retain(|(key, block)| {
+        let from_owner = get(&owner_all, key) == Some(block)
+            || snapshot.as_ref().and_then(|s| get(s, key)) == Some(block);
+        let leaked = from_owner && has_secret(key, block);
+        if leaked {
+            notes.push(format!(
+                "{GH_CONFIG}: {key} que veio do dono saiu do perfil"
+            ));
+        }
+        !leaked
+    });
+    let owner: Blocks = owner_all
+        .into_iter()
+        .filter(|(k, b)| !has_secret(k, b))
+        .collect();
+    for (key, block) in &owner {
+        let changed = snapshot.as_ref().is_none_or(|s| get(s, key) != Some(block));
+        if !changed {
+            continue;
+        }
+        match merged.iter_mut().find(|(k, _)| k == key) {
+            Some((_, current)) => *current = block.clone(),
+            None => merged.push((key.clone(), block.clone())),
+        }
+    }
+    if let Some(snap) = &snapshot {
+        merged.retain(|(key, _)| get(&owner, key).is_some() || get(snap, key).is_none());
+    }
+
+    let body = join(&merged) + &tail;
+    let unchanged = match &previous {
+        Some(text) => text == &body,
+        None => body.is_empty(),
+    };
+    if !unchanged {
+        crate::session::write_private(profile, GH_CONFIG, &body)
+            .map_err(|e| format!("{GH_CONFIG} do perfil não gravado ({})", e.kind()))?;
+    }
+    let copy = join(&owner);
+    if snapshot.as_ref().map(join).as_deref() != Some(copy.as_str()) {
+        crate::session::write_private(profile, GH_OWNER_SNAPSHOT, &copy)
+            .map_err(|e| format!("{GH_OWNER_SNAPSHOT} não gravado ({})", e.kind()))?;
     }
     Ok(())
 }
@@ -1053,5 +1264,202 @@ mod tests {
                 "dado\n"
             );
         }
+    }
+    /// O `config.yml` sintético do dono: alias com bloco `|`, editor e uma
+    /// chave de token (de gh antigo) que nunca pode chegar ao perfil.
+    const OWNER_GH: &str = "# comentário do dono\nversion: \"1\"\ngit_protocol: ssh\n\
+        editor: nvim\naliases:\n    co: pr checkout\n    bugs: |-\n        issue list --label=bug\n\
+        pager: less -R\noauth_token: gho_fakefakefake\nhosts:\n    github.com:\n        oauth_token: gho_nested_fake\n";
+
+    /// Base do `gh` do dono e pasta `gh` do perfil.
+    fn gh_fixture() -> Fixture {
+        let f = fixture();
+        let base = f.base.parent().unwrap().join(".config/gh");
+        let profile = f.guard.join("acme/gh");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        Fixture {
+            _tmp: f._tmp,
+            base,
+            guard: f.guard,
+            profile,
+        }
+    }
+
+    fn run_gh(f: &Fixture) -> Vec<String> {
+        let mut notes = Vec::new();
+        sync_gh_config(&f.base, &f.profile, &f.guard, &mut notes).unwrap();
+        notes
+    }
+
+    fn gh_of(f: &Fixture) -> String {
+        fs::read_to_string(f.profile.join(GH_CONFIG)).unwrap()
+    }
+
+    #[test]
+    fn gh_config_brings_aliases_and_editor_but_no_token() {
+        let f = gh_fixture();
+        fs::write(f.base.join(GH_CONFIG), OWNER_GH).unwrap();
+        // O padrão que o `gh` grava no primeiro login do perfil.
+        fs::write(
+            f.profile.join(GH_CONFIG),
+            "version: \"1\"\ngit_protocol: https\neditor:\naliases:\n    co: pr checkout\n",
+        )
+        .unwrap();
+        run_gh(&f);
+        let text = gh_of(&f);
+        assert!(text.contains("editor: nvim\n"), "{text}");
+        assert!(text.contains("git_protocol: ssh\n"), "{text}");
+        assert!(
+            text.contains("    bugs: |-\n        issue list --label=bug\n"),
+            "{text}"
+        );
+        assert!(text.contains("pager: less -R\n"), "{text}");
+        assert!(!text.contains("gho_"), "{text}");
+        assert!(!text.contains("hosts:"), "{text}");
+        let snap = fs::read_to_string(f.profile.join(GH_OWNER_SNAPSHOT)).unwrap();
+        assert!(!snap.contains("gho_"), "{snap}");
+        use std::os::unix::fs::PermissionsExt;
+        for name in [GH_CONFIG, GH_OWNER_SNAPSHOT] {
+            let mode = fs::metadata(f.profile.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        // Idempotente.
+        let notes = run_gh(&f);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(gh_of(&f), text);
+    }
+
+    #[test]
+    fn gh_hosts_yml_is_never_touched() {
+        let f = gh_fixture();
+        fs::write(f.base.join(GH_CONFIG), OWNER_GH).unwrap();
+        fs::write(f.base.join("hosts.yml"), "github.com:\n    user: dono\n").unwrap();
+        fs::write(
+            f.profile.join("hosts.yml"),
+            "github.com:\n    user: perfil\n",
+        )
+        .unwrap();
+        run_gh(&f);
+        run_gh(&f);
+        assert_eq!(
+            fs::read_to_string(f.base.join("hosts.yml")).unwrap(),
+            "github.com:\n    user: dono\n"
+        );
+        assert_eq!(
+            fs::read_to_string(f.profile.join("hosts.yml")).unwrap(),
+            "github.com:\n    user: perfil\n"
+        );
+        assert!(link_of(&f.profile.join("hosts.yml")).is_none());
+    }
+
+    #[test]
+    fn gh_token_from_the_owner_leaves_the_profile() {
+        let f = gh_fixture();
+        fs::write(f.base.join(GH_CONFIG), OWNER_GH).unwrap();
+        // O que um link antigo ou uma cópia cega teria deixado no perfil, mais
+        // um token próprio do perfil (fica: não veio do dono).
+        fs::write(
+            f.profile.join(GH_CONFIG),
+            "oauth_token: gho_fakefakefake\nmy_token: do-perfil\n",
+        )
+        .unwrap();
+        let notes = run_gh(&f);
+        let text = gh_of(&f);
+        assert!(!text.contains("gho_"), "{text}");
+        assert!(text.contains("my_token: do-perfil\n"), "{text}");
+        assert!(notes.iter().any(|n| n.contains("oauth_token")), "{notes:?}");
+    }
+
+    #[test]
+    fn gh_three_way_merge() {
+        let f = gh_fixture();
+        fs::write(
+            f.base.join(GH_CONFIG),
+            "editor: nvim\npager: less\nbrowser: firefox\naliases:\n    co: pr checkout\n",
+        )
+        .unwrap();
+        run_gh(&f);
+        // O perfil troca o pager e ganha uma chave só dele.
+        let mine = gh_of(&f).replace("pager: less\n", "pager: more\n") + "prompt: disabled\n";
+        fs::write(f.profile.join(GH_CONFIG), mine).unwrap();
+        // O dono muda o editor e os aliases e tira o browser; pager não muda.
+        fs::write(
+            f.base.join(GH_CONFIG),
+            "editor: vim\npager: less\naliases:\n    co: pr checkout\n    v: pr view\n",
+        )
+        .unwrap();
+        run_gh(&f);
+        let text = gh_of(&f);
+        assert!(text.contains("editor: vim\n"), "{text}");
+        assert!(text.contains("pager: more\n"), "{text}");
+        assert!(text.contains("prompt: disabled\n"), "{text}");
+        assert!(text.contains("    v: pr view\n"), "{text}");
+        assert!(!text.contains("browser"), "{text}");
+        // Agora o dono muda o pager: chega ao perfil.
+        fs::write(
+            f.base.join(GH_CONFIG),
+            "editor: vim\npager: bat\naliases:\n    co: pr checkout\n    v: pr view\n",
+        )
+        .unwrap();
+        run_gh(&f);
+        assert!(gh_of(&f).contains("pager: bat\n"));
+    }
+
+    #[test]
+    fn gh_odd_yaml_leaves_the_profile_alone() {
+        let f = gh_fixture();
+        fs::write(f.base.join(GH_CONFIG), "{editor: vim}\n").unwrap();
+        fs::write(f.profile.join(GH_CONFIG), "editor: nano\n").unwrap();
+        let mut notes = Vec::new();
+        assert!(sync_gh_config(&f.base, &f.profile, &f.guard, &mut notes).is_err());
+        assert_eq!(gh_of(&f), "editor: nano\n");
+    }
+
+    #[test]
+    fn gh_config_link_is_replaced_by_a_file() {
+        let f = gh_fixture();
+        fs::write(f.base.join(GH_CONFIG), OWNER_GH).unwrap();
+        std::os::unix::fs::symlink(f.base.join(GH_CONFIG), f.profile.join(GH_CONFIG)).unwrap();
+        run_gh(&f);
+        assert!(link_of(&f.profile.join(GH_CONFIG)).is_none());
+        assert!(!gh_of(&f).contains("gho_"));
+        assert!(fs::read_to_string(f.base.join(GH_CONFIG))
+            .unwrap()
+            .contains("gho_fakefakefake"));
+    }
+
+    #[test]
+    fn gh_config_dir_follows_the_gh_order() {
+        let home = Path::new("/home/fixture");
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(
+            gh_config_dir(
+                &env(&[("GH_CONFIG_DIR", "/a"), ("XDG_CONFIG_HOME", "/x")]),
+                home
+            ),
+            PathBuf::from("/a")
+        );
+        assert_eq!(
+            gh_config_dir(
+                &env(&[("GH_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "/x")]),
+                home
+            ),
+            PathBuf::from("/x/gh")
+        );
+        assert_eq!(
+            gh_config_dir(&env(&[]), home),
+            PathBuf::from("/home/fixture/.config/gh")
+        );
     }
 }

@@ -28,8 +28,12 @@ El perfil separa la **cuenta**, no tu forma de trabajar. Toda sesión del perfil
 | **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins` (enlace; incluye `plugins/data`) | Sesión (`.claude.json`, `.credentials.json`) y las conversaciones (`projects/`) |
 | **`settings.json` de Claude** | Tus claves, llevadas al del perfil | Las claves de cuenta, que nunca entran: `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `proxyAuthHelper`, `forceLoginMethod`, `forceLoginOrgUUID`, `forceLoginGatewayUrl`, `gatewayInternalNetworks`, `inferenceIdpOidc`, `allowNestedModelAccessUnderForceLogin` |
 | **Codex** | `AGENTS.md`, `prompts`, `skills`, `rules` (enlace) | `auth.json`, `config.toml`, `hooks.json` |
+| **GitHub (gh)** | Tu `config.yml`: `aliases`, `editor`, `git_protocol`, `pager`, `browser` y el resto | La sesión (`hosts.yml`) y cualquier clave con `token` u `oauth` en el nombre |
+| **git** | Todo tu `.gitconfig` (incluido) | Nombre, email, la forma de hablar con GitHub y la **firma de commits** |
 
-El `settings.json` del perfil no es una copia ciega: lo que cambies dentro del perfil (el `/model`, el tema, un plugin activado) se queda, y lo que cambies en tu config llega al perfil en la siguiente sesión. Una clave que quitas de tu config también sale del perfil.
+El `settings.json` del perfil no es una copia ciega: lo que cambies dentro del perfil (el `/model`, el tema, un plugin activado) se queda, y lo que cambies en tu config llega al perfil en la siguiente sesión. Una clave que quitas de tu config también sale del perfil. El `config.yml` de `gh` sigue la misma regla; solo la primera vez el tuyo gana sobre el predeterminado que `gh` grabó en el perfil.
+
+**Firma de commits:** tu firma (`commit.gpgsign`, `user.signingkey`, `gpg.format`) nunca firma un commit del perfil. En el modo **SSH key** el perfil firma con su propia clave; en el modo **https via gh** los commits del perfil salen sin firma.
 
 Si el perfil ya tenía una carpeta con uno de esos nombres (por ejemplo un `plugins/` que Claude creó dentro del perfil), TYBA no la borra: la renombra a `plugins.perfil-<fecha>` y pone el enlace en su lugar.
 
@@ -76,7 +80,7 @@ La **Git identity** es el nombre y el e-mail de los commits hechos en el perfil;
 El segmento **GitHub access** elige cómo el git del perfil hace push y pull:
 
 - **https via gh** — git usa el login del `gh` del perfil como credencial. Es lo más simple.
-- **SSH key** — el perfil recibe una clave propia, y TYBA muestra la clave pública con **Copy**. Agrega esa clave en la cuenta de GitHub **de este** perfil. El git del perfil solo ofrece esa clave, así que el push nunca sale por la cuenta equivocada.
+- **SSH key** — el perfil recibe una clave propia, y TYBA muestra la clave pública con **Copy**. Agrega esa clave en la cuenta de GitHub **de este** perfil. El git del perfil solo ofrece esa clave, así que el push nunca sale por la cuenta equivocada. Los commits del perfil salen firmados con ella: para que aparezcan como **Verified**, agrega la misma clave pública en el GitHub del perfil **también como Signing key** (**SSH and GPG keys**, **New SSH key**, tipo **Signing Key**).
 
 ## Usar el perfil
 
