@@ -11080,18 +11080,19 @@ async fn subagent_context(
             .subagents
             .resolve_transcript_path(session_id, &agent_id)
             .ok_or("subagente sem transcript disponível")?;
-        let (model, cwd) = status::subagent_context::transcript_context(&path);
-        let mut ctx = match cwd {
-            Some(cwd) => {
+        let found = status::subagent_context::transcript_context(&path);
+        let dir = status::subagent_context::working_dir(&found.work_paths, found.cwd.as_deref());
+        let mut ctx = match dir {
+            Some(dir) => {
                 let parent = session_repo_context(&state, session_id).ok();
                 status::subagent_context::git_context(
-                    std::path::Path::new(&cwd),
+                    &dir,
                     parent.as_ref().map(|p| p.path.as_path()),
                 )
             }
             None => Default::default(),
         };
-        ctx.model = model;
+        ctx.model = found.model;
         Ok(ctx)
     })
     .await?
