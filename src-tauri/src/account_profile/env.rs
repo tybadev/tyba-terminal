@@ -44,8 +44,45 @@ pub const UNSET: &[&str] = &[
     "GIT_SSH",
 ];
 
-const RESERVED: &[&str] = &["PATH", "HOME", "ZDOTDIR"];
-const RESERVED_PREFIXES: &[&str] = &["GIT_CONFIG", "TYBA", "LD_", "DYLD_"];
+const RESERVED: &[&str] = &[
+    "PATH",
+    "HOME",
+    "ZDOTDIR",
+    // O shell lê estes como código ou como regra de parse: um valor do perfil
+    // aqui rodaria no prompt (`PS1='$(…)'`, `PROMPT_COMMAND`), no início de
+    // outro shell (`BASH_ENV`, `ENV`) ou mudaria como ele lê tudo (`IFS`,
+    // `SHELLOPTS`). Vale no spawn e no gancho que segue o `cd`.
+    "IFS",
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PS4",
+    "PROMPT_COMMAND",
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "CDPATH",
+    "FPATH",
+    // Os mesmos vetores no zsh: o prompt (com `prompt_subst` roda `$(…)`),
+    // o comando de `> arq`, o caminho de módulos e o array do `psvar`.
+    "PROMPT",
+    "PROMPT2",
+    "PROMPT3",
+    "PROMPT4",
+    "RPROMPT",
+    "RPROMPT2",
+    "RPS1",
+    "RPS2",
+    "NULLCMD",
+    "READNULLCMD",
+    "MODULE_PATH",
+    "MAILPATH",
+    "PSVAR",
+    "_",
+];
+const RESERVED_PREFIXES: &[&str] = &["GIT_CONFIG", "TYBA", "LD_", "DYLD_", "__TYBA"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarNameProblem {
@@ -247,6 +284,25 @@ mod tests {
             "GH_CONFIG_DIR",
             "CLAUDE_CODE_SIMPLE",
             "claude_code_safe_mode",
+            "IFS",
+            "PS0",
+            "PS1",
+            "PS4",
+            "PROMPT_COMMAND",
+            "BASH_ENV",
+            "ENV",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "CDPATH",
+            "cdpath",
+            "FPATH",
+            "fpath",
+            "prompt",
+            "RPROMPT",
+            "NULLCMD",
+            "MODULE_PATH",
+            "_",
+            "__tyba_pbin",
         ] {
             assert_eq!(
                 var_name_problem(name),
