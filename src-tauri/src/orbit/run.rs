@@ -12050,13 +12050,17 @@ mod tests {
                 "o banco ficou atrás do último aviso: {} < {last}",
                 stored.version
             );
-            if stored.version == last {
+            // O empate pode cair numa versão intermediária, ainda `Running`,
+            // antes de o `Done` final ser gravado (visto no CI do release
+            // v2.1.1): espera o fim chegar ao banco também.
+            if stored.version == last && stored.status == RunStatus::Done {
                 break (versions, stored);
             }
             assert!(
                 Instant::now() < deadline,
-                "o aviso não alcançou o banco: {versions:?} vs {}",
-                stored.version
+                "o aviso não alcançou o banco: {versions:?} vs {} ({:?})",
+                stored.version,
+                stored.status
             );
             std::thread::sleep(Duration::from_millis(20));
         };
