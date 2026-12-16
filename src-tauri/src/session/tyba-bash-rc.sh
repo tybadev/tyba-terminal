@@ -341,6 +341,15 @@ fi
 # nounset ficam desligados dentro do gancho, para `set -x` nao imprimir um
 # token e `set -eu` do dono nao derrubar o shell.
 #
+# `stop`: o dono fixou o pane num perfil. O gancho desliga e o shell fica com
+# o env que tem; o snapshot e apagado, nunca restaurado. A geracao e conferida
+# antes de qualquer decisao local (inclusive o restore).
+#
+# Ordem: o __tyba_precmd e o primeiro do PROMPT_COMMAND (bloco 2, depois do rc
+# do usuario), entao o gancho roda antes do `_direnv_hook` e afins.
+#
+# `set -a` do dono: desligado dentro do gancho, e o snapshot leva `export -n`.
+#
 # Limite conhecido: `cd x && git push` na mesma linha sai com o perfil
 # anterior; o gancho so roda no prompt seguinte.
 if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
@@ -362,6 +371,7 @@ if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
   __tyba_rgen=
   __tyba_rprof=
   __tyba_rscope=
+  __tyba_rstop=
   __tyba_ranch=()
   __tyba_rsetn=()
   __tyba_rsetv=()
@@ -377,6 +387,21 @@ if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
       NULLCMD|READNULLCMD|MODULE_PATH|MAILPATH|_) return 1 ;;
       path|fpath|cdpath|module_path|mailpath|prompt|psvar) return 1 ;;
       LD_*|DYLD_*|GIT_CONFIG*|TYBA*|__tyba*|__TYBA*) return 1 ;;
+      # Especiais do shell (a lista do core, `SHELL_SPECIAL`).
+      PROMPT_EOL_MARK|SPROMPT|POSTEDIT|SECONDS|COLUMNS|LINES|HISTSIZE) return 1 ;;
+      SAVEHIST|HISTFILE|HISTCMD|HISTCHARS|HISTCONTROL|HISTIGNORE|HISTFILESIZE) return 1 ;;
+      HISTTIMEFORMAT|RANDOM|SRANDOM|SHLVL|LINENO|EPOCHREALTIME|EPOCHSECONDS) return 1 ;;
+      TMOUT|KEYTIMEOUT|OPTIND|OPTARG|REPLY|UID|EUID|GID|EGID|USERNAME) return 1 ;;
+      PPID|PWD|OLDPWD|TTYIDLE|ERRNO|WORDCHARS|ZSH_SUBSHELL|ZBEEP|TMPPREFIX) return 1 ;;
+      BASH_XTRACEFD|BASH_COMPAT|BASH_LOADABLES_PATH|BASH_COMMAND|BASH_SUBSHELL) return 1 ;;
+      BASHPID|GLOBIGNORE|EXECIGNORE|INPUTRC|IGNOREEOF|TIMEFORMAT|FUNCNEST) return 1 ;;
+      PROMPT_DIRTRIM|COMP_WORDBREAKS|MAILCHECK|LANG|LC_ALL|LC_CTYPE) return 1 ;;
+      LC_COLLATE|LC_MESSAGES|LC_NUMERIC|LC_TIME|TERM|TERMINFO|TERMCAP) return 1 ;;
+      MANPATH|FIGNORE|ARGC|ARGV|KEYBOARD_HACK|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT) return 1 ;;
+      WATCH|LOGCHECK|LISTMAX|ZSH_EVAL_CONTEXT|ZSH_SCHEDULED_EVENTS|ALIASES) return 1 ;;
+      BUILTINS|COMMANDS|DIRSTACK|FUNCTIONS|FUNCSTACK|HISTORY|HISTORYWORDS) return 1 ;;
+      JOBDIRS|JOBSTATES|JOBTEXTS|KEYMAPS|MODULES|NAMEDDIRS|OPTIONS|PARAMETERS) return 1 ;;
+      PATCHARS|PIPESTATUS|RESWORDS|STATUS|USERDIRS|USERGROUPS|WIDGETS) return 1 ;;
     esac
     return 0
   }
@@ -389,6 +414,7 @@ if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
     __tyba_rgen=
     __tyba_rprof=
     __tyba_rscope=
+    __tyba_rstop=
     __tyba_ranch=()
     __tyba_rsetn=()
     __tyba_rsetv=()
@@ -411,6 +437,7 @@ if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
           __tyba_rgen=${__tyba_r#gen }
           case $__tyba_rgen in ''|*[!0-9]*) return 1 ;; esac ;;
         'profile '*) __tyba_rprof=${__tyba_r#profile }; __tyba_hasprof=1 ;;
+        'stop 1') __tyba_rstop=1 ;;
         'scope '*) __tyba_rscope=${__tyba_r#scope } ;;
         'anchor '*) __tyba_ranch[${#__tyba_ranch[@]}]=${__tyba_r#anchor } ;;
         'set '*)
@@ -427,7 +454,13 @@ if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
         *) return 1 ;;
       esac
     done
-    [ -n "$__tyba_rgen" ] && [ "$__tyba_hasprof" = 1 ]
+    [ -n "$__tyba_rgen" ] || return 1
+    # O `stop` vem sozinho: TYBA-PENV, gen, stop, end.
+    if [ "$__tyba_rstop" = 1 ]; then
+      [ "$__tyba_cnt" = 4 ]
+      return
+    fi
+    [ "$__tyba_hasprof" = 1 ]
   }
 
   __tyba_psnap_take() {
@@ -436,9 +469,11 @@ if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
     if [ -n "${!1+x}" ]; then
       printf -v "__tyba_o_$1" '%s' "${!1}"
       printf -v "__tyba_ou_$1" '%s' 0
+      export -n -- "__tyba_o_$1" 2>/dev/null
     else
       printf -v "__tyba_ou_$1" '%s' 1
     fi
+    export -n -- "__tyba_ou_$1" 2>/dev/null
     __tyba_psnap="$__tyba_psnap $1"
   }
 
@@ -477,9 +512,23 @@ if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
     done
   }
 
+  # Fixado: o gancho desliga e o env fica como esta; o snapshot some sem voltar.
+  __tyba_pstop() {
+    local __tyba_n IFS=' '
+    for __tyba_n in $__tyba_psnap; do
+      unset -v -- "__tyba_o_$__tyba_n" "__tyba_ou_$__tyba_n"
+    done
+    __tyba_psnap=
+    __tyba_pfollow_on=
+  }
+
   __tyba_pask() {
     local __tyba_old=$__tyba_pgen
     __tyba_pread || return 0
+    if [ "$__tyba_rstop" = 1 ]; then
+      __tyba_pstop
+      return 0
+    fi
     __tyba_papply
     if [ "$__tyba_rgen" != "$__tyba_old" ]; then
       __tyba_panch=()
@@ -530,8 +579,9 @@ if [ -n "${TYBA_BASH_HOOKS:-}" ] && [ "${TYBA_PROFILE_FOLLOW:-}" = 1 ] \
 
   __tyba_pfollow_tick() {
     local __tyba_fl=$-
-    { set +xeu; } 2>/dev/null
+    { set +xeua; } 2>/dev/null
     __tyba_pfollow_run
+    case $__tyba_fl in *a*) set -a ;; esac
     case $__tyba_fl in *u*) set -u ;; esac
     case $__tyba_fl in *e*) set -e ;; esac
     case $__tyba_fl in *x*) set -x ;; esac

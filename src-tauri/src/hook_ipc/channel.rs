@@ -111,11 +111,18 @@ pub struct ProfileEnvRequest {
     pub known_gen: Option<u64>,
 }
 
-/// O op `profile_env` do lado do core: `(pid do peer, token, known_gen)`.
-/// `None` recusa. Quem fornece é `account_profile::follow::ProfileFollow`.
+/// O op `profile_env` do lado do core: `(pid do peer, token, known_gen,
+/// admit)`. `admit` é o teto de pedidos por token, que o handler chama só
+/// depois de validar o token. `None` recusa. Quem fornece é
+/// `account_profile::follow::ProfileFollow`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type ProfileEnvHandler = std::sync::Arc<
-    dyn Fn(u32, &str, Option<u64>) -> Option<crate::account_profile::hook::ProfileEnvReply>
+    dyn Fn(
+            u32,
+            &str,
+            Option<u64>,
+            &dyn Fn() -> bool,
+        ) -> Option<crate::account_profile::hook::ProfileEnvReply>
         + Send
         + Sync,
 >;
@@ -403,13 +410,15 @@ fn profile_env_response(
     let (Some(handler), Some(token)) = (&handlers.profile_env, request.token.as_deref()) else {
         return refused;
     };
-    if token.is_empty() || !handlers.limiter.allow(token, std::time::Instant::now()) {
+    if token.is_empty() {
         return refused;
     }
     let known_gen = serde_json::from_str::<ProfileEnvRequest>(line)
         .ok()
         .and_then(|r| r.known_gen);
-    match handler(peer_pid, token, known_gen) {
+    // O teto só conta depois de o handler validar o token.
+    let admit = || handlers.limiter.allow(token, std::time::Instant::now());
+    match handler(peer_pid, token, known_gen, &admit) {
         Some(reply) => ChannelResponse::ProfileEnv(reply),
         None => refused,
     }
@@ -1481,6 +1490,7 @@ mod server_tests {
             anchors: vec!["/fixture/acme".into()],
             set: vec![("GH_TOKEN".into(), "fixture $(touch pwned)\n`x`".into())],
             unset: vec!["OPENAI_API_KEY".into()],
+            stop: false,
         }
     }
 
@@ -1493,10 +1503,13 @@ mod server_tests {
         let server = ChannelServer::bind_with(
             &path,
             Arc::new(|_pid, _req| ChannelResponse::Plugin),
-            Some(Arc::new(move |pid, token: &str, known| {
-                sink.lock().unwrap().push((pid, token.to_string(), known));
-                (token == "tok").then(|| profile_reply(known.unwrap_or(0) + 1))
-            })),
+            Some(Arc::new(
+                move |pid, token: &str, known, admit: &dyn Fn() -> bool| {
+                    sink.lock().unwrap().push((pid, token.to_string(), known));
+                    // Como o real: valida o token e só então conta no teto.
+                    (token == "tok" && admit()).then(|| profile_reply(known.unwrap_or(0) + 1))
+                },
+            )),
         )
         .unwrap();
         (path, server, seen)
@@ -1563,9 +1576,44 @@ mod server_tests {
         assert_eq!(profile_env_records(&path, "tok", None, timeout), None);
         assert_eq!(
             seen.lock().unwrap().len(),
-            PROFILE_ENV_MAX_PER_WINDOW as usize
+            PROFILE_ENV_MAX_PER_WINDOW as usize + 1
         );
         server.shutdown();
+    }
+
+    /// Token desconhecido não ocupa o mapa do teto: uma enxurrada de tokens
+    /// inventados não tira a vez do shell de verdade.
+    #[test]
+    fn unknown_tokens_never_fill_the_cap() {
+        let handlers = Handlers {
+            channel: Arc::new(|_pid, _req| ChannelResponse::Plugin),
+            profile_env: Some(Arc::new(
+                |_pid, token: &str, _known, admit: &dyn Fn() -> bool| {
+                    (token == "tok" && admit()).then(|| profile_reply(1))
+                },
+            )),
+            limiter: Arc::new(TokenLimiter::default()),
+        };
+        let request = |token: &str| ChannelRequest {
+            v: CHANNEL_PROTOCOL_VERSION,
+            op: PROFILE_ENV_OP.into(),
+            agent: String::new(),
+            args: Vec::new(),
+            token: Some(token.to_string()),
+            event: None,
+            tool: None,
+            summary: None,
+            notification_type: None,
+        };
+        for i in 0..PROFILE_ENV_MAX_TOKENS + 10 {
+            let req = request(&format!("inventado-{i}"));
+            let out = profile_env_response(&handlers, 1, &req, "{}");
+            assert!(matches!(out, ChannelResponse::Refused { .. }));
+        }
+        assert!(handlers.limiter.0.lock().unwrap().is_empty());
+        let out = profile_env_response(&handlers, 1, &request("tok"), "{}");
+        assert!(matches!(out, ChannelResponse::ProfileEnv(_)));
+        assert_eq!(handlers.limiter.0.lock().unwrap().len(), 1);
     }
 
     #[test]

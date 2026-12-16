@@ -7,7 +7,12 @@
 //! ```text
 //! TYBA-PENV 1 | gen <n> | profile <id|""> | scope <path|""> | anchor <path>...
 //!   | set <NOME> <VALOR>... | unset <NOME>... | end
+//! TYBA-PENV 1 | gen <n> | stop 1 | end
 //! ```
+//!
+//! O `stop` responde a um pane que o dono fixou num perfil enquanto o gancho
+//! seguia o `cd`: o shell tira o gancho e fica com o env que tem, sem
+//! restaurar o snapshot (e o apaga).
 //!
 //! Cada registro termina em NUL; o primeiro espaço separa a op do resto, e no
 //! `set` o segundo separa o nome do valor (que pode ter espaço, `\n`, aspas,
@@ -49,6 +54,9 @@ pub struct ProfileEnvReply {
     pub set: Vec<(String, String)>,
     #[serde(default)]
     pub unset: Vec<String>,
+    /// O pane foi fixado: o shell desliga o gancho e fica como está.
+    #[serde(default)]
+    pub stop: bool,
 }
 
 impl std::fmt::Debug for ProfileEnvReply {
@@ -63,6 +71,7 @@ impl std::fmt::Debug for ProfileEnvReply {
                 &self.set.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             )
             .field("unset", &self.unset)
+            .field("stop", &self.stop)
             .finish()
     }
 }
@@ -136,6 +145,9 @@ pub fn shell_name_ok(name: &str) -> bool {
         "prompt",
         "psvar",
     ];
+    if super::env::SHELL_SPECIAL.contains(&name) {
+        return false;
+    }
     const PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_CONFIG", "TYBA", "__tyba", "__TYBA"];
     !EXACT.contains(&name) && !PREFIXES.iter().any(|p| name.starts_with(p))
 }
@@ -182,6 +194,15 @@ pub fn retain_allowed(reply: &mut ProfileEnvReply, allowed: &BTreeSet<String>) {
 /// fica como está.
 pub fn encode(reply: &ProfileEnvReply) -> Result<Vec<u8>, CodecError> {
     let mut records: Vec<String> = vec![MAGIC.to_string(), format!("gen {}", reply.gen)];
+    if reply.stop {
+        records.extend(["stop 1".to_string(), "end".to_string()]);
+        let mut out = Vec::new();
+        for record in records {
+            out.extend_from_slice(record.as_bytes());
+            out.push(0);
+        }
+        return Ok(out);
+    }
     let profile = reply.profile.as_deref().unwrap_or("");
     if !profile.is_empty() && !super::valid_id(profile) {
         return Err(CodecError::BadValue);
@@ -258,6 +279,7 @@ pub fn parse(bytes: &[u8]) -> Result<ProfileEnvReply, CodecError> {
                 gen = Some(arg.parse().map_err(|_| CodecError::Malformed)?);
             }
             "profile" => profile = Some(arg.to_string()),
+            "stop" if arg == "1" => reply.stop = true,
             "scope" => reply.scope = (!arg.is_empty()).then(|| arg.to_string()),
             "anchor" => reply.anchors.push(arg.to_string()),
             "set" => {
@@ -277,6 +299,19 @@ pub fn parse(bytes: &[u8]) -> Result<ProfileEnvReply, CodecError> {
         }
     }
     reply.gen = gen.ok_or(CodecError::Malformed)?;
+    if reply.stop {
+        // O `stop` vem sozinho: nada a aplicar junto.
+        let alone = profile.is_none()
+            && reply.scope.is_none()
+            && reply.anchors.is_empty()
+            && reply.set.is_empty()
+            && reply.unset.is_empty();
+        return if alone {
+            Ok(reply)
+        } else {
+            Err(CodecError::Malformed)
+        };
+    }
     let profile = profile.ok_or(CodecError::Malformed)?;
     reply.profile = (!profile.is_empty()).then_some(profile);
     Ok(reply)
@@ -301,6 +336,7 @@ mod tests {
                 ("TYBA_PROFILE".into(), "acme".into()),
             ],
             unset: vec!["OPENAI_API_KEY".into()],
+            stop: false,
         }
     }
 
@@ -508,9 +544,57 @@ mod tests {
             assert!(!shell_name_ok(name), "{name}");
             assert!(!wire_name_ok(name), "{name}");
         }
+        for name in super::super::env::SHELL_SPECIAL {
+            assert!(!shell_name_ok(name), "{name}");
+            assert!(!wire_name_ok(name), "{name}");
+            // E o `case` dos dois rc repete a lista.
+            for rc in [crate::session::TYBA_ZSH_RC, crate::session::TYBA_BASH_RC] {
+                assert!(rc_case_refuses(rc, name), "{name} fora do case do rc");
+            }
+        }
         for name in SET_NAMES.iter().chain(UNSET).chain([&PROFILE_VAR]) {
             assert!(shell_name_ok(name) && wire_name_ok(name), "{name}");
         }
+    }
+
+    /// O nome aparece como alternativa num `case` do `__tyba_pname_ok`.
+    fn rc_case_refuses(rc: &str, name: &str) -> bool {
+        let start = rc.find("__tyba_pname_ok() {").expect("pname_ok no rc");
+        let body = &rc[start..start + rc[start..].find("\n  }").unwrap_or(4000)];
+        body.lines().filter(|l| l.contains(") return 1")).any(|l| {
+            l.trim()
+                .trim_end_matches(") return 1 ;;")
+                .split('|')
+                .any(|alt| alt.trim() == name)
+        })
+    }
+
+    /// O `stop` vai sozinho e volta igual; com qualquer outra coisa junto, o
+    /// leitor recusa.
+    #[test]
+    fn stop_round_trips_alone() {
+        let stop = ProfileEnvReply {
+            gen: 3,
+            stop: true,
+            ..Default::default()
+        };
+        let bytes = encode(&stop).unwrap();
+        assert_eq!(bytes, records(&["TYBA-PENV 1", "gen 3", "stop 1", "end"]));
+        assert_eq!(parse(&bytes).unwrap(), stop);
+        assert_eq!(
+            parse(&records(&[
+                "TYBA-PENV 1",
+                "gen 3",
+                "stop 1",
+                "profile acme",
+                "end"
+            ])),
+            Err(CodecError::Malformed)
+        );
+        assert_eq!(
+            parse(&records(&["TYBA-PENV 1", "gen 3", "stop 0", "end"])),
+            Err(CodecError::UnknownOp)
+        );
     }
 
     fn profile(vars: &[(&str, &str)]) -> AccountProfile {

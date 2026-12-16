@@ -41,6 +41,9 @@ pub struct FollowSession {
     pub auto: bool,
     /// O perfil aplicado no spawn (o env de origem do shell).
     pub born_in: Option<String>,
+    /// O shell nasceu com o gancho. Fixado depois (Manual), a resposta é o
+    /// `stop`: o shell tira o gancho e fica como está.
+    pub hooked: bool,
 }
 
 /// O que o core precisa da sessão e do resto do app. A fatia 1 implementa
@@ -280,17 +283,27 @@ impl ProfileFollow {
     }
 
     /// O op `profile_env` do canal. `None` = recusado (token desconhecido,
-    /// sessão em Manual, cwd ilegível): o cliente sai com 1 e o shell fica
-    /// como está.
+    /// sessão em Manual sem gancho, cwd ilegível, teto): o cliente sai com 1
+    /// e o shell fica como está. `admit` é o teto de pedidos do canal, que só
+    /// conta depois de o token valer: token desconhecido não ocupa nada.
     pub fn handle_profile_env(
         &self,
         token: &str,
         peer_pid: u32,
         known_gen: Option<u64>,
+        admit: &dyn Fn() -> bool,
     ) -> Option<ProfileEnvReply> {
         let session = self.host.session_for_token(token, peer_pid)?;
-        if !session.auto {
+        if !admit() {
             return None;
+        }
+        if !session.auto {
+            // Fixado com o gancho ainda no shell: que ele saia.
+            return session.hooked.then(|| ProfileEnvReply {
+                gen: read_gen(&self.gen_file),
+                stop: true,
+                ..Default::default()
+            });
         }
         let cwd = crate::repo::process_cwd(peer_pid)?;
         self.reply_for_cwd(&session, &cwd, known_gen)
@@ -346,6 +359,22 @@ impl ProfileFollow {
         }
         retain_allowed(&mut reply, &allowed_names(&profiles));
         Some(reply)
+    }
+
+    /// Prepara as pastas de todos os perfis agora e guarda que estão
+    /// prontas: chamado fora do pedido (no setup do app e quando um perfil é
+    /// criado ou editado), para o handler só conferir o cache. A primeira
+    /// preparação de um processo resolve o PATH do shell de login (medido:
+    /// ~600 ms), que não cabe nos 50 ms do cliente.
+    pub fn warm(&self) {
+        let gen = read_gen(&self.gen_file);
+        for profile in self.host.profiles() {
+            self.host.prepare(&profile);
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(profile.id.clone(), (gen, Instant::now()));
+        }
     }
 
     fn prepare_once(&self, profile: &AccountProfile, gen: u64) {
@@ -544,7 +573,12 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             auto,
             born_in: born_in.map(str::to_string),
+            hooked: auto,
         }
+    }
+
+    fn yes() -> bool {
+        true
     }
 
     fn fixture(sessions: Vec<(String, FollowSession)>) -> Fixture {
@@ -593,10 +627,64 @@ mod tests {
 
     #[test]
     fn the_handler_refuses_unknown_tokens_and_manual_sessions() {
-        let f = fixture(vec![("manual".into(), session(None, false))]);
+        let fixed_with_hook = FollowSession {
+            hooked: true,
+            ..session(Some("acme"), false)
+        };
+        let f = fixture(vec![
+            ("manual".into(), session(None, false)),
+            ("fixado".into(), fixed_with_hook),
+        ]);
         let me = std::process::id();
-        assert_eq!(f.follow.handle_profile_env("desconhecido", me, None), None);
-        assert_eq!(f.follow.handle_profile_env("manual", me, None), None);
+        let counted = std::cell::Cell::new(0);
+        let admit = || {
+            counted.set(counted.get() + 1);
+            true
+        };
+        assert_eq!(
+            f.follow
+                .handle_profile_env("desconhecido", me, None, &admit),
+            None
+        );
+        // Token desconhecido não conta no teto.
+        assert_eq!(counted.get(), 0);
+        assert_eq!(
+            f.follow.handle_profile_env("manual", me, None, &admit),
+            None
+        );
+        // Fixado com o gancho no shell: `stop`, com a geração atual.
+        bump_gen(&f.gen_file).unwrap();
+        let stop = f
+            .follow
+            .handle_profile_env("fixado", me, None, &admit)
+            .unwrap();
+        assert_eq!(
+            stop,
+            ProfileEnvReply {
+                gen: 1,
+                stop: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(counted.get(), 2);
+        // Teto estourado: recusado, mesmo com token bom.
+        assert_eq!(
+            f.follow.handle_profile_env("fixado", me, None, &|| false),
+            None
+        );
+    }
+
+    /// Aquecido, o pedido não prepara de novo: só lê o cache.
+    #[test]
+    fn warm_prepares_every_profile_so_the_handler_only_reads() {
+        let f = fixture(vec![]);
+        f.follow.warm();
+        assert_eq!(f.prepared.load(Ordering::SeqCst), 2);
+        let s = session(None, true);
+        f.follow
+            .reply_for_cwd(&s, &f.home.join("acme/web"), None)
+            .unwrap();
+        assert_eq!(f.prepared.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -605,7 +693,7 @@ mod tests {
         // O peer aqui é o próprio teste: a cwd dele não é de perfil nenhum.
         let r = f
             .follow
-            .handle_profile_env("auto", std::process::id(), None)
+            .handle_profile_env("auto", std::process::id(), None, &yes)
             .expect("resposta");
         assert_eq!(r.profile, None);
         assert!(r.set.is_empty() && r.unset.is_empty());
@@ -779,11 +867,24 @@ mod shell_tests {
         let payloads = mk(root.join("payloads"));
         let anchor = acme.to_string_lossy().into_owned();
         let write = |name: &str, bytes: &[u8]| std::fs::write(payloads.join(name), bytes).unwrap();
+        // Fora de perfil: `pessoal` e a própria home.
+        for name in ["pessoal", "home"] {
+            write(
+                name,
+                &encode(&ProfileEnvReply {
+                    gen: 0,
+                    anchors: vec![anchor.clone()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+        }
+        // O que o core responde ao pane fixado (servido com `STOP` presente).
         write(
-            "pessoal",
+            "stop-reply",
             &encode(&ProfileEnvReply {
-                gen: 0,
-                anchors: vec![anchor.clone()],
+                gen: 1,
+                stop: true,
                 ..Default::default()
             })
             .unwrap(),
@@ -800,6 +901,7 @@ mod shell_tests {
                     ("TYBA_PROFILE".into(), "acme".into()),
                 ],
                 unset: vec!["OPENAI_API_KEY".into()],
+                stop: false,
             })
             .unwrap(),
         );
@@ -824,6 +926,7 @@ mod shell_tests {
             &fake,
             "#!/bin/sh\n\
              printf 'call %s\\n' \"$1\" >> \"$FAKE_LOG\"\n\
+             [ -f \"$FAKE_PAYLOADS/STOP\" ] && exec cat \"$FAKE_PAYLOADS/stop-reply\"\n\
              f=\"$FAKE_PAYLOADS/$(basename \"$(pwd -P)\")\"\n\
              [ -f \"$f\" ] || exit 1\n\
              cat \"$f\"\n",
@@ -879,9 +982,14 @@ mod shell_tests {
         /// Roda `script` num shell interativo com o rc do TYBA. Devolve
         /// stdout + stderr juntos (o xtrace vai para o stderr).
         fn run(&self, shell: &str, follow: bool, script: &str) -> String {
+            self.run_in(&self.pessoal, shell, follow, script)
+        }
+
+        /// Como [`Bed::run`], nascendo em `cwd`.
+        fn run_in(&self, cwd: &Path, shell: &str, follow: bool, script: &str) -> String {
             let mut cmd = std::process::Command::new(shell);
             cmd.env_clear()
-                .current_dir(&self.pessoal)
+                .current_dir(cwd)
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &self.home)
                 .env("TERM", "dumb")
@@ -1044,5 +1152,200 @@ mod shell_tests {
             // As quatro respostas ruins foram pedidas (e jogadas fora).
             assert_eq!(b.calls(), 5, "{shell}: {out}");
         }
+    }
+
+    /// O caso do gate: nasce em `~`, entra em `~/acme/web` (perfil acme),
+    /// o dono fixa em acme (a geração sobe e o core passa a responder
+    /// `stop`), sai e volta. O shell fica com o token de acme o tempo todo:
+    /// o gancho sai sem restaurar o snapshot, e ninguém mais pergunta.
+    #[test]
+    fn pinning_with_the_hook_on_stops_it_and_keeps_the_env() {
+        for shell in shells() {
+            let b = bed();
+            let script = format!(
+                "cd {web}\n\
+                 [ \"$GH_TOKEN\" = \"$EXPECTED_GH\" ] && echo '<<IN:acme>>'\n\
+                 : > \"$FAKE_PAYLOADS/STOP\"; printf '1\\n' > \"$TYBA_PROFILE_GEN_FILE\"\n\
+                 cd {home}\n\
+                 [ \"$GH_TOKEN\" = \"$EXPECTED_GH\" ] && echo '<<OUT:acme>>'\n\
+                 echo \"<<OUT:P=${{TYBA_PROFILE-unset}} O=${{OPENAI_API_KEY-unset}} S=${{__tyba_o_GH_TOKEN-none}}>>\"\n\
+                 cd {web}\n\
+                 cd {pessoal}\n\
+                 [ \"$GH_TOKEN\" = \"$EXPECTED_GH\" ] && echo '<<AGAIN:acme>>'",
+                web = quoted(&b.web),
+                home = quoted(&b.home),
+                pessoal = quoted(&b.pessoal),
+            );
+            let out = b.run_in(&b.home, &shell, true, &script);
+            assert!(out.contains("<<IN:acme>>"), "{shell}: {out}");
+            assert!(out.contains("<<OUT:acme>>"), "{shell}: {out}");
+            assert!(
+                out.contains("<<OUT:P=acme O=unset S=none>>"),
+                "{shell}: {out}"
+            );
+            assert!(out.contains("<<AGAIN:acme>>"), "{shell}: {out}");
+            assert_eq!(b.pwned(), Vec::<PathBuf>::new(), "{shell}");
+            // Primeiro prompt, `web`, e a volta à home (geração nova: pergunta
+            // e recebe o `stop`). Depois, o gancho não existe mais.
+            assert_eq!(b.calls(), 3, "{shell}: {out}");
+        }
+    }
+
+    /// Um hook no formato do direnv (posto na frente da lista pelo rc do
+    /// usuário, como o `direnv hook` faz): dentro do projeto o `.envrc`
+    /// vale sobre o perfil; fora dele, o token do `.envrc` some.
+    #[test]
+    fn a_direnv_style_hook_runs_after_ours() {
+        // Como o direnv: ao entrar guarda o valor de antes e aplica o
+        // `.envrc`; ao sair devolve o de antes.
+        const FAKE_DIRENV: &str = r#"
+_fake_direnv() {
+  case $PWD in
+    */acme/web|*/acme/web/*)
+      if [ -z "${__fd_on:-}" ]; then
+        __fd_prev=$GH_TOKEN; __fd_on=1; export GH_TOKEN=fixture-envrc
+      fi ;;
+    *)
+      if [ -n "${__fd_on:-}" ]; then
+        __fd_on=; export GH_TOKEN="$__fd_prev"
+      fi ;;
+  esac
+}
+"#;
+        for shell in shells() {
+            let b = bed();
+            if shell.ends_with("zsh") {
+                std::fs::write(
+                    b.home.join(".zshrc"),
+                    format!(
+                        "{FAKE_DIRENV}\ntypeset -ag precmd_functions chpwd_functions\n\
+                         precmd_functions=(_fake_direnv $precmd_functions)\n\
+                         chpwd_functions=(_fake_direnv ${{chpwd_functions[@]}})\n"
+                    ),
+                )
+                .unwrap();
+            } else {
+                std::fs::write(
+                    b.home.join(".bashrc"),
+                    format!(
+                        "{FAKE_DIRENV}\n\
+                         PROMPT_COMMAND=\"_fake_direnv${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}\"\n"
+                    ),
+                )
+                .unwrap();
+            }
+            let script = format!(
+                "cd {web}\n\
+                 echo \"<<IN:GH=$GH_TOKEN P=${{TYBA_PROFILE-unset}}>>\"\n\
+                 cd {acme}\n\
+                 [ \"$GH_TOKEN\" = \"$EXPECTED_GH\" ] && echo '<<ACME:profile>>'\n\
+                 cd {pessoal}\n\
+                 echo \"<<OUT:GH=$GH_TOKEN P=${{TYBA_PROFILE-unset}}>>\"",
+                web = quoted(&b.web),
+                acme = quoted(&b.home.join("acme")),
+                pessoal = quoted(&b.pessoal),
+            );
+            let out = b.run(&shell, true, &script);
+            assert!(
+                out.contains("<<IN:GH=fixture-envrc P=acme>>"),
+                "{shell}: {out}"
+            );
+            assert!(out.contains("<<ACME:profile>>"), "{shell}: {out}");
+            assert!(
+                out.contains("<<OUT:GH=fixture-original P=unset>>"),
+                "{shell}: {out}"
+            );
+        }
+    }
+
+    /// `( cd x )` no zsh: o env do subshell morre com ele, nada a perguntar.
+    #[test]
+    fn zsh_cd_in_a_subshell_asks_nothing() {
+        let b = bed();
+        let script = format!(
+            "( cd {web}; echo \"<<SUB:P=${{TYBA_PROFILE-unset}}>>\" )\n\
+             echo \"<<AFTER:P=${{TYBA_PROFILE-unset}}>>\"",
+            web = quoted(&b.web)
+        );
+        let out = b.run("zsh", true, &script);
+        assert!(out.contains("<<SUB:P=unset>>"), "{out}");
+        assert!(out.contains("<<AFTER:P=unset>>"), "{out}");
+        // Só a do primeiro prompt.
+        assert_eq!(b.calls(), 1, "{out}");
+    }
+
+    /// `set -a` do dono: o snapshot nunca vira env de quem o shell roda.
+    #[test]
+    fn allexport_never_exports_the_snapshot() {
+        for shell in shells() {
+            let b = bed();
+            let on = if shell.ends_with("zsh") {
+                "setopt allexport"
+            } else {
+                "set -a"
+            };
+            let script = format!(
+                "{on}\ncd {web}\n\
+                 echo \"<<ENV:$(env | grep -c '^__tyba_o')>>\"\n\
+                 [ \"$GH_TOKEN\" = \"$EXPECTED_GH\" ] && echo '<<IN:acme>>'\n\
+                 cd {pessoal}\n\
+                 echo \"<<OUT:GH=$GH_TOKEN>>\"\n\
+                 case $- in *a*) echo '<<A:still>>' ;; esac",
+                web = quoted(&b.web),
+                pessoal = quoted(&b.pessoal),
+            );
+            let out = b.run(&shell, true, &script);
+            assert!(out.contains("<<ENV:0>>"), "{shell}: {out}");
+            assert!(out.contains("<<IN:acme>>"), "{shell}: {out}");
+            assert!(
+                out.contains("<<OUT:GH=fixture-original>>"),
+                "{shell}: {out}"
+            );
+            if !shell.ends_with("zsh") {
+                assert!(
+                    out.contains("<<A:still>>"),
+                    "{shell}: o set -a do dono voltou"
+                );
+            }
+        }
+    }
+
+    /// Um nome que o zsh trata como especial é recusado pelo rc mesmo fora
+    /// da lista: a resposta inteira cai.
+    #[test]
+    fn zsh_refuses_any_special_parameter() {
+        let b = bed();
+        std::fs::create_dir_all(b.home.join("acme/special")).unwrap();
+        // `aliases` é especial no zsh e, em minúsculas, não está no `case` do rc.
+        let bytes = encode(&ProfileEnvReply {
+            gen: 0,
+            profile: Some("acme".into()),
+            set: vec![
+                ("GH_TOKEN".into(), "fixture-bad".into()),
+                ("aliases".into(), "x".into()),
+            ],
+            ..Default::default()
+        });
+        // O core já recusa o nome; o rc tem de recusar sozinho também.
+        assert!(bytes.is_err());
+        let mut raw = Vec::new();
+        for part in [
+            "TYBA-PENV 1",
+            "gen 0",
+            "profile acme",
+            "set GH_TOKEN fixture-bad",
+            "set aliases x",
+            "end",
+        ] {
+            raw.extend_from_slice(part.as_bytes());
+            raw.push(0);
+        }
+        std::fs::write(b.payloads.join("special"), raw).unwrap();
+        let script = format!(
+            "cd '{}'\necho \"<<SP:GH=$GH_TOKEN>>\"",
+            b.home.join("acme/special").display()
+        );
+        let out = b.run("zsh", true, &script);
+        assert!(out.contains("<<SP:GH=fixture-original>>"), "{out}");
     }
 }

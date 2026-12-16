@@ -343,6 +343,15 @@ pub struct Session {
     /// webview, nunca ao SQLite.
     #[serde(default, skip_deserializing)]
     pub profile_hint: Option<ProfileHintView>,
+    /// O shell nasceu com o gancho que segue o `cd` ([`follow_env`]). Fica
+    /// no core (o webview não precisa) e vai ao SQLite: o shell religado do
+    /// daemon depois de reabrir o app continua com o gancho.
+    #[serde(skip)]
+    pub follows_cd: bool,
+    /// O perfil aplicado no spawn: o env de origem do shell, que o gancho
+    /// precisa para voltar ao Padrão. No core e no SQLite.
+    #[serde(skip)]
+    pub profile_born_in: Option<String>,
     /// A conta que esta aba de login entra (`claude`, `codex`, `gh`), para a
     /// faixa da aba. Gravado com `profile`.
     #[serde(default)]
@@ -455,12 +464,16 @@ impl From<crate::account_profile::follow::ProfileHint> for ProfileHintView {
 /// O env que liga o gancho que segue o `cd` no spawn de um shell: só em
 /// Automático, com a integração do TYBA (o rc é quem instala o gancho) e com
 /// o contador de geração disponível.
+/// Sem perfil nenhum criado, nada: quem não usa perfil não paga o gancho.
+/// Um shell aberto antes do primeiro perfil não segue o `cd` até ser
+/// reaberto; nele vale a faixa da dica.
 pub(crate) fn follow_env(
     mode: &ProfileMode,
     hook_expected: bool,
     gen_file: Option<&Path>,
+    has_profiles: bool,
 ) -> Option<[(String, String); 2]> {
-    match (mode, hook_expected, gen_file) {
+    match (mode, hook_expected && has_profiles, gen_file) {
         (ProfileMode::Auto, true, Some(file)) => {
             Some(crate::account_profile::follow::spawn_env(file))
         }
@@ -525,6 +538,16 @@ fn mark_or_previous(mark: Option<ProfileMark>, previous: Option<&Session>) -> Pr
         profile_mode: previous.map(|s| s.profile_mode.clone()).unwrap_or_default(),
         follows_cd: false,
     })
+}
+
+/// O gancho e o perfil de nascimento que o registro grava: os do spawn;
+/// religado (sem marca), os que a sessão tinha, que voltam do SQLite depois
+/// de o app reabrir com o shell vivo no daemon.
+fn follow_of(mark: Option<&ProfileMark>, previous: Option<&Session>) -> (bool, Option<String>) {
+    match mark {
+        Some(m) => (m.follows_cd, m.profile.as_ref().map(|p| p.id.clone())),
+        None => previous.map_or((false, None), |s| (s.follows_cd, s.profile_born_in.clone())),
+    }
 }
 
 /// O perfil que o spawn aplicou, esperando o `register_spawned` gravar na
@@ -650,22 +673,10 @@ pub struct SessionManager {
     /// do daemon, subiu antes dela. Só memória: é o que diz quais panes ficaram
     /// sem o acesso total ao disco liberado depois (ver [`crate::permissions`]).
     spawned_at: parking_lot::Mutex<HashMap<SessionId, Option<std::time::Instant>>>,
-    /// O que o gancho que segue o `cd` precisa de cada shell que o spawn
-    /// marcou: se o gancho foi ligado e o perfil em que ele nasceu. Só
-    /// memória; sem entrada (religado do daemon), sem gancho e nascido no
-    /// perfil efetivo.
-    follow: parking_lot::Mutex<HashMap<SessionId, FollowState>>,
     /// O contador de geração dos perfis ([`crate::account_profile::follow`]),
     /// quando a pasta privada dele existe. Sem ele, nenhum shell ganha o
     /// gancho.
     gen_file: OnceLock<PathBuf>,
-}
-
-/// Ver [`SessionManager::follow`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct FollowState {
-    follows_cd: bool,
-    born_in: Option<String>,
 }
 
 /// Quanto o `Agent` de uma sessão ainda não registrada espera pelo registro.
@@ -762,7 +773,6 @@ impl SessionManager {
             pending_remote_agent: Default::default(),
             profile_marks: Default::default(),
             spawned_at: Default::default(),
-            follow: Default::default(),
             gen_file: OnceLock::new(),
         }
     }
@@ -916,14 +926,11 @@ impl SessionManager {
         if !crate::repo::descends_from(peer_pid, leader, parent_of) {
             return None;
         }
-        let state = self.follow.lock().get(&id).cloned().unwrap_or(FollowState {
-            follows_cd: false,
-            born_in: session.profile.as_ref().map(|p| p.id.clone()),
-        });
         Some(crate::account_profile::follow::FollowSession {
             id,
             auto: session.profile_mode == ProfileMode::Auto,
-            born_in: state.born_in,
+            born_in: session.profile_born_in,
+            hooked: session.follows_cd,
         })
     }
 
@@ -949,7 +956,6 @@ impl SessionManager {
         cwd: &Path,
         home: &Path,
     ) -> Option<Session> {
-        let follows_cd = self.follow.lock().get(&id).is_some_and(|f| f.follows_cd);
         let session = {
             let mut sessions = self.sessions.write();
             let s = sessions.get_mut(&id)?;
@@ -962,7 +968,7 @@ impl SessionManager {
                 cwd,
                 home,
                 s.profile_mode == ProfileMode::Auto,
-                follows_cd,
+                s.follows_cd,
                 current.as_deref(),
             );
             let profile = if out.effective == current {
@@ -999,6 +1005,15 @@ impl SessionManager {
             s.clone()
         };
         self.persist(&session);
+        // Shell com o gancho: a geração sobe, e o próximo `cd` dele pergunta
+        // ao core em vez de decidir sozinho (fixado, a resposta é o `stop`).
+        if session.follows_cd {
+            if let Some(file) = self.gen_file.get() {
+                if let Err(e) = crate::account_profile::follow::bump_gen(file) {
+                    eprintln!("tyba: geração dos perfis: {e}");
+                }
+            }
+        }
         Some(session)
     }
 
@@ -1151,6 +1166,9 @@ impl SessionManager {
             &profile_mode,
             hook_expected,
             self.gen_file.get().map(PathBuf::as_path),
+            self.store
+                .load_account_profiles()
+                .is_ok_and(|all| !all.is_empty()),
         );
         let follows_cd = follow.is_some();
         for (k, v) in follow.into_iter().flatten() {
@@ -1868,15 +1886,7 @@ impl SessionManager {
         // O perfil vem do spawn; sem marca (religar no daemon, host), fica o
         // que a sessão já tinha: ela não troca de perfil.
         let marked = self.profile_marks.lock().remove(&id);
-        if let Some(m) = &marked {
-            self.follow.lock().insert(
-                id,
-                FollowState {
-                    follows_cd: m.follows_cd,
-                    born_in: m.profile.as_ref().map(|p| p.id.clone()),
-                },
-            );
-        }
+        let (follows_cd, profile_born_in) = follow_of(marked.as_ref(), previous.as_ref());
         let mark = mark_or_previous(marked, previous.as_ref());
         // O processo é outro: turno aberto e árvores do anterior não valem.
         self.turns.forget(id);
@@ -1927,6 +1937,8 @@ impl SessionManager {
             login_for: mark.login_for,
             profile_mode: mark.profile_mode,
             profile_hint: None,
+            follows_cd,
+            profile_born_in,
         };
         self.sessions.write().insert(id, session.clone());
         self.spawned_at
@@ -2796,7 +2808,6 @@ impl SessionManager {
         self.canos.lock().remove(&id);
         self.pane_tokens.lock().remove(&id);
         self.spawned_at.lock().remove(&id);
-        self.follow.lock().remove(&id);
         self.turns.forget(id);
         crate::history::forget_session_host(&id.to_string());
         // O canal por Host sobrevive à sessão (ele é do Host), então o que é
@@ -2959,7 +2970,6 @@ impl SessionManager {
         self.canos.lock().remove(&id);
         self.pane_tokens.lock().remove(&id);
         self.spawned_at.lock().remove(&id);
-        self.follow.lock().remove(&id);
         self.turns.forget(id);
         let _ = self.store.remove_session(id);
     }
@@ -3982,6 +3992,8 @@ pub(crate) mod tests {
             login_for: None,
             profile_mode: Default::default(),
             profile_hint: None,
+            follows_cd: false,
+            profile_born_in: None,
             owner: Default::default(),
         }
     }
@@ -4144,17 +4156,25 @@ pub(crate) mod tests {
     #[test]
     fn follow_env_only_in_auto_with_integration() {
         let file = Path::new("/run/tyba/follow/profiles.gen");
-        let env = follow_env(&ProfileMode::Auto, true, Some(file)).unwrap();
+        let env = follow_env(&ProfileMode::Auto, true, Some(file), true).unwrap();
         assert!(env.contains(&("TYBA_PROFILE_FOLLOW".into(), "1".into())));
         assert!(env.contains(&(
             "TYBA_PROFILE_GEN_FILE".into(),
             "/run/tyba/follow/profiles.gen".into()
         )));
-        assert_eq!(follow_env(&ProfileMode::Auto, false, Some(file)), None);
-        assert_eq!(follow_env(&ProfileMode::Auto, true, None), None);
-        assert_eq!(follow_env(&manual("acme"), true, Some(file)), None);
         assert_eq!(
-            follow_env(&ProfileMode::Manual { id: None }, true, Some(file)),
+            follow_env(&ProfileMode::Auto, false, Some(file), true),
+            None
+        );
+        assert_eq!(follow_env(&ProfileMode::Auto, true, None, true), None);
+        assert_eq!(follow_env(&manual("acme"), true, Some(file), true), None);
+        assert_eq!(
+            follow_env(&ProfileMode::Manual { id: None }, true, Some(file), true),
+            None
+        );
+        // Sem perfil nenhum, sem gancho: quem não usa perfil não paga nada.
+        assert_eq!(
+            follow_env(&ProfileMode::Auto, true, Some(file), false),
             None
         );
     }
@@ -4184,19 +4204,16 @@ pub(crate) mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let profiles = manager.store.load_account_profiles().unwrap();
         let home = Path::new("/home/fixture");
-        let following = with_mode("acme", ProfileMode::Auto);
+        let following = Session {
+            follows_cd: true,
+            profile_born_in: Some("acme".into()),
+            ..with_mode("acme", ProfileMode::Auto)
+        };
         let hinted = with_mode("acme", ProfileMode::Auto);
         let fixed = with_mode("acme", manual("acme"));
         for s in [&following, &hinted, &fixed] {
             manager.sessions.write().insert(s.id, s.clone());
         }
-        manager.follow.lock().insert(
-            following.id,
-            FollowState {
-                follows_cd: true,
-                born_in: Some("acme".into()),
-            },
-        );
         let pessoal = root.join("pessoal/app");
         let loose = root.join("solto");
         let id_of = |s: &Session| s.profile.as_ref().map(|p| p.id.clone());
@@ -4251,13 +4268,48 @@ pub(crate) mod tests {
             .is_none());
     }
 
+    /// Mudar o modo de um shell com gancho sobe a geração; sem gancho, não.
+    #[test]
+    fn a_mode_change_on_a_hooked_shell_bumps_the_generation() {
+        let (manager, tmp) = manager_with_profiles();
+        let file = tmp.path().join("profiles.gen");
+        manager.set_gen_file(file.clone());
+        let read = || crate::account_profile::follow::read_gen(&file);
+        let hooked = Session {
+            follows_cd: true,
+            ..with_mode("acme", ProfileMode::Auto)
+        };
+        let plain = with_mode("acme", ProfileMode::Auto);
+        for s in [&hooked, &plain] {
+            manager.sessions.write().insert(s.id, s.clone());
+        }
+        assert_eq!(read(), 0);
+        assert!(manager
+            .apply_profile_mode(plain.id, manual("acme"))
+            .is_some());
+        assert_eq!(read(), 0);
+        assert!(manager
+            .apply_profile_mode(hooked.id, manual("acme"))
+            .is_some());
+        assert_eq!(read(), 1);
+        // O mesmo modo de novo não muda nada.
+        assert!(manager
+            .apply_profile_mode(hooked.id, manual("acme"))
+            .is_none());
+        assert_eq!(read(), 1);
+    }
+
     /// O pane do token só responde ao gancho se o pid de quem pergunta
     /// descende do líder dele; e só shell.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn follow_session_needs_the_token_and_a_descendant_peer() {
         let (manager, _tmp) = manager_with_profiles();
-        let auto = with_mode("acme", ProfileMode::Auto);
+        let auto = Session {
+            follows_cd: true,
+            profile_born_in: Some("acme".into()),
+            ..with_mode("acme", ProfileMode::Auto)
+        };
         let fixed = with_mode("acme", manual("acme"));
         let mut agent = make(
             SessionKind::Agent {
@@ -4326,6 +4378,46 @@ pub(crate) mod tests {
             manual("acme")
         );
         assert_eq!(mark_or_previous(None, None).profile_mode, ProfileMode::Auto);
+    }
+
+    /// O app reabre com o shell vivo no daemon: o `restore` lê a linha do
+    /// SQLite, o religar (sem marca) mantém o gancho e o perfil de
+    /// nascimento, e o canal continua respondendo ao gancho desse shell.
+    #[test]
+    fn reattach_keeps_the_hook_after_the_app_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let s = Session {
+            follows_cd: true,
+            profile_born_in: Some("acme".into()),
+            ..with_mode("pessoal", ProfileMode::Auto)
+        };
+        Store::open(&path).unwrap().upsert_session(&s).unwrap();
+
+        // Outro processo do app: banco reaberto, sessões restauradas.
+        let manager = SessionManager::new(Arc::new(Store::open(&path).unwrap()));
+        manager.restore().unwrap();
+        let back = manager.get(s.id).unwrap();
+        assert_eq!(
+            follow_of(None, Some(&back)),
+            (true, Some("acme".to_string()))
+        );
+        // Spawn novo vale o que marcou.
+        let fresh = ProfileMark {
+            follows_cd: false,
+            ..ProfileMark::default()
+        };
+        assert_eq!(follow_of(Some(&fresh), Some(&back)), (false, None));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            manager.sessions.write().get_mut(&s.id).unwrap().status = SessionStatus::Running;
+            manager.restore_pane_token(s.id, "tok");
+            let got = manager
+                .follow_session("tok", 10, |_| Some(10), |_| None)
+                .unwrap();
+            assert!(got.hooked && got.auto);
+            assert_eq!(got.born_in.as_deref(), Some("acme"));
+        }
     }
 
     fn offered_shell(conversation: Option<&str>) -> Session {

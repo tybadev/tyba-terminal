@@ -29,7 +29,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     ssh_integration TEXT,
     profile TEXT,
     login_for TEXT,
-    profile_mode TEXT
+    profile_mode TEXT,
+    follows_cd INTEGER NOT NULL DEFAULT 0,
+    profile_born_in TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -669,7 +671,10 @@ pub enum StoreError {
 ///     2026-12-11: nenhuma branch remota usava 16.
 /// 17 — `sessions.profile_mode` entra (perfil na sessão, v2.1.2): o JSON do
 ///     [`crate::session::ProfileMode`]. NULL vale Automático, salvo a aba de
-///     login, que sempre foi fixa ([`legacy_profile_mode`]). Conferido em
+///     login, que sempre foi fixa ([`legacy_profile_mode`]). Junto,
+///     `sessions.follows_cd` (o shell nasceu com o gancho que segue o `cd`) e
+///     `sessions.profile_born_in` (o perfil do spawn): o shell religado do
+///     daemon depois de reabrir o app continua seguindo o `cd`. Conferido em
 ///     2026-12-15: nenhuma branch remota usava 17.
 ///
 /// Degrau próprio para cada um, e nunca linha nova na [`BASELINE_COLUMNS`]: a
@@ -916,10 +921,20 @@ fn migrate_profile_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Degrau 17: o modo de perfil da sessão. Nasce vazio (NULL = Automático).
+/// Degrau 17: o modo de perfil da sessão (NULL = Automático), o gancho e o
+/// perfil de nascimento. Nascem vazios: sessão de antes não tem gancho.
 fn migrate_profile_mode_column(conn: &Connection) -> Result<(), StoreError> {
     if !has_column(conn, "sessions", "profile_mode")? {
         conn.execute("ALTER TABLE sessions ADD COLUMN profile_mode TEXT", [])?;
+    }
+    if !has_column(conn, "sessions", "follows_cd")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN follows_cd INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_column(conn, "sessions", "profile_born_in")? {
+        conn.execute("ALTER TABLE sessions ADD COLUMN profile_born_in TEXT", [])?;
     }
     Ok(())
 }
@@ -1909,11 +1924,12 @@ impl Store {
         conn.execute(
             "INSERT INTO sessions (id, kind, title, repo_root, worktree, status, created_at, cwd,
                                    agent_conversation_id, agent_conversation_cwd, profile,
-                                   login_for, profile_mode)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                   login_for, profile_mode, follows_cd, profile_born_in)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 kind = ?2, title = ?3, repo_root = ?4, worktree = ?5, status = ?6, cwd = ?8,
-                profile = ?11, login_for = ?12, profile_mode = ?13,
+                profile = ?11, login_for = ?12, profile_mode = ?13, follows_cd = ?14,
+                profile_born_in = ?15,
                 -- Nunca apaga um id já gravado: o upsert corre a cada troca de
                 -- status, e a `Session` em memória pode ainda não ter lido o
                 -- transcript. Quem esquece a conversa é o descarte da sessão.
@@ -1938,6 +1954,8 @@ impl Store {
                 profile,
                 s.login_for,
                 profile_mode,
+                s.follows_cd,
+                s.profile_born_in,
             ],
         )?;
         Ok(())
@@ -4627,7 +4645,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, kind, title, repo_root, worktree, status, created_at, cwd,
                     agent_conversation_id, agent_conversation_cwd, profile, login_for,
-                    profile_mode
+                    profile_mode, follows_cd, profile_born_in
              FROM sessions ORDER BY created_at",
         )?;
         let raw = stmt
@@ -4646,6 +4664,8 @@ impl Store {
                     profile: row.get(10)?,
                     login_for: row.get(11)?,
                     profile_mode: row.get(12)?,
+                    follows_cd: row.get(13)?,
+                    profile_born_in: row.get(14)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -5154,6 +5174,8 @@ struct RawSession {
     profile: Option<String>,
     login_for: Option<String>,
     profile_mode: Option<String>,
+    follows_cd: bool,
+    profile_born_in: Option<String>,
 }
 
 /// O modo de uma linha sem `profile_mode` (gravada antes do degrau 17, ou
@@ -5238,6 +5260,8 @@ impl RawSession {
                 }),
             login_for: self.login_for,
             profile_hint: None,
+            follows_cd: self.follows_cd,
+            profile_born_in: self.profile_born_in,
             owner: Default::default(),
         })
     }
@@ -5388,6 +5412,8 @@ mod tests {
             login_for: None,
             profile_mode: Default::default(),
             profile_hint: None,
+            follows_cd: false,
+            profile_born_in: None,
             owner: Default::default(),
         }
     }
@@ -5479,6 +5505,14 @@ mod tests {
             loaded.iter().find(|l| l.id == s.id).unwrap().profile_mode,
             ProfileMode::Manual { id: None }
         );
+        // O gancho e o perfil de nascimento voltam do banco.
+        s.follows_cd = true;
+        s.profile_born_in = Some("acme".into());
+        store.upsert_session(&s).unwrap();
+        let back = store.load_sessions().unwrap();
+        let got = back.iter().find(|l| l.id == s.id).unwrap();
+        assert!(got.follows_cd);
+        assert_eq!(got.profile_born_in.as_deref(), Some("acme"));
     }
 
     /// Banco na 16 ganha `profile_mode` no degrau 17. As linhas que já
@@ -5492,8 +5526,12 @@ mod tests {
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(SCHEMA).unwrap();
-            conn.execute_batch("ALTER TABLE sessions DROP COLUMN profile_mode;")
-                .unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions DROP COLUMN profile_mode;
+                 ALTER TABLE sessions DROP COLUMN follows_cd;
+                 ALTER TABLE sessions DROP COLUMN profile_born_in;",
+            )
+            .unwrap();
             conn.pragma_update(None, "user_version", 16).unwrap();
             let profile = r#"{"id":"acme","name":"Acme","color":"violet"}"#;
             for (s, login_for) in [(&plain, None), (&login, Some("gh"))] {
@@ -5509,6 +5547,13 @@ mod tests {
         assert_eq!(user_version(&store), SCHEMA_VERSION);
         assert!(store.degraded().is_none());
         assert!(column_exists(&store, "sessions", "profile_mode"));
+        assert!(column_exists(&store, "sessions", "follows_cd"));
+        assert!(column_exists(&store, "sessions", "profile_born_in"));
+        assert!(store
+            .load_sessions()
+            .unwrap()
+            .iter()
+            .all(|s| !s.follows_cd && s.profile_born_in.is_none()));
         let loaded = store.load_sessions().unwrap();
         let mode = |id| {
             loaded
@@ -6091,6 +6136,8 @@ mod tests {
         (10, "approval_history", "status"),
         (14, "launch_config_slot", "run_on_open"),
         (16, "sessions", "login_for"),
+        (17, "sessions", "follows_cd"),
+        (17, "sessions", "profile_born_in"),
     ];
 
     /// Degraus que nascem uma TABELA em vez de uma coluna, e em qual número.

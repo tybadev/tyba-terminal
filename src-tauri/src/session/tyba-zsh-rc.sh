@@ -304,15 +304,21 @@ fi
 # ZDOTDIR dele, que o .zshrc do TYBA ja devolveu). Por isso, com hook, a
 # reaplicacao roda de novo no primeiro precmd — depois de todo rc de inicio —
 # e so entao as copias somem (so TYBA_PROFILE fica). Sem hook, limpa aqui.
+#
+# `$parameters` (zsh/parameter) diz quais nomes o zsh trata como especiais.
+zmodload zsh/parameter 2>/dev/null
 __tyba_profile_reapply() {
   local __tyba_n __tyba_ref
   for __tyba_n in ${=TYBA_PROFILE_SET:-}; do
     case "$__tyba_n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    # Parametro especial do zsh (SECONDS, UID, ...): atribuir mudaria o shell.
+    [[ ${parameters[$__tyba_n]-} == *special* ]] && continue
     __tyba_ref="TYBA_PROFILE__$__tyba_n"
     typeset -gx "$__tyba_n=${(P)__tyba_ref}"
   done
   for __tyba_n in ${=TYBA_PROFILE_UNSET:-}; do
     case "$__tyba_n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    [[ ${parameters[$__tyba_n]-} == *special* ]] && continue
     unset "$__tyba_n"
   done
 }
@@ -363,6 +369,18 @@ fi
 # Snapshot: o que o perfil troca fica em __tyba_o_<NOME> (valor) e
 # __tyba_ou_<NOME> (estava sem valor), sem export. Shell que nasceu num perfil
 # nao tem snapshot: o core manda os valores do env de login.
+#
+# `stop`: o dono fixou o pane num perfil. O gancho sai do chpwd/precmd e o
+# shell fica com o env que tem; o snapshot e apagado, nunca restaurado. A
+# geracao e conferida antes de qualquer decisao local (inclusive o restore):
+# fixar sobe a geracao, e o proximo `cd` pergunta ao core.
+#
+# Ordem: o gancho fica no COMECO de chpwd_functions (direnv e afins rodam
+# depois e ganham dentro do projeto). Ele volta ao comeco no primeiro prompt,
+# depois do .zlogin; um plugin que se reordene mais tarde (carga adiada) pode
+# tira-lo da frente, e ai o .envrc perde para o perfil.
+#
+# `cd` num subshell `( cd x )` nao pergunta nada: o env do subshell morre com ele.
 if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
   && [[ ${TYBA_BIN:-} == /* && -f ${TYBA_BIN} && -x ${TYBA_BIN} ]] \
   && (( ! ${+__tyba_pbin} )) && autoload -Uz add-zsh-hook 2>/dev/null; then
@@ -370,7 +388,7 @@ if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
   typeset -gr __tyba_pgenf=${TYBA_PROFILE_GEN_FILE:-}
   typeset -g __tyba_pgen= __tyba_pscope= __tyba_pcur=${TYBA_PROFILE:-} __tyba_pborn=
   typeset -g __tyba_pknown=0
-  typeset -g __tyba_rgen= __tyba_rprof= __tyba_rscope=
+  typeset -g __tyba_rgen= __tyba_rprof= __tyba_rscope= __tyba_rstop=
   typeset -ga __tyba_panch __tyba_psnap __tyba_ranch __tyba_rset __tyba_runset
   [[ -n ${TYBA_PROFILE:-} ]] && __tyba_pborn=1
 
@@ -383,7 +401,24 @@ if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
       NULLCMD|READNULLCMD|MODULE_PATH|MAILPATH|_) return 1 ;;
       path|fpath|cdpath|module_path|mailpath|prompt|psvar) return 1 ;;
       LD_*|DYLD_*|GIT_CONFIG*|TYBA*|__tyba*|__TYBA*) return 1 ;;
+      # Especiais do shell (a lista do core, `SHELL_SPECIAL`).
+      PROMPT_EOL_MARK|SPROMPT|POSTEDIT|SECONDS|COLUMNS|LINES|HISTSIZE) return 1 ;;
+      SAVEHIST|HISTFILE|HISTCMD|HISTCHARS|HISTCONTROL|HISTIGNORE|HISTFILESIZE) return 1 ;;
+      HISTTIMEFORMAT|RANDOM|SRANDOM|SHLVL|LINENO|EPOCHREALTIME|EPOCHSECONDS) return 1 ;;
+      TMOUT|KEYTIMEOUT|OPTIND|OPTARG|REPLY|UID|EUID|GID|EGID|USERNAME) return 1 ;;
+      PPID|PWD|OLDPWD|TTYIDLE|ERRNO|WORDCHARS|ZSH_SUBSHELL|ZBEEP|TMPPREFIX) return 1 ;;
+      BASH_XTRACEFD|BASH_COMPAT|BASH_LOADABLES_PATH|BASH_COMMAND|BASH_SUBSHELL) return 1 ;;
+      BASHPID|GLOBIGNORE|EXECIGNORE|INPUTRC|IGNOREEOF|TIMEFORMAT|FUNCNEST) return 1 ;;
+      PROMPT_DIRTRIM|COMP_WORDBREAKS|MAILCHECK|LANG|LC_ALL|LC_CTYPE) return 1 ;;
+      LC_COLLATE|LC_MESSAGES|LC_NUMERIC|LC_TIME|TERM|TERMINFO|TERMCAP) return 1 ;;
+      MANPATH|FIGNORE|ARGC|ARGV|KEYBOARD_HACK|TRY_BLOCK_ERROR|TRY_BLOCK_INTERRUPT) return 1 ;;
+      WATCH|LOGCHECK|LISTMAX|ZSH_EVAL_CONTEXT|ZSH_SCHEDULED_EVENTS|ALIASES) return 1 ;;
+      BUILTINS|COMMANDS|DIRSTACK|FUNCTIONS|FUNCSTACK|HISTORY|HISTORYWORDS) return 1 ;;
+      JOBDIRS|JOBSTATES|JOBTEXTS|KEYMAPS|MODULES|NAMEDDIRS|OPTIONS|PARAMETERS) return 1 ;;
+      PATCHARS|PIPESTATUS|RESWORDS|STATUS|USERDIRS|USERGROUPS|WIDGETS) return 1 ;;
     esac
+    # E todo parametro que o zsh marca especial, mesmo fora da lista.
+    [[ ${parameters[$1]-} == *special* ]] && return 1
     return 0
   }
 
@@ -392,7 +427,7 @@ if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
     local LC_ALL=C __tyba_r __tyba_rest __tyba_nm
     local -i __tyba_cnt=0 __tyba_len=0
     local -a __tyba_recs
-    __tyba_rgen= __tyba_rprof= __tyba_rscope=
+    __tyba_rgen= __tyba_rprof= __tyba_rscope= __tyba_rstop=
     __tyba_ranch=() __tyba_rset=() __tyba_runset=()
     local __tyba_hasprof=0
     while IFS= read -r -d '' __tyba_r; do
@@ -409,6 +444,7 @@ if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
           __tyba_rgen=${__tyba_r#gen }
           [[ $__tyba_rgen == <-> ]] || return 1 ;;
         'profile '*) __tyba_rprof=${__tyba_r#profile }; __tyba_hasprof=1 ;;
+        'stop 1') __tyba_rstop=1 ;;
         'scope '*) __tyba_rscope=${__tyba_r#scope } ;;
         'anchor '*) __tyba_ranch+=("${__tyba_r#anchor }") ;;
         'set '*)
@@ -424,7 +460,13 @@ if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
         *) return 1 ;;
       esac
     done
-    [[ -n $__tyba_rgen && $__tyba_hasprof == 1 ]]
+    [[ -n $__tyba_rgen ]] || return 1
+    # O `stop` vem sozinho: TYBA-PENV, gen, stop, end.
+    if [[ $__tyba_rstop == 1 ]]; then
+      (( __tyba_cnt == 4 ))
+      return
+    fi
+    [[ $__tyba_hasprof == 1 ]]
   }
 
   __tyba_psnap_take() {
@@ -469,9 +511,25 @@ if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
     done
   }
 
+  # Fixado: o gancho sai e o env fica como esta; o snapshot some sem voltar.
+  __tyba_pstop() {
+    local __tyba_n
+    chpwd_functions=(${chpwd_functions:#__tyba_pfollow})
+    add-zsh-hook -d precmd __tyba_pfollow_first
+    for __tyba_n in "${__tyba_psnap[@]}"; do
+      unset -- "__tyba_o_$__tyba_n" "__tyba_ou_$__tyba_n"
+    done
+    __tyba_psnap=()
+    __tyba_pstopped=1
+  }
+
   __tyba_pask() {
     local __tyba_old=$__tyba_pgen
     __tyba_pread || return 0
+    if [[ $__tyba_rstop == 1 ]]; then
+      __tyba_pstop
+      return 0
+    fi
     __tyba_papply
     [[ $__tyba_rgen != "$__tyba_old" ]] && __tyba_panch=("${__tyba_ranch[@]}")
     __tyba_pgen=$__tyba_rgen
@@ -483,6 +541,9 @@ if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
   __tyba_pfollow() {
     emulate -L zsh
     setopt no_xtrace
+    # `( cd x )`: o env do subshell morre com ele; nada a perguntar.
+    (( ZSH_SUBSHELL )) && return 0
+    (( __tyba_pstopped )) && return 0
     local __tyba_p=${PWD:A} __tyba_g= __tyba_a
     local -i __tyba_in=0
     if [[ -n $__tyba_pgenf ]]; then
@@ -514,11 +575,21 @@ if [[ -o interactive ]] && [[ ${TYBA_PROFILE_FOLLOW:-} == 1 ]] \
     return 0
   }
 
+  # No comeco da lista: antes do direnv e de todo outro chpwd.
+  __tyba_pfront() {
+    typeset -ga chpwd_functions
+    chpwd_functions=(__tyba_pfollow ${chpwd_functions:#__tyba_pfollow})
+  }
+
   __tyba_pfollow_first() {
     add-zsh-hook -d precmd __tyba_pfollow_first
+    # O .zlogin (e o que mais rodou depois deste rc) pode ter posto um chpwd
+    # na frente.
+    (( __tyba_pstopped )) || __tyba_pfront
     __tyba_pfollow
   }
 
-  add-zsh-hook chpwd __tyba_pfollow
+  typeset -gi __tyba_pstopped=0
+  __tyba_pfront
   add-zsh-hook precmd __tyba_pfollow_first
 fi

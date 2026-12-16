@@ -1008,6 +1008,8 @@ mod tests {
             login_for: None,
             profile_mode: Default::default(),
             profile_hint: None,
+            follows_cd: false,
+            profile_born_in: None,
             owner: Default::default(),
         }
     }
