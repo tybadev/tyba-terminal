@@ -31,6 +31,7 @@ import {
   primaryPending,
   type PermissionItem,
 } from "../../lib/macPermissions";
+import { useRereadEvery } from "../../lib/rereadEvery";
 import { pushToast, toastError } from "../../lib/toast";
 import { useWindowActive } from "../../lib/useWindowActive";
 import { SettingButton, SettingGroup, SettingLine, SettingNote, SettingStatus } from "./rows";
@@ -48,6 +49,8 @@ export const ICON: Record<PermissionId, { bg: string; glyph: React.ReactNode }> 
 
 /** Quanto o contorno verde da M4 fica aceso. */
 const LIT_MS = 6000;
+/** Releitura enquanto a seção está aberta (ver `useRereadEvery`). */
+const REREAD_MS = 1000;
 
 const MONO = <span className="font-mono" />;
 
@@ -67,29 +70,34 @@ export function PermissionsSection() {
   const prev = useRef<PermissionsReport | null>(null);
   const active = useWindowActive();
 
-  const load = useCallback(() => {
-    void permissionsStatus()
-      .then((next) => {
+  const load = useCallback(
+    () =>
+      permissionsStatus()
+        .then((next) => {
         const turned = newlyGranted(prev.current, next);
         prev.current = next;
         setReport(next);
-        if (turned.length > 0) {
-          setFresh(turned[0]);
-          setLit(true);
-        }
-      })
-      .catch(() => {});
-  }, []);
+          if (turned.length > 0) {
+            setFresh(turned[0]);
+            setLit(true);
+          }
+        })
+        .catch(() => {}),
+    [],
+  );
 
-  // Lê ao abrir e de novo quando a janela volta ao foco (a volta dos Ajustes).
+  // Lê ao abrir, de novo quando a janela volta ao foco (a volta dos Ajustes) e
+  // a cada segundo enquanto a seção está aberta: a liberação nos Ajustes nem
+  // sempre devolve o foco ao TYBA. A leitura inteira leva dezenas de ms.
   const wasActive = useRef(active);
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
   useEffect(() => {
-    if (active && !wasActive.current) load();
+    if (active && !wasActive.current) void load();
     wasActive.current = active;
   }, [active, load]);
+  useRereadEvery(REREAD_MS, load);
 
   useEffect(() => {
     if (!lit) return;
