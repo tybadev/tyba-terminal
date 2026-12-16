@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::store::Store;
 
+pub mod install;
+
 const RELEASES_URL: &str = "https://api.github.com/repos/tybadev/tyba-terminal/releases/latest";
 const CHECK_INTERVAL_SECS: i64 = 6 * 60 * 60;
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -22,6 +24,9 @@ pub struct UpdateInfo {
 pub struct UpdateStatus {
     pub info: UpdateInfo,
     pub dismissed: bool,
+    /// F2: onde o app instala no clique, o download em fundo (o
+    /// `update_check` preenche).
+    pub install: install::Snapshot,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,7 +107,11 @@ fn cached_status(store: &Store, current: &str) -> Option<UpdateStatus> {
         .ok()
         .flatten()
         .is_some_and(|v| v == info.version);
-    Some(UpdateStatus { info, dismissed })
+    Some(UpdateStatus {
+        info,
+        dismissed,
+        install: install::Snapshot::default(),
+    })
 }
 
 async fn fetch_latest(current: &str) -> Option<UpdateInfo> {
@@ -155,7 +164,11 @@ pub async fn check(store: &Store, current: &str, now: i64) -> Option<UpdateStatu
                 .ok()
                 .flatten()
                 .is_some_and(|v| v == info.version);
-            Some(UpdateStatus { info, dismissed })
+            Some(UpdateStatus {
+                info,
+                dismissed,
+                install: install::Snapshot::default(),
+            })
         }
         None => cached_status(store, current),
     }
