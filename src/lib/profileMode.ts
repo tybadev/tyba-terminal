@@ -116,7 +116,9 @@ export function profileHint(
   profiles: readonly ProfileRef[],
   dismissed: ReadonlySet<string>,
 ): ProfileRef | null {
-  const id = session.profile_hint?.id;
+  // A dica do Padrão (pasta sem perfil) não tem faixa no quadro: só a de perfil.
+  const hint = session.profile_hint;
+  const id = hint && "id" in hint ? hint.id : null;
   if (!id || dismissed.has(hintKey(session.id, cwd))) return null;
   const p = profiles.find((x) => x.id === id);
   return p ? { id: p.id, name: p.name, color: p.color } : null;
