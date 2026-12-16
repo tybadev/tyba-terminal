@@ -48,6 +48,7 @@ jobs:
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
       lsp: ${{ steps.diff.outputs.lsp }}
+      tailnet: ${{ steps.diff.outputs.tailnet }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,8 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "lsp=true" >> "$GITHUB_OUTPUT"; exit 0
+            printf '%s\n' rust=true lsp=true tailnet=true >> "$GITHUB_OUTPUT"; exit 0
           fi
           files=$(git diff --name-only "$BASE" HEAD)
           printf '%s\n' "$files"
@@ -76,6 +76,15 @@ jobs:
             echo "lsp=true" >> "$GITHUB_OUTPUT"
           else
             echo "lsp=false" >> "$GITHUB_OUTPUT"
+          fi
+          # O tailnet (Go) leva 8-13 min, quase tudo no build reprodutível, e
+          # só muda quando muda o próprio código, o Go fixado ou os scripts
+          # que o compilam. Tag e push rodam sempre (o release chama este
+          # arquivo fora de pull_request).
+          if printf '%s\n' "$files" | grep -qE '^src-tauri/tailnet/|^scripts/(build-tailnet|install-go|sidecars)\.sh$|^\.github/workflows/'; then
+            echo "tailnet=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tailnet=false" >> "$GITHUB_OUTPUT"
           fi
 
   frontend:
@@ -246,6 +255,8 @@ jobs:
   # (scripts/install-go.sh), versão exata do go.mod, GOTOOLCHAIN=local (nada
   # de baixar outro toolchain no meio).
   tailnet:
+    needs: changes
+    if: needs.changes.outputs.tailnet == 'true'
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
