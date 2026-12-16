@@ -15904,6 +15904,7 @@ async fn set_session_profile(
 }
 
 /// A aba cuja sessão segue viva numa versão anterior do TYBA.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PREVIOUS_VERSION_REFUSAL: &str =
     "a sessão desta aba segue numa versão anterior: encerre-a antes";
 
