@@ -18993,12 +18993,14 @@ mod tests {
 
         let app = tauri::test::mock_app();
         let pool = pty::PtyPool::new();
-        pane_running(&pool, &app, idle.id, "sleep 60");
+        // `exec`: o dash do Ubuntu deixaria o `sleep` como filho do `sh`, e
+        // filho do líder conta como job em segundo plano.
+        pane_running(&pool, &app, idle.id, "exec sleep 60");
         // Com controle de job, o `sleep` toma o terminal: um `vim` na frente.
         pane_running(&pool, &app, busy.id, "set -m; sleep 60; sleep 60");
         // O job em segundo plano (`npm run dev &`): o líder tem um filho.
         pane_running(&pool, &app, background.id, "sleep 60 & sleep 60");
-        pane_running(&pool, &app, fixed.id, "sleep 60");
+        pane_running(&pool, &app, fixed.id, "exec sleep 60");
         let leader = pool.leader_pid(busy.id);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while pool.foreground_group(busy.id) == leader && std::time::Instant::now() < deadline {

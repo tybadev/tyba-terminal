@@ -1261,6 +1261,10 @@ _fake_direnv() {
     /// `( cd x )` no zsh: o env do subshell morre com ele, nada a perguntar.
     #[test]
     fn zsh_cd_in_a_subshell_asks_nothing() {
+        // Sem zsh na máquina (o runner do Ubuntu), não há o que provar.
+        if !shells().iter().any(|s| s == "zsh") {
+            return;
+        }
         let b = bed();
         let script = format!(
             "( cd {web}; echo \"<<SUB:P=${{TYBA_PROFILE-unset}}>>\" )\n\
@@ -1314,6 +1318,10 @@ _fake_direnv() {
     /// da lista: a resposta inteira cai.
     #[test]
     fn zsh_refuses_any_special_parameter() {
+        // Sem zsh na máquina (o runner do Ubuntu), não há o que provar.
+        if !shells().iter().any(|s| s == "zsh") {
+            return;
+        }
         let b = bed();
         std::fs::create_dir_all(b.home.join("acme/special")).unwrap();
         // `aliases` é especial no zsh e, em minúsculas, não está no `case` do rc.
