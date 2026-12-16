@@ -655,18 +655,6 @@ pub const PROFILE_ENV_TIMEOUT: std::time::Duration = std::time::Duration::from_m
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROFILE_ENV_MAX_REPLY: usize = 256 * 1024;
 
-/// O endereço do `_profile-env`: o canônico, como o `_jail`. Só a medida de
-/// latência troca, e só em tempo de **compilação**
-/// (`TYBA_PROFILE_ENV_BENCH_SOCK=… cargo build --release`): nenhum env em
-/// tempo de execução aponta o cliente para outro socket.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn profile_env_socket_path() -> PathBuf {
-    match option_env!("TYBA_PROFILE_ENV_BENCH_SOCK") {
-        Some(path) => PathBuf::from(path),
-        None => resolve_channel_socket_path(),
-    }
-}
-
 /// Pede o env do perfil da cwd deste processo e devolve os registros NUL
 /// ([`crate::account_profile::hook::encode`]). `None` em qualquer dúvida:
 /// socket fora do dir do usuário, servidor de outro uid, recusa, prazo.
@@ -748,7 +736,7 @@ pub fn maybe_run_profile_env_mode() -> Option<i32> {
             return Some(1);
         };
         let Some(records) = profile_env_records(
-            &profile_env_socket_path(),
+            &resolve_channel_socket_path(),
             &token,
             known_gen,
             PROFILE_ENV_TIMEOUT,

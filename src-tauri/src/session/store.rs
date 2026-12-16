@@ -5237,6 +5237,7 @@ impl RawSession {
                     legacy_profile_mode(profile.as_ref(), self.login_for.as_deref())
                 }),
             login_for: self.login_for,
+            profile_hint: None,
             owner: Default::default(),
         })
     }
@@ -5386,6 +5387,7 @@ mod tests {
             profile: None,
             login_for: None,
             profile_mode: Default::default(),
+            profile_hint: None,
             owner: Default::default(),
         }
     }

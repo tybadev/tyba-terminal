@@ -48,8 +48,9 @@ pub struct FollowSession {
 /// o teste troca.
 pub trait FollowHost: Send + Sync {
     /// O pane **vivo** dono de `token` (`TYBA_PANE_TOKEN`), comparado em
-    /// tempo constante (`SessionManager::session_for_pane_token`).
-    fn session_for_token(&self, token: &str) -> Option<FollowSession>;
+    /// tempo constante (`SessionManager::session_for_pane_token`), e só se
+    /// `peer_pid` descende do líder dele: o token sozinho não basta.
+    fn session_for_token(&self, token: &str, peer_pid: u32) -> Option<FollowSession>;
 
     /// Os perfis na ordem de criação (`store.load_account_profiles`).
     fn profiles(&self) -> Vec<AccountProfile>;
@@ -287,7 +288,7 @@ impl ProfileFollow {
         peer_pid: u32,
         known_gen: Option<u64>,
     ) -> Option<ProfileEnvReply> {
-        let session = self.host.session_for_token(token)?;
+        let session = self.host.session_for_token(token, peer_pid)?;
         if !session.auto {
             return None;
         }
@@ -510,7 +511,7 @@ mod tests {
     }
 
     impl FollowHost for FakeHost {
-        fn session_for_token(&self, token: &str) -> Option<FollowSession> {
+        fn session_for_token(&self, token: &str, _peer_pid: u32) -> Option<FollowSession> {
             self.sessions
                 .iter()
                 .find(|(t, _)| t == token)

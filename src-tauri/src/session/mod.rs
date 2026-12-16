@@ -338,6 +338,11 @@ pub struct Session {
     /// herdam o modo ([`inherited_mode`]), não o perfil.
     #[serde(default)]
     pub profile_mode: ProfileMode,
+    /// O perfil que a pasta pediria, quando difere do efetivo e a sessão não
+    /// troca sozinha (Automático sem o gancho do shell). Só memória: vai ao
+    /// webview, nunca ao SQLite.
+    #[serde(default, skip_deserializing)]
+    pub profile_hint: Option<ProfileHintView>,
     /// A conta que esta aba de login entra (`claude`, `codex`, `gh`), para a
     /// faixa da aba. Gravado com `profile`.
     #[serde(default)]
@@ -429,6 +434,40 @@ pub enum ProfileMode {
     Manual { id: Option<String> },
 }
 
+/// A dica de perfil como o webview a vê: `{ "id": "acme" }` ou
+/// `{ "default": true }` (a pasta é de Padrão).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ProfileHintView {
+    Profile { id: String },
+    Default { default: bool },
+}
+
+impl From<crate::account_profile::follow::ProfileHint> for ProfileHintView {
+    fn from(hint: crate::account_profile::follow::ProfileHint) -> Self {
+        match hint {
+            crate::account_profile::follow::ProfileHint::Profile(id) => Self::Profile { id },
+            crate::account_profile::follow::ProfileHint::Default => Self::Default { default: true },
+        }
+    }
+}
+
+/// O env que liga o gancho que segue o `cd` no spawn de um shell: só em
+/// Automático, com a integração do TYBA (o rc é quem instala o gancho) e com
+/// o contador de geração disponível.
+pub(crate) fn follow_env(
+    mode: &ProfileMode,
+    hook_expected: bool,
+    gen_file: Option<&Path>,
+) -> Option<[(String, String); 2]> {
+    match (mode, hook_expected, gen_file) {
+        (ProfileMode::Auto, true, Some(file)) => {
+            Some(crate::account_profile::follow::spawn_env(file))
+        }
+        _ => None,
+    }
+}
+
 /// O perfil fixo que o core escolhe para uma sessão nova (aba de login):
 /// `id: None` é "sem perfil".
 #[derive(Debug, Clone, Default)]
@@ -484,6 +523,7 @@ fn mark_or_previous(mark: Option<ProfileMark>, previous: Option<&Session>) -> Pr
         profile: previous.and_then(|s| s.profile.clone()),
         login_for: previous.and_then(|s| s.login_for.clone()),
         profile_mode: previous.map(|s| s.profile_mode.clone()).unwrap_or_default(),
+        follows_cd: false,
     })
 }
 
@@ -494,6 +534,8 @@ pub(crate) struct ProfileMark {
     pub profile: Option<crate::account_profile::ProfileRef>,
     pub login_for: Option<String>,
     pub profile_mode: ProfileMode,
+    /// O shell nasceu com o gancho que segue o `cd` ([`follow_env`]).
+    pub follows_cd: bool,
 }
 
 /// O `on_exit` de uma sessão remota que pode chegar antes do registro dela
@@ -608,6 +650,22 @@ pub struct SessionManager {
     /// do daemon, subiu antes dela. Só memória: é o que diz quais panes ficaram
     /// sem o acesso total ao disco liberado depois (ver [`crate::permissions`]).
     spawned_at: parking_lot::Mutex<HashMap<SessionId, Option<std::time::Instant>>>,
+    /// O que o gancho que segue o `cd` precisa de cada shell que o spawn
+    /// marcou: se o gancho foi ligado e o perfil em que ele nasceu. Só
+    /// memória; sem entrada (religado do daemon), sem gancho e nascido no
+    /// perfil efetivo.
+    follow: parking_lot::Mutex<HashMap<SessionId, FollowState>>,
+    /// O contador de geração dos perfis ([`crate::account_profile::follow`]),
+    /// quando a pasta privada dele existe. Sem ele, nenhum shell ganha o
+    /// gancho.
+    gen_file: OnceLock<PathBuf>,
+}
+
+/// Ver [`SessionManager::follow`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FollowState {
+    follows_cd: bool,
+    born_in: Option<String>,
 }
 
 /// Quanto o `Agent` de uma sessão ainda não registrada espera pelo registro.
@@ -704,6 +762,8 @@ impl SessionManager {
             pending_remote_agent: Default::default(),
             profile_marks: Default::default(),
             spawned_at: Default::default(),
+            follow: Default::default(),
+            gen_file: OnceLock::new(),
         }
     }
 
@@ -826,6 +886,108 @@ impl SessionManager {
         }
     }
 
+    /// Liga o contador de geração dos perfis (uma vez, no setup).
+    pub fn set_gen_file(&self, path: PathBuf) {
+        let _ = self.gen_file.set(path);
+    }
+
+    pub fn gen_file(&self) -> Option<&Path> {
+        self.gen_file.get().map(PathBuf::as_path)
+    }
+
+    /// O pane dono de `token` para o gancho que segue o `cd`: shell vivo da
+    /// grade cujo líder (`leader_of`) é ancestral de `peer_pid` — o token
+    /// sozinho não basta, um processo que o leu de outro pane não pergunta
+    /// por ele.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn follow_session(
+        &self,
+        token: &str,
+        peer_pid: u32,
+        leader_of: impl Fn(SessionId) -> Option<u32>,
+        parent_of: impl Fn(u32) -> Option<u32>,
+    ) -> Option<crate::account_profile::follow::FollowSession> {
+        let id = self.session_for_pane_token(token)?;
+        let session = self.get(id)?;
+        if !matches!(session.kind, SessionKind::Shell) {
+            return None;
+        }
+        let leader = leader_of(id)?;
+        if !crate::repo::descends_from(peer_pid, leader, parent_of) {
+            return None;
+        }
+        let state = self.follow.lock().get(&id).cloned().unwrap_or(FollowState {
+            follows_cd: false,
+            born_in: session.profile.as_ref().map(|p| p.id.clone()),
+        });
+        Some(crate::account_profile::follow::FollowSession {
+            id,
+            auto: session.profile_mode == ProfileMode::Auto,
+            born_in: state.born_in,
+        })
+    }
+
+    /// No `EVENT_CWD_CHANGED`, com a cwd do kernel: o perfil efetivo e a
+    /// dica da sessão ([`crate::account_profile::follow::on_cwd_changed`]).
+    /// Avisa o webview só quando algo muda.
+    pub fn set_cwd_profile(&self, app: &AppHandle, id: SessionId, cwd: &Path) {
+        let Some(home) = cwd::home() else {
+            return;
+        };
+        let Ok(profiles) = self.store.load_account_profiles() else {
+            return;
+        };
+        if let Some(session) = self.apply_cwd_profile(id, &profiles, cwd, &home) {
+            emit_status(app, &session);
+        }
+    }
+
+    fn apply_cwd_profile(
+        &self,
+        id: SessionId,
+        profiles: &[crate::account_profile::AccountProfile],
+        cwd: &Path,
+        home: &Path,
+    ) -> Option<Session> {
+        let follows_cd = self.follow.lock().get(&id).is_some_and(|f| f.follows_cd);
+        let session = {
+            let mut sessions = self.sessions.write();
+            let s = sessions.get_mut(&id)?;
+            if !matches!(s.kind, SessionKind::Shell) {
+                return None;
+            }
+            let current = s.profile.as_ref().map(|p| p.id.clone());
+            let out = crate::account_profile::follow::on_cwd_changed(
+                profiles,
+                cwd,
+                home,
+                s.profile_mode == ProfileMode::Auto,
+                follows_cd,
+                current.as_deref(),
+            );
+            let profile = if out.effective == current {
+                s.profile.clone()
+            } else {
+                out.effective
+                    .as_deref()
+                    .and_then(|id| profiles.iter().find(|p| p.id == id))
+                    .map(|p| p.to_ref())
+            };
+            let hint = out.hint.map(ProfileHintView::from);
+            if profile == s.profile && hint == s.profile_hint {
+                return None;
+            }
+            let persist = profile != s.profile;
+            s.profile = profile;
+            s.profile_hint = hint;
+            (s.clone(), persist)
+        };
+        if session.1 {
+            self.persist(&session.0);
+        }
+        Some(session.0)
+    }
+
     fn apply_profile_mode(&self, id: SessionId, mode: ProfileMode) -> Option<Session> {
         let session = {
             let mut sessions = self.sessions.write();
@@ -924,8 +1086,6 @@ impl SessionManager {
             repo_root.as_deref(),
         );
         let profile = self.account_profile_for(&profile_mode, &folder);
-        // TODO(fatia2): no Automático com integração, ligar aqui o gancho que
-        // segue o `cd` (`TYBA_PROFILE_FOLLOW=1` e `TYBA_PROFILE_GEN_FILE`).
         let profile_env = profile.as_ref().map(|p| {
             crate::account_profile::shared::prepare(p, &|k| std::env::var(k).ok());
             crate::account_profile::env::profile_env(p, &|k| std::env::var(k).ok())
@@ -985,6 +1145,17 @@ impl SessionManager {
                 cmd.env(k, v);
             }
         }
+        // Automático com integração: o gancho do rc faz o perfil seguir o
+        // `cd` ([`crate::account_profile::follow`]).
+        let follow = follow_env(
+            &profile_mode,
+            hook_expected,
+            self.gen_file.get().map(PathBuf::as_path),
+        );
+        let follows_cd = follow.is_some();
+        for (k, v) in follow.into_iter().flatten() {
+            cmd.env(k, v);
+        }
 
         // O modo prompt do TYBA depende inteiramente do hook: sem integração o
         // `PS1` não sai da tela e a linha do app não pode assumir nada.
@@ -1015,6 +1186,7 @@ impl SessionManager {
                 profile: profile.as_ref().map(|p| p.to_ref()),
                 login_for: pick.and_then(|p| p.login_for),
                 profile_mode,
+                follows_cd,
             },
         );
         let result = self.spawn_session(
@@ -1695,7 +1867,17 @@ impl SessionManager {
         let previous = self.sessions.read().get(&id).cloned();
         // O perfil vem do spawn; sem marca (religar no daemon, host), fica o
         // que a sessão já tinha: ela não troca de perfil.
-        let mark = mark_or_previous(self.profile_marks.lock().remove(&id), previous.as_ref());
+        let marked = self.profile_marks.lock().remove(&id);
+        if let Some(m) = &marked {
+            self.follow.lock().insert(
+                id,
+                FollowState {
+                    follows_cd: m.follows_cd,
+                    born_in: m.profile.as_ref().map(|p| p.id.clone()),
+                },
+            );
+        }
+        let mark = mark_or_previous(marked, previous.as_ref());
         // O processo é outro: turno aberto e árvores do anterior não valem.
         self.turns.forget(id);
         // A aba de host reaberta é o MESMO PTY no daemon: o estado do agente
@@ -1744,6 +1926,7 @@ impl SessionManager {
             profile: mark.profile,
             login_for: mark.login_for,
             profile_mode: mark.profile_mode,
+            profile_hint: None,
         };
         self.sessions.write().insert(id, session.clone());
         self.spawned_at
@@ -2613,6 +2796,7 @@ impl SessionManager {
         self.canos.lock().remove(&id);
         self.pane_tokens.lock().remove(&id);
         self.spawned_at.lock().remove(&id);
+        self.follow.lock().remove(&id);
         self.turns.forget(id);
         crate::history::forget_session_host(&id.to_string());
         // O canal por Host sobrevive à sessão (ele é do Host), então o que é
@@ -2775,6 +2959,7 @@ impl SessionManager {
         self.canos.lock().remove(&id);
         self.pane_tokens.lock().remove(&id);
         self.spawned_at.lock().remove(&id);
+        self.follow.lock().remove(&id);
         self.turns.forget(id);
         let _ = self.store.remove_session(id);
     }
@@ -3796,6 +3981,7 @@ pub(crate) mod tests {
             profile: None,
             login_for: None,
             profile_mode: Default::default(),
+            profile_hint: None,
             owner: Default::default(),
         }
     }
@@ -3951,6 +4137,159 @@ pub(crate) mod tests {
         assert_eq!(resolved(&none, &other), None);
         // Perfil fixo apagado depois: sem perfil, nunca o da pasta.
         assert_eq!(resolved(&manual("apagado"), &other), None);
+    }
+
+    /// O gancho que segue o `cd` só entra no spawn em Automático com a
+    /// integração e o contador de geração.
+    #[test]
+    fn follow_env_only_in_auto_with_integration() {
+        let file = Path::new("/run/tyba/follow/profiles.gen");
+        let env = follow_env(&ProfileMode::Auto, true, Some(file)).unwrap();
+        assert!(env.contains(&("TYBA_PROFILE_FOLLOW".into(), "1".into())));
+        assert!(env.contains(&(
+            "TYBA_PROFILE_GEN_FILE".into(),
+            "/run/tyba/follow/profiles.gen".into()
+        )));
+        assert_eq!(follow_env(&ProfileMode::Auto, false, Some(file)), None);
+        assert_eq!(follow_env(&ProfileMode::Auto, true, None), None);
+        assert_eq!(follow_env(&manual("acme"), true, Some(file)), None);
+        assert_eq!(
+            follow_env(&ProfileMode::Manual { id: None }, true, Some(file)),
+            None
+        );
+    }
+
+    /// A dica como o webview a recebe.
+    #[test]
+    fn profile_hint_serde() {
+        let hint = |h| serde_json::to_value(ProfileHintView::from(h)).unwrap();
+        use crate::account_profile::follow::ProfileHint;
+        assert_eq!(
+            hint(ProfileHint::Profile("acme".into())),
+            serde_json::json!({"id": "acme"})
+        );
+        assert_eq!(
+            hint(ProfileHint::Default),
+            serde_json::json!({"default": true})
+        );
+        let s = with_mode("acme", ProfileMode::Auto);
+        assert!(serde_json::to_value(&s).unwrap()["profile_hint"].is_null());
+    }
+
+    /// No `EVENT_CWD_CHANGED`: Automático com gancho troca o perfil efetivo
+    /// (e grava); sem gancho, a pasta vira dica; Manual não muda.
+    #[test]
+    fn cwd_change_updates_the_effective_profile_or_the_hint() {
+        let (manager, tmp) = manager_with_profiles();
+        let root = tmp.path().canonicalize().unwrap();
+        let profiles = manager.store.load_account_profiles().unwrap();
+        let home = Path::new("/home/fixture");
+        let following = with_mode("acme", ProfileMode::Auto);
+        let hinted = with_mode("acme", ProfileMode::Auto);
+        let fixed = with_mode("acme", manual("acme"));
+        for s in [&following, &hinted, &fixed] {
+            manager.sessions.write().insert(s.id, s.clone());
+        }
+        manager.follow.lock().insert(
+            following.id,
+            FollowState {
+                follows_cd: true,
+                born_in: Some("acme".into()),
+            },
+        );
+        let pessoal = root.join("pessoal/app");
+        let loose = root.join("solto");
+        let id_of = |s: &Session| s.profile.as_ref().map(|p| p.id.clone());
+
+        let got = manager
+            .apply_cwd_profile(following.id, &profiles, &pessoal, home)
+            .unwrap();
+        assert_eq!(id_of(&got).as_deref(), Some("pessoal"));
+        assert_eq!(got.profile_hint, None);
+        assert_eq!(
+            manager.store.load_sessions().unwrap()[0]
+                .profile
+                .as_ref()
+                .map(|p| p.id.as_str()),
+            Some("pessoal"),
+            "o efetivo novo é gravado"
+        );
+        // Mesmo lugar de novo: nada muda, nada a avisar.
+        assert!(manager
+            .apply_cwd_profile(following.id, &profiles, &pessoal, home)
+            .is_none());
+        let got = manager
+            .apply_cwd_profile(following.id, &profiles, &loose, home)
+            .unwrap();
+        assert_eq!(id_of(&got), None);
+
+        let got = manager
+            .apply_cwd_profile(hinted.id, &profiles, &pessoal, home)
+            .unwrap();
+        assert_eq!(id_of(&got).as_deref(), Some("acme"));
+        assert_eq!(
+            got.profile_hint,
+            Some(ProfileHintView::Profile {
+                id: "pessoal".into()
+            })
+        );
+        let got = manager
+            .apply_cwd_profile(hinted.id, &profiles, &loose, home)
+            .unwrap();
+        assert_eq!(
+            got.profile_hint,
+            Some(ProfileHintView::Default { default: true })
+        );
+        // De volta à pasta do efetivo: a dica some.
+        let got = manager
+            .apply_cwd_profile(hinted.id, &profiles, &root.join("acme/app"), home)
+            .unwrap();
+        assert_eq!(got.profile_hint, None);
+
+        assert!(manager
+            .apply_cwd_profile(fixed.id, &profiles, &pessoal, home)
+            .is_none());
+    }
+
+    /// O pane do token só responde ao gancho se o pid de quem pergunta
+    /// descende do líder dele; e só shell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn follow_session_needs_the_token_and_a_descendant_peer() {
+        let (manager, _tmp) = manager_with_profiles();
+        let auto = with_mode("acme", ProfileMode::Auto);
+        let fixed = with_mode("acme", manual("acme"));
+        let mut agent = make(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::ClaudeCode,
+            },
+            SessionStatus::Running,
+        );
+        agent.profile_mode = ProfileMode::Auto;
+        for (s, token) in [(&auto, "tok-a"), (&fixed, "tok-m"), (&agent, "tok-g")] {
+            manager.sessions.write().insert(s.id, s.clone());
+            manager.restore_pane_token(s.id, token);
+        }
+        // Árvore sintética: 10 (líder) → 20 → 30; 40 é de outro lugar.
+        let parents = HashMap::from([(20, 10), (30, 20), (40, 1)]);
+        let parent_of = |pid: u32| parents.get(&pid).copied();
+        let ask = |token: &str, peer| manager.follow_session(token, peer, |_| Some(10), parent_of);
+
+        let got = ask("tok-a", 30).unwrap();
+        assert_eq!((got.id, got.auto), (auto.id, true));
+        assert_eq!(got.born_in.as_deref(), Some("acme"));
+        assert!(ask("tok-a", 10).is_some(), "o próprio líder");
+        assert!(ask("tok-a", 40).is_none(), "fora da árvore do pane");
+        assert!(ask("tok-a", 99).is_none(), "pid que não existe");
+        assert!(!ask("tok-m", 30).unwrap().auto);
+        assert!(ask("tok-g", 30).is_none(), "aba de agente");
+        assert!(ask("outro", 30).is_none());
+        assert!(
+            manager
+                .follow_session("tok-a", 30, |_| None, parent_of)
+                .is_none(),
+            "sem líder vivo"
+        );
     }
 
     /// O modo que vem do webview: id inválido ou inexistente é recusado com
