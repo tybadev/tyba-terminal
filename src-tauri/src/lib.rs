@@ -1955,8 +1955,11 @@ fn integration_plan(state: &AppState, host: &crate::ssh::Host) -> crate::ssh::In
             crate::ssh::Persistence::Unknown,
         );
     }
-    let probe = state.host_queries.get(&host.id, &host.alias).host_probe();
-    crate::ssh::IntegrationPlan::from_probe(true, probe)
+    match state.host_queries.get(&host.id, &host.alias).host_probe() {
+        Ok(probe) => crate::ssh::IntegrationPlan::from_probe(true, probe),
+        // Nem houve canal: o motivo é a conexão, não o shell.
+        Err(_) => crate::ssh::IntegrationPlan::unreachable(),
+    }
 }
 
 /// Primeira conexão de uma sessão nova (criar sessão, abrir grupo).

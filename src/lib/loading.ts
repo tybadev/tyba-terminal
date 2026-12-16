@@ -8,6 +8,10 @@
  * escreve na língua do produto.
  */
 
+import type { Integration, SessionKind } from "./ipc";
+import type { LineState } from "./commandLine";
+import { isIntegratedSession } from "./remoteSession";
+
 /** As operações que carregam com o padrão. Cada uma tem o seu "normal". */
 export type LoadOp =
   | "docker"
@@ -167,4 +171,28 @@ export function shellBootStep(boot: ShellBoot | null, host: string | null): Boot
   if (!boot) return { key: "shellBootOpening", params: {} };
   if (boot.rc) return { key: "shellBootRc", params: { rc: boot.rc } };
   return { key: "shellBootShell", params: { shell: boot.shell } };
+}
+
+/**
+ * O Loader "esperando o primeiro prompt" cobre este pane?
+ *
+ * Só onde o primeiro prompt integrado (`633;P`) pode chegar — o mesmo critério
+ * de `lineVisible`. Sessão comum (SSH `plain`, container, agente) nunca o manda:
+ * ali o Loader ficaria para sempre por cima de um terminal que já funciona.
+ */
+export function showsBootLoader(input: {
+  kind: SessionKind;
+  integration: Integration | null | undefined;
+  lineState: LineState | undefined;
+  promptMode: boolean | undefined;
+  finished: boolean;
+  blockCount: number;
+}): boolean {
+  return (
+    isIntegratedSession({ kind: input.kind, integration: input.integration }) &&
+    input.lineState === "waiting" &&
+    input.promptMode !== true &&
+    !input.finished &&
+    input.blockCount === 0
+  );
 }

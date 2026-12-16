@@ -891,6 +891,8 @@ const resources = {
         "Terminal comum: o shell do servidor não é bash nem zsh.",
       sshIntegrationUndetected:
         "Terminal comum: não deu para descobrir qual é o shell do servidor.",
+      sshIntegrationUnreachable:
+        "Terminal comum: o TYBA ainda não conseguiu falar com o servidor.",
       sshIntegrationFromBefore:
         "Terminal comum: esta sessão é anterior à integração. A próxima que você abrir já vem integrada.",
       sshIntegrationPlain: "Terminal comum: esta sessão não está integrada.",
@@ -4826,6 +4828,8 @@ const resources = {
         "Plain terminal: the server's shell is neither bash nor zsh.",
       sshIntegrationUndetected:
         "Plain terminal: could not find out which shell the server uses.",
+      sshIntegrationUnreachable:
+        "Plain terminal: TYBA could not reach the server yet.",
       sshIntegrationFromBefore:
         "Plain terminal: this session predates the integration. The next one you open comes integrated.",
       sshIntegrationPlain: "Plain terminal: this session is not integrated.",

@@ -100,6 +100,28 @@ describe("integrationNotice — detecção e sessão antiga", () => {
   });
 });
 
+describe("integrationNotice — sem conexão com o servidor", () => {
+  it("culpa a conexão, não o shell", () => {
+    expect(integrationNotice({ state: "plain", reason: "unreachable" })).toEqual({
+      messageKey: "sshIntegrationUnreachable",
+      params: {},
+    });
+  });
+
+  // Lido como texto: outro teste da suíte troca o módulo `../i18n` por um
+  // `t` que devolve a chave, e importar aqui pegaria esse.
+  it("a chave existe nos dois idiomas", async () => {
+    const fonte = await Bun.file(new URL("../i18n/index.ts", import.meta.url)).text();
+    const [pt, en] = fonte.split("\n  en: {");
+    expect(pt).toContain(
+      'sshIntegrationUnreachable:\n        "Terminal comum: o TYBA ainda não conseguiu falar com o servidor."',
+    );
+    expect(en).toContain(
+      'sshIntegrationUnreachable:\n        "Plain terminal: TYBA could not reach the server yet."',
+    );
+  });
+});
+
 describe("integrationNotice — sessão de antes da versão (regra 12)", () => {
   it("explica que a sessão é anterior à integração", () => {
     expect(integrationNotice({ state: "plain", reason: "from-before" })).toEqual({

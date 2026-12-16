@@ -8,6 +8,7 @@ import {
   SLOW_AFTER_MS,
   shellBootStep,
   shortSha,
+  showsBootLoader,
   slowAfterMs,
   splitEmphasis,
 } from "./loading";
@@ -121,5 +122,55 @@ describe("etapa do shell subindo", () => {
       key: "shellBootRemote",
       params: { host: "api-prod" },
     });
+  });
+});
+
+describe("Loader do primeiro prompt", () => {
+  const base = {
+    integration: undefined,
+    lineState: "waiting" as const,
+    promptMode: undefined,
+    finished: false,
+    blockCount: 0,
+  };
+
+  test("shell local esperando o prompt mostra o Loader, como antes", () => {
+    expect(showsBootLoader({ ...base, kind: { type: "shell" } })).toBe(true);
+  });
+
+  test("SSH integrada esperando o prompt mostra o Loader, como antes", () => {
+    expect(
+      showsBootLoader({
+        ...base,
+        kind: { type: "ssh", host_id: "h1" },
+        integration: { state: "integrated", reason: "ok", persistence: "unknown" },
+      }),
+    ).toBe(true);
+  });
+
+  test("SSH comum nunca manda o prompt integrado: sem Loader por cima do terminal", () => {
+    for (const reason of ["unreachable", "undetected", "host-switch-off"] as const) {
+      expect(
+        showsBootLoader({
+          ...base,
+          kind: { type: "ssh", host_id: "h1" },
+          integration: { state: "plain", reason, persistence: "unknown" },
+        }),
+      ).toBe(false);
+    }
+  });
+
+  test("agente não tem Loader de prompt", () => {
+    expect(
+      showsBootLoader({ ...base, kind: { type: "agent", runner: "claude_code" } }),
+    ).toBe(false);
+  });
+
+  test("prompt chegou, sessão acabou ou já há bloco: o Loader sai", () => {
+    const shell = { ...base, kind: { type: "shell" } as const };
+    expect(showsBootLoader({ ...shell, promptMode: true })).toBe(false);
+    expect(showsBootLoader({ ...shell, finished: true })).toBe(false);
+    expect(showsBootLoader({ ...shell, blockCount: 1 })).toBe(false);
+    expect(showsBootLoader({ ...shell, lineState: "running" })).toBe(false);
   });
 });
