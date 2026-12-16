@@ -1,5 +1,8 @@
+import { invoke } from "@tauri-apps/api/core";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { openUrl } from "@tauri-apps/plugin-opener";
+
+import { dropText } from "./fileDrop";
 
 export async function readClipboardText(): Promise<string> {
   try {
@@ -7,6 +10,45 @@ export async function readClipboardText(): Promise<string> {
   } catch {
     return (await navigator.clipboard?.readText()) ?? "";
   }
+}
+
+/** O que o core leu da área de transferência (`read_clipboard_paste`). */
+export type ClipboardPaste =
+  | { kind: "text"; text: string }
+  | { kind: "image"; path: string }
+  | { kind: "empty" };
+
+/** O texto a entregar ao painel e se ele entra no cursor da linha do TYBA. */
+export type ClipboardDelivery = { text: string; insert: boolean };
+
+/**
+ * Imagem sem texto chega como o caminho do PNG que o core gravou, igual a
+ * soltar o arquivo no painel: entre aspas, com espaço no fim, sem Enter. O
+ * Claude Code e o Codex anexam a imagem de um caminho colado.
+ */
+export function clipboardDelivery(
+  paste: ClipboardPaste,
+): ClipboardDelivery | null {
+  if (paste.kind === "text") {
+    return paste.text ? { text: paste.text, insert: false } : null;
+  }
+  if (paste.kind === "image") {
+    const text = dropText([paste.path]);
+    return text ? { text, insert: true } : null;
+  }
+  return null;
+}
+
+/** Lê a área de transferência para colar num painel. Se o core falhar, cai
+ *  no texto puro de antes. */
+export async function readClipboardPaste(): Promise<ClipboardDelivery | null> {
+  let paste: ClipboardPaste;
+  try {
+    paste = await invoke<ClipboardPaste>("read_clipboard_paste");
+  } catch {
+    paste = { kind: "text", text: await readClipboardText() };
+  }
+  return clipboardDelivery(paste);
 }
 
 export async function writeClipboardText(text: string): Promise<void> {

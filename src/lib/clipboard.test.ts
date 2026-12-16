@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  clipboardDelivery,
   flattenPaste,
   hasUnsafeControlChars,
   isMultilinePaste,
@@ -241,5 +242,49 @@ describe("pasteKeyRoute", () => {
 
   test("foco solto sem terminal na tela (aba de arquivo, diff) não cola no escondido", () => {
     expect(pasteKeyRoute({ termFocused: false, focusIdle: true, termShown: false })).toBe("native");
+  });
+});
+
+describe("clipboardDelivery", () => {
+  test("texto segue como paste normal, sem inserir no cursor", () => {
+    expect(clipboardDelivery({ kind: "text", text: "git status" })).toEqual({
+      text: "git status",
+      insert: false,
+    });
+  });
+
+  test("imagem sem texto vira o caminho entre aspas, como o drop", () => {
+    // O bug: com só imagem na área de transferência o ⌘V não mandava nada ao
+    // PTY. Arrastar funcionava porque cola o caminho.
+    expect(
+      clipboardDelivery({
+        kind: "image",
+        path: "/Users/dev/Library/Caches/tyba/paste/a1.png",
+      }),
+    ).toEqual({
+      text: "'/Users/dev/Library/Caches/tyba/paste/a1.png' ",
+      insert: true,
+    });
+  });
+
+  test("caminho do Windows também entra entre aspas", () => {
+    expect(
+      clipboardDelivery({
+        kind: "image",
+        path: "C:\\Users\\dev\\AppData\\Local\\tyba\\paste\\a1.png",
+      }),
+    ).toEqual({
+      text: "'C:\\Users\\dev\\AppData\\Local\\tyba\\paste\\a1.png' ",
+      insert: true,
+    });
+  });
+
+  test("área de transferência vazia não cola nada", () => {
+    expect(clipboardDelivery({ kind: "empty" })).toBeNull();
+    expect(clipboardDelivery({ kind: "text", text: "" })).toBeNull();
+  });
+
+  test("caminho com quebra de linha é recusado", () => {
+    expect(clipboardDelivery({ kind: "image", path: "/tmp/a\nrm.png" })).toBeNull();
   });
 });

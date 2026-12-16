@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod blocks;
 pub mod boot;
 pub mod cli;
+pub mod clipboard_paste;
 pub mod completion;
 pub mod config;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -8363,6 +8364,13 @@ async fn new_window(app: AppHandle) -> Result<(), String> {
         app_icon::apply_to_window(&window, icon);
     }
     Ok(())
+}
+
+/// O que colar no painel: o texto da área de transferência ou, sem texto, o
+/// caminho de um PNG gravado com a imagem dela ([`clipboard_paste`]).
+#[tauri::command]
+async fn read_clipboard_paste(app: AppHandle) -> Result<clipboard_paste::ClipboardPaste, String> {
+    off_main(app, |app, _| clipboard_paste::read(app)).await?
 }
 
 /// O id do ícone do app em vigor (Configurações → Aparência).
@@ -16873,6 +16881,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             boot_snapshot,
+            read_clipboard_paste,
             get_app_icon,
             set_app_icon,
             config_warnings,
