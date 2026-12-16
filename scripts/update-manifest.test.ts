@@ -10,12 +10,18 @@ import {
   MISSING_KEY_MSG,
   buildManifest,
   checkManifest,
+  compareTags,
+  confPubkeyOf,
+  decodeBase64Strict,
   gateApplies,
+  keyContinuityErrors,
+  previousTag,
 } from "./update-manifest.mjs";
 
 const ROOT = join(import.meta.dir, "..");
 const TAURI = join(ROOT, "node_modules", ".bin", "tauri");
 const SCRIPT = join(import.meta.dir, "update-manifest.mjs");
+const SIGN_RELEASE = join(import.meta.dir, "sign-release.sh");
 const TAG = "v2.2.0";
 const APP = "Tyba_2.2.0_amd64.AppImage";
 const EXE = "Tyba_2.2.0_x64-setup.exe";
@@ -31,11 +37,16 @@ function genKey(dir: string) {
   return join(dir, "k.key");
 }
 
+// Mesmo caminho do sign-release.sh: o CONTEÚDO da chave vai pelo env (lá,
+// vindo do `op read`), nunca um caminho de arquivo.
 function sign(key: string, file: string) {
-  const r = spawnSync(TAURI, ["signer", "sign", "-f", key, file], {
-    encoding: "utf8",
-    env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" },
-  });
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    TAURI_SIGNING_PRIVATE_KEY: readFileSync(key, "utf8"),
+    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "",
+  };
+  delete env.TAURI_SIGNING_PRIVATE_KEY_PATH;
+  const r = spawnSync(TAURI, ["signer", "sign", file], { encoding: "utf8", env });
   if (r.status !== 0) throw new Error(r.stderr || r.stdout);
 }
 
@@ -144,6 +155,16 @@ describe("latest.json", () => {
     expect(noKey.stderr).toContain(MISSING_KEY_MSG);
   });
 
+  test("base64 frouxo na assinatura ou na chave falha", () => {
+    for (const bad of [`${sig(APP)}\n`, ` ${sig(APP)}`, sig(APP).replace(/=+$/, ""), sig(APP).replace(/\+/g, "-")]) {
+      if (bad === sig(APP)) continue;
+      const m = manifest();
+      m.platforms["linux-x86_64"].signature = bad;
+      expect(check(m).join("\n")).toContain("base64 inválido");
+    }
+    expect(check(manifest(), { pubB64: `${pub()}!` }).join("\n")).toContain("base64 inválido");
+  });
+
   test("buildManifest recusa nome de asset com caminho", () => {
     expect(() =>
       buildManifest({ tag: TAG, pubDate: "x", assets: [{ platform: "p", name: "../x", signature: "s" }] }),
@@ -158,5 +179,88 @@ test("a trava vale só a partir da 2.2.0", () => {
   expect(gateApplies("v3.0.0")).toBe(true);
   expect(gateApplies("v2.1.2")).toBe(false);
   expect(gateApplies("v1.9.9")).toBe(false);
-  expect(gateApplies("dry-v2.2.0")).toBe(false);
+});
+
+test("base64 estrito: alfabeto, padding e ida e volta", () => {
+  expect(decodeBase64Strict("QQ==", "x").toString()).toBe("A");
+  expect(decodeBase64Strict("", "x").length).toBe(0);
+  for (const bad of ["QQ", "QQ=", "QR==", "Q Q==", "QQ==\n", "-_==", "QQ===", "Q===", "QUJD\nREVG"]) {
+    expect(() => decodeBase64Strict(bad, "x")).toThrow("base64 inválido");
+  }
+});
+
+test("tag fora do formato falha fechado, nunca vira \"não se aplica\"", () => {
+  for (const bad of ["dry-v2.2.0", "v2.2", "2.2.0", "v2.2.0 ", "v2.2.0-", "", "v2.2.0/x"]) {
+    expect(() => gateApplies(bad)).toThrow("fora do formato");
+  }
+  const ok = cli("applies", "--tag", "v2.1.2");
+  expect(ok.status).toBe(0);
+  expect(ok.stdout.trim()).toBe("não");
+  expect(cli("applies", "--tag", "v2.2.0").stdout.trim()).toBe("sim");
+  const bad = cli("applies", "--tag", "dry-v2.2.0");
+  expect(bad.status).not.toBe(0);
+  expect(bad.stdout).toBe("");
+});
+
+test("release anterior pela ordem de versão", () => {
+  expect(compareTags("v2.2.0-beta.1", "v2.2.0")).toBeLessThan(0);
+  expect(compareTags("v2.10.0", "v2.9.9")).toBeGreaterThan(0);
+  const tags = ["v2.1.2", "v2.2.0", "v2.0.0", "v2.2.0-beta.1", "lixo", "v2.10.0"];
+  expect(previousTag(tags, "v2.2.1")).toBe("v2.2.0");
+  expect(previousTag(tags, "v2.2.0")).toBe("v2.2.0-beta.1");
+  expect(previousTag(tags, "v2.0.0")).toBeUndefined();
+  expect(() => previousTag(tags, "dry-v2.2.1")).toThrow();
+});
+
+describe("continuidade da chave pública", () => {
+  const K1 = "a2V5LTE=";
+  const K2 = "a2V5LTI=";
+  test("primeiro release com chave e chave igual à anterior passam", () => {
+    expect(keyContinuityErrors({ pub: K1, allowRotation: false })).toEqual([]);
+    expect(keyContinuityErrors({ pub: K1, prevPub: `${K1}\n`, allowRotation: false })).toEqual([]);
+    expect(keyContinuityErrors({ pub: K1, confPubkey: K1, prevPub: K1, allowRotation: false })).toEqual([]);
+  });
+  test("tauri.conf.json com outra chave falha; sem o campo, pula", () => {
+    expect(keyContinuityErrors({ pub: K1, confPubkey: K2, allowRotation: true }).join()).toContain("tauri.conf.json");
+    expect(confPubkeyOf({ plugins: { updater: { pubkey: K1 } } })).toBe(K1);
+    expect(confPubkeyOf({ plugins: {} })).toBeUndefined();
+  });
+  test("troca de chave sem rotação explícita falha", () => {
+    expect(keyContinuityErrors({ pub: K2, prevPub: K1, allowRotation: false }).join()).toContain("--rotate-key");
+    expect(keyContinuityErrors({ pub: K2, prevPub: K1, rotatedFrom: K1, allowRotation: false }).length).toBe(1);
+  });
+  test("rotação exige o marcador com a chave anterior", () => {
+    expect(keyContinuityErrors({ pub: K2, prevPub: K1, allowRotation: true }).join()).toContain("marcador");
+    expect(keyContinuityErrors({ pub: K2, prevPub: K1, rotatedFrom: K2, allowRotation: true }).length).toBe(1);
+    expect(keyContinuityErrors({ pub: K2, prevPub: K1, rotatedFrom: `${K1}\n`, allowRotation: true })).toEqual([]);
+  });
+});
+
+describe("sign-release.sh recusa antes de tocar rede, chave ou senha", () => {
+  // Env limpo de agente: o teste pode estar rodando dentro de um.
+  const cleanEnv = () => {
+    const env: Record<string, string | undefined> = { ...process.env };
+    for (const k of Object.keys(env)) {
+      if (/^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|TYBA_PANE)$/.test(k) || /^CODEX_/.test(k)) delete env[k];
+    }
+    return env;
+  };
+  const run = (env: Record<string, string | undefined>, ...args: string[]) =>
+    spawnSync("bash", [SIGN_RELEASE, ...args], { encoding: "utf8", env, stdin: "ignore" });
+
+  test("dentro de agente ou pane do TYBA", () => {
+    for (const v of ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TYBA_PANE", "CODEX_SANDBOX"]) {
+      const r = run({ ...cleanEnv(), [v]: "1" }, "v2.2.0");
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("fora do TYBA");
+    }
+  });
+
+  test("tag fora do formato", () => {
+    for (const bad of ["2.2.0", "dry-v2.2.0", "v2.2"]) {
+      const r = run(cleanEnv(), bad);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("uso:");
+    }
+  });
 });

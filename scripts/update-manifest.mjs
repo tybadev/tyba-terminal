@@ -19,7 +19,11 @@
 // Uso:
 //   update-manifest.mjs build  --tag vX --dir D --pubkey P --asset plat=nome …
 //   update-manifest.mjs verify --tag vX --dir D --pubkey P [--assets lista.txt]
-//   update-manifest.mjs applies --tag vX   (sai 0 se a trava vale para a tag)
+//   update-manifest.mjs applies --tag vX   (imprime "sim" ou "não"; tag fora do
+//                                          formato sai com erro, nunca "não")
+//   update-manifest.mjs previous --tag vX --tags lista.txt   (release anterior)
+//   update-manifest.mjs keycheck --pubkey P [--conf tauri.conf.json] [--prev P0]
+//                                [--rotated-from M] --allow-rotation 0|1
 
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -34,27 +38,107 @@ export const REQUIRED_PLATFORMS = ["linux-x86_64", "windows-x86_64"];
 export const FIRST_GATED = [2, 2, 0];
 
 export const MISSING_KEY_MSG =
-  "chave pública de update ausente: o dono gera o par com " +
-  "`bunx tauri signer generate -w ~/.tauri/tyba-update.key` e versiona só o .pub";
+  "chave pública de update ausente: o dono gera o par fora do TYBA " +
+  "(docs/SECURITY.md, \"Canal de atualização\"), guarda a privada só no 1Password " +
+  "e versiona só o .pub em src-tauri/update-key.pub";
 
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 
+const TAG_RE = /^v(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/;
+
+function parseTag(tag) {
+  const m = TAG_RE.exec(tag ?? "");
+  if (!m) throw new Error(`tag fora do formato vX.Y.Z: ${tag}`);
+  return { nums: m.slice(1, 4).map(Number), pre: m[4] ?? "" };
+}
+
 /** `v2.2.0` → `2.2.0`; recusa o que não for vX.Y.Z (com sufixo opcional). */
 export function versionOfTag(tag) {
-  const m = /^v(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/.exec(tag);
-  if (!m) throw new Error(`tag fora do formato vX.Y.Z: ${tag}`);
+  parseTag(tag);
   return tag.slice(1);
 }
 
-/** A trava vale para tags vX.Y.Z >= 2.2.0 (pré-release da 2.2.0 incluída). */
-export function gateApplies(tag) {
-  const m = /^v(\d+)\.(\d+)\.(\d+)/.exec(tag);
-  if (!m) return false;
-  const v = m.slice(1, 4).map(Number);
+/** Ordem de versão: números, e a pré-release antes da final. */
+export function compareTags(a, b) {
+  const x = parseTag(a);
+  const y = parseTag(b);
   for (let i = 0; i < 3; i++) {
-    if (v[i] !== FIRST_GATED[i]) return v[i] > FIRST_GATED[i];
+    if (x.nums[i] !== y.nums[i]) return x.nums[i] - y.nums[i];
+  }
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre < y.pre ? -1 : 1;
+}
+
+/**
+ * A trava vale para tags vX.Y.Z >= 2.2.0 (pré-release da 2.2.0 incluída).
+ * Falha fechado: tag fora do formato lança erro, nunca vira "não se aplica".
+ */
+export function gateApplies(tag) {
+  const { nums } = parseTag(tag);
+  for (let i = 0; i < 3; i++) {
+    if (nums[i] !== FIRST_GATED[i]) return nums[i] > FIRST_GATED[i];
   }
   return true;
+}
+
+/** O release publicado imediatamente anterior a `tag` (ou undefined). */
+export function previousTag(tags, tag) {
+  parseTag(tag);
+  let best;
+  for (const t of tags) {
+    if (!TAG_RE.test(t) || compareTags(t, tag) >= 0) continue;
+    if (best === undefined || compareTags(t, best) > 0) best = t;
+  }
+  return best;
+}
+
+/**
+ * Continuidade da chave pública: a do `tauri.conf.json` (quando existir, F2)
+ * tem de ser a de `update-key.pub`, e esta tem de ser a do release anterior.
+ * Trocar de chave só com rotação explícita E com o marcador
+ * `src-tauri/update-key.rotated-from` contendo a chave do release anterior.
+ * `undefined` = não existe (conf sem pubkey, release anterior sem chave).
+ */
+export function keyContinuityErrors({ pub, confPubkey, prevPub, rotatedFrom, allowRotation }) {
+  const norm = (s) => (s ?? "").trim();
+  const errors = [];
+  if (confPubkey !== undefined && norm(confPubkey) !== norm(pub)) {
+    errors.push("plugins.updater.pubkey do tauri.conf.json difere de src-tauri/update-key.pub");
+  }
+  if (prevPub === undefined || norm(prevPub) === norm(pub)) return errors;
+  if (!allowRotation) {
+    errors.push("a chave pública mudou desde o release anterior; trocar de chave exige --rotate-key");
+  } else if (norm(rotatedFrom) !== norm(prevPub)) {
+    errors.push(
+      "rotação sem marcador: src-tauri/update-key.rotated-from tem de conter a chave pública do release anterior",
+    );
+  }
+  return errors;
+}
+
+/** `plugins.updater.pubkey` do tauri.conf.json, ou undefined se não houver. */
+export function confPubkeyOf(conf) {
+  const v = conf?.plugins?.updater?.pubkey;
+  return typeof v === "string" ? v : undefined;
+}
+
+/**
+ * Base64 estrito, como o cliente em Rust: só o alfabeto padrão, padding
+ * correto, comprimento múltiplo de 4 e ida e volta idêntica (o
+ * `Buffer.from(…, "base64")` do Node aceita lixo e ignora o que não entende).
+ */
+export function decodeBase64Strict(s, what) {
+  if (
+    typeof s !== "string" ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(s) ||
+    s.length % 4 !== 0 ||
+    Buffer.from(s, "base64").toString("base64") !== s
+  ) {
+    throw new Error(`${what}: base64 inválido`);
+  }
+  return Buffer.from(s, "base64");
 }
 
 export function releaseUrl(tag, name, repo = REPO) {
@@ -62,7 +146,7 @@ export function releaseUrl(tag, name, repo = REPO) {
 }
 
 function decodeMinisignFile(b64, what) {
-  const text = Buffer.from(b64.trim(), "base64").toString("utf8");
+  const text = decodeBase64Strict(b64, what).toString("utf8");
   const lines = text.split("\n").map((l) => l.replace(/\r$/, ""));
   if (!lines[0]?.startsWith("untrusted comment:")) {
     throw new Error(`${what} não é um arquivo do minisign em base64`);
@@ -73,7 +157,7 @@ function decodeMinisignFile(b64, what) {
 /** Lê o conteúdo de `update-key.pub` (base64 do .pub do minisign). */
 export function parsePublicKey(pubB64) {
   const lines = decodeMinisignFile(pubB64, "chave pública");
-  const raw = Buffer.from(lines[1] ?? "", "base64");
+  const raw = decodeBase64Strict(lines[1] ?? "", "chave pública");
   if (raw.length !== 42 || raw.subarray(0, 2).toString("latin1") !== "Ed") {
     throw new Error("chave pública do minisign malformada");
   }
@@ -90,7 +174,7 @@ export function parsePublicKey(pubB64) {
  */
 export function verifySignature(pub, sigB64, data, expectedName) {
   const lines = decodeMinisignFile(sigB64, "assinatura");
-  const sig = Buffer.from(lines[1] ?? "", "base64");
+  const sig = decodeBase64Strict(lines[1] ?? "", "assinatura");
   if (sig.length !== 74) throw new Error("assinatura malformada");
   // "ED" = pré-hash BLAKE2b-512, o único que o `tauri signer` gera.
   if (sig.subarray(0, 2).toString("latin1") !== "ED") {
@@ -106,7 +190,7 @@ export function verifySignature(pub, sigB64, data, expectedName) {
   const prefix = "trusted comment: ";
   if (!lines[2]?.startsWith(prefix)) throw new Error("assinatura sem comentário confiável");
   const trusted = lines[2].slice(prefix.length);
-  const global = Buffer.from(lines[3] ?? "", "base64");
+  const global = decodeBase64Strict(lines[3] ?? "", "assinatura global");
   const signed = Buffer.concat([sig.subarray(10), Buffer.from(trusted, "utf8")]);
   if (global.length !== 64 || !edVerify(null, signed, pub.key, global)) {
     throw new Error("assinatura global (comentário confiável) não confere");
@@ -238,10 +322,40 @@ function main(argv) {
   const [cmd, ...rest] = argv;
   const o = parseArgs(rest);
   if (cmd === "applies") {
-    return gateApplies(o.tag) ? 0 : 1;
+    console.log(gateApplies(o.tag) ? "sim" : "não");
+    return 0;
+  }
+  if (cmd === "previous") {
+    if (!o.tags) throw new Error("falta --tags");
+    const tags = readFileSync(o.tags, "utf8").split("\n").map((s) => s.trim()).filter(Boolean);
+    const prev = previousTag(tags, o.tag);
+    if (prev) console.log(prev);
+    return 0;
+  }
+  if (cmd === "keycheck") {
+    if (!o.pubkey) throw new Error("falta --pubkey");
+    if (o["allow-rotation"] !== "0" && o["allow-rotation"] !== "1") {
+      throw new Error("falta --allow-rotation 0|1");
+    }
+    const pub = readPubKey(o.pubkey);
+    parsePublicKey(pub);
+    const opt = (k) => (o[k] ? readFileSync(o[k], "utf8") : undefined);
+    const errors = keyContinuityErrors({
+      pub,
+      confPubkey: o.conf ? confPubkeyOf(JSON.parse(opt("conf"))) : undefined,
+      prevPub: opt("prev"),
+      rotatedFrom: opt("rotated-from"),
+      allowRotation: o["allow-rotation"] === "1",
+    });
+    if (errors.length) {
+      for (const e of errors) console.error(`chave de update: ${e}`);
+      return 1;
+    }
+    console.log("ok: chave pública de update consistente");
+    return 0;
   }
   if (cmd !== "build" && cmd !== "verify") {
-    console.error("uso: update-manifest.mjs build|verify|applies …");
+    console.error("uso: update-manifest.mjs build|verify|applies|previous|keycheck …");
     return 2;
   }
   for (const k of ["tag", "dir", "pubkey"]) {
