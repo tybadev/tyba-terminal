@@ -102,8 +102,10 @@ Na linha do shell do `⌘T`, à direita, fica o seletor de perfil. Ele abre semp
 Clique no **ponto** da aba (ou use o clique direito na aba e **Perfil da sessão**). O menu diz o estado (*Automático · agora: Acme* ou *Fixado em Acme*) e lista **Automático**, os perfis, **Padrão (sem perfil)** e **Gerenciar perfis…**, que abre **Configurações → Perfis**.
 
 - Fixado, o ponto vira um **anel** em volta de um ponto menor, e a etiqueta da barra lateral e do caminho ganha o pino.
-- Trocar para outro perfil **reabre o shell daquele pane** com as contas novas. Fixar o perfil que já vale só fixa: nada reabre.
-- Se há algo rodando no pane (um servidor, o `claude`, o `codex`), o TYBA pergunta antes, porque reabrir encerra o processo e limpa o histórico do pane. Com o shell parado, reabre direto. Voltar a **Automático** segue a mesma regra.
+- O menu só aparece em aba de **shell local**. Aba de agente, de SSH ou remota não tem menu; num split, vale o pane em foco.
+- Trocar para outro perfil **reabre o shell daquele pane** com as contas novas. Fixar o perfil que já vale só fixa: nada reabre. Num shell que seguia o `cd`, fixar também desliga essa troca: o shell fica com as contas que tem e para de trocar ao sair da pasta.
+- Voltar a **Automático** a partir de um perfil fixado **sempre reabre** o shell, mesmo que o perfil seja o mesmo: só o shell novo segue o `cd`.
+- Se há algo rodando no pane (um servidor, o `claude`, o `codex`, um job em segundo plano como `npm run dev &`), o TYBA pergunta antes, porque reabrir encerra o processo e limpa o histórico do pane. Com o shell parado, reabre direto.
 - Se o perfil em que a sessão estava fixada for removido, o ponto fica cinza com o anel e a barra lateral diz *perfil removido · usando Padrão*. O shell segue com as contas com que nasceu até você trocar.
 
 ### Automático segue o `cd`
@@ -112,9 +114,15 @@ Em **Automático**, o perfil acompanha a pasta: dê `cd` para uma pasta do perfi
 
 O shell só troca as contas se tiver a integração do TYBA (zsh e bash). No **fish** e em outros shells sem ela, o `cd` não troca nada: uma faixa no topo do pane avisa *Esta pasta é do perfil Acme* e oferece **Reabrir no perfil**. **Dispensar** esconde a faixa para aquela pasta naquele pane.
 
+Sem nenhum perfil criado, o shell nem liga essa troca: quem não usa perfil não paga nada. Um shell aberto **antes** do primeiro perfil não segue o `cd` até ser reaberto; nele vale a mesma faixa.
+
+**direnv e afins:** o TYBA troca as contas **antes** dos outros ganchos de `cd` do shell. Dentro de um projeto com `.envrc`, o que o `.envrc` exporta vence o perfil; fora dele, o valor do `.envrc` some. No zsh o TYBA se põe no começo da lista quando o shell abre e de novo no primeiro prompt; um plugin carregado depois disso que se ponha na frente (carregamento adiado) volta a rodar antes dele.
+
 **Limites:**
 
 - No bash, `cd x && git push` na **mesma linha** sai com o perfil anterior: a troca acontece no prompt seguinte.
+- Saindo de uma pasta com `.envrc` **direto** para fora do perfil, o direnv devolve a variável que o `.envrc` trocou ao valor que ela tinha ao entrar, que é o do perfil. Se o `.envrc` mexe num token do perfil, saia primeiro para outra pasta do perfil, ou reabra o pane.
+- Um `cd` dentro de um subshell (`( cd x; … )`) não troca nada: o ambiente do subshell acaba com ele.
 - Com o TYBA fechado, nada troca.
 - Um processo que já estava rodando fica com as contas de quando nasceu; só o próximo comando sai no perfil novo.
 

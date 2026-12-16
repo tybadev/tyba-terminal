@@ -102,8 +102,10 @@ En la fila del shell de `⌘T`, a la derecha, está el selector de perfil. Siemp
 Haz clic en el **punto** de la pestaña (o clic derecho en la pestaña y **Session profile**). El menú dice el estado (*Automatic · now: Acme* o *Pinned to Acme*) y lista **Automatic**, los perfiles, **Default (no profile)** y **Manage profiles…**, que abre **Settings → Profiles**.
 
 - Fijado, el punto se vuelve un **anillo** alrededor de un punto más pequeño, y la etiqueta de la barra lateral y de la ruta recibe el pin.
-- Cambiar a otro perfil **reabre el shell de ese pane** con las cuentas nuevas. Fijar el perfil que ya vale solo lo fija: nada se reabre.
-- Si hay algo corriendo en el pane (un servidor, `claude`, `codex`), TYBA pregunta antes, porque reabrir termina el proceso y limpia el historial del pane. Con el shell en reposo, reabre directo. Volver a **Automatic** sigue la misma regla.
+- El menú solo aparece en una pestaña de **shell local**. Las pestañas de agente, SSH o remotas no tienen menú; en un split, vale el pane enfocado.
+- Cambiar a otro perfil **reabre el shell de ese pane** con las cuentas nuevas. Fijar el perfil que ya vale solo lo fija: nada se reabre. En un shell que seguía el `cd`, fijar también apaga ese cambio: el shell se queda con las cuentas que tiene y deja de cambiar al salir de la carpeta.
+- Volver a **Automatic** desde un perfil fijado **siempre reabre** el shell, aunque el perfil sea el mismo: solo el shell nuevo sigue el `cd`.
+- Si hay algo corriendo en el pane (un servidor, `claude`, `codex`, un job en segundo plano como `npm run dev &`), TYBA pregunta antes, porque reabrir termina el proceso y limpia el historial del pane. Con el shell en reposo, reabre directo.
 - Si se quita el perfil en el que la sesión estaba fijada, el punto queda como un anillo gris y la barra lateral dice *profile removed · using Default*. El shell sigue con las cuentas con las que nació hasta que cambies.
 
 ### Automatic sigue el `cd`
@@ -112,9 +114,15 @@ En **Automatic**, el perfil acompaña a la carpeta: haz `cd` a una carpeta del p
 
 El shell solo cambia las cuentas si tiene la integración de TYBA (zsh y bash). En **fish** y otros shells sin ella, el `cd` no cambia nada: una franja arriba del pane avisa *This folder belongs to the Acme profile* y ofrece **Reopen in profile**. **Dismiss** oculta la franja para esa carpeta en ese pane.
 
+Sin ningún perfil creado, el shell ni enciende este cambio: quien no usa perfiles no paga nada. Un shell abierto **antes** del primer perfil no sigue el `cd` hasta que se reabra; en él vale la misma franja.
+
+**direnv y similares:** TYBA cambia las cuentas **antes** que los otros hooks de `cd` del shell. Dentro de un proyecto con `.envrc`, lo que exporta el `.envrc` gana sobre el perfil; fuera de él, el valor del `.envrc` desaparece. En zsh TYBA se pone al principio de la lista al abrir el shell y otra vez en el primer prompt; un plugin cargado después que se ponga delante (carga diferida) vuelve a correr antes que él.
+
 **Límites:**
 
 - En bash, `cd x && git push` en la **misma línea** sale con el perfil anterior: el cambio ocurre en el prompt siguiente.
+- Al salir de una carpeta con `.envrc` **directo** fuera del perfil, direnv devuelve la variable que el `.envrc` cambió al valor que tenía al entrar, que es el del perfil. Si el `.envrc` toca un token del perfil, sal primero a otra carpeta del perfil, o reabre el pane.
+- Un `cd` dentro de un subshell (`( cd x; … )`) no cambia nada: el entorno del subshell termina con él.
 - Con TYBA cerrado, nada cambia.
 - Un proceso que ya estaba corriendo se queda con las cuentas con las que nació; solo el próximo comando sale en el perfil nuevo.
 

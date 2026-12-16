@@ -102,8 +102,10 @@ On the shell row of `⌘T`, to the right, sits the profile picker. It always ope
 Click the tab's **dot** (or right-click the tab and choose **Session profile**). The menu shows the state (*Automatic · now: Acme* or *Pinned to Acme*) and lists **Automatic**, the profiles, **Default (no profile)** and **Manage profiles…**, which opens **Settings → Profiles**.
 
 - Pinned, the dot becomes a **ring** around a smaller dot, and the sidebar and path labels get the pin.
-- Switching to another profile **reopens that pane's shell** with the new accounts. Pinning the profile already in effect just pins it: nothing reopens.
-- If something is running in the pane (a server, `claude`, `codex`), TYBA asks first, because reopening ends the process and clears the pane's history. With the shell idle, it reopens right away. Going back to **Automatic** follows the same rule.
+- The menu only shows on a **local shell** tab. Agent, SSH and remote tabs have no menu; in a split, the focused pane counts.
+- Switching to another profile **reopens that pane's shell** with the new accounts. Pinning the profile already in effect just pins it: nothing reopens. In a shell that was following `cd`, pinning also turns that off: the shell keeps the accounts it has and stops switching when you leave the folder.
+- Going back to **Automatic** from a pinned profile **always reopens** the shell, even if the profile is the same: only the new shell follows `cd`.
+- If something is running in the pane (a server, `claude`, `codex`, a background job like `npm run dev &`), TYBA asks first, because reopening ends the process and clears the pane's history. With the shell idle, it reopens right away.
 - If the profile a session is pinned to is removed, the dot turns into a grey ring and the sidebar says *profile removed · using Default*. The shell keeps the accounts it started with until you switch.
 
 ### Automatic follows `cd`
@@ -112,9 +114,15 @@ In **Automatic**, the profile follows the folder: `cd` into a profile folder and
 
 The shell only switches accounts if it has TYBA's integration (zsh and bash). In **fish** and other shells without it, `cd` switches nothing: a banner at the top of the pane says *This folder belongs to the Acme profile* and offers **Reopen in profile**. **Dismiss** hides the banner for that folder in that pane.
 
+With no profile created, the shell doesn't even turn this on: if you don't use profiles, you pay nothing. A shell opened **before** the first profile doesn't follow `cd` until it's reopened; the same banner applies to it.
+
+**direnv and the like:** TYBA switches accounts **before** the shell's other `cd` hooks. Inside a project with an `.envrc`, what the `.envrc` exports wins over the profile; outside it, the `.envrc` value goes away. In zsh TYBA puts itself first in the list when the shell opens and again at the first prompt; a plugin loaded after that which puts itself in front (deferred loading) runs before it again.
+
 **Limits:**
 
 - In bash, `cd x && git push` on the **same line** runs with the previous profile: the switch happens at the next prompt.
+- Leaving a folder with an `.envrc` **straight** out of the profile, direnv sets the variable the `.envrc` changed back to the value it had on entering, which is the profile's. If the `.envrc` touches a profile token, step out to another profile folder first, or reopen the pane.
+- A `cd` inside a subshell (`( cd x; … )`) switches nothing: the subshell's environment ends with it.
 - With TYBA closed, nothing switches.
 - A process that was already running keeps the accounts it started with; only the next command runs in the new profile.
 
