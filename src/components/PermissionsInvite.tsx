@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowUpRight } from "@phosphor-icons/react";
 
@@ -15,6 +15,7 @@ import {
   type PermissionsReport,
 } from "@/lib/ipc";
 import { inviteRows, permissionAction, type PermissionItem } from "@/lib/macPermissions";
+import { useRereadEvery } from "@/lib/rereadEvery";
 import { toastError } from "@/lib/toast";
 import { useWindowActive } from "@/lib/useWindowActive";
 
@@ -56,15 +57,14 @@ export function PermissionsInvite({ version }: { version: string }) {
       .catch(() => {});
   }, []);
 
-  // A volta dos Ajustes: a linha fica "Pronta" e o progresso anda.
+  // A volta dos Ajustes: a linha fica "Pronta" e o progresso anda. Também a
+  // cada segundo com o convite aberto: a liberação nem sempre devolve o foco.
+  const reread = useCallback(() => permissionsStatus().then(setReport), []);
   useEffect(() => {
-    if (open && active && !wasActive.current) {
-      void permissionsStatus()
-        .then(setReport)
-        .catch(() => {});
-    }
+    if (open && active && !wasActive.current) void reread().catch(() => {});
     wasActive.current = active;
-  }, [open, active]);
+  }, [open, active, reread]);
+  useRereadEvery(1000, reread, open);
 
   if (!report) return null;
 

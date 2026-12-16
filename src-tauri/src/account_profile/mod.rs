@@ -12,12 +12,14 @@
 //!
 //! Pasta do perfil: `~/<HOME_DIR>/profiles/<id>/`, modo 0700, com `claude/`,
 //! `codex/`, `gh/`, o `gitconfig` gerado e, com acesso por SSH, `ssh_config`
-//! e `ssh/id_ed25519`.
+//! e `ssh/id_ed25519`. Em `claude/` e `codex/`, a config do dono (instruções,
+//! skills, plugins) entra por link a cada spawn ([`shared`]); a conta não.
 
 pub mod accounts;
 pub mod env;
 pub mod gitconfig;
 pub mod resolve;
+pub mod shared;
 
 use std::path::{Path, PathBuf};
 

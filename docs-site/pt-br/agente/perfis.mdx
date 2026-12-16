@@ -17,7 +17,29 @@ Quem não cria perfil não vê diferença nenhuma. Tudo continua como antes, no 
 | **GitHub (gh)** | Uma pasta própria (`GH_CONFIG_DIR`), com uma conta só. Não existe troca de conta para errar. |
 | **Identidade do git** | Um `.gitconfig` do perfil (`GIT_CONFIG_GLOBAL`), com o nome e o e-mail dos commits e o jeito de falar com o GitHub. |
 
-Cada conta **começa vazia**: o perfil não copia nada das suas contas de hoje. Você entra uma vez em cada uma, dentro do perfil.
+Cada conta **começa vazia**: o perfil não copia login nenhum das suas contas de hoje. Você entra uma vez em cada uma, dentro do perfil.
+
+## O que o perfil compartilha
+
+O perfil separa a **conta**, não o seu jeito de trabalhar. Toda sessão do perfil enxerga as suas instruções e ferramentas do Claude e do Codex: o TYBA liga a pasta do perfil à sua pasta de configuração (`~/.claude` e `~/.codex`, ou a do `CLAUDE_CONFIG_DIR`/`CODEX_HOME` que o seu shell define) a cada sessão aberta.
+
+| | Compartilhado com o perfil | Só do perfil |
+| --- | --- | --- |
+| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins` (link; inclui `plugins/data`) | Login (`.claude.json`, `.credentials.json`) e as conversas (`projects/`) |
+| **`settings.json` do Claude** | As suas chaves, levadas para o do perfil | As chaves de conta, que nunca entram: `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `proxyAuthHelper`, `forceLoginMethod`, `forceLoginOrgUUID`, `forceLoginGatewayUrl`, `gatewayInternalNetworks`, `inferenceIdpOidc`, `allowNestedModelAccessUnderForceLogin` |
+| **Codex** | `AGENTS.md`, `prompts`, `skills`, `rules` (link) | `auth.json`, `config.toml`, `hooks.json` |
+| **GitHub (gh)** | Do seu `config.yml`, só: `version`, `git_protocol`, `editor`, `prefer_editor_prompt`, `pager`, `aliases`, `browser`, `clipboard`, `color_labels`, `accessible_colors`, `accessible_prompter`, `spinner` | O login (`hosts.yml`); `hosts`, `http_unix_socket`, `prompt`, chave que o TYBA não conhece e qualquer chave com `token` ou `oauth` no nome |
+| **git** | Tudo do seu `.gitconfig` (incluído) | Nome, e-mail, o jeito de falar com o GitHub e a **assinatura de commit** |
+
+O `settings.json` do perfil não é uma cópia cega: o que você mudar dentro do perfil (o `/model`, o tema, um plugin ligado) fica, e o que você mudar na sua config chega ao perfil na próxima sessão. Uma chave que você tira da sua config sai também do perfil. O `config.yml` do `gh` segue a mesma regra; só na primeira vez o seu vence o padrão que o `gh` gravou no perfil, e o que o perfil tinha fica guardado em `config.yml.perfil-<data>`. Um alias seu roda dentro do perfil, com a conta do perfil: um alias de shell (`!`) é um comando seu rodando ali.
+
+**Identidade do git:** o nome e o e-mail do perfil valem para autor e committer, mesmo que o seu `.gitconfig` tenha `[author]` ou `[committer]`. Perfil sem **Identidade do git** (nome e e-mail) não commita até você preencher: o git recusa o commit em vez de usar a sua identidade. A config local de um repositório (`.git/config`) vence a do perfil, como vence a sua global.
+
+**Assinatura de commit:** a sua assinatura (`commit.gpgsign`, `user.signingkey`, `gpg.format`) nunca assina commit do perfil. No modo **Chave SSH** o perfil assina com a chave dele; no modo **https pelo gh** os commits do perfil saem sem assinatura.
+
+Se o perfil já tinha uma pasta com um desses nomes (por exemplo um `plugins/` criado pelo Claude dentro do perfil), o TYBA não apaga: renomeia para `plugins.perfil-<data>` e põe o link no lugar.
+
+**O que ainda não entra no perfil:** os servidores MCP de usuário do Claude moram no `.claude.json`, junto com o login, e por isso não são compartilhados; adicione de novo dentro do perfil os que quiser lá. O `config.toml` do Codex (MCP, plugins, modelo) também segue separado, porque pode ter token.
 
 ## Criar um perfil
 
@@ -60,7 +82,7 @@ A **Identidade do git** é o nome e o e-mail dos commits feitos no perfil, e voc
 O segmento **Acesso ao GitHub** escolhe como o git do perfil faz push e pull:
 
 - **https pelo gh** — o git usa o login do `gh` do perfil como credencial. É o mais simples.
-- **Chave SSH** — o perfil ganha uma chave própria, e o TYBA mostra a chave pública com **Copiar**. Adicione essa chave na conta do GitHub **deste** perfil. O git do perfil só oferece essa chave, então o push não sai pela conta errada.
+- **Chave SSH** — o perfil ganha uma chave própria, e o TYBA mostra a chave pública com **Copiar**. Adicione essa chave na conta do GitHub **deste** perfil. O git do perfil só oferece essa chave, então o push não sai pela conta errada. Os commits do perfil saem assinados com ela: para aparecerem como **Verified**, adicione a mesma chave pública no GitHub do perfil **também como Signing key** (em **SSH and GPG keys**, **New SSH key**, tipo **Signing Key**).
 
 ## Usar o perfil
 
