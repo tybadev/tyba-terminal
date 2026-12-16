@@ -1,0 +1,85 @@
+name: Update gate
+
+# Trava do auto-update: release publicado sem latest.json válido volta a
+# rascunho. "Válido" = version igual à tag, cada URL apontando para um asset
+# DESTE release, e cada assinatura conferindo com a chave pública versionada
+# (src-tauri/update-key.pub). A chave privada nunca entra no CI — a assinatura
+# é feita offline pelo dono com scripts/sign-release.sh; aqui só se confere.
+#
+# Arquivo próprio, fora do release.yml: o gatilho é outro (release publicado,
+# não push de tag) e assim nenhum job do pipeline de build ganha permissão de
+# escrita nem `if` novo. O workflow vem do commit da tag: tag anterior à 2.2
+# nem tem este arquivo, e o `applies` cobre o resto.
+#
+# O ensaio `dry-v*` nunca publica (é rascunho apagado no fim), então não
+# dispara esta trava; o verificador é exercitado no ensaio pelo `bun test` dos
+# gates (scripts/update-manifest.test.ts, com chave descartável).
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-gate-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Só `node` (vem no runner) e módulos embutidos: nenhuma dependência de
+      # terceiro roda sobre o que foi baixado do release.
+      - name: Conferir o latest.json contra a chave pública
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if ! node scripts/update-manifest.mjs applies --tag "$TAG"; then
+            echo "trava não se aplica a $TAG: só tags vX.Y.Z a partir da v2.2.0 (a primeira com updater)"
+            exit 0
+          fi
+
+          dir="$RUNNER_TEMP/release"
+          mkdir -p "$dir"
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets.txt"
+          if ! grep -qx latest.json "$RUNNER_TEMP/assets.txt"; then
+            echo "::error::$TAG publicado sem latest.json — rode scripts/sign-release.sh $TAG antes de publicar"
+            exit 1
+          fi
+          # Os instaladores que se atualizam sozinhos. URL do manifesto que
+          # aponte para outro asset não é baixada e o verificador recusa.
+          gh release download "$TAG" -D "$dir" \
+            -p latest.json -p '*.AppImage' -p '*-setup.exe'
+
+          node scripts/update-manifest.mjs verify --tag "$TAG" --dir "$dir" \
+            --pubkey src-tauri/update-key.pub --assets "$RUNNER_TEMP/assets.txt"
+
+  # Único job com escrita, e só roda se a conferência falhar.
+  revert:
+    needs: verify
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Devolver o release a rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=true
+          echo "::error::latest.json de $TAG não validou — o release voltou a rascunho. Rode scripts/sign-release.sh $TAG e publique de novo."
+          exit 1

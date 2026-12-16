@@ -202,4 +202,14 @@ Quando existir "agente, resolve a issue #42": o corpo da issue entra no prompt c
 
 - `SECURITY.md` na raiz com canal de disclosure responsável desde o commit 1.
 - Releases assinados/notarizados quando houver distribuição de binário (macOS: codesign + notarização obrigatórios).
+
+## Canal de atualização (2.2)
+
+O auto-update (Tauri 2, `tauri-plugin-updater`) só instala o que vier assinado pela chave de update, conferida contra a chave pública embutida no app. Duas defesas independentes: quem quiser empurrar um update malicioso precisa do **canal** (publicar no GitHub Releases) **e** da **chave privada**. Por isso:
+
+- **A chave privada de update nunca entra no CI**, no repo nem em log (ADR `2026-07-13-chave-de-update-nunca-no-ci`). Fica cifrada com senha, offline, com o dono (`~/.tauri/tyba-update.key`; a senha no gerenciador de senhas). O updater **não tem revogação**: chave vazada só se troca com versão nova instalada por fora do canal.
+- **Só a pública é versionada**, em `src-tauri/update-key.pub` (base64 do `.pub` do minisign, como o `tauri signer generate` grava). Sem ela, a assinatura e a trava falham fechado.
+- **O dono assina offline, depois do CI:** `scripts/sign-release.sh vX` baixa o rascunho, confere cada arquivo contra o `SHA256SUMS.txt` e a procedência (`gh attestation verify` com `--signer-workflow release.yml` e `--source-ref refs/tags/vX`) do AppImage e do setup NSIS, assina os dois (`tauri signer sign`; senha perguntada sem eco, nunca gravada), monta o `latest.json` com as URLs finais (`releases/download/vX/…`), confere cada assinatura contra a chave pública versionada e sobe `latest.json` + `.sig` para o rascunho. Não publica.
+- **Trava na publicação** (`.github/workflows/update-gate.yml`, em `release: published`, tags a partir da v2.2.0): confere que o `latest.json` existe, que `version` é a da tag, que toda URL aponta para um asset **deste** release e que cada assinatura confere com a chave pública da tag (minisign completo: key id, assinatura ed25519 sobre o BLAKE2b-512 do arquivo, assinatura global do comentário confiável e o nome do arquivo nele). Falhou: o release volta a rascunho e o run fica vermelho. Só `GITHUB_TOKEN`: `contents: read` para conferir, `contents: write` só no job que devolve a rascunho. O verificador (`scripts/update-manifest.mjs`) roda em `node` com módulos embutidos — nenhuma dependência de terceiro toca o que veio do release.
+- **Update instala só com o clique** (ADR `2026-07-13-update-pede-confirmacao-nunca-silencioso`): com instalação silenciosa, chave vazada vira frota comprometida em minutos.
 - Audit log local: o agente livre (digitado ou aberto pelo TYBA) guarda o histórico de pedidos de permissão — no claude hospedado, deduzido dos hooks (aprovado/negado); no claude cru do plugin, sem veredito ("encerrado sem decisão"), porque o plugin não tem sinal de aprovação. Auditoria de toda ação do agente é follow-up registrado.
