@@ -2,7 +2,7 @@
 // Princípio #1 do CLAUDE.md: nenhuma lógica de sessão aqui —
 // só serialização de intenções e subscrição de eventos.
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as rawInvoke } from "@tauri-apps/api/core";
 import type { ShellBoot } from "./loading";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -10,6 +10,21 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { MenuSpec } from "./appMenu";
 import type { QueueState } from "./promptQueue";
 import type { ProfileRef } from "./accountProfile";
+
+// Modo diagnóstico: com ele ligado, o command que falha vai também ao log do
+// core (`diagnostic_ipc_error`), que o redige antes de gravar. Desligado, o
+// `invoke` é o de sempre.
+let reportIpcErrors = false;
+
+function invoke<T>(...args: Parameters<typeof rawInvoke>): Promise<T> {
+  const call = rawInvoke<T>(...args);
+  if (!reportIpcErrors) return call;
+  return call.catch((e: unknown) => {
+    const error = typeof e === "string" ? e : JSON.stringify(e);
+    void rawInvoke("diagnostic_ipc_error", { command: args[0], error }).catch(() => {});
+    throw e;
+  });
+}
 
 export type SessionId = string;
 
@@ -3862,6 +3877,21 @@ export interface BuildInfo {
 }
 
 export const appBuildInfo = () => invoke<BuildInfo>("app_build_info");
+
+/** Modo diagnóstico (log detalhado em arquivo, no core). */
+export const diagnosticModeGet = () =>
+  invoke<boolean>("diagnostic_mode_get").then((on) => {
+    reportIpcErrors = on;
+    return on;
+  });
+
+export const diagnosticModeSet = (enabled: boolean) =>
+  invoke<void>("diagnostic_mode_set", { enabled }).then(() => {
+    reportIpcErrors = enabled;
+  });
+
+/** Revela o arquivo de log (ou abre a pasta) no gerenciador de arquivos. */
+export const diagnosticRevealLogs = () => invoke<void>("diagnostic_reveal_logs");
 
 export const updateCheck = () => invoke<UpdateStatus | null>("update_check");
 

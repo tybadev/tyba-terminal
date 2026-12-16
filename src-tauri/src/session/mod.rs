@@ -108,6 +108,18 @@ pub enum SessionStatus {
 }
 
 impl SessionStatus {
+    /// O estado para o log de diagnóstico: sem `hint` nem `summary`, que são
+    /// texto do agente.
+    fn diag_label(&self) -> String {
+        match self {
+            SessionStatus::Running => "running".into(),
+            SessionStatus::AwaitingInput { reason, .. } => format!("awaiting_input({reason:?})"),
+            SessionStatus::Idle { .. } => "idle".into(),
+            SessionStatus::Exited { code } => format!("exited({code})"),
+            SessionStatus::Failed { reason } => format!("failed({reason})"),
+        }
+    }
+
     fn redacted(self) -> Self {
         match self {
             SessionStatus::AwaitingInput { hint, reason } => SessionStatus::AwaitingInput {
@@ -2160,6 +2172,13 @@ impl SessionManager {
 
     pub fn set_status(&self, app: &AppHandle, id: SessionId, status: SessionStatus) {
         if let Some((prev, session)) = self.apply_status(id, status) {
+            crate::diag!(
+                "status",
+                "sessão {id} ({:?}): {} -> {}",
+                session.kind,
+                prev.diag_label(),
+                session.status.diag_label()
+            );
             emit_status(app, &session);
             crate::agent::asking::on_status(app, id, &session.status);
             crate::agent::prompt_queue::on_status(app, id, &prev, &session.status);

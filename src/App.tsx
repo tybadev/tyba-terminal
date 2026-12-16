@@ -453,6 +453,7 @@ import {
   reopenShellTab,
   setSessionProfile,
   type ProfileMode,
+  diagnosticModeGet,
 } from "./lib/ipc";
 import { useDaemonLabels } from "./lib/daemonLabels";
 import { bootFailureTitleKey } from "./lib/bootFailure";
@@ -1854,6 +1855,9 @@ export default function App() {
       });
     };
     void configWarnings().then(warn).catch(() => {});
+    // Modo diagnóstico ligado de uma execução anterior: os erros de IPC
+    // passam a ir ao log desde já.
+    void diagnosticModeGet().catch(() => {});
     const offWarnings = onConfigWarnings(warn);
     const offLayoutNotice = onLayoutNotice((message) =>
       pushToast({ tone: "warning", title: t("layoutNoticeTitle"), detail: message }),
