@@ -737,7 +737,7 @@ import {
 } from "./lib/termRegistry";
 import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
-import { shellBootStep, type ShellBoot } from "./lib/loading";
+import { shellBootStep, showsBootLoader, type ShellBoot } from "./lib/loading";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_WIDTH_KEY,
@@ -7701,11 +7701,14 @@ export default function App() {
           {/* Sessão abrindo (o shell ainda não chegou ao prompt): o Loader do
               quadro Main no meio do painel, com a etapa que o core mandou. */}
           {!bare &&
-            s.kind.type !== "agent" &&
-            line?.state === "waiting" &&
-            promptModes[s.id] !== true &&
-            !isFinishedStatus(s.status) &&
-            (blocks[s.id]?.length ?? 0) === 0 && (
+            showsBootLoader({
+              kind: s.kind,
+              integration: integrations[s.id],
+              lineState: line?.state,
+              promptMode: promptModes[s.id],
+              finished: isFinishedStatus(s.status),
+              blockCount: blocks[s.id]?.length ?? 0,
+            }) && (
               <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center">
                 {(() => {
                   const step = shellBootStep(

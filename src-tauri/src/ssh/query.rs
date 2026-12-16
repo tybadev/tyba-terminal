@@ -324,23 +324,28 @@ impl HostQuery {
     /// de login (regra 8) e se existe tmux ali (regra 13).
     ///
     /// Uma ida só, em cache por Host: a resposta não muda entre sessões, e o
-    /// custo é um `exec` na conexão multiplexada. Falhou (sem ControlMaster,
-    /// Host de senha sem sessão aberta, servidor mudo) → shell `Unsupported`,
-    /// que pela regra 8 é sessão comum com motivo, e persistência `Unknown` —
-    /// nunca um palpite de bash nem um palpite de tmux.
-    pub fn host_probe(&self) -> HostProbe {
+    /// custo é um `exec` na conexão multiplexada.
+    ///
+    /// São duas falhas diferentes, e o dono precisa saber qual foi:
+    /// - `Err`: nem houve canal (host inalcançável ou lento, Host de senha sem
+    ///   sessão aberta). NÃO fica em cache — é a conexão que falhou, não uma
+    ///   resposta do servidor, e a próxima sessão tem de perguntar de novo.
+    /// - `Ok` com o padrão: houve canal, mas a sonda falhou ou voltou muda →
+    ///   shell `Unsupported`, que pela regra 8 é sessão comum com motivo, e
+    ///   persistência `Unknown` — nunca um palpite de bash nem de tmux.
+    pub fn host_probe(&self) -> Result<HostProbe, AppError> {
         if let Some(cached) = self.probe.lock().as_ref() {
-            return cached.clone();
+            return Ok(cached.clone());
         }
-        let detected = self
-            .fs()
+        let fs = self.fs()?;
+        let detected = fs
+            .exec(&["sh", "-c", PROBE_SCRIPT])
             .ok()
-            .and_then(|fs| fs.exec(&["sh", "-c", PROBE_SCRIPT]).ok())
             .filter(|out| out.ok())
             .map(|out| HostProbe::parse(&out.stdout))
             .unwrap_or_default();
         *self.probe.lock() = Some(detected.clone());
-        detected
+        Ok(detected)
     }
 
     /// Branch e contagem de alterações do servidor, na disciplina do princípio
@@ -686,7 +691,7 @@ mod tests {
         fs.reply("printf %s \"$SHELL\"", 0, b"/bin/bash\ntmux\n");
         let q = query(Arc::clone(&fs), Arc::new(FakeClock(Mutex::new(0))));
 
-        let sonda = q.host_probe();
+        let sonda = q.host_probe().unwrap();
 
         assert_eq!(sonda.shell, crate::ssh::remote_rc::RemoteShell::Bash);
         assert_eq!(sonda.persistence, crate::ssh::Persistence::Persistent);
@@ -697,7 +702,7 @@ mod tests {
             fs.calls()
         );
 
-        q.host_probe();
+        q.host_probe().unwrap();
         assert_eq!(fs.calls().len(), 1, "a segunda pergunta sai do cache");
     }
 
@@ -709,7 +714,7 @@ mod tests {
         fs.reply("printf %s \"$SHELL\"", 0, b"/bin/bash\n");
         let q = query(Arc::clone(&fs), Arc::new(FakeClock(Mutex::new(0))));
 
-        let sonda = q.host_probe();
+        let sonda = q.host_probe().unwrap();
 
         assert_eq!(
             sonda.shell,
@@ -726,12 +731,12 @@ mod tests {
         let q = query(Arc::clone(&fs), Arc::new(FakeClock(Mutex::new(0))));
 
         assert_eq!(
-            q.host_probe().shell,
+            q.host_probe().unwrap().shell,
             crate::ssh::remote_rc::RemoteShell::Zsh
         );
         let chamadas = fs.calls().len();
         assert_eq!(
-            q.host_probe().shell,
+            q.host_probe().unwrap().shell,
             crate::ssh::remote_rc::RemoteShell::Zsh
         );
         assert_eq!(
@@ -753,17 +758,63 @@ mod tests {
 
         assert!(q.git_chips_gated(session(), "/srv").is_none());
         assert!(q.command_names().is_err());
-        assert_eq!(
-            q.host_probe().shell,
-            crate::ssh::remote_rc::RemoteShell::Unsupported("desconhecido".into()),
-            "detecção que não aconteceu é sessão comum com motivo, não palpite"
+        assert!(
+            q.host_probe().is_err(),
+            "sem canal não é \"shell desconhecido\": ninguém chegou a perguntar"
         );
-        assert_eq!(
-            q.host_probe().persistence,
-            crate::ssh::Persistence::Unknown,
-            "sem canal ninguém perguntou pelo tmux: o pane não pode afirmar \
-             persistência que o core não apurou"
+    }
+
+    /// A falha de CONEXÃO não vira resposta do Host: a próxima sessão tenta de
+    /// novo, e quando o servidor responde é a resposta dele que fica.
+    #[test]
+    fn sem_canal_a_sonda_nao_fica_em_cache_e_a_proxima_tenta_de_novo() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let fs = Arc::new(FakeRemote::default());
+        fs.reply("printf %s \"$SHELL\"", 0, b"/bin/bash\ntmux\n");
+        let up = Arc::new(AtomicBool::new(false));
+        let tries = Arc::new(AtomicUsize::new(0));
+        let (handle, up2, tries2) = (Arc::clone(&fs), Arc::clone(&up), Arc::clone(&tries));
+        let q = HostQuery::new(
+            "vps",
+            Box::new(move |_| {
+                tries2.fetch_add(1, Ordering::SeqCst);
+                if up2.load(Ordering::SeqCst) {
+                    Ok(Arc::clone(&handle) as Arc<dyn RemoteFs>)
+                } else {
+                    Err(AppError::new("ssh.query_failed"))
+                }
+            }),
+            Arc::new(FakeClock(Mutex::new(0))),
         );
+
+        assert!(q.host_probe().is_err());
+        assert!(q.host_probe().is_err());
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            2,
+            "cada pergunta tenta conectar"
+        );
+
+        up.store(true, Ordering::SeqCst);
+        let sonda = q
+            .host_probe()
+            .expect("com o servidor de pé, a sonda responde");
+        assert_eq!(sonda.shell, crate::ssh::remote_rc::RemoteShell::Bash);
+        assert_eq!(sonda.persistence, crate::ssh::Persistence::Persistent);
+    }
+
+    /// Com canal, mas sonda muda: aí sim é "não descobriu o shell", e essa é
+    /// uma resposta do Host — fica em cache como sempre ficou.
+    #[test]
+    fn com_canal_e_sonda_muda_e_shell_desconhecido_em_cache() {
+        let fs = Arc::new(FakeRemote::default());
+        fs.reply("printf %s \"$SHELL\"", 255, b"");
+        let q = query(Arc::clone(&fs), Arc::new(FakeClock(Mutex::new(0))));
+
+        let sonda = q.host_probe().expect("houve canal: não é falha de conexão");
+        assert_eq!(sonda, HostProbe::default());
+        q.host_probe().unwrap();
+        assert_eq!(fs.calls().len(), 1, "a resposta muda do Host fica em cache");
     }
 
     /// Regra 23: numa sessão SSH os chips são do SERVIDOR. A pasta sai do pane

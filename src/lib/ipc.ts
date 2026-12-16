@@ -1974,6 +1974,7 @@ export type IntegrationReason =
   | "host-switch-off"
   | "unsupported-shell"
   | "undetected"
+  | "unreachable"
   | "from-before";
 
 /**
