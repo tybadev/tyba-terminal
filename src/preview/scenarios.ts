@@ -42,6 +42,25 @@ async function openComposer() {
   await menu("richInput");
 }
 
+/** PerfilNaSessao 2 e 3: o ⌘T com o seletor de perfil aberto e a escolha. */
+async function newSessionPick(item: RegExp) {
+  PREFS["pref.default_session_dir"] = "~/acme/billing-api";
+  PREFS["pref.last_session_dir"] = "~/personal/blog";
+  await menu("newSession");
+  const picker = await waitFor(() =>
+    document.querySelector<HTMLElement>('[role="dialog"] button[aria-label="Perfil da sessão"]'),
+  );
+  picker.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+  (await waitFor(() => byText('[role="menuitem"]', item))).click();
+}
+
+/** PerfilNaSessao 4 e 5: o popover do ponto da aba ativa. */
+async function openProfileDot() {
+  const dot = await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Perfil da sessão"]'));
+  dot.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+  await sleep(200);
+}
+
 /** Quadro GruposOrbit: o Orbit aberto no grafo dos revisores. */
 async function openGroups(): Promise<HTMLElement> {
   await menu("toggleOrbit");
@@ -305,6 +324,39 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     },
   },
   "new-session-profiles": { profiles: true, branch: "main", sessions: { [ID.api]: { profile: ACME } } },
+  // Quadro PerfilNaSessao: 2 e 3 (⌘T fixado), 4-8 (ponto, menu, confirmação),
+  // 10 (faixa do shell sem integração) e 11 (perfil removido). O zsh ativo
+  // (ID.dev) é a sessão de cada prancha.
+  "new-session-profile-pinned": { profiles: true, branch: "main", sessions: { [ID.api]: { profile: ACME } } },
+  "new-session-profile-default": { profiles: true, branch: "main", sessions: { [ID.api]: { profile: ACME } } },
+  "profile-popover": { profiles: true, branch: "main", sessions: { [ID.dev]: { profile: ACME } } },
+  "profile-popover-pinned": {
+    profiles: true,
+    branch: "main",
+    sessions: { [ID.dev]: { profile: PESSOAL, profile_mode: { mode: "manual", id: "pessoal" } } },
+  },
+  "profile-context-menu": { profiles: true, branch: "main" },
+  "profile-confirm": {
+    profiles: true,
+    branch: "main",
+    profileRunning: "npm run dev",
+    sessions: { [ID.dev]: { profile: ACME } },
+  },
+  "profile-dots": {
+    profiles: true,
+    branch: "main",
+    sessions: {
+      [ID.claudeApi]: { profile: ACME },
+      [ID.claudeSplit]: { profile: ACME, profile_mode: { mode: "manual", id: "acme" } },
+      [ID.dev]: { profile: PESSOAL, profile_mode: { mode: "manual", id: "pessoal" } },
+    },
+  },
+  "profile-hint": { profiles: true, branch: "main", sessions: { [ID.dev]: { profile_hint: { id: "acme" } } } },
+  "profile-removed": {
+    profiles: true,
+    branch: "main",
+    sessions: { [ID.dev]: { profile: null, profile_mode: { mode: "manual", id: "freela" } } },
+  },
   // Quadros 1, 2, 5 e 7 do RemotoR2: a aba de sessão no daemon.
   "pane-daemon-live": daemonTab(),
   "pane-daemon-connecting": daemonTab({ connection: "connecting" }),
@@ -561,6 +613,27 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     PREFS["pref.default_session_dir"] = "~/acme/billing-api";
     PREFS["pref.last_session_dir"] = "~/personal/blog";
     return menu("newSession");
+  },
+  "new-session-profile-pinned": () => newSessionPick(/^Acme$/),
+  "new-session-profile-default": () => newSessionPick(/^Padrão \(sem perfil\)$/),
+  "profile-popover": () => openProfileDot(),
+  "profile-popover-pinned": () => openProfileDot(),
+  "profile-confirm": async () => {
+    await openProfileDot();
+    (await waitFor(() => byText('[role="menuitem"]', /^Pessoal$/))).click();
+  },
+  "profile-context-menu": async () => {
+    const tab = await waitFor(() => document.querySelector<HTMLElement>('button[title^="~/projetos/api"]'));
+    const pill = tab.parentElement as HTMLElement;
+    const rect = pill.getBoundingClientRect();
+    pill.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, clientX: rect.left + 20, clientY: rect.bottom - 4, button: 2 }),
+    );
+    const sub = await waitFor(() => byText('[role="menuitem"]', /^Perfil da sessão/));
+    await sleep(300);
+    sub.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" }));
+    sub.click();
+    await sleep(300);
   },
   "pane-remote-offer": () =>
     emit("remote-daemon://offer", { session_id: ID.prod, host_id: "host-build", target: "linux_x86_64" }),

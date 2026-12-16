@@ -93,7 +93,39 @@ pub enum ChannelResponse {
     /// M6-B: o core recebeu o evento do plugin. Não há decisão: o plugin só
     /// observa.
     Plugin,
+    /// Perfil que segue o `cd`: o env da cwd do peer. Só o cliente
+    /// `tyba _profile-env` lê, e o converte em registros NUL.
+    ProfileEnv(crate::account_profile::hook::ProfileEnvReply),
 }
+
+/// O pedido do `tyba _profile-env`: o mesmo envelope do [`ChannelRequest`]
+/// (o servidor lê os dois da mesma linha) mais a geração que o shell conhece.
+/// Nada de cwd: o core lê a do peer no kernel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileEnvRequest {
+    pub v: u32,
+    pub op: String,
+    pub agent: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_gen: Option<u64>,
+}
+
+/// O op `profile_env` do lado do core: `(pid do peer, token, known_gen,
+/// admit)`. `admit` é o teto de pedidos por token, que o handler chama só
+/// depois de validar o token. `None` recusa. Quem fornece é
+/// `account_profile::follow::ProfileFollow`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub type ProfileEnvHandler = std::sync::Arc<
+    dyn Fn(
+            u32,
+            &str,
+            Option<u64>,
+            &dyn Fn() -> bool,
+        ) -> Option<crate::account_profile::hook::ProfileEnvReply>
+        + Send
+        + Sync,
+>;
 
 /// O que a entrega B (`agent::channel_host`) fornece: dado o pid do peer já
 /// autenticado (uid conferido) e o pedido já desserializado, decide o que
@@ -106,6 +138,16 @@ pub type ChannelHandler =
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const HOST_AGENT_OP: &str = "host_agent";
 pub const PLUGIN_EVENT_OP: &str = "plugin_event";
+pub const PROFILE_ENV_OP: &str = "profile_env";
+/// Teto de `profile_env` por token numa janela: o gancho pergunta uma vez por
+/// `cd` que sai do escopo, e um laço de `cd` não pode virar carga no core.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROFILE_ENV_MAX_PER_WINDOW: u32 = 64;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROFILE_ENV_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// Quantos tokens o teto acompanha (token inventado não cresce o mapa sem fim).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROFILE_ENV_MAX_TOKENS: usize = 512;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const MAX_INFLIGHT: usize = 32;
 /// Review round 2, achado MINOR (invariante #8, bounded reads): um pedido
@@ -158,6 +200,15 @@ impl ChannelServer {
     /// profundidade; `UnixListener::bind` nasce 0775, medido). O diretório é
     /// criado/verificado aqui: quem chama só decide o endereço.
     pub fn bind(socket_path: &Path, handler: ChannelHandler) -> std::io::Result<ChannelServer> {
+        Self::bind_with(socket_path, handler, None)
+    }
+
+    /// [`Self::bind`] com o op `profile_env` ligado a `profile_env`.
+    pub fn bind_with(
+        socket_path: &Path,
+        handler: ChannelHandler,
+        profile_env: Option<ProfileEnvHandler>,
+    ) -> std::io::Result<ChannelServer> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
@@ -179,13 +230,18 @@ impl ChannelServer {
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let accept_shutdown = shutdown.clone();
         let inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handlers = Handlers {
+            channel: handler,
+            profile_env,
+            limiter: std::sync::Arc::new(TokenLimiter::default()),
+        };
         let accept_handle = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if accept_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
                 match stream {
-                    Ok(stream) => dispatch(stream, &handler, &inflight),
+                    Ok(stream) => dispatch(stream, &handlers, &inflight),
                     Err(_) => break,
                 }
             }
@@ -221,9 +277,42 @@ impl Drop for ChannelServer {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone)]
+struct Handlers {
+    channel: ChannelHandler,
+    profile_env: Option<ProfileEnvHandler>,
+    limiter: std::sync::Arc<TokenLimiter>,
+}
+
+/// Janela fixa por token para o `profile_env`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct TokenLimiter(std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl TokenLimiter {
+    fn allow(&self, token: &str, now: std::time::Instant) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = |at: &std::time::Instant| now.duration_since(*at) < PROFILE_ENV_WINDOW;
+        if !map.contains_key(token) && map.len() >= PROFILE_ENV_MAX_TOKENS {
+            map.retain(|_, (at, _)| fresh(at));
+            if map.len() >= PROFILE_ENV_MAX_TOKENS {
+                return false;
+            }
+        }
+        let entry = map.entry(token.to_string()).or_insert((now, 0));
+        if !fresh(&entry.0) {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= PROFILE_ENV_MAX_PER_WINDOW
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn dispatch(
     stream: std::os::unix::net::UnixStream,
-    handler: &ChannelHandler,
+    handler: &Handlers,
     inflight: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let handler = handler.clone();
@@ -242,7 +331,7 @@ fn dispatch(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn serve_connection(stream: std::os::unix::net::UnixStream, handler: &ChannelHandler) {
+fn serve_connection(stream: std::os::unix::net::UnixStream, handlers: &Handlers) {
     use std::io::{BufRead, Read, Write};
 
     // M3 (pid reuse): a credencial e o start time do peer são lidos JÁ no
@@ -273,7 +362,9 @@ fn serve_connection(stream: std::os::unix::net::UnixStream, handler: &ChannelHan
         return;
     };
     if request.v != CHANNEL_PROTOCOL_VERSION
-        || (request.op != HOST_AGENT_OP && request.op != PLUGIN_EVENT_OP)
+        || (request.op != HOST_AGENT_OP
+            && request.op != PLUGIN_EVENT_OP
+            && request.op != PROFILE_ENV_OP)
     {
         return;
     }
@@ -284,7 +375,11 @@ fn serve_connection(stream: std::os::unix::net::UnixStream, handler: &ChannelHan
                 && peer_start.is_some()
                 && crate::repo::process_start_time(cred.pid) == peer_start =>
         {
-            handler(cred.pid, request)
+            if request.op == PROFILE_ENV_OP {
+                profile_env_response(handlers, cred.pid, &request, line.trim_end())
+            } else {
+                (handlers.channel)(cred.pid, request)
+            }
         }
         _ => ChannelResponse::Refused {
             reason: RefusedReason::NoSession,
@@ -298,6 +393,35 @@ fn serve_connection(stream: std::os::unix::net::UnixStream, handler: &ChannelHan
     let mut writer = stream;
     let _ = writer.write_all(&payload);
     let _ = writer.flush();
+}
+
+/// O op `profile_env`: token obrigatório, teto por token, e o handler do
+/// perfil (sem ele, recusado).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn profile_env_response(
+    handlers: &Handlers,
+    peer_pid: u32,
+    request: &ChannelRequest,
+    line: &str,
+) -> ChannelResponse {
+    let refused = ChannelResponse::Refused {
+        reason: RefusedReason::NoSession,
+    };
+    let (Some(handler), Some(token)) = (&handlers.profile_env, request.token.as_deref()) else {
+        return refused;
+    };
+    if token.is_empty() {
+        return refused;
+    }
+    let known_gen = serde_json::from_str::<ProfileEnvRequest>(line)
+        .ok()
+        .and_then(|r| r.known_gen);
+    // O teto só conta depois de o handler validar o token.
+    let admit = || handlers.limiter.allow(token, std::time::Instant::now());
+    match handler(peer_pid, token, known_gen, &admit) {
+        Some(reply) => ChannelResponse::ProfileEnv(reply),
+        None => refused,
+    }
 }
 
 /// O plano que o shim executa: argv/env/cwd já resolvidos pelo core, porque
@@ -457,7 +581,9 @@ fn resolve_agent_outcome(socket_path: Option<&Path>, agent: &str, args: &[String
         ChannelResponse::Refused {
             reason: RefusedReason::ForbiddenArgs,
         } => JailOutcome::Forbidden,
-        ChannelResponse::Refused { .. } | ChannelResponse::Plugin => JailOutcome::RunReal,
+        ChannelResponse::Refused { .. }
+        | ChannelResponse::Plugin
+        | ChannelResponse::ProfileEnv(_) => JailOutcome::RunReal,
         ChannelResponse::Host { plan_path, .. } => match read_and_unlink_plan(&plan_path) {
             Some(plan) => JailOutcome::Exec {
                 argv: plan.argv,
@@ -526,6 +652,117 @@ pub fn send_plugin_event(
         notification_type,
     };
     exchange(stream, &request)
+}
+
+/// Modo cliente do gancho do perfil: `tyba _profile-env [<known_gen>]`.
+pub const PROFILE_ENV_MODE: &str = "_profile-env";
+/// Teto do cliente inteiro (conectar, pedir, ler): roda a cada `cd` que sai
+/// do escopo, inline no prompt. Estourou, sai com 1 e o shell fica como está.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const PROFILE_ENV_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+/// Teto da linha JSON da resposta (os registros NUL têm 64 KiB; o JSON escapa).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROFILE_ENV_MAX_REPLY: usize = 256 * 1024;
+
+/// Pede o env do perfil da cwd deste processo e devolve os registros NUL
+/// ([`crate::account_profile::hook::encode`]). `None` em qualquer dúvida:
+/// socket fora do dir do usuário, servidor de outro uid, recusa, prazo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn profile_env_records(
+    socket_path: &Path,
+    token: &str,
+    known_gen: Option<u64>,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+
+    let deadline = std::time::Instant::now() + timeout;
+    let left = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+    };
+    if !socket_dir_is_ours(socket_path) {
+        return None;
+    }
+    let mut stream = std::os::unix::net::UnixStream::connect(socket_path).ok()?;
+    let server_is_ours = super::peercred::peer_cred(&stream)
+        .is_some_and(|cred| super::peercred::is_trusted_peer(&cred, current_uid()));
+    if !server_is_ours {
+        return None;
+    }
+    let request = ProfileEnvRequest {
+        v: CHANNEL_PROTOCOL_VERSION,
+        op: PROFILE_ENV_OP.into(),
+        agent: String::new(),
+        token: token.into(),
+        known_gen,
+    };
+    let mut payload = serde_json::to_vec(&request).ok()?;
+    payload.push(b'\n');
+    stream.set_write_timeout(Some(left()?)).ok()?;
+    stream.write_all(&payload).ok()?;
+
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while !reply.contains(&b'\n') {
+        stream.set_read_timeout(Some(left()?)).ok()?;
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        reply.extend_from_slice(&chunk[..n]);
+        if reply.len() > PROFILE_ENV_MAX_REPLY {
+            return None;
+        }
+    }
+    let line = reply.split(|b| *b == b'\n').next()?;
+    match serde_json::from_slice(line).ok()? {
+        ChannelResponse::ProfileEnv(r) => crate::account_profile::hook::encode(&r).ok(),
+        _ => None,
+    }
+}
+
+/// Ponto de entrada de `tyba _profile-env`, no topo do `main()`: sai antes
+/// de qualquer outra coisa do binário. Sucesso escreve os registros e sai 0;
+/// qualquer falha sai 1 sem nada no stdout.
+pub fn maybe_run_profile_env_mode() -> Option<i32> {
+    let mut args = std::env::args_os();
+    if args.nth(1).as_deref() != Some(std::ffi::OsStr::new(PROFILE_ENV_MODE)) {
+        return None;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::io::Write;
+
+        let known_gen = args
+            .next()
+            .and_then(|a| a.to_str().and_then(|s| s.parse().ok()));
+        let Some(token) = std::env::var("TYBA_PANE_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+        else {
+            return Some(1);
+        };
+        let Some(records) = profile_env_records(
+            &resolve_channel_socket_path(),
+            &token,
+            known_gen,
+            PROFILE_ENV_TIMEOUT,
+        ) else {
+            return Some(1);
+        };
+        let mut out = std::io::stdout().lock();
+        if out.write_all(&records).and_then(|_| out.flush()).is_err() {
+            return Some(1);
+        }
+        Some(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = args;
+        Some(1)
+    }
 }
 
 /// O endereço REAL que `tyba _jail` usa para conectar — sempre o canônico
@@ -1243,6 +1480,168 @@ mod server_tests {
         );
 
         server.shutdown();
+    }
+
+    fn profile_reply(gen: u64) -> crate::account_profile::hook::ProfileEnvReply {
+        crate::account_profile::hook::ProfileEnvReply {
+            gen,
+            profile: Some("acme".into()),
+            scope: Some("/fixture/acme".into()),
+            anchors: vec!["/fixture/acme".into()],
+            set: vec![("GH_TOKEN".into(), "fixture $(touch pwned)\n`x`".into())],
+            unset: vec!["OPENAI_API_KEY".into()],
+            stop: false,
+        }
+    }
+
+    type Seen = Arc<std::sync::Mutex<Vec<(u32, String, Option<u64>)>>>;
+
+    fn profile_server(dir: &tempfile::TempDir) -> (PathBuf, ChannelServer, Seen) {
+        let path = socket_in(dir, "channel.sock");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let server = ChannelServer::bind_with(
+            &path,
+            Arc::new(|_pid, _req| ChannelResponse::Plugin),
+            Some(Arc::new(
+                move |pid, token: &str, known, admit: &dyn Fn() -> bool| {
+                    sink.lock().unwrap().push((pid, token.to_string(), known));
+                    // Como o real: valida o token e só então conta no teto.
+                    (token == "tok" && admit()).then(|| profile_reply(known.unwrap_or(0) + 1))
+                },
+            )),
+        )
+        .unwrap();
+        (path, server, seen)
+    }
+
+    #[test]
+    fn profile_env_reaches_its_handler_and_comes_back_as_nul_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, server, seen) = profile_server(&dir);
+        let timeout = std::time::Duration::from_secs(2);
+        let bytes = profile_env_records(&path, "tok", Some(4), timeout).expect("registros");
+        let back = crate::account_profile::hook::parse(&bytes).unwrap();
+        assert_eq!(back, profile_reply(5));
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![(std::process::id(), "tok".to_string(), Some(4))]
+        );
+        // Token que o handler não conhece: recusado, e o cliente não escreve nada.
+        assert_eq!(profile_env_records(&path, "outro", None, timeout), None);
+        server.shutdown();
+    }
+
+    #[test]
+    fn profile_env_without_a_handler_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = socket_in(&dir, "channel.sock");
+        let server =
+            ChannelServer::bind(&path, Arc::new(|_pid, _req| ChannelResponse::Plugin)).unwrap();
+        let timeout = std::time::Duration::from_secs(2);
+        assert_eq!(profile_env_records(&path, "tok", None, timeout), None);
+        // Sem token nem chega ao handler.
+        let response = connect_and_request(
+            &path,
+            &ChannelRequest {
+                v: CHANNEL_PROTOCOL_VERSION,
+                op: PROFILE_ENV_OP.into(),
+                agent: String::new(),
+                args: Vec::new(),
+                token: None,
+                event: None,
+                tool: None,
+                summary: None,
+                notification_type: None,
+            },
+        );
+        assert_eq!(
+            response,
+            Some(ChannelResponse::Refused {
+                reason: RefusedReason::NoSession
+            })
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn profile_env_is_capped_per_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, server, seen) = profile_server(&dir);
+        let timeout = std::time::Duration::from_secs(2);
+        for _ in 0..PROFILE_ENV_MAX_PER_WINDOW {
+            assert!(profile_env_records(&path, "tok", None, timeout).is_some());
+        }
+        assert_eq!(profile_env_records(&path, "tok", None, timeout), None);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            PROFILE_ENV_MAX_PER_WINDOW as usize + 1
+        );
+        server.shutdown();
+    }
+
+    /// Token desconhecido não ocupa o mapa do teto: uma enxurrada de tokens
+    /// inventados não tira a vez do shell de verdade.
+    #[test]
+    fn unknown_tokens_never_fill_the_cap() {
+        let handlers = Handlers {
+            channel: Arc::new(|_pid, _req| ChannelResponse::Plugin),
+            profile_env: Some(Arc::new(
+                |_pid, token: &str, _known, admit: &dyn Fn() -> bool| {
+                    (token == "tok" && admit()).then(|| profile_reply(1))
+                },
+            )),
+            limiter: Arc::new(TokenLimiter::default()),
+        };
+        let request = |token: &str| ChannelRequest {
+            v: CHANNEL_PROTOCOL_VERSION,
+            op: PROFILE_ENV_OP.into(),
+            agent: String::new(),
+            args: Vec::new(),
+            token: Some(token.to_string()),
+            event: None,
+            tool: None,
+            summary: None,
+            notification_type: None,
+        };
+        for i in 0..PROFILE_ENV_MAX_TOKENS + 10 {
+            let req = request(&format!("inventado-{i}"));
+            let out = profile_env_response(&handlers, 1, &req, "{}");
+            assert!(matches!(out, ChannelResponse::Refused { .. }));
+        }
+        assert!(handlers.limiter.0.lock().unwrap().is_empty());
+        let out = profile_env_response(&handlers, 1, &request("tok"), "{}");
+        assert!(matches!(out, ChannelResponse::ProfileEnv(_)));
+        assert_eq!(handlers.limiter.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_token_limiter_resets_and_stays_bounded() {
+        let limiter = TokenLimiter::default();
+        let t0 = std::time::Instant::now();
+        for _ in 0..PROFILE_ENV_MAX_PER_WINDOW {
+            assert!(limiter.allow("a", t0));
+        }
+        assert!(!limiter.allow("a", t0));
+        assert!(limiter.allow("a", t0 + PROFILE_ENV_WINDOW));
+        for i in 0..PROFILE_ENV_MAX_TOKENS {
+            limiter.allow(&format!("t{i}"), t0);
+        }
+        assert!(!limiter.allow("novo", t0));
+        assert!(limiter.allow("novo", t0 + PROFILE_ENV_WINDOW));
+    }
+
+    #[test]
+    fn a_silent_server_hits_the_client_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = socket_in(&dir, "channel.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let start = std::time::Instant::now();
+        let got = profile_env_records(&path, "tok", None, PROFILE_ENV_TIMEOUT);
+        assert_eq!(got, None);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        drop(listener);
     }
 
     /// Helper de teste: conecta, escreve o pedido, lê a resposta — o mesmo

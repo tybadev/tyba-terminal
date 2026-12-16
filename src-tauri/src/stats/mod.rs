@@ -206,6 +206,10 @@ mod tests {
             agent_conversation_cwd: None,
             profile: None,
             login_for: None,
+            profile_mode: Default::default(),
+            profile_hint: None,
+            follows_cd: false,
+            profile_born_in: None,
             owner: Default::default(),
         };
         store.upsert_session(&session).unwrap();
@@ -537,6 +541,10 @@ mod tests {
                 agent_conversation_cwd: None,
                 profile: None,
                 login_for: None,
+                profile_mode: Default::default(),
+                profile_hint: None,
+                follows_cd: false,
+                profile_born_in: None,
                 owner: Default::default(),
             })
             .unwrap();

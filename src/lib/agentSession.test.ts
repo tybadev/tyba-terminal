@@ -97,6 +97,16 @@ describe("buildAgentSessionOpts", () => {
     expect(opts.rows).toBe(24);
   });
 
+  test("o modo de perfil do ⌘T vai junto; sem ele, nada", () => {
+    const pinned = buildAgentSessionOpts({
+      cwd: "/tmp/foo",
+      task: "x",
+      profileMode: { mode: "manual", id: "acme" },
+    });
+    expect(pinned.profile_mode).toEqual({ mode: "manual", id: "acme" });
+    expect("profile_mode" in buildAgentSessionOpts({ cwd: "/tmp/foo", task: "x" })).toBe(false);
+  });
+
   test("runner codex vai no kind", () => {
     const opts = buildAgentSessionOpts({
       cwd: "/tmp/foo",

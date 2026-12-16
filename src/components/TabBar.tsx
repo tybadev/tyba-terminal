@@ -9,6 +9,7 @@ import {
   HardDrive,
   Laptop,
   Plus,
+  Users,
   X,
 } from "@phosphor-icons/react";
 
@@ -17,6 +18,7 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 
@@ -30,6 +32,7 @@ import { formatCombo, tabDigitCombo } from "@/lib/keys";
 import {
   leafSessions,
   paneSession,
+  type ProfileMode,
   type Session,
   type SessionCwd,
   type SessionId,
@@ -38,8 +41,17 @@ import {
   type TabId,
 } from "../lib/ipc";
 import { zoomCapsule } from "../lib/panes";
-import { firstProfile, loginAccountKey } from "../lib/accountProfileView";
+import { loginAccountKey } from "../lib/accountProfileView";
+import type { ProfileRef } from "../lib/accountProfile";
+import {
+  choiceMode,
+  sessionProfileView,
+  tabProfileMenuSession,
+  tabProfileSession,
+  type SessionProfileView,
+} from "../lib/profileMode";
 import { ProfileDot } from "./ProfileChip";
+import { ProfileMenu } from "./ProfileMenu";
 import { tabAttention } from "../lib/sessionStatus";
 import { remoteTabGlyph } from "../lib/remoteTab";
 import { isTailnetHost } from "../lib/tailnet";
@@ -47,6 +59,10 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "./ui/context-menu";
 import { splitTabs } from "../lib/tabOverflow";
@@ -89,6 +105,13 @@ interface Props {
   visited?: ReadonlySet<SessionId>;
   /** Depois do "+": a pílula "X aqui" (T4g). */
   trailing?: React.ReactNode;
+  /** Perfil na sessão: os perfis do menu do ponto e do menu de contexto
+   * (nulo até chegar; vazio, sem menu). */
+  profiles?: readonly ProfileRef[] | null;
+  /** A escolha no menu do perfil, para a sessão que o ponto representa. */
+  onPickProfile?: (session: SessionId, mode: ProfileMode) => void;
+  /** "Gerenciar perfis…": Configurações › Perfis. */
+  onManageProfiles?: () => void;
 }
 
 /** A sessão no daemon de um host (R2) que a aba mostra, se for o caso. */
@@ -209,12 +232,27 @@ function paneGlyphs(
     });
 }
 
-/** Perfis (P4): o perfil da aba de terminal, o do pane em foco primeiro. */
-function tabProfile(tab: Tab, sessions: Map<SessionId, Session>) {
-  if (!tab.root || tab.view) return null;
+/** Perfis (P4): a sessão que o ponto da aba de terminal representa, a do
+ *  pane em foco primeiro. */
+function tabPanes(tab: Tab): SessionId[] {
+  if (!tab.root || tab.view) return [];
   const leaves = leafSessions(tab.root);
   const focused = tab.active_pane ? paneSession(tab.root, tab.active_pane) : null;
-  return firstProfile(focused ? [focused, ...leaves] : leaves, sessions);
+  return focused ? [focused, ...leaves.filter((id) => id !== focused)] : leaves;
+}
+
+function tabProfile(tab: Tab, sessions: Map<SessionId, Session>) {
+  return tabProfileSession(tabPanes(tab), sessions);
+}
+
+/** O ponto da aba (PerfilNaSessao, prancha 8): cheio em Automático, anel em
+ *  volta de um ponto menor quando fixado, anel cinza com o perfil removido.
+ *  Sem perfil (ou Padrão fixado), nada. */
+function TabProfileDot({ view }: { view: SessionProfileView | null }) {
+  if (!view) return null;
+  if (view.kind === "gone") return <ProfileDot name={i18n.t("profileRemovedUsingDefault")} color={null} ring />;
+  if (view.kind === "default" || !view.profile) return null;
+  return <ProfileDot name={view.profile.name} color={view.profile.color} ring={view.kind === "pinned"} />;
 }
 
 /** O cwd da primeira sessão da aba que já tem um — o rótulo usa a pasta, o
@@ -285,6 +323,9 @@ export function TabBar({
   agentOf,
   visited,
   trailing,
+  profiles = null,
+  onPickProfile,
+  onManageProfiles,
 }: Props) {
   const { t } = useTranslation();
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -292,7 +333,7 @@ export function TabBar({
   useContentTabsVersion();
 
   const faixaRef = useRef<HTMLDivElement>(null);
-  const ativaRef = useRef<HTMLButtonElement>(null);
+  const ativaRef = useRef<HTMLDivElement>(null);
   const apagarRef = useRef<number | undefined>(undefined);
   const [borda, setBorda] = useState({ antes: false, depois: false });
   const [marca, setMarca] = useState({ esquerda: 0, largura: 100 });
@@ -415,12 +456,31 @@ export function TabBar({
         // aqui só se pinta, no mesmo desenho do ponto da barra lateral.
         const attention = attentionOf(tab);
         const icon = tabIcon(tab, byId, hostColors, agentOf, visited);
-        const profile = tabProfile(tab, byId);
+        const profileOf = tabProfile(tab, byId);
+        const profileView = profileOf ? sessionProfileView(profileOf.session, profiles) : null;
+        // O menu troca o perfil do pane em foco, e só se for shell local.
+        const menuOf = tabProfileMenuSession(tabPanes(tab), byId);
+        const menuView = menuOf ? sessionProfileView(menuOf.session, profiles) : null;
+        // Sem perfil criado, nada de menu: o perfil não vira atrito.
+        const profileMenu =
+          menuOf && menuView && onPickProfile && profiles && profiles.length > 0
+            ? (parts: Parameters<typeof ProfileMenu>[0]["parts"]) => (
+                <ProfileMenu
+                  parts={parts}
+                  view={menuView}
+                  profiles={profiles}
+                  onPick={(choice) => onPickProfile(menuOf.id, choiceMode(choice))}
+                  onManage={onManageProfiles}
+                />
+              )
+            : null;
+        const dot = <TabProfileDot view={profileView} />;
+        const hasDot = Boolean(
+          profileView && (profileView.kind === "gone" || ((profileView.kind === "auto" || profileView.kind === "pinned") && profileView.profile)),
+        );
         const onHost = onDetach ? hostDaemonSession(tab, byId) : null;
-        const pill = (
+        const button = (
           <button
-            key={tab.id}
-            ref={isActive ? ativaRef : undefined}
             onClick={() => onActivate(tab.id)}
             title={(() => {
               const combo = formatCombo(tabDigitCombo(i + 1));
@@ -430,13 +490,14 @@ export function TabBar({
             // Quadro Header (`.tab`): 28 de altura, 14 de lado, 12.5/500; a
             // ativa em 600. O X de fechar flutua no respiro da direita, sem
             // alargar a aba.
-            className={`group relative z-[1] flex max-w-40 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] transition-colors duration-200 ${
+            className={`group relative flex min-w-0 flex-1 items-center gap-1.5 rounded-full text-[12.5px] transition-colors duration-200 ${
+              hasDot ? "pr-3.5 pl-1.5" : "px-3.5"
+            } ${
               isActive
                 ? "font-semibold text-tyba-text"
                 : "font-medium text-tyba-text-muted hover:text-tyba-text"
             }`}
           >
-            {profile && <ProfileDot name={profile.name} color={profile.color} />}
             {icon ? (
               <span
                 className={`relative flex shrink-0 ${
@@ -509,15 +570,56 @@ export function TabBar({
             </span>
           </button>
         );
-        if (!onHost || !onDetach) return pill;
+        // O ponto fica fora do botão da aba (não há botão dentro de botão):
+        // só ele abre o perfil da sessão; o resto da aba ativa como sempre.
+        const pill = (
+          <div
+            key={tab.id}
+            ref={isActive ? ativaRef : undefined}
+            className="relative z-[1] flex max-w-40 shrink-0 items-stretch"
+          >
+            {hasDot &&
+              (profileMenu ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    aria-label={t("profileSession")}
+                    className="flex shrink-0 items-center rounded-l-full pl-3.5 outline-none"
+                  >
+                    {dot}
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-[272px]">
+                    {profileMenu({ Item: DropdownMenuItem, Separator: DropdownMenuSeparator })}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : (
+                <span className="flex shrink-0 items-center pl-3.5">{dot}</span>
+              ))}
+            {button}
+          </div>
+        );
+        const detach = onHost && onDetach ? onHost : null;
+        if (!detach && !profileMenu) return pill;
         return (
           <ContextMenu key={tab.id}>
             <ContextMenuTrigger asChild>{pill}</ContextMenuTrigger>
-            <ContextMenuContent>
-              <ContextMenuItem onSelect={() => onDetach(onHost.id)}>
-                <Eject size={15} />
-                {t("remoteDetach")}
-              </ContextMenuItem>
+            <ContextMenuContent className="min-w-[210px]">
+              {detach && onDetach && (
+                <ContextMenuItem onSelect={() => onDetach(detach.id)}>
+                  <Eject size={15} />
+                  {t("remoteDetach")}
+                </ContextMenuItem>
+              )}
+              {profileMenu && (
+                <ContextMenuSub>
+                  <ContextMenuSubTrigger>
+                    <Users size={15} />
+                    {t("profileSession")}
+                  </ContextMenuSubTrigger>
+                  <ContextMenuSubContent className="w-[272px]">
+                    {profileMenu({ Item: ContextMenuItem, Separator: ContextMenuSeparator })}
+                  </ContextMenuSubContent>
+                </ContextMenuSub>
+              )}
             </ContextMenuContent>
           </ContextMenu>
         );
