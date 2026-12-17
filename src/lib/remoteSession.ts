@@ -82,6 +82,7 @@ export function integrationNotice(
 const PLAIN_KEYS: Record<string, string> = {
   "host-switch-off": "sshIntegrationOffSwitch",
   undetected: "sshIntegrationUndetected",
+  unreachable: "sshIntegrationUnreachable",
   "from-before": "sshIntegrationFromBefore",
 };
 

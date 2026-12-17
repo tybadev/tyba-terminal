@@ -116,9 +116,24 @@ fn run_with(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    crate::diag!(
+        "ssh",
+        "{}: teste de conexão ({:?}): {}",
+        input.alias,
+        host.auth_method,
+        crate::diag::ssh_argv_for_log(
+            &std::iter::once(cmd.get_program())
+                .chain(cmd.get_args())
+                .map(|a| crate::diag::tilde(&crate::diag::tmp(a, tmp_root), home))
+                .collect::<Vec<_>>()
+        )
+    );
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) => return failed(e.to_string()),
+        Err(e) => {
+            crate::diag!("ssh", "{}: teste de conexão não rodou: {e}", input.alias);
+            return failed(e.to_string());
+        }
     };
     let reader = child.stderr.take().map(|mut stderr| {
         std::thread::spawn(move || {
@@ -130,20 +145,37 @@ fn run_with(
     });
     // No prazo estourado a leitura não é esperada: um neto fora do grupo
     // poderia segurar o pipe aberto.
-    let Some(success) = wait_or_kill(&mut child, deadline) else {
+    let Some((success, code)) = wait_or_kill(&mut child, deadline) else {
+        crate::diag!(
+            "ssh",
+            "{}: teste de conexão: prazo de {} ms estourado, ssh morto",
+            input.alias,
+            deadline.as_millis()
+        );
         return ConnectionTest::TimedOut;
     };
     let stderr = reader
         .and_then(|r| r.join().ok())
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
+    crate::diag!(
+        "ssh",
+        "{}: teste de conexão: saída={code:?} em {} ms; stderr: {}",
+        input.alias,
+        crate::diag::ms(started),
+        crate::diag::ssh_stderr(
+            &crate::diag::tmp(std::ffi::OsStr::new(&without_debug(&stderr)), tmp_root)
+                .to_string_lossy(),
+            home
+        )
+    );
     let finished = Finished {
         success,
         stderr: &stderr,
         elapsed: started.elapsed(),
     };
     let resolved = || resolve_with_g(ssh, &config, &alias);
-    interpret_with(
+    let outcome = interpret_with(
         host.auth_method,
         &finished,
         || match host.username.as_deref().map(str::trim) {
@@ -159,12 +191,38 @@ fn run_with(
             let Some(path) = host.identity_file.as_deref() else {
                 return false;
             };
-            let fingerprints: Vec<String> = crate::ssh::agent_keys::list_from_ssh_g(&resolved())
-                .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
-                .unwrap_or_default();
-            needs_passphrase(&crate::session::expand_home(Path::new(path)), &fingerprints)
+            needs_passphrase(&crate::session::expand_home(Path::new(path)), || {
+                Some(
+                    crate::ssh::agent_keys::list_from_ssh_g(&resolved(), &input.alias)
+                        .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
+                        .unwrap_or_default(),
+                )
+            })
         },
-    )
+    );
+    crate::diag!(
+        "ssh",
+        "{}: teste de conexão: desfecho {}",
+        input.alias,
+        outcome_for_log(&outcome)
+    );
+    outcome
+}
+
+/// O desfecho para o log: a variante e o motivo, sem a digital do servidor
+/// nem o `detail` (já gravado, redigido, na linha do stderr).
+fn outcome_for_log(outcome: &ConnectionTest) -> String {
+    match outcome {
+        ConnectionTest::Ok { elapsed_ms, .. } => format!("ok em {elapsed_ms} ms"),
+        ConnectionTest::HostUnknown { key_type, .. } => format!("host_unknown ({key_type})"),
+        ConnectionTest::PassphraseRequired => "passphrase_required".into(),
+        ConnectionTest::PasswordAccepted { .. } => "password_accepted".into(),
+        ConnectionTest::PasswordNotOffered { methods } => {
+            format!("password_not_offered {methods:?}")
+        }
+        ConnectionTest::Failed { reason, .. } => format!("failed {reason:?}"),
+        ConnectionTest::TimedOut => "timed_out".into(),
+    }
 }
 
 fn write_config(dir: &Path, host: &Host, home: Option<&Path>) -> Result<PathBuf, AppError> {
@@ -197,19 +255,20 @@ fn resolve_with_g(ssh: &dyn Fn() -> Command, config: &Path, alias: &str) -> Stri
         .unwrap_or_default()
 }
 
-/// `Some(sucesso)` quando o `ssh` terminou; `None` quando o prazo matou o grupo.
-fn wait_or_kill(child: &mut Child, deadline: Duration) -> Option<bool> {
+/// `Some((sucesso, código))` quando o `ssh` terminou; `None` quando o prazo
+/// matou o grupo.
+fn wait_or_kill(child: &mut Child, deadline: Duration) -> Option<(bool, Option<i32>)> {
     let until = Instant::now() + deadline;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
+            Ok(Some(status)) => return Some((status.success(), status.code())),
             Ok(None) if Instant::now() >= until => {
                 kill_group(child);
                 let _ = child.wait();
                 return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return Some(false),
+            Err(_) => return Some((false, None)),
         }
     }
 }
@@ -266,40 +325,124 @@ fn elapsed_ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Prazo de cada `ssh-keygen`: a chave é local, mas o caminho pode estar numa
+/// montagem pendurada.
+const KEYGEN_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Regra 25. `-y -P ""` só diz se a chave abre sem passphrase; o que ele
-/// imprime (a pública) é descartado sem ler.
-fn needs_passphrase(path: &Path, agent_fingerprints: &[String]) -> bool {
-    let opens = crate::ssh::command::keygen_command()
-        .args(["-y", "-P", "", "-f"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !matches!(opens, Ok(s) if !s.success()) {
+/// imprime (a pública) é descartado sem ler. O agente só é consultado quando a
+/// chave é cifrada. Caminho que não é arquivo regular (FIFO, diretório) é
+/// recusado antes de rodar o `ssh-keygen`, que travaria lendo dele.
+pub(crate) fn needs_passphrase(
+    path: &Path,
+    agent_fingerprints: impl FnOnce() -> Option<Vec<String>>,
+) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        crate::diag!(
+            "ssh",
+            "chave: não é arquivo regular, sem veredito de passphrase"
+        );
         return false;
     }
-    key_fingerprint(path).is_some_and(|fp| !agent_fingerprints.contains(&fp))
+    let started = Instant::now();
+    let opens = run_keygen(&["-y", "-P", "", "-f"], path, false, KEYGEN_DEADLINE);
+    if !matches!(opens, Some((false, _))) {
+        crate::diag!(
+            "ssh",
+            "chave: {} ({} ms)",
+            match opens {
+                Some(_) => "abre sem passphrase",
+                None => "ssh-keygen não rodou ou estourou o prazo, sem veredito",
+            },
+            crate::diag::ms(started)
+        );
+        return false;
+    }
+    crate::diag!("ssh", "chave: cifrada ({} ms)", crate::diag::ms(started));
+    locked(key_fingerprint(path), agent_fingerprints)
+}
+
+/// Chave cifrada: trancada quando o agente respondeu e não a tem. Agente
+/// inalcançável (`None`) é "não sei" e não tranca. Sem digital (RSA em PEM
+/// antigo, sem `.pub`) não há o que comparar com o agente: trancada.
+fn locked(fingerprint: Option<String>, agent: impl FnOnce() -> Option<Vec<String>>) -> bool {
+    let Some(listed) = agent() else {
+        crate::diag!("ssh", "chave: agente inalcançável, não tranca (não sei)");
+        return false;
+    };
+    let locked = match &fingerprint {
+        Some(fp) => !listed.contains(fp),
+        None => true,
+    };
+    crate::diag!(
+        "ssh",
+        "chave: agente tem {} chave(s); {}; trancada={locked}",
+        listed.len(),
+        match (&fingerprint, locked) {
+            (None, _) => "sem digital para comparar",
+            (Some(_), false) => "a chave está no agente",
+            (Some(_), true) => "a chave não está no agente",
+        }
+    );
+    locked
+}
+
+/// `ssh-keygen <args> <path>` com prazo: `Some((sucesso, stdout))`, ou `None`
+/// quando não rodou ou o prazo o matou.
+fn run_keygen(
+    args: &[&str],
+    path: &Path,
+    capture: bool,
+    deadline: Duration,
+) -> Option<(bool, String)> {
+    let mut child = crate::ssh::command::keygen_command()
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let status = crate::ssh::agent_keys::wait_with_deadline(&mut child, deadline)?;
+    // A saída do `-l` é uma linha: cabe no pipe sem ler antes de o processo sair.
+    let mut out = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(64 * 1024).read_to_string(&mut out);
+    }
+    Some((status.success(), out))
 }
 
 /// `ssh-keygen -l` lê a digital da parte pública, que o formato OpenSSH guarda
 /// em claro mesmo na chave cifrada.
 fn key_fingerprint(path: &Path) -> Option<String> {
-    let out = crate::ssh::command::keygen_command()
-        .args(["-l", "-E", "sha256", "-f"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let Some((success, out)) =
+        run_keygen(&["-l", "-E", "sha256", "-f"], path, true, KEYGEN_DEADLINE)
+    else {
+        crate::diag!(
+            "ssh",
+            "chave: digital: ssh-keygen -l não rodou ou estourou o prazo"
+        );
         return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .nth(1)
+    };
+    let fingerprint = success
+        .then(|| out.split_whitespace().nth(1))
+        .flatten()
         .filter(|fp| fp.starts_with("SHA256:"))
-        .map(str::to_string)
+        .map(str::to_string);
+    crate::diag!(
+        "ssh",
+        "chave: digital {}",
+        if fingerprint.is_some() {
+            "lida"
+        } else {
+            "ausente (PEM antigo sem .pub?)"
+        }
+    );
+    fingerprint
 }
 
 fn interpret_with(
@@ -619,18 +762,108 @@ mod tests {
         };
         let open = keygen(dir.path(), "aberta", "").unwrap();
 
-        assert!(needs_passphrase(&locked, &[]));
+        assert!(needs_passphrase(&locked, || Some(Vec::new())));
         assert!(
-            !needs_passphrase(&open, &[]),
+            !needs_passphrase(&open, || panic!("chave aberta não consulta o agente")),
             "chave sem passphrase não é esse o motivo"
         );
         let fp = key_fingerprint(&locked).expect("digital da privada cifrada");
         assert!(fp.starts_with("SHA256:"), "{fp}");
         assert!(
-            !needs_passphrase(&locked, &[fp]),
+            !needs_passphrase(&locked, || Some(vec![fp.clone()])),
             "no agente a chave já está destravada: o motivo da recusa é outro"
         );
-        assert!(!needs_passphrase(&dir.path().join("nao-existe"), &[]));
+        assert!(!needs_passphrase(&dir.path().join("nao-existe"), || {
+            Some(Vec::new())
+        }));
+        assert!(
+            !needs_passphrase(&locked, || None),
+            "agente inalcançável é \"não sei\": não tranca"
+        );
+    }
+
+    /// Os três estados do agente, e a chave sem digital legível.
+    #[test]
+    fn decisao_da_chave_cifrada_segue_o_agente() {
+        let fp = || Some("SHA256:sintetica".to_string());
+        assert!(locked(fp(), || Some(Vec::new())), "agente sem a chave");
+        assert!(
+            !locked(fp(), || Some(vec!["SHA256:sintetica".into()])),
+            "agente com a chave"
+        );
+        assert!(!locked(fp(), || None), "agente inalcançável: não sei");
+        assert!(
+            locked(None, || Some(vec!["SHA256:outra".into()])),
+            "sem digital não há o que comparar: trancada"
+        );
+        assert!(!locked(None, || None));
+    }
+
+    /// RSA cifrada em PEM antigo, sem `.pub`: o `-l` não lê a digital, e a
+    /// chave conta como trancada.
+    #[cfg(unix)]
+    #[test]
+    fn rsa_pem_cifrada_sem_pub_conta_como_trancada() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem");
+        let Ok(status) = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "rsa",
+                "-b",
+                "2048",
+                "-m",
+                "PEM",
+                "-C",
+                "descartavel",
+            ])
+            .args(["-N", "senha-descartavel-de-teste", "-f"])
+            .arg(&path)
+            .status()
+        else {
+            eprintln!("ssh-keygen ausente: teste pulado");
+            return;
+        };
+        assert!(status.success());
+        std::fs::remove_file(path.with_extension("pub")).unwrap();
+        assert_eq!(key_fingerprint(&path), None);
+        assert!(needs_passphrase(&path, || Some(Vec::new())));
+    }
+
+    /// FIFO no lugar da chave: recusada sem rodar o `ssh-keygen`, e o prazo
+    /// mata o `ssh-keygen` que mesmo assim abrisse uma.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_no_lugar_da_chave_nao_trava() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        assert!(!needs_passphrase(&fifo, || panic!(
+            "FIFO não consulta o agente"
+        )));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        if std::process::Command::new("ssh-keygen")
+            .arg("-?")
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let started = Instant::now();
+        assert_eq!(
+            run_keygen(
+                &["-y", "-P", "", "-f"],
+                &fifo,
+                false,
+                Duration::from_millis(300)
+            ),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -808,6 +1041,78 @@ mod tests {
             ),
             "{outcome:?}"
         );
+        h.assert_clean();
+    }
+
+    /// Modo diagnóstico: a linha do tempo do teste vai ao log com argv,
+    /// código de saída, duração e o stderr sem debug, redigido.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostico_grava_a_linha_do_tempo_com_o_stderr_redigido() {
+        let sk = format!("sk-{}", "FAKE0".repeat(5));
+        let h = Harness::new(&format!(
+            "echo 'debug1: Connecting to vps.example.test port 22.' >&2\n\
+             echo 'erro sintetico token {sk}' >&2\n\
+             echo 'root@vps.example.test: Permission denied (publickey).' >&2\n\
+             exit 255"
+        ));
+        let capture = crate::diag::TestCapture::start();
+        let outcome = h.run(&form(AuthMethod::Auto), Duration::from_secs(10));
+        let log = capture.text();
+        drop(capture);
+        assert!(
+            matches!(outcome, ConnectionTest::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            log.contains("[ssh] vps: teste de conexão (Auto): [\""),
+            "{log}"
+        );
+        assert!(log.contains("\"BatchMode=yes\""), "{log}");
+        assert!(
+            log.contains("<comando remoto: 4 bytes>"),
+            "o comando remoto vira o tamanho: {log}"
+        );
+        assert!(
+            log.contains("vps: teste de conexão: saída=Some(255) em "),
+            "{log}"
+        );
+        assert!(log.contains("erro sintetico token [REDACTED]"), "{log}");
+        assert!(log.contains("Permission denied (publickey)."), "{log}");
+        assert!(!log.contains(&sk), "{log}");
+        assert!(
+            !log.contains("Connecting to vps.example.test"),
+            "linha de debug fica fora: {log}"
+        );
+        assert!(
+            log.contains("vps: teste de conexão: desfecho failed AuthRefused"),
+            "{log}"
+        );
+        h.assert_clean();
+    }
+
+    /// Chave do servidor trocada: no log, a digital do servidor some e a
+    /// pasta temporária do `-F` (no argv e no stderr) vira `<tmp>`.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostico_esconde_a_digital_do_servidor_e_a_pasta_temporaria() {
+        let h = Harness::new(
+            "echo '@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@' >&2\n\
+             echo 'SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789FakeFp.' >&2\n\
+             echo \"Offending ED25519 key in $(dirname \"$2\")/known_hosts:7\" >&2\n\
+             echo 'Host key for 192.0.2.10 has changed and you have requested strict checking.' >&2\n\
+             exit 255",
+        );
+        let capture = crate::diag::TestCapture::start();
+        h.run(&form(AuthMethod::Auto), Duration::from_secs(10));
+        let log = capture.text();
+        drop(capture);
+        let tmp = h.tmp_root.path().to_string_lossy().into_owned();
+        assert!(!log.contains(&tmp), "{log}");
+        assert!(log.contains("\"<tmp>/tyba-test-"), "{log}");
+        assert!(log.contains("key in <tmp>/tyba-test-"), "{log}");
+        assert!(!log.contains("AbCdEf"), "{log}");
+        assert!(log.contains("SHA256:…"), "{log}");
         h.assert_clean();
     }
 

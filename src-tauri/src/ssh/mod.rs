@@ -174,10 +174,13 @@ pub enum IntegrationReason {
     HostSwitchOff,
     /// O shell de login do servidor não é bash nem zsh (regra 8).
     UnsupportedShell,
-    /// Não deu para detectar o shell — sem conexão compartilhada, Host de senha
-    /// sem sessão aberta, servidor mudo. Pela regra 8 vale o mesmo que shell não
+    /// Houve canal com o servidor, mas a sonda falhou ou voltou muda: não deu
+    /// para detectar o shell. Pela regra 8 vale o mesmo que shell não
     /// suportado, mas o motivo é outro e o dono precisa saber qual é.
     Undetected,
+    /// Nem houve canal com o servidor — host inalcançável ou lento, Host de
+    /// senha sem sessão aberta. A culpa é da conexão, não do shell.
+    Unreachable,
     /// Sessão que já estava viva antes desta versão (regra 12).
     FromBefore,
 }
@@ -275,7 +278,30 @@ impl IntegrationPlan {
     /// uma sonda e anunciar com outra deixaria o pane dizer de um Host o que
     /// vale de outro momento dele.
     pub fn from_probe(enabled: bool, probe: query::HostProbe) -> Self {
-        Self::decide(enabled, probe.shell, probe.persistence)
+        let plan = Self::decide(enabled, probe.shell, probe.persistence);
+        // O shell vai só pela variante: o nome vem do `$SHELL` do servidor.
+        crate::diag!(
+            "ssh",
+            "plano pela sonda: integração ligada={enabled}, shell {}, {:?} -> {:?} ({:?})",
+            match &plan.shell {
+                remote_rc::RemoteShell::Bash => "bash",
+                remote_rc::RemoteShell::Zsh => "zsh",
+                remote_rc::RemoteShell::Unsupported(_) => "não suportado/desconhecido",
+            },
+            plan.integration.persistence,
+            plan.integration.state,
+            plan.integration.reason
+        );
+        plan
+    }
+
+    /// O canal com o servidor nem abriu: sessão comum, e o motivo é a conexão
+    /// — não o shell, que ninguém chegou a perguntar.
+    pub fn unreachable() -> Self {
+        Self {
+            integration: Integration::plain(IntegrationReason::Unreachable, None),
+            shell: remote_rc::RemoteShell::Unsupported("desconhecido".into()),
+        }
     }
 
     /// Sem canal para perguntar nada — é o que o boot e o religar de queda
@@ -465,9 +491,24 @@ mod tests {
         assert_eq!(plano.integration.persistence, Persistence::Ephemeral);
         assert_eq!(plano.shell, RemoteShell::Bash);
 
-        let sem_canal = IntegrationPlan::from_probe(true, query::HostProbe::default());
-        assert_eq!(sem_canal.integration.reason, IntegrationReason::Undetected);
-        assert_eq!(sem_canal.integration.persistence, Persistence::Unknown);
+        let muda = IntegrationPlan::from_probe(true, query::HostProbe::default());
+        assert_eq!(muda.integration.reason, IntegrationReason::Undetected);
+        assert_eq!(muda.integration.persistence, Persistence::Unknown);
+    }
+
+    /// Sem canal nenhum a faixa culpa a conexão, não o shell: "não descobriu o
+    /// shell" é de quem perguntou e não teve resposta.
+    #[test]
+    fn sem_canal_o_motivo_e_a_conexao_e_nao_o_shell() {
+        let plano = IntegrationPlan::unreachable();
+        assert_eq!(plano.integration.state, IntegrationState::Plain);
+        assert_eq!(plano.integration.reason, IntegrationReason::Unreachable);
+        assert_eq!(plano.integration.persistence, Persistence::Unknown);
+        assert_eq!(
+            serde_json::to_value(&plano.integration).unwrap()["reason"],
+            "unreachable",
+            "o código que a tela traduz"
+        );
     }
 
     /// Plano gravado antes desta correção (sem o campo): continua legível, e a

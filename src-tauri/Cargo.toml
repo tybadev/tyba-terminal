@@ -22,8 +22,18 @@ tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-window-state = "2"
 tauri-plugin-clipboard-manager = "2"
+# Lista de arquivos copiados no Finder/Explorer/Nautilus (`file_list`). Já
+# vem pelo plugin acima, que não expõe a lista; aqui só ganha nome direto.
+arboard = "3"
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
+# Auto-update (F2): só baixa e instala no clique, e só onde `update::install`
+# decide. Sem as features padrão: o `rustls-tls` dele liga o `ring` no rustls
+# ao lado do aws-lc do nosso reqwest (o mesmo crate, que já traz o TLS), e o
+# `zip` só serve aos pacotes zipados do updater v1, que não publicamos. A
+# conferência extra do nome assinado usa o mesmo minisign do plugin.
+tauri-plugin-updater = { version = "2.12", default-features = false }
+minisign-verify = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"

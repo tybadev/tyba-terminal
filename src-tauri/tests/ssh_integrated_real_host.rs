@@ -709,7 +709,9 @@ fn a_sonda_do_host_devolve_shell_e_persistencia_e_o_plano_sai_integrado() {
     };
     let q = host_query(&env);
 
-    let sonda = q.host_probe();
+    let sonda = q
+        .host_probe()
+        .expect("o host real tem de abrir o canal: sem ele não há sonda");
 
     assert!(
         sonda.shell.integrable(),
@@ -738,8 +740,8 @@ fn a_sonda_do_host_devolve_shell_e_persistencia_e_o_plano_sai_integrado() {
     );
 
     assert_eq!(
-        q.host_probe(),
-        sonda,
+        q.host_probe().ok(),
+        Some(sonda.clone()),
         "a segunda pergunta sai do cache por Host, não de outra ida ao servidor"
     );
 

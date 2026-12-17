@@ -70,6 +70,7 @@ pub fn classify(output: &str) -> CanoFailure {
         .iter()
         .find(|(_, needles)| needles.iter().any(|n| output.contains(n)))
         .map_or(FailureReason::Unknown, |(reason, _)| *reason);
+    crate::diag!("ssh", "classificação da falha: {reason:?}");
     CanoFailure {
         reason,
         detail: last_line(output),

@@ -116,6 +116,14 @@ const resources = {
       updateHint: "Abre o changelog no navegador. O TYBA não baixa nada sozinho.",
       updateOpenChangelog: "Ver o que mudou",
       updateUpToDate: "Você está na versão mais recente.",
+      updateReady: "Versão {{version}} pronta",
+      updateWhatChanged: "O que mudou",
+      updateRestart: "Reiniciar",
+      updateRestartClosesTerminals: "Ao reiniciar, os terminais abertos serão fechados.",
+      updateRestartLeavesTerminals: "Ao reiniciar, os terminais abertos não voltam na versão nova.",
+      updateInstallFailed: "Não deu para instalar a atualização",
+      updateFailedHint:
+        "Não deu para baixar a atualização; o TYBA tenta de novo depois. O link abre o changelog, de onde dá para baixar a versão nova.",
       settingsAbout: "Sobre",
       aboutHint: "A versão que você está rodando e o que colar num report.",
       aboutTagline: "Seu ambiente, tudo conectado.",
@@ -891,6 +899,8 @@ const resources = {
         "Terminal comum: o shell do servidor não é bash nem zsh.",
       sshIntegrationUndetected:
         "Terminal comum: não deu para descobrir qual é o shell do servidor.",
+      sshIntegrationUnreachable:
+        "Terminal comum: o TYBA ainda não conseguiu falar com o servidor.",
       sshIntegrationFromBefore:
         "Terminal comum: esta sessão é anterior à integração. A próxima que você abrir já vem integrada.",
       sshIntegrationPlain: "Terminal comum: esta sessão não está integrada.",
@@ -3238,6 +3248,8 @@ const resources = {
         "Não foi possível ler as chaves do agente SSH: {{detail}}",
       "error.ssh.password_needs_session":
         "{{alias}} usa senha: abra uma sessão SSH nesse host antes.",
+      "error.ssh.key_needs_session":
+        "A chave de {{alias}} tem passphrase: abra uma sessão SSH nesse host antes.",
       "error.ssh.field_invalid":
         "O campo {{field}} tem um caractere que o ssh não aceita (quebra de linha ou aspas).",
       broadcastToggle: "Broadcast",
@@ -3497,6 +3509,9 @@ const resources = {
       remotePasswordOpenSsh: "Abrir aba SSH de {{host}}",
       remotePasswordClose: "Fechar",
       remotePasswordFoot: "Com chave ou agente SSH no host, nada disso aparece: a aba conecta direto.",
+      remotePassphraseTitle: "A chave de {{host}} tem passphrase",
+      remotePassphraseText: "O TYBA só fala com o daemon de {{host}} por uma conexão já autenticada, e não lê nem digita passphrase. Entre por uma aba SSH, digite a passphrase lá e abra a sessão de novo.",
+      remotePassphraseFoot: "Com a chave no agente SSH, nada disso aparece: a aba conecta direto.",
       remoteDetach: "Desanexar",
       remoteConnecting: "conectando a {{host}}…",
       remoteInstalling: "instalando o agente do TYBA em {{host}}…",
@@ -3590,6 +3605,9 @@ const resources = {
       cfgUpToDate: "É a mais nova.",
       cfgCheckUpdate: "Procurar atualização",
       cfgDiagHint: "Build <commit>{{build}}</commit> no {{platform}}. Cole numa issue quando algo der errado.",
+      cfgDiagMode: "Modo diagnóstico",
+      cfgDiagModeHint: "Grava um log detalhado para enviar quando algo der errado. Não grava o que aparece no terminal nem senhas. O log tem nomes de pasta e de servidor; confira antes de enviar.",
+      cfgDiagOpenLogs: "Abrir pasta dos logs",
       cfgGroupProject: "Projeto",
       cfgOpenSource: "Código aberto, licença {{license}}",
       settingsProfiles: "Perfis",
@@ -3997,6 +4015,14 @@ const resources = {
       updateHint: "Opens the changelog in your browser. TYBA never downloads anything on its own.",
       updateOpenChangelog: "See what changed",
       updateUpToDate: "You are on the latest version.",
+      updateReady: "Version {{version}} ready",
+      updateWhatChanged: "What changed",
+      updateRestart: "Restart",
+      updateRestartClosesTerminals: "Restarting closes the open terminals.",
+      updateRestartLeavesTerminals: "Open terminals won't come back in the new version.",
+      updateInstallFailed: "Couldn't install the update",
+      updateFailedHint:
+        "Couldn't download the update; TYBA will try again later. The link opens the changelog, where you can get the new version.",
       settingsAbout: "About",
       aboutHint: "The version you are running, and what to paste into a report.",
       aboutTagline: "Your environment, all connected.",
@@ -4827,6 +4853,8 @@ const resources = {
         "Plain terminal: the server's shell is neither bash nor zsh.",
       sshIntegrationUndetected:
         "Plain terminal: could not find out which shell the server uses.",
+      sshIntegrationUnreachable:
+        "Plain terminal: TYBA could not reach the server yet.",
       sshIntegrationFromBefore:
         "Plain terminal: this session predates the integration. The next one you open comes integrated.",
       sshIntegrationPlain: "Plain terminal: this session is not integrated.",
@@ -7161,6 +7189,8 @@ const resources = {
         "Could not read the SSH agent's keys: {{detail}}",
       "error.ssh.password_needs_session":
         "{{alias}} uses a password: open an SSH session on that host first.",
+      "error.ssh.key_needs_session":
+        "The key for {{alias}} has a passphrase: open an SSH session on that host first.",
       "error.ssh.field_invalid":
         "The {{field}} field has a character ssh does not accept (line break or quote).",
       broadcastToggle: "Broadcast",
@@ -7420,6 +7450,9 @@ const resources = {
       remotePasswordOpenSsh: "Open SSH tab for {{host}}",
       remotePasswordClose: "Close",
       remotePasswordFoot: "With a key or SSH agent on the host, none of this shows up: the tab connects directly.",
+      remotePassphraseTitle: "The key for {{host}} has a passphrase",
+      remotePassphraseText: "TYBA only talks to {{host}}'s daemon over an already authenticated connection, and never reads or types a passphrase. Log in through an SSH tab, type the passphrase there and open the session again.",
+      remotePassphraseFoot: "With the key in the SSH agent, none of this shows up: the tab connects directly.",
       remoteDetach: "Detach",
       remoteConnecting: "connecting to {{host}}…",
       remoteInstalling: "installing the TYBA agent on {{host}}…",
@@ -7513,6 +7546,9 @@ const resources = {
       cfgUpToDate: "It's the latest.",
       cfgCheckUpdate: "Check for updates",
       cfgDiagHint: "Build <commit>{{build}}</commit> on {{platform}}. Paste it in an issue when something goes wrong.",
+      cfgDiagMode: "Diagnostic mode",
+      cfgDiagModeHint: "Writes a detailed log to send when something goes wrong. It never records what shows in the terminal or passwords. The log includes folder and server names; review it before sending.",
+      cfgDiagOpenLogs: "Open logs folder",
       cfgGroupProject: "Project",
       cfgOpenSource: "Open source, {{license}} license",
       settingsProfiles: "Profiles",
