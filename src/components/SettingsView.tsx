@@ -90,6 +90,9 @@ import {
 } from "../theme";
 import {
   appBuildInfo,
+  diagnosticModeGet,
+  diagnosticModeSet,
+  diagnosticRevealLogs,
   getPref,
   getThemeState,
   importThemeCmd,
@@ -690,6 +693,13 @@ function AboutSection({ version, update }: { version: string; update: UpdateStat
   const [checked, setChecked] = useState<UpdateStatus | null | undefined>(undefined);
   const [checking, setChecking] = useState(false);
   const current = checked === undefined ? update : checked;
+  const [diagMode, setDiagMode] = useState(false);
+
+  useEffect(() => {
+    void diagnosticModeGet()
+      .then(setDiagMode)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -781,6 +791,26 @@ function AboutSection({ version, update }: { version: string; update: UpdateStat
           >
             {t("cfgCopy")}
           </SettingButton>
+        </SettingLine>
+        <SettingLine label={t("cfgDiagMode")} hint={t("cfgDiagModeHint")}>
+          {diagMode && (
+            <SettingButton
+              tone="ghost"
+              icon={<FolderOpen size={16} />}
+              onClick={() => void diagnosticRevealLogs().catch((e) => toastError(t("cfgDiagOpenLogs"), e))}
+            >
+              {t("cfgDiagOpenLogs")}
+            </SettingButton>
+          )}
+          <Switch
+            checked={diagMode}
+            aria-label={t("cfgDiagMode")}
+            onCheckedChange={(c) => {
+              const prev = diagMode;
+              setDiagMode(c);
+              void diagnosticModeSet(c).catch(() => setDiagMode(prev));
+            }}
+          />
         </SettingLine>
       </SettingGroup>
       <SettingGroup title={t("cfgGroupProject")}>

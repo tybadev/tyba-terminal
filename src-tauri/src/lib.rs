@@ -11,6 +11,7 @@ pub mod completion;
 pub mod config;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod daemon;
+pub mod diag;
 pub mod docker;
 pub mod editor;
 pub mod error;
@@ -1770,6 +1771,7 @@ fn host_exit_of(pool: &pty::PtyPool, kind: &SessionKind, id: SessionId) -> Optio
 }
 
 fn session_exited(app: &AppHandle, id: SessionId) {
+    crate::diag!("session", "sessão {id}: processo saiu");
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(id) else {
         return;
@@ -1963,11 +1965,19 @@ fn integration_plan(state: &AppState, host: &crate::ssh::Host) -> crate::ssh::In
             crate::ssh::Persistence::Unknown,
         );
     }
-    match state.host_queries.get(&host.id, &host.alias).host_probe() {
-        Ok(probe) => crate::ssh::IntegrationPlan::from_probe(true, probe),
+    let plan = match state.host_queries.get(&host.id, &host.alias).host_probe() {
+        Ok(probe) => {
+            crate::diag!("ssh", "{}: sonda do host {probe:?}", host.alias);
+            crate::ssh::IntegrationPlan::from_probe(true, probe)
+        }
         // Nem houve canal: o motivo é a conexão, não o shell.
-        Err(_) => crate::ssh::IntegrationPlan::unreachable(),
-    }
+        Err(e) => {
+            crate::diag!("ssh", "{}: sonda do host falhou: {e:?}", host.alias);
+            crate::ssh::IntegrationPlan::unreachable()
+        }
+    };
+    crate::diag!("ssh", "{}: plano de integração {plan:?}", host.alias);
+    plan
 }
 
 /// Primeira conexão de uma sessão nova (criar sessão, abrir grupo).
@@ -1978,6 +1988,13 @@ fn open_ssh_session(
     cols: u16,
     rows: u16,
 ) -> Result<Session, String> {
+    crate::diag!(
+        "ssh",
+        "{}: abrindo sessão host_id={} integração={}",
+        host.alias,
+        host.id,
+        host.integration_enabled
+    );
     let login_app = app.clone();
     let exit_app = app.clone();
     let home = crate::ssh::home_dir();
@@ -1995,13 +2012,17 @@ fn open_ssh_session(
             move |id| cano_logged_in(&login_app, id),
             move |id, outcome| cano_exited(&exit_app, id, outcome),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            crate::diag!("ssh", "{}: create_ssh_session falhou: {e}", host.alias);
+            e.to_string()
+        })?;
     emit_integration(app, session.id);
     gc_host(state, &host.alias);
     Ok(session)
 }
 
 fn cano_logged_in(app: &AppHandle, id: SessionId) {
+    crate::diag!("ssh", "sessão {id}: login confirmado");
     let state = app.state::<AppState>();
     state.sessions.cano_logged_in(app, id, chrono::Utc::now());
     // Túnel de sessão pede o master, e o master só existe depois do login.
@@ -2063,6 +2084,16 @@ fn emit_remote_chips(app: &AppHandle, id: SessionId) {
 }
 
 fn cano_exited(app: &AppHandle, id: SessionId, outcome: session::cano::CanoOutcome) {
+    // Nunca o `tail`: é saída de terminal.
+    crate::diag!(
+        "ssh",
+        "sessão {id}: ssh saiu, {}",
+        match &outcome {
+            session::cano::CanoOutcome::LoggedIn => "depois do login".to_string(),
+            session::cano::CanoOutcome::NotLoggedIn { tail } =>
+                format!("sem login ({} bytes de saída, não gravados)", tail.len()),
+        }
+    );
     let state = app.state::<AppState>();
     if state.sessions.get(id).is_none() {
         return;
@@ -2714,6 +2745,28 @@ fn reattach_alive(
 /// Nada abaixo precisa da main thread: menu e janela ficam no `setup()`.
 #[tauri::command]
 async fn create_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: CreateSessionOpts,
+) -> Result<Session, String> {
+    crate::diag!(
+        "session",
+        "create_session kind={:?} attach_existing={} cwd={:?} size={}x{}",
+        opts.kind,
+        opts.attach_existing,
+        opts.cwd,
+        opts.cols,
+        opts.rows
+    );
+    let result = create_session_inner(app, state, opts).await;
+    match &result {
+        Ok(s) => crate::diag!("session", "create_session ok id={}", s.id),
+        Err(e) => crate::diag!("session", "create_session falhou: {e}"),
+    }
+    result
+}
+
+async fn create_session_inner(
     app: AppHandle,
     state: State<'_, AppState>,
     opts: CreateSessionOpts,
@@ -13032,6 +13085,50 @@ fn orbit_note_reveal(
     tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
 }
 
+/// Modo diagnóstico ([`diag`]): ligado ou não.
+#[tauri::command]
+fn diagnostic_mode_get() -> bool {
+    diag::enabled()
+}
+
+/// Liga/desliga o modo diagnóstico e guarda a escolha. `async` (como os dois
+/// abaixo): grava em disco, e command síncrono roda na main thread.
+#[tauri::command]
+async fn diagnostic_mode_set(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state
+        .store
+        .set_setting(diag::KEY_ENABLED, if enabled { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    diag::global().set_enabled(enabled);
+    Ok(())
+}
+
+/// "Abrir pasta dos logs": revela o arquivo atual no gerenciador de arquivos
+/// (ou abre a pasta, se ele ainda não existe).
+#[tauri::command]
+async fn diagnostic_reveal_logs() -> Result<(), String> {
+    let target = diag::reveal_target().ok_or("pasta de logs indisponível")?;
+    if target.is_file() {
+        tauri_plugin_opener::reveal_item_in_dir(target).map_err(|e| e.to_string())
+    } else {
+        diag::create_log_dir(&target).map_err(|e| e.to_string())?;
+        tauri_plugin_opener::open_path(target, None::<&str>).map_err(|e| e.to_string())
+    }
+}
+
+/// Um command que o webview viu falhar, para o log de diagnóstico. O front só
+/// chama com o modo ligado. Nunca o texto do erro (um stderr de hook pode
+/// levar segredo sem padrão conhecido): só o `code` do [`AppError`], se tem,
+/// e o tamanho do detalhe.
+#[tauri::command]
+async fn diagnostic_ipc_error(command: String, code: Option<String>, detail_len: usize) {
+    crate::diag!(
+        "ipc",
+        "{command} falhou: code={} detalhe={detail_len} caracteres (não gravado)",
+        code.as_deref().unwrap_or("-")
+    );
+}
+
 /// "Abrir no editor" do `.md` da nota: a aba de editor de uma sessão local
 /// cuja pasta contém o arquivo. Sessão SSH nunca: o caminho é desta máquina,
 /// e o prefixo dele pode casar com um caminho do remoto.
@@ -16384,6 +16481,11 @@ pub fn run() {
                 eprintln!("[tyba] {message}");
                 boot_gate.note_failure(message);
             }
+            // Modo diagnóstico: a pasta de logs do app e o estado salvo.
+            if let Ok(dir) = app.path().app_log_dir() {
+                let on = store.get_setting(diag::KEY_ENABLED).ok().flatten();
+                diag::init(dir, on.as_deref() == Some("true"));
+            }
 
             let pty_pool: SharedPtyPool = Arc::new(pty::PtyPool::new());
             // Os PTYs moram no daemon (macOS e Linux). Sem ele (não subiu,
@@ -16391,7 +16493,10 @@ pub fn run() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             match daemon::client::connect_or_start(&daemon::resolve_daemon_socket_path()) {
                 Ok(client) => pty_pool.set_daemon(client),
-                Err(e) => eprintln!("[tyba] daemon indisponível, PTYs no app: {e}"),
+                Err(e) => {
+                    eprintln!("[tyba] daemon indisponível, PTYs no app: {e}");
+                    crate::diag!("pty", "daemon indisponível, PTYs no app: {e}");
+                }
             }
             // Sobra de um processo que morreu: nenhum turno atravessa o boot.
             agent::turn::sweep(&agent::turn::private_root());
@@ -17244,6 +17349,10 @@ pub fn run() {
             orbit_note_resolve,
             orbit_note_rewrite,
             orbit_note_reveal,
+            diagnostic_mode_get,
+            diagnostic_mode_set,
+            diagnostic_reveal_logs,
+            diagnostic_ipc_error,
             orbit_note_open_editor,
             orbit_note_remove,
             orbit_run_start,

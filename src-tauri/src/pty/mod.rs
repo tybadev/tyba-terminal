@@ -2444,8 +2444,61 @@ impl PtyPool {
         })
     }
 
+    /// O [`Self::spawn_inner_unlogged`] com o que entrou e o que saiu no log
+    /// de diagnóstico. Nunca o env; do `ssh`, opções e destino (é o que se
+    /// depura em campo), com o comando remoto trocado pelo tamanho dele — de
+    /// agente/shell, o programa e quantos argumentos, já que o argv de um
+    /// agente pode levar o prompt.
     #[allow(clippy::too_many_arguments)]
     fn spawn_inner<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        session_id: PtyId,
+        cmd: CommandBuilder,
+        env: Option<&HashMap<String, String>>,
+        jail: Option<Box<dyn JailedSpawner>>,
+        cols: u16,
+        rows: u16,
+        kind: &SessionKind,
+        login: Option<LoginPipe>,
+        transport: Transport,
+        born: Option<Born>,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), PtyError> {
+        if crate::diag::enabled() {
+            let argv = cmd.get_argv();
+            let shown = if matches!(kind, SessionKind::Ssh { .. }) {
+                crate::diag::ssh_argv_for_log(argv)
+            } else {
+                format!("{:?} +{} args", argv.first(), argv.len().saturating_sub(1))
+            };
+            crate::diag!(
+                "pty",
+                "spawn {session_id} kind={kind:?} argv={shown} cwd={:?} jaula={} login={} \
+                 transporte={} religado={} size={cols}x{rows}",
+                cmd.get_cwd(),
+                jail.is_some(),
+                login.is_some(),
+                if matches!(transport, Transport::Raw) {
+                    "raw"
+                } else {
+                    "tmux_control"
+                },
+                born.is_some()
+            );
+        }
+        let result = self.spawn_inner_unlogged(
+            app, session_id, cmd, env, jail, cols, rows, kind, login, transport, born, on_exit,
+        );
+        match &result {
+            Ok(()) => crate::diag!("pty", "spawn {session_id} ok"),
+            Err(e) => crate::diag!("pty", "spawn {session_id} falhou: {e}"),
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner_unlogged<R: Runtime>(
         &self,
         app: AppHandle<R>,
         session_id: PtyId,
@@ -2531,10 +2584,16 @@ impl PtyPool {
                 match daemon.spawn(session_id, &cmd, size, sweep, label) {
                     Ok(pair) => remote = Some(pair),
                     // Nada nasceu no daemon: o app sobe no lugar.
-                    Err(Failure::Refused(e)) => eprintln!(
-                        "tyba: sessão {session_id} — daemon recusou o spawn ({e}); \
-                         o PTY nasce no app"
-                    ),
+                    Err(Failure::Refused(e)) => {
+                        eprintln!(
+                            "tyba: sessão {session_id} — daemon recusou o spawn ({e}); \
+                             o PTY nasce no app"
+                        );
+                        crate::diag!(
+                            "pty",
+                            "spawn {session_id}: daemon recusou ({e}); o PTY nasce no app"
+                        );
+                    }
                     // O daemon pode ter (tido) o processo: subir de novo aqui
                     // rodaria o comando duas vezes. A sessão falha à vista.
                     Err(Failure::Uncertain(e)) => {
@@ -3066,6 +3125,10 @@ impl PtyPool {
                 let dropped = host_dropped
                     .as_ref()
                     .is_some_and(|d| d.load(std::sync::atomic::Ordering::SeqCst));
+                crate::diag!(
+                    "pty",
+                    "{session_id}: fim da saída (desanexado={detached} queda={dropped})"
+                );
                 // O tap fecha (grava o resto) antes do `on_exit`. No ⌘Q com o
                 // daemon a linha aberta fica para o boot que religa. Se o ⌘Q
                 // já o fechou no prazo ([`PtyPool::detach_daemon`]), nada aqui.
