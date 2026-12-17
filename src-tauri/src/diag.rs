@@ -229,6 +229,64 @@ pub fn ssh_argv_for_log(argv: &[OsString]) -> String {
     format!("{shown:?}")
 }
 
+/// Teto de um trecho de saída (stderr do `ssh`) dentro de uma linha.
+pub const MAX_SNIPPET_CHARS: usize = 500;
+
+/// Um trecho de saída para o log: redigido ANTES do corte (cortar primeiro
+/// poderia deixar metade de um segredo que a redação não reconhece mais),
+/// sem espaço nas pontas e cortado em [`MAX_SNIPPET_CHARS`].
+pub fn snippet(text: &str) -> String {
+    let redacted = crate::session::redact::redact(text.trim());
+    let mut out: String = redacted.chars().take(MAX_SNIPPET_CHARS).collect();
+    if redacted.chars().count() > MAX_SNIPPET_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+/// `arg` com a pasta pessoal trocada por `~`: o caminho (do `-F` no `%TEMP%`
+/// do Windows, de um `ssh` instalado no home) não leva o nome do usuário.
+pub fn tilde(arg: &std::ffi::OsStr, home: Option<&Path>) -> OsString {
+    let text = arg.to_string_lossy();
+    match home.map(|h| h.to_string_lossy()).filter(|h| !h.is_empty()) {
+        Some(h) => text.replace(h.as_ref(), "~").into(),
+        None => text.into_owned().into(),
+    }
+}
+
+/// `arg` com a pasta temporária do teste de conexão (`tmp_root`, onde mora o
+/// `-F`) trocada por `<tmp>`. No Windows o `%TEMP%` pode vir em nome curto
+/// 8.3 (`C:\Users\ALICE~1\…`), que o [`tilde`] não pega.
+pub fn tmp(arg: &std::ffi::OsStr, tmp_root: &Path) -> OsString {
+    let text = arg.to_string_lossy();
+    let root = tmp_root.to_string_lossy();
+    let root = root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return text.into_owned().into();
+    }
+    text.replace(root, "<tmp>").into()
+}
+
+/// Um stderr do `ssh` para o log: home trocado por `~`, o hash do ControlPath
+/// (`tyba-cm-<%C>`) de volta a `%C` e a digital do servidor (`SHA256:…`)
+/// apagada, e então o [`snippet`].
+pub fn ssh_stderr(text: &str, home: Option<&Path>) -> String {
+    static CONTROL_PATH: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"tyba-cm-[0-9a-f]+").unwrap());
+    static FINGERPRINT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"SHA256:\S+").unwrap());
+    let text = tilde(std::ffi::OsStr::new(text), home);
+    let text = text.to_string_lossy();
+    let text = CONTROL_PATH.replace_all(&text, "tyba-cm-%C");
+    let text = FINGERPRINT.replace_all(&text, "SHA256:…");
+    snippet(&text)
+}
+
+/// Milissegundos desde `started`, para as linhas de duração.
+pub fn ms(started: std::time::Instant) -> u128 {
+    started.elapsed().as_millis()
+}
+
 static GLOBAL: DiagLog = DiagLog::new(MAX_FILE_BYTES);
 
 pub fn global() -> &'static DiagLog {
@@ -269,6 +327,37 @@ macro_rules! diag {
             $crate::diag::log($target, &format!($($arg)*));
         }
     };
+}
+
+/// O log global ligado num tempdir, enquanto o valor viver. Um por vez (os
+/// testes rodam em paralelo e o log é um só); ao sair, desliga.
+#[cfg(test)]
+pub(crate) struct TestCapture {
+    dir: tempfile::TempDir,
+    _turn: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestCapture {
+    pub(crate) fn start() -> Self {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock();
+        let dir = tempfile::tempdir().unwrap();
+        GLOBAL.set_dir(dir.path().to_path_buf());
+        GLOBAL.set_enabled(true);
+        Self { dir, _turn: turn }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        fs::read_to_string(self.dir.path().join(FILE_NAME)).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCapture {
+    fn drop(&mut self) {
+        GLOBAL.set_enabled(false);
+    }
 }
 
 #[cfg(test)]
@@ -444,6 +533,86 @@ mod tests {
             ssh_argv_for_log(&argv),
             r#"["ssh", "-p", "22", "host", "<comando remoto: 6 bytes>"]"#
         );
+    }
+
+    #[test]
+    fn tilde_hides_the_home_folder() {
+        let home = Path::new("/home/fulano");
+        assert_eq!(
+            tilde(
+                std::ffi::OsStr::new("/home/fulano/.local/bin/ssh"),
+                Some(home)
+            ),
+            OsString::from("~/.local/bin/ssh")
+        );
+        assert_eq!(
+            tilde(std::ffi::OsStr::new("/usr/bin/ssh"), None),
+            OsString::from("/usr/bin/ssh")
+        );
+    }
+
+    #[test]
+    fn ssh_stderr_hides_the_expanded_control_path() {
+        let home = Path::new("/home/alice");
+        let out = ssh_stderr(
+            "Control socket connect(/home/alice/.ssh/tyba-cm-0a1b2c3d4e5f60718293a4b5c6d7e8f901234567): No such file or directory\n",
+            Some(home),
+        );
+        assert_eq!(
+            out,
+            "Control socket connect(~/.ssh/tyba-cm-%C): No such file or directory"
+        );
+        assert!(!out.contains("alice"), "{out}");
+    }
+
+    #[test]
+    fn ssh_stderr_hides_the_server_fingerprint_and_known_hosts_path() {
+        let home = Path::new("/home/alice");
+        let stderr = "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\n\
+             The fingerprint for the ED25519 key sent by the remote host is\n\
+             SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789FakeFp+/x.\n\
+             Offending ED25519 key in /home/alice/.ssh/known_hosts:7\n\
+             Host key for 192.0.2.10 has changed and you have requested strict checking.";
+        let out = ssh_stderr(stderr, Some(home));
+        assert!(!out.contains("AbCdEf"), "{out}");
+        assert!(out.contains("SHA256:…"), "{out}");
+        assert!(out.contains("in ~/.ssh/known_hosts:7"), "{out}");
+        assert!(!out.contains("alice"), "{out}");
+    }
+
+    #[test]
+    fn tmp_hides_a_short_8_3_temp_folder() {
+        let root = Path::new(r"C:\Users\ALICE~1\AppData\Local\Temp\");
+        let arg =
+            std::ffi::OsStr::new(r"C:\Users\ALICE~1\AppData\Local\Temp\tyba-test-0123\config");
+        assert_eq!(
+            tmp(arg, root),
+            OsString::from(r"<tmp>\tyba-test-0123\config")
+        );
+        let root = Path::new("/tmp/alice-tmp");
+        assert_eq!(
+            tmp(
+                std::ffi::OsStr::new("/tmp/alice-tmp/tyba-test-0123/config"),
+                root
+            ),
+            OsString::from("<tmp>/tyba-test-0123/config")
+        );
+        assert_eq!(
+            tmp(std::ffi::OsStr::new("/usr/bin/ssh"), Path::new("/")),
+            OsString::from("/usr/bin/ssh")
+        );
+    }
+
+    #[test]
+    fn snippet_redacts_before_cutting() {
+        // O segredo atravessa o corte: cortado antes, sobraria um pedaço
+        // curto demais para a redação reconhecer.
+        let sk = fake_sk();
+        let text = format!("{} {sk}", "x".repeat(MAX_SNIPPET_CHARS - 10));
+        let out = snippet(&text);
+        assert!(!out.contains("sk-FAKE"), "{out}");
+        assert!(out.ends_with('…'), "{out}");
+        assert!(out.chars().count() <= MAX_SNIPPET_CHARS + 1);
     }
 
     #[test]

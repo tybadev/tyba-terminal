@@ -94,6 +94,35 @@ pub fn pty_command() -> CommandBuilder {
     cmd
 }
 
+/// Para o log de diagnóstico do pane: o multiplex que o `ssh` do
+/// [`pty_command`] recebe pelo bloco do Host (`ControlPath` como está no
+/// config, com `~`, nunca o caminho expandido) e se o agente veio do login.
+pub fn diag_pty_options(alias: &str) {
+    crate::diag!(
+        "ssh",
+        "{alias}: pane: multiplex {}; SSH_AUTH_SOCK do login: {}; PATH do login: {}",
+        if cfg!(unix) {
+            crate::ssh::config::MULTIPLEX
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            "nenhum (Windows não tem ControlMaster)".to_string()
+        },
+        if resolved_env().ssh_auth_sock.is_some() {
+            "sim"
+        } else {
+            "não"
+        },
+        if resolved_env().path.is_some() {
+            "sim"
+        } else {
+            "não"
+        }
+    );
+}
+
 /// `ssh-add` para listar as chaves do agente, com o mesmo ambiente.
 pub fn ssh_add_command() -> Command {
     std_command_with(SSH_ADD, resolved_env())
@@ -121,13 +150,21 @@ pub fn apply_pty_env(cmd: &mut CommandBuilder) {
 
 /// Existe um master (`ControlMaster`) vivo para este alias?
 pub fn master_alive(alias: &str) -> bool {
-    std_command()
+    let started = Instant::now();
+    let alive = std_command()
         .args(["-O", "check", "--", alias])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success());
+    crate::diag!(
+        "ssh",
+        "{alias}: master {} ({} ms)",
+        if alive { "vivo" } else { "ausente" },
+        crate::diag::ms(started)
+    );
+    alive
 }
 
 fn password_aliases() -> &'static RwLock<HashSet<String>> {
@@ -188,8 +225,13 @@ fn require_session_with(
         return Ok(());
     };
     if master_alive(alias) {
+        crate::diag!("ssh", "{alias}: gate {code}: passa pelo master");
         return Ok(());
     }
+    crate::diag!(
+        "ssh",
+        "{alias}: gate {code}: sem master, conexão de fundo recusada"
+    );
     Err(AppError::new(code).with("alias", alias))
 }
 
@@ -207,6 +249,7 @@ pub fn require_session_if_password(alias: &str) -> Result<(), AppError> {
         alias,
         || {
             if password_aliases().read().contains(alias) {
+                crate::diag!("ssh", "{alias}: gate: Host de senha");
                 return Some(PASSWORD_NEEDS_SESSION);
             }
             let keys = key_files().read().clone();
@@ -229,10 +272,23 @@ fn key_reason(
     jumps: &HashMap<String, String>,
     locked: impl Fn(&str, &Path) -> bool,
 ) -> Option<&'static str> {
-    jump_chain(alias, jumps)
+    let chain = jump_chain(alias, jumps);
+    if chain.len() > 1 {
+        crate::diag!("ssh", "{alias}: saltos do ProxyJump {:?}", &chain[1..]);
+    }
+    let blocking = chain
         .iter()
-        .any(|a| keys.get(a).is_some_and(|path| locked(a, path)))
-        .then_some(KEY_NEEDS_SESSION)
+        .find(|a| keys.get(*a).is_some_and(|path| locked(a, path)));
+    crate::diag!(
+        "ssh",
+        "{alias}: gate da chave: {}",
+        match blocking {
+            Some(a) if a == alias => "chave do Host trancada".to_string(),
+            Some(a) => format!("chave do salto {a} trancada"),
+            None => "nenhuma chave trancada".to_string(),
+        }
+    );
+    blocking.map(|_| KEY_NEEDS_SESSION)
 }
 
 /// O alias e, em seguida, cada salto do `ProxyJump` (de novo os saltos de
@@ -269,11 +325,18 @@ fn cached_key_locked(
 ) -> bool {
     if let Some(&(at, locked)) = cache.lock().get(alias) {
         if now.saturating_duration_since(at) < KEY_LOCKED_TTL {
+            crate::diag!("ssh", "{alias}: chave trancada={locked} (do cache)");
             return locked;
         }
     }
+    let started = Instant::now();
     let locked = compute();
     cache.lock().insert(alias.to_string(), (now, locked));
+    crate::diag!(
+        "ssh",
+        "{alias}: chave trancada={locked} (calculado em {} ms)",
+        crate::diag::ms(started)
+    );
     locked
 }
 

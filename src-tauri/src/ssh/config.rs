@@ -64,7 +64,7 @@ fn push_field(out: &mut String, key: &str, val: Option<&str>, alias: &str) -> Re
 /// re-autenticar, então ele não pode viver num lugar que o agente leia.
 ///
 /// Windows fica de fora: o OpenSSH de lá não implementa ControlMaster.
-const MULTIPLEX: &str =
+pub(crate) const MULTIPLEX: &str =
     "    ControlMaster auto\n    ControlPath ~/.ssh/tyba-cm-%C\n    ControlPersist 10m\n";
 
 /// Onde moram os `.pub` das chaves de agente, como o `ssh` os lê no bloco.

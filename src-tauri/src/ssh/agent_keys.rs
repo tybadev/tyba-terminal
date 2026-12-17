@@ -108,6 +108,7 @@ fn resolve_socket(ssh_g: &str, home: &Path, login_sock: Option<&str>) -> Option<
 /// Regra 28. Só `ssh-add -L`: lista as públicas, nunca pede assinatura.
 pub fn list(alias: Option<&str>) -> Result<AgentKeyListing, AppError> {
     let alias = alias.unwrap_or(PROBE_ALIAS);
+    let started = Instant::now();
     let g = crate::ssh::command::std_command()
         .args(["-G", "--", alias])
         .stdin(Stdio::null())
@@ -115,20 +116,58 @@ pub fn list(alias: Option<&str>) -> Result<AgentKeyListing, AppError> {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    list_from_ssh_g(&g)
+    crate::diag!(
+        "ssh",
+        "{alias}: agente: ssh -G em {} ms",
+        crate::diag::ms(started)
+    );
+    list_from_ssh_g(&g, alias)
 }
 
 /// A mesma listagem a partir de um `ssh -G` já rodado (o teste de conexão roda
-/// o seu com `-F` próprio).
-pub(crate) fn list_from_ssh_g(g: &str) -> Result<AgentKeyListing, AppError> {
+/// o seu com `-F` próprio). `alias` só vai para o log de diagnóstico.
+pub(crate) fn list_from_ssh_g(g: &str, alias: &str) -> Result<AgentKeyListing, AppError> {
     let home = crate::ssh::home_dir().unwrap_or_default();
     let login = crate::shell_path::login_env().ssh_auth_sock;
-    list_from_socket(resolve_socket(g, &home, login.as_deref()).as_deref())
+    let started = Instant::now();
+    let result = list_from_socket(resolve_socket(g, &home, login.as_deref()).as_deref());
+    crate::diag!(
+        "ssh",
+        "{alias}: agente via {}: {} ({} ms)",
+        socket_source(g, login.is_some()),
+        match &result {
+            Ok(l) if l.socket.is_none() => "sem agente".to_string(),
+            Ok(l) => format!("respondeu, {} chave(s)", l.keys.len()),
+            Err(e) if e.params.get("detail").map(String::as_str) == Some(NO_ANSWER) =>
+                "prazo estourado".to_string(),
+            Err(_) => "inalcançável".to_string(),
+        },
+        crate::diag::ms(started)
+    );
+    result
+}
+
+/// De onde veio o socket que [`resolve_socket`] escolheu — só o tipo, nunca o
+/// caminho (que tem o nome do usuário).
+fn socket_source(ssh_g: &str, login_sock: bool) -> &'static str {
+    let configured = ssh_g
+        .lines()
+        .find_map(|l| l.strip_prefix("identityagent "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "none");
+    match configured {
+        Some(v) if v != "SSH_AUTH_SOCK" && v != "$SSH_AUTH_SOCK" => "IdentityAgent do ssh -G",
+        _ if login_sock => "SSH_AUTH_SOCK do env de login",
+        _ if cfg!(windows) => "pipe padrão do Windows",
+        _ => "nenhum socket",
+    }
 }
 
 fn unreachable(detail: impl Into<String>) -> AppError {
     AppError::new("ssh.agent_unreachable").with("detail", detail)
 }
+
+const NO_ANSWER: &str = "ssh-add não respondeu";
 
 /// O agente do OpenSSH do Windows: um pipe com nome fixo, sem `SSH_AUTH_SOCK`.
 const WINDOWS_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
@@ -188,7 +227,7 @@ fn query_agent(socket: Option<&str>) -> Result<AgentKeyListing, AppError> {
     let out = reader.join().unwrap_or_default();
     let err = err_reader.join().unwrap_or_default();
     let Some(status) = status else {
-        return Err(unreachable("ssh-add não respondeu"));
+        return Err(unreachable(NO_ANSWER));
     };
     let listing = AgentKeyListing {
         socket: Some(socket.unwrap_or(WINDOWS_AGENT_PIPE).to_string()),

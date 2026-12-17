@@ -51,10 +51,27 @@ impl ConnectGate {
     ) -> Result<Ticket, InFlight> {
         let mut slots = self.slots.lock();
         match slots.get(host_id) {
-            Some(Slot::Starting) => return Err(InFlight::Starting),
-            Some(Slot::Opened(id)) if still_connecting(*id) => return Err(InFlight::Session(*id)),
+            Some(Slot::Starting) => {
+                crate::diag!(
+                    "ssh",
+                    "portão host {host_id}: recusado, pedido anterior começando"
+                );
+                return Err(InFlight::Starting);
+            }
+            Some(Slot::Opened(id)) if still_connecting(*id) => {
+                crate::diag!(
+                    "ssh",
+                    "portão host {host_id}: recusado, sessão {id} ainda conectando"
+                );
+                return Err(InFlight::Session(*id));
+            }
             _ => {}
         }
+        crate::diag!(
+            "ssh",
+            "portão host {host_id}: entrou às {}",
+            chrono::Utc::now().format("%H:%M:%S%.3f")
+        );
         slots.insert(host_id.to_string(), Slot::Starting);
         Ok(Ticket {
             gate: Arc::clone(self),
@@ -74,6 +91,12 @@ pub struct Ticket {
 impl Ticket {
     /// A sessão nasceu: o Host segue em voo enquanto ela estiver conectando.
     pub fn opened(mut self, id: SessionId) {
+        crate::diag!(
+            "ssh",
+            "portão host {}: sessão {id} aberta às {}, segue em voo até logar",
+            self.host_id,
+            chrono::Utc::now().format("%H:%M:%S%.3f")
+        );
         self.gate
             .slots
             .lock()
