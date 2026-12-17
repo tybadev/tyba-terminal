@@ -39,6 +39,13 @@ export function errorCode(err: unknown): string | null {
   return typeof parsed === "string" ? null : parsed.code;
 }
 
+/** Tamanho do detalhe de um erro (o `params.detail` de um erro do core, ou o
+ * texto solto), para o log de diagnóstico, que nunca grava o texto. */
+export function errorDetailLength(err: unknown): number {
+  const parsed = coerce(err);
+  return typeof parsed === "string" ? parsed.length : (parsed.params.detail ?? "").length;
+}
+
 export function translateError(err: unknown, t: Translate): string {
   const value = coerce(err);
   if (typeof value === "string") return value;

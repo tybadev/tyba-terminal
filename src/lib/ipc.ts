@@ -10,18 +10,22 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { MenuSpec } from "./appMenu";
 import type { QueueState } from "./promptQueue";
 import type { ProfileRef } from "./accountProfile";
+import { errorCode, errorDetailLength } from "./errors";
 
 // Modo diagnóstico: com ele ligado, o command que falha vai também ao log do
-// core (`diagnostic_ipc_error`), que o redige antes de gravar. Desligado, o
-// `invoke` é o de sempre.
+// core (`diagnostic_ipc_error`) — só o nome, o `code` do erro e o tamanho do
+// detalhe, nunca o texto. Desligado, o `invoke` é o de sempre.
 let reportIpcErrors = false;
 
 function invoke<T>(...args: Parameters<typeof rawInvoke>): Promise<T> {
   const call = rawInvoke<T>(...args);
   if (!reportIpcErrors) return call;
   return call.catch((e: unknown) => {
-    const error = typeof e === "string" ? e : JSON.stringify(e);
-    void rawInvoke("diagnostic_ipc_error", { command: args[0], error }).catch(() => {});
+    void rawInvoke("diagnostic_ipc_error", {
+      command: args[0],
+      code: errorCode(e),
+      detailLen: errorDetailLength(e),
+    }).catch(() => {});
     throw e;
   });
 }

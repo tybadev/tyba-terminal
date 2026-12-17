@@ -13074,16 +13074,22 @@ async fn diagnostic_reveal_logs() -> Result<(), String> {
     if target.is_file() {
         tauri_plugin_opener::reveal_item_in_dir(target).map_err(|e| e.to_string())
     } else {
-        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        diag::create_log_dir(&target).map_err(|e| e.to_string())?;
         tauri_plugin_opener::open_path(target, None::<&str>).map_err(|e| e.to_string())
     }
 }
 
 /// Um command que o webview viu falhar, para o log de diagnóstico. O front só
-/// chama com o modo ligado; o texto passa pela redação como toda linha.
+/// chama com o modo ligado. Nunca o texto do erro (um stderr de hook pode
+/// levar segredo sem padrão conhecido): só o `code` do [`AppError`], se tem,
+/// e o tamanho do detalhe.
 #[tauri::command]
-async fn diagnostic_ipc_error(command: String, error: String) {
-    crate::diag!("ipc", "{command} falhou: {error}");
+async fn diagnostic_ipc_error(command: String, code: Option<String>, detail_len: usize) {
+    crate::diag!(
+        "ipc",
+        "{command} falhou: code={} detalhe={detail_len} caracteres (não gravado)",
+        code.as_deref().unwrap_or("-")
+    );
 }
 
 /// "Abrir no editor" do `.md` da nota: a aba de editor de uma sessão local

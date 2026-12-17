@@ -2445,9 +2445,10 @@ impl PtyPool {
     }
 
     /// O [`Self::spawn_inner_unlogged`] com o que entrou e o que saiu no log
-    /// de diagnóstico. Nunca o env; o argv inteiro só do `ssh` (é o que se
-    /// depura em campo) — de agente/shell, o programa e quantos argumentos, já
-    /// que o argv de um agente pode levar o prompt.
+    /// de diagnóstico. Nunca o env; do `ssh`, opções e destino (é o que se
+    /// depura em campo), com o comando remoto trocado pelo tamanho dele — de
+    /// agente/shell, o programa e quantos argumentos, já que o argv de um
+    /// agente pode levar o prompt.
     #[allow(clippy::too_many_arguments)]
     fn spawn_inner<R: Runtime>(
         &self,
@@ -2467,7 +2468,7 @@ impl PtyPool {
         if crate::diag::enabled() {
             let argv = cmd.get_argv();
             let shown = if matches!(kind, SessionKind::Ssh { .. }) {
-                format!("{argv:?}")
+                crate::diag::ssh_argv_for_log(argv)
             } else {
                 format!("{:?} +{} args", argv.first(), argv.len().saturating_sub(1))
             };
