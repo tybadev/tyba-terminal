@@ -229,6 +229,36 @@ pub fn ssh_argv_for_log(argv: &[OsString]) -> String {
     format!("{shown:?}")
 }
 
+/// Teto de um trecho de saída (stderr do `ssh`) dentro de uma linha.
+pub const MAX_SNIPPET_CHARS: usize = 500;
+
+/// Um trecho de saída para o log: redigido ANTES do corte (cortar primeiro
+/// poderia deixar metade de um segredo que a redação não reconhece mais),
+/// sem espaço nas pontas e cortado em [`MAX_SNIPPET_CHARS`].
+pub fn snippet(text: &str) -> String {
+    let redacted = crate::session::redact::redact(text.trim());
+    let mut out: String = redacted.chars().take(MAX_SNIPPET_CHARS).collect();
+    if redacted.chars().count() > MAX_SNIPPET_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+/// `arg` com a pasta pessoal trocada por `~`: o caminho (do `-F` no `%TEMP%`
+/// do Windows, de um `ssh` instalado no home) não leva o nome do usuário.
+pub fn tilde(arg: &std::ffi::OsStr, home: Option<&Path>) -> OsString {
+    let text = arg.to_string_lossy();
+    match home.map(|h| h.to_string_lossy()).filter(|h| !h.is_empty()) {
+        Some(h) => text.replace(h.as_ref(), "~").into(),
+        None => text.into_owned().into(),
+    }
+}
+
+/// Milissegundos desde `started`, para as linhas de duração.
+pub fn ms(started: std::time::Instant) -> u128 {
+    started.elapsed().as_millis()
+}
+
 static GLOBAL: DiagLog = DiagLog::new(MAX_FILE_BYTES);
 
 pub fn global() -> &'static DiagLog {
@@ -269,6 +299,37 @@ macro_rules! diag {
             $crate::diag::log($target, &format!($($arg)*));
         }
     };
+}
+
+/// O log global ligado num tempdir, enquanto o valor viver. Um por vez (os
+/// testes rodam em paralelo e o log é um só); ao sair, desliga.
+#[cfg(test)]
+pub(crate) struct TestCapture {
+    dir: tempfile::TempDir,
+    _turn: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestCapture {
+    pub(crate) fn start() -> Self {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock();
+        let dir = tempfile::tempdir().unwrap();
+        GLOBAL.set_dir(dir.path().to_path_buf());
+        GLOBAL.set_enabled(true);
+        Self { dir, _turn: turn }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        fs::read_to_string(self.dir.path().join(FILE_NAME)).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCapture {
+    fn drop(&mut self) {
+        GLOBAL.set_enabled(false);
+    }
 }
 
 #[cfg(test)]
@@ -444,6 +505,34 @@ mod tests {
             ssh_argv_for_log(&argv),
             r#"["ssh", "-p", "22", "host", "<comando remoto: 6 bytes>"]"#
         );
+    }
+
+    #[test]
+    fn tilde_hides_the_home_folder() {
+        let home = Path::new("/home/fulano");
+        assert_eq!(
+            tilde(
+                std::ffi::OsStr::new("/home/fulano/.local/bin/ssh"),
+                Some(home)
+            ),
+            OsString::from("~/.local/bin/ssh")
+        );
+        assert_eq!(
+            tilde(std::ffi::OsStr::new("/usr/bin/ssh"), None),
+            OsString::from("/usr/bin/ssh")
+        );
+    }
+
+    #[test]
+    fn snippet_redacts_before_cutting() {
+        // O segredo atravessa o corte: cortado antes, sobraria um pedaço
+        // curto demais para a redação reconhecer.
+        let sk = fake_sk();
+        let text = format!("{} {sk}", "x".repeat(MAX_SNIPPET_CHARS - 10));
+        let out = snippet(&text);
+        assert!(!out.contains("sk-FAKE"), "{out}");
+        assert!(out.ends_with('…'), "{out}");
+        assert!(out.chars().count() <= MAX_SNIPPET_CHARS + 1);
     }
 
     #[test]

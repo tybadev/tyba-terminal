@@ -113,6 +113,7 @@ pub fn orphans(listed: &[String], install_id: &str, known: &HashSet<Uuid>) -> Ve
 }
 
 pub fn probe(alias: &str, name: &str) -> Probe {
+    let started = std::time::Instant::now();
     let status = crate::ssh::command::std_command()
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias])
         .arg(has_session_command(name))
@@ -120,10 +121,17 @@ pub fn probe(alias: &str, name: &str) -> Probe {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    match status {
+    let code = status.as_ref().ok().and_then(|s| s.code());
+    let probe = match status {
         Ok(s) => interpret_has_session(s.code()),
         Err(_) => Probe::Unknown,
-    }
+    };
+    crate::diag!(
+        "ssh",
+        "{alias}: tmux has-session: saída={code:?} -> {probe:?} em {} ms",
+        crate::diag::ms(started)
+    );
+    probe
 }
 
 pub fn kill_remote(alias: &str, name: &str) -> std::io::Result<std::process::ExitStatus> {

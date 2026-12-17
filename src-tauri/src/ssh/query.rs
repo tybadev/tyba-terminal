@@ -284,14 +284,21 @@ impl HostQuery {
             return Ok(Arc::clone(cached));
         }
         let fs = self.fs()?;
+        let started = std::time::Instant::now();
         // `head -c` no SERVIDOR: leitura limitada na origem, não depois de já
         // ter atravessado a conexão.
         let script = format!(
             "IFS=:; for d in $PATH; do ls -1 \"$d\" 2>/dev/null; done | head -c {MAX_COMMAND_BYTES}"
         );
-        let out = fs
-            .exec(&["sh", "-c", &script])
-            .map_err(|e| AppError::new("ssh.query_failed").with("detail", e.message()))?;
+        let out = fs.exec(&["sh", "-c", &script]);
+        crate::diag!(
+            "ssh",
+            "{}: nomes de comando: {} em {} ms",
+            self.alias,
+            exec_for_log(&out),
+            crate::diag::ms(started)
+        );
+        let out = out.map_err(|e| AppError::new("ssh.query_failed").with("detail", e.message()))?;
         // `ssh` que caiu (255) ou servidor que recusou não é "nenhum comando":
         // gravar a saída vazia envenenaria o cache pela vida da conexão.
         if !out.ok() {
@@ -311,13 +318,27 @@ impl HostQuery {
         &self,
         script: &str,
     ) -> Result<crate::files::remote::fs::ExecOutput, AppError> {
-        self.fs()?
-            .exec_bounded(
-                &["sh", "-c", script],
-                crate::services::remote::MAX_BYTES + 4096,
-                std::time::Duration::from_secs(10),
-            )
-            .map_err(|e| AppError::new("ssh.query_failed").with("detail", e.message()))
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let fs = self.fs()?;
+        let started = std::time::Instant::now();
+        let out = fs.exec_bounded(
+            &["sh", "-c", script],
+            crate::services::remote::MAX_BYTES + 4096,
+            TIMEOUT,
+        );
+        crate::diag!(
+            "ssh",
+            "{}: script: {} em {} ms; timeout: {}",
+            self.alias,
+            exec_for_log(&out),
+            crate::diag::ms(started),
+            if out.is_err() && started.elapsed() >= TIMEOUT {
+                "sim"
+            } else {
+                "não"
+            }
+        );
+        out.map_err(|e| AppError::new("ssh.query_failed").with("detail", e.message()))
     }
 
     /// O que o canal precisa saber do servidor ANTES de a sessão subir: o shell
@@ -337,9 +358,25 @@ impl HostQuery {
         if let Some(cached) = self.probe.lock().as_ref() {
             return Ok(cached.clone());
         }
-        let fs = self.fs()?;
-        let detected = fs
-            .exec(&["sh", "-c", PROBE_SCRIPT])
+        let started = std::time::Instant::now();
+        let fs = self.fs().inspect_err(|e| {
+            crate::diag!(
+                "ssh",
+                "{}: sonda: sem canal ({}) em {} ms",
+                self.alias,
+                e.code,
+                crate::diag::ms(started)
+            );
+        })?;
+        let out = fs.exec(&["sh", "-c", PROBE_SCRIPT]);
+        crate::diag!(
+            "ssh",
+            "{}: sonda: {} em {} ms",
+            self.alias,
+            exec_for_log(&out),
+            crate::diag::ms(started)
+        );
+        let detected = out
             .ok()
             .filter(|out| out.ok())
             .map(|out| HostProbe::parse(&out.stdout))
@@ -378,6 +415,18 @@ impl HostQuery {
         let fs = (self.connect)(&self.alias)?;
         *slot = Some(Arc::clone(&fs));
         Ok(fs)
+    }
+}
+
+/// O resultado de um `exec` para o log: código de saída e tamanho do stdout,
+/// ou o erro. O stdout em si nunca: é texto do servidor (`$SHELL`, nomes de
+/// binário, portas).
+fn exec_for_log(
+    out: &crate::files::remote::fs::RemoteResult<crate::files::remote::fs::ExecOutput>,
+) -> String {
+    match out {
+        Ok(o) => format!("saída={} stdout={} bytes", o.code, o.stdout.len()),
+        Err(e) => format!("erro: {}", e.message()),
     }
 }
 
@@ -659,6 +708,30 @@ mod tests {
             chamadas,
             "uma vez por conexão: a segunda pergunta sai do cache"
         );
+    }
+
+    /// Modo diagnóstico: da sonda e da lista de comandos vão código de saída,
+    /// tamanho e duração; o stdout do servidor nunca.
+    #[test]
+    fn diagnostico_grava_a_sonda_sem_o_stdout() {
+        let fs = Arc::new(FakeRemote::default());
+        fs.reply(PROBE_SCRIPT, 0, b"/bin/shell-marcador-sintetico\ntmux");
+        fs.reply("for d in $PATH", 0, b"binario-marcador-sintetico\n");
+        let q = query(Arc::clone(&fs), Arc::new(FakeClock(Mutex::new(0))));
+        let capture = crate::diag::TestCapture::start();
+        q.host_probe().unwrap();
+        q.command_names().unwrap();
+        let log = capture.text();
+        drop(capture);
+        assert!(
+            log.contains("[ssh] vps: sonda: saída=0 stdout=34 bytes em "),
+            "{log}"
+        );
+        assert!(
+            log.contains("[ssh] vps: nomes de comando: saída=0 stdout=27 bytes em "),
+            "{log}"
+        );
+        assert!(!log.contains("marcador-sintetico"), "{log}");
     }
 
     /// Falha não vira cache: o `ssh` que caiu (255, saída vazia) não pode

@@ -196,6 +196,7 @@ pub fn added_risky_tunnel<'a>(prev: &[Tunnel], next: &'a [Tunnel]) -> Option<&'a
 }
 
 pub fn control_master_available() -> bool {
+    crate::diag!("ssh", "túnel: ControlMaster disponível: {}", cfg!(unix));
     cfg!(unix)
 }
 
@@ -212,7 +213,9 @@ fn control(alias: &str, op: &str, t: &Tunnel) -> Result<std::process::Output, Ap
 
 pub fn open_on_master(alias: &str, t: &Tunnel) -> Result<(), AppError> {
     crate::ssh::command::require_session_if_password(alias)?;
+    let started = std::time::Instant::now();
     let out = control(alias, "forward", t)?;
+    log_control(alias, "forward", t, &out, started);
     if out.status.success() {
         return Ok(());
     }
@@ -222,8 +225,28 @@ pub fn open_on_master(alias: &str, t: &Tunnel) -> Result<(), AppError> {
 }
 
 pub fn close_on_master(alias: &str, t: &Tunnel) -> Result<(), AppError> {
-    control(alias, "cancel", t)?;
+    let started = std::time::Instant::now();
+    let out = control(alias, "cancel", t)?;
+    log_control(alias, "cancel", t, &out, started);
     Ok(())
+}
+
+fn log_control(
+    alias: &str,
+    op: &str,
+    t: &Tunnel,
+    out: &std::process::Output,
+    started: std::time::Instant,
+) {
+    crate::diag!(
+        "ssh",
+        "{alias}: túnel -O {op} {:?} porta {}: saída={:?} em {} ms; stderr: {}",
+        t.kind,
+        t.listen_port,
+        out.status.code(),
+        crate::diag::ms(started),
+        crate::diag::snippet(&String::from_utf8_lossy(&out.stderr))
+    );
 }
 
 pub fn local_port_free(t: &Tunnel) -> bool {

@@ -278,7 +278,21 @@ impl IntegrationPlan {
     /// uma sonda e anunciar com outra deixaria o pane dizer de um Host o que
     /// vale de outro momento dele.
     pub fn from_probe(enabled: bool, probe: query::HostProbe) -> Self {
-        Self::decide(enabled, probe.shell, probe.persistence)
+        let plan = Self::decide(enabled, probe.shell, probe.persistence);
+        // O shell vai só pela variante: o nome vem do `$SHELL` do servidor.
+        crate::diag!(
+            "ssh",
+            "plano pela sonda: integração ligada={enabled}, shell {}, {:?} -> {:?} ({:?})",
+            match &plan.shell {
+                remote_rc::RemoteShell::Bash => "bash",
+                remote_rc::RemoteShell::Zsh => "zsh",
+                remote_rc::RemoteShell::Unsupported(_) => "não suportado/desconhecido",
+            },
+            plan.integration.persistence,
+            plan.integration.state,
+            plan.integration.reason
+        );
+        plan
     }
 
     /// O canal com o servidor nem abriu: sessão comum, e o motivo é a conexão

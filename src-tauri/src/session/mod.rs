@@ -1501,6 +1501,7 @@ impl SessionManager {
         }
         cmd.arg("--");
         cmd.arg(alias);
+        crate::ssh::command::diag_pty_options(alias);
         // Nonce novo a cada spawn: um marco que sobrou de outro Cano (num log,
         // num scrollback impresso) não conclui o login deste.
         let nonce = Uuid::new_v4().simple().to_string();
