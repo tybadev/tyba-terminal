@@ -130,18 +130,41 @@ fn unreachable(detail: impl Into<String>) -> AppError {
     AppError::new("ssh.agent_unreachable").with("detail", detail)
 }
 
+/// O agente do OpenSSH do Windows: um pipe com nome fixo, sem `SSH_AUTH_SOCK`.
+const WINDOWS_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+
+/// As digitais que o agente do alias tem. `None` quando não deu para perguntar
+/// (agente inalcançável): quem decide trata como "não sei".
+pub(crate) fn fingerprints(alias: &str) -> Option<Vec<String>> {
+    list(Some(alias))
+        .ok()
+        .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
+}
+
 fn list_from_socket(socket: Option<&str>) -> Result<AgentKeyListing, AppError> {
     // Sem agente não é falha: o front tem um estado próprio para `socket: None`.
     // `agent_unreachable` fica para quando há socket e o ssh-add não fala com ele.
+    // No Windows o agente vive no pipe padrão, que o `ssh-add` acha sozinho.
     let Some(socket) = socket else {
+        if cfg!(windows) {
+            return query_agent(None);
+        }
         return Ok(AgentKeyListing {
             socket: None,
             keys: Vec::new(),
         });
     };
-    let mut child = crate::ssh::command::ssh_add_command()
-        .arg("-L")
-        .env("SSH_AUTH_SOCK", socket)
+    query_agent(Some(socket))
+}
+
+/// `ssh-add -L` no socket dado; `None` deixa o `ssh-add` achar o agente.
+fn query_agent(socket: Option<&str>) -> Result<AgentKeyListing, AppError> {
+    let mut cmd = crate::ssh::command::ssh_add_command();
+    cmd.arg("-L");
+    if let Some(socket) = socket {
+        cmd.env("SSH_AUTH_SOCK", socket);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -168,7 +191,7 @@ fn list_from_socket(socket: Option<&str>) -> Result<AgentKeyListing, AppError> {
         return Err(unreachable("ssh-add não respondeu"));
     };
     let listing = AgentKeyListing {
-        socket: Some(socket.to_string()),
+        socket: Some(socket.unwrap_or(WINDOWS_AGENT_PIPE).to_string()),
         keys: parse_listing(&String::from_utf8_lossy(&out)),
     };
     // `ssh-add -L` sai 1 para agente sem chave e 2 para agente inalcançável.
@@ -180,7 +203,7 @@ fn list_from_socket(socket: Option<&str>) -> Result<AgentKeyListing, AppError> {
     }
 }
 
-fn wait_with_deadline(child: &mut Child, deadline: Duration) -> Option<ExitStatus> {
+pub(crate) fn wait_with_deadline(child: &mut Child, deadline: Duration) -> Option<ExitStatus> {
     let until = Instant::now() + deadline;
     loop {
         match child.try_wait() {

@@ -3248,6 +3248,8 @@ const resources = {
         "Não foi possível ler as chaves do agente SSH: {{detail}}",
       "error.ssh.password_needs_session":
         "{{alias}} usa senha: abra uma sessão SSH nesse host antes.",
+      "error.ssh.key_needs_session":
+        "A chave de {{alias}} tem passphrase: abra uma sessão SSH nesse host antes.",
       "error.ssh.field_invalid":
         "O campo {{field}} tem um caractere que o ssh não aceita (quebra de linha ou aspas).",
       broadcastToggle: "Broadcast",
@@ -3507,6 +3509,9 @@ const resources = {
       remotePasswordOpenSsh: "Abrir aba SSH de {{host}}",
       remotePasswordClose: "Fechar",
       remotePasswordFoot: "Com chave ou agente SSH no host, nada disso aparece: a aba conecta direto.",
+      remotePassphraseTitle: "A chave de {{host}} tem passphrase",
+      remotePassphraseText: "O TYBA só fala com o daemon de {{host}} por uma conexão já autenticada, e não lê nem digita passphrase. Entre por uma aba SSH, digite a passphrase lá e abra a sessão de novo.",
+      remotePassphraseFoot: "Com a chave no agente SSH, nada disso aparece: a aba conecta direto.",
       remoteDetach: "Desanexar",
       remoteConnecting: "conectando a {{host}}…",
       remoteInstalling: "instalando o agente do TYBA em {{host}}…",
@@ -7183,6 +7188,8 @@ const resources = {
         "Could not read the SSH agent's keys: {{detail}}",
       "error.ssh.password_needs_session":
         "{{alias}} uses a password: open an SSH session on that host first.",
+      "error.ssh.key_needs_session":
+        "The key for {{alias}} has a passphrase: open an SSH session on that host first.",
       "error.ssh.field_invalid":
         "The {{field}} field has a character ssh does not accept (line break or quote).",
       broadcastToggle: "Broadcast",
@@ -7442,6 +7449,9 @@ const resources = {
       remotePasswordOpenSsh: "Open SSH tab for {{host}}",
       remotePasswordClose: "Close",
       remotePasswordFoot: "With a key or SSH agent on the host, none of this shows up: the tab connects directly.",
+      remotePassphraseTitle: "The key for {{host}} has a passphrase",
+      remotePassphraseText: "TYBA only talks to {{host}}'s daemon over an already authenticated connection, and never reads or types a passphrase. Log in through an SSH tab, type the passphrase there and open the session again.",
+      remotePassphraseFoot: "With the key in the SSH agent, none of this shows up: the tab connects directly.",
       remoteDetach: "Detach",
       remoteConnecting: "connecting to {{host}}…",
       remoteInstalling: "installing the TYBA agent on {{host}}…",

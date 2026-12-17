@@ -4562,7 +4562,7 @@ export default function App() {
   // R2 decisão 8: Host de senha sem conexão aberta. O cartão fica no pane de
   // onde se pediu, até abrir a aba SSH ou fechar; nada pede nem guarda senha.
   const [passwordNote, setPasswordNote] = useState<
-    { sessionId: SessionId; hostId: string } | null
+    { sessionId: SessionId; hostId: string; passphrase: boolean } | null
   >(null);
 
   // Decisão 3: as abas de host que já tinham outro TYBA ao abrir (o core
@@ -4660,8 +4660,13 @@ export default function App() {
         }
         setPasswordNote((prev) => (prev?.hostId === hostId ? null : prev));
       } catch (e) {
-        if (errorCode(e) === "ssh.password_needs_session" && from) {
-          setPasswordNote({ sessionId: from, hostId });
+        const code = errorCode(e);
+        if ((code === "ssh.password_needs_session" || code === "ssh.key_needs_session") && from) {
+          setPasswordNote({
+            sessionId: from,
+            hostId,
+            passphrase: code === "ssh.key_needs_session",
+          });
           return;
         }
         toastError(t("remoteOpenFailed"), translateError(e, t));
@@ -7694,6 +7699,7 @@ export default function App() {
                 <div className="absolute inset-x-0 top-0 z-20">
                   <RemotePasswordNote
                     alias={host.alias}
+                    passphrase={passwordNote.passphrase}
                     onOpenSsh={() => {
                       setPasswordNote(null);
                       void connectToHost(host);

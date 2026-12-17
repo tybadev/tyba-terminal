@@ -984,6 +984,11 @@ fn gc_host(state: &State<'_, AppState>, alias: &str) {
         state.sessions.list().into_iter().map(|s| s.id).collect();
     let alias = alias.to_string();
     std::thread::spawn(move || {
+        // Roda junto do pane que pede a senha ou a passphrase: sem master, o
+        // `tmux ls` em `BatchMode` seria uma recusa a mais no servidor.
+        if crate::ssh::command::require_session_if_password(&alias).is_err() {
+            return;
+        }
         let collected = crate::ssh::tmux::collect_orphans(&alias, &install, &known);
         if !collected.is_empty() {
             eprintln!(
@@ -1024,7 +1029,9 @@ fn end_ssh_session_on_host(state: &State<'_, AppState>, session: &session::Sessi
         for t in &tunnels {
             let _ = crate::ssh::tunnel::close_on_master(&alias, &t.tunnel);
         }
-        let _ = crate::ssh::tmux::kill_remote(&alias, &name);
+        if crate::ssh::command::require_session_if_password(&alias).is_ok() {
+            let _ = crate::ssh::tmux::kill_remote(&alias, &name);
+        }
     });
 }
 
@@ -2123,6 +2130,11 @@ impl session::cano::CanoPorts for AppCanoPorts {
     }
 
     fn probe(&self, (_, alias, name): &Self::Target) -> crate::ssh::tmux::Probe {
+        // Sem master, Host de senha ou de chave trancada não autentica em
+        // `BatchMode`: "não sei", sem gastar uma recusa no servidor.
+        if crate::ssh::command::require_session_if_password(alias).is_err() {
+            return crate::ssh::tmux::Probe::Unknown;
+        }
         let verdict = crate::ssh::tmux::probe(alias, name);
         if verdict == crate::ssh::tmux::Probe::NoTmux {
             eprintln!("{alias}: host sem tmux — sessão sem persistência");
@@ -3175,7 +3187,7 @@ fn notify_hosts_changed(app: &AppHandle) {
 }
 
 /// Derivados do banco: `tyba.conf`, `.pub` das chaves de agente e o registro
-/// de Hosts de senha que as conexões de fundo consultam.
+/// de Hosts de senha e de chave em arquivo que as conexões de fundo consultam.
 fn install_hosts(
     home: Option<&std::path::Path>,
     hosts: &[crate::ssh::Host],
@@ -3186,6 +3198,23 @@ fn install_hosts(
             .filter(|h| h.auth_method == crate::ssh::AuthMethod::Password)
             .map(|h| h.alias.clone()),
     );
+    crate::ssh::command::set_key_files(hosts.iter().filter_map(|h| {
+        let path = h
+            .identity_file
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())?;
+        // `Auto` também: a `identity_file` do próprio Host entra no bloco
+        // (a do `~/.ssh/config` do dono fica fora).
+        matches!(
+            h.auth_method,
+            crate::ssh::AuthMethod::File | crate::ssh::AuthMethod::Auto
+        )
+        .then(|| (h.alias.clone(), std::path::PathBuf::from(path)))
+    }));
+    crate::ssh::command::set_proxy_jumps(hosts.iter().filter_map(|h| {
+        let jump = h.proxy_jump.as_deref().filter(|j| !j.trim().is_empty())?;
+        Some((h.alias.clone(), jump.to_string()))
+    }));
     if let Some(home) = home {
         crate::ssh::config::materialize(home, hosts)?;
     }
