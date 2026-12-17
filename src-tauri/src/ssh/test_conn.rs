@@ -124,7 +124,7 @@ fn run_with(
         crate::diag::ssh_argv_for_log(
             &std::iter::once(cmd.get_program())
                 .chain(cmd.get_args())
-                .map(|a| crate::diag::tilde(a, home))
+                .map(|a| crate::diag::tilde(&crate::diag::tmp(a, tmp_root), home))
                 .collect::<Vec<_>>()
         )
     );
@@ -163,7 +163,11 @@ fn run_with(
         "{}: teste de conexão: saída={code:?} em {} ms; stderr: {}",
         input.alias,
         crate::diag::ms(started),
-        crate::diag::snippet(&without_debug(&stderr))
+        crate::diag::ssh_stderr(
+            &crate::diag::tmp(std::ffi::OsStr::new(&without_debug(&stderr)), tmp_root)
+                .to_string_lossy(),
+            home
+        )
     );
     let finished = Finished {
         success,
@@ -1084,6 +1088,31 @@ mod tests {
             log.contains("vps: teste de conexão: desfecho failed AuthRefused"),
             "{log}"
         );
+        h.assert_clean();
+    }
+
+    /// Chave do servidor trocada: no log, a digital do servidor some e a
+    /// pasta temporária do `-F` (no argv e no stderr) vira `<tmp>`.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostico_esconde_a_digital_do_servidor_e_a_pasta_temporaria() {
+        let h = Harness::new(
+            "echo '@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@' >&2\n\
+             echo 'SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789FakeFp.' >&2\n\
+             echo \"Offending ED25519 key in $(dirname \"$2\")/known_hosts:7\" >&2\n\
+             echo 'Host key for 192.0.2.10 has changed and you have requested strict checking.' >&2\n\
+             exit 255",
+        );
+        let capture = crate::diag::TestCapture::start();
+        h.run(&form(AuthMethod::Auto), Duration::from_secs(10));
+        let log = capture.text();
+        drop(capture);
+        let tmp = h.tmp_root.path().to_string_lossy().into_owned();
+        assert!(!log.contains(&tmp), "{log}");
+        assert!(log.contains("\"<tmp>/tyba-test-"), "{log}");
+        assert!(log.contains("key in <tmp>/tyba-test-"), "{log}");
+        assert!(!log.contains("AbCdEf"), "{log}");
+        assert!(log.contains("SHA256:…"), "{log}");
         h.assert_clean();
     }
 

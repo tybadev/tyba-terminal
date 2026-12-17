@@ -254,6 +254,34 @@ pub fn tilde(arg: &std::ffi::OsStr, home: Option<&Path>) -> OsString {
     }
 }
 
+/// `arg` com a pasta temporária do teste de conexão (`tmp_root`, onde mora o
+/// `-F`) trocada por `<tmp>`. No Windows o `%TEMP%` pode vir em nome curto
+/// 8.3 (`C:\Users\ALICE~1\…`), que o [`tilde`] não pega.
+pub fn tmp(arg: &std::ffi::OsStr, tmp_root: &Path) -> OsString {
+    let text = arg.to_string_lossy();
+    let root = tmp_root.to_string_lossy();
+    let root = root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return text.into_owned().into();
+    }
+    text.replace(root, "<tmp>").into()
+}
+
+/// Um stderr do `ssh` para o log: home trocado por `~`, o hash do ControlPath
+/// (`tyba-cm-<%C>`) de volta a `%C` e a digital do servidor (`SHA256:…`)
+/// apagada, e então o [`snippet`].
+pub fn ssh_stderr(text: &str, home: Option<&Path>) -> String {
+    static CONTROL_PATH: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"tyba-cm-[0-9a-f]+").unwrap());
+    static FINGERPRINT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"SHA256:\S+").unwrap());
+    let text = tilde(std::ffi::OsStr::new(text), home);
+    let text = text.to_string_lossy();
+    let text = CONTROL_PATH.replace_all(&text, "tyba-cm-%C");
+    let text = FINGERPRINT.replace_all(&text, "SHA256:…");
+    snippet(&text)
+}
+
 /// Milissegundos desde `started`, para as linhas de duração.
 pub fn ms(started: std::time::Instant) -> u128 {
     started.elapsed().as_millis()
@@ -519,6 +547,58 @@ mod tests {
         );
         assert_eq!(
             tilde(std::ffi::OsStr::new("/usr/bin/ssh"), None),
+            OsString::from("/usr/bin/ssh")
+        );
+    }
+
+    #[test]
+    fn ssh_stderr_hides_the_expanded_control_path() {
+        let home = Path::new("/home/alice");
+        let out = ssh_stderr(
+            "Control socket connect(/home/alice/.ssh/tyba-cm-0a1b2c3d4e5f60718293a4b5c6d7e8f901234567): No such file or directory\n",
+            Some(home),
+        );
+        assert_eq!(
+            out,
+            "Control socket connect(~/.ssh/tyba-cm-%C): No such file or directory"
+        );
+        assert!(!out.contains("alice"), "{out}");
+    }
+
+    #[test]
+    fn ssh_stderr_hides_the_server_fingerprint_and_known_hosts_path() {
+        let home = Path::new("/home/alice");
+        let stderr = "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\n\
+             The fingerprint for the ED25519 key sent by the remote host is\n\
+             SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789FakeFp+/x.\n\
+             Offending ED25519 key in /home/alice/.ssh/known_hosts:7\n\
+             Host key for 192.0.2.10 has changed and you have requested strict checking.";
+        let out = ssh_stderr(stderr, Some(home));
+        assert!(!out.contains("AbCdEf"), "{out}");
+        assert!(out.contains("SHA256:…"), "{out}");
+        assert!(out.contains("in ~/.ssh/known_hosts:7"), "{out}");
+        assert!(!out.contains("alice"), "{out}");
+    }
+
+    #[test]
+    fn tmp_hides_a_short_8_3_temp_folder() {
+        let root = Path::new(r"C:\Users\ALICE~1\AppData\Local\Temp\");
+        let arg =
+            std::ffi::OsStr::new(r"C:\Users\ALICE~1\AppData\Local\Temp\tyba-test-0123\config");
+        assert_eq!(
+            tmp(arg, root),
+            OsString::from(r"<tmp>\tyba-test-0123\config")
+        );
+        let root = Path::new("/tmp/alice-tmp");
+        assert_eq!(
+            tmp(
+                std::ffi::OsStr::new("/tmp/alice-tmp/tyba-test-0123/config"),
+                root
+            ),
+            OsString::from("<tmp>/tyba-test-0123/config")
+        );
+        assert_eq!(
+            tmp(std::ffi::OsStr::new("/usr/bin/ssh"), Path::new("/")),
             OsString::from("/usr/bin/ssh")
         );
     }

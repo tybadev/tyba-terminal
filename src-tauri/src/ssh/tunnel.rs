@@ -245,7 +245,10 @@ fn log_control(
         t.listen_port,
         out.status.code(),
         crate::diag::ms(started),
-        crate::diag::snippet(&String::from_utf8_lossy(&out.stderr))
+        crate::diag::ssh_stderr(
+            &String::from_utf8_lossy(&out.stderr),
+            crate::ssh::home_dir().as_deref()
+        )
     );
 }
 
