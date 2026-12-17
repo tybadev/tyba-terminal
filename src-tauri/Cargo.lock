@@ -5543,6 +5543,7 @@ name = "tyba"
 version = "2.1.2"
 dependencies = [
  "anyhow",
+ "arboard",
  "base64 0.22.1",
  "block2",
  "chrono",
