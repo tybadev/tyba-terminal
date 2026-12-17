@@ -9,8 +9,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use portable_pty::CommandBuilder;
 
 use crate::error::AppError;
@@ -139,26 +140,57 @@ pub fn set_password_aliases(aliases: impl IntoIterator<Item = String>) {
     *password_aliases().write() = aliases.into_iter().collect();
 }
 
-/// Hosts de chave em arquivo, com o caminho da chave: quem abre conexão de
-/// fundo só sabe o alias. Atualizado a cada materialização, como o de senha.
+/// Hosts de chave em arquivo (método `File`, ou `Auto` com `identity_file`
+/// própria), com o caminho da chave: quem abre conexão de fundo só sabe o
+/// alias. Atualizado a cada materialização, como o de senha.
 fn key_files() -> &'static RwLock<HashMap<String, PathBuf>> {
     static FILES: OnceLock<RwLock<HashMap<String, PathBuf>>> = OnceLock::new();
     FILES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-pub fn set_key_files(files: impl IntoIterator<Item = (String, PathBuf)>) {
-    *key_files().write() = files.into_iter().collect();
+/// O `ProxyJump` de cada Host cadastrado, como está no Host.
+fn proxy_jumps() -> &'static RwLock<HashMap<String, String>> {
+    static JUMPS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+    JUMPS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Quanto vale o veredito de `key_locked` de um alias: o bastante para um
+/// agente pendurado não custar o prazo do `ssh-add` a cada conexão de fundo.
+const KEY_LOCKED_TTL: Duration = Duration::from_secs(5);
+
+type LockedCache = Mutex<HashMap<String, (Instant, bool)>>;
+
+fn key_locked_cache() -> &'static LockedCache {
+    static CACHE: OnceLock<LockedCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn set_key_files(files: impl IntoIterator<Item = (String, PathBuf)>) {
+    *key_files().write() = files.into_iter().collect();
+    key_locked_cache().lock().clear();
+}
+
+pub fn set_proxy_jumps(jumps: impl IntoIterator<Item = (String, String)>) {
+    *proxy_jumps().write() = jumps.into_iter().collect();
+}
+
+const PASSWORD_NEEDS_SESSION: &str = "ssh.password_needs_session";
+const KEY_NEEDS_SESSION: &str = "ssh.key_needs_session";
+
+/// `needs_session` devolve o código do erro quando o Host só serve por cima
+/// do master, e `None` quando não precisa dele.
 fn require_session_with(
     alias: &str,
-    needs_session: impl FnOnce() -> bool,
+    needs_session: impl FnOnce() -> Option<&'static str>,
     master_alive: impl FnOnce(&str) -> bool,
 ) -> Result<(), AppError> {
-    if !needs_session() || master_alive(alias) {
+    let Some(code) = needs_session() else {
+        return Ok(());
+    };
+    if master_alive(alias) {
         return Ok(());
     }
-    Err(AppError::new("ssh.password_needs_session").with("alias", alias))
+    Err(AppError::new(code).with("alias", alias))
 }
 
 /// Regra 27: conexão de fundo (SFTP, docker, túnel) não tem onde pedir senha.
@@ -168,23 +200,87 @@ fn require_session_with(
 /// Chave com passphrase fora do agente é o mesmo caso: em `BatchMode` cada
 /// conexão de fundo é uma autenticação recusada, e o servidor conta as
 /// recusas (`PerSourcePenalties` do OpenSSH, fail2ban) até derrubar a do pane
-/// — a única que pediria a passphrase.
+/// — a única que pediria a passphrase. Vale para a chave do Host e para a de
+/// cada salto do `ProxyJump` que é Host cadastrado.
 pub fn require_session_if_password(alias: &str) -> Result<(), AppError> {
-    let is_password = password_aliases().read().contains(alias);
-    let key = key_files().read().get(alias).cloned();
     require_session_with(
         alias,
-        || is_password || key.is_some_and(|path| key_locked(alias, &path)),
+        || {
+            if password_aliases().read().contains(alias) {
+                return Some(PASSWORD_NEEDS_SESSION);
+            }
+            let keys = key_files().read().clone();
+            let jumps = proxy_jumps().read().clone();
+            key_reason(alias, &keys, &jumps, |a, path| {
+                cached_key_locked(key_locked_cache(), a, Instant::now(), || {
+                    key_locked(a, path)
+                })
+            })
+        },
         master_alive,
     )
 }
 
-/// A chave do Host é cifrada e o agente dele não a tem.
+/// `KEY_NEEDS_SESSION` quando a chave do Host, ou a de algum salto, está
+/// trancada.
+fn key_reason(
+    alias: &str,
+    keys: &HashMap<String, PathBuf>,
+    jumps: &HashMap<String, String>,
+    locked: impl Fn(&str, &Path) -> bool,
+) -> Option<&'static str> {
+    jump_chain(alias, jumps)
+        .iter()
+        .any(|a| keys.get(a).is_some_and(|path| locked(a, path)))
+        .then_some(KEY_NEEDS_SESSION)
+}
+
+/// O alias e, em seguida, cada salto do `ProxyJump` (de novo os saltos de
+/// cada salto), sem repetir. `user@host:porta` vira `host`: é pelo nome que o
+/// `ssh` acha o bloco do salto.
+fn jump_chain(alias: &str, jumps: &HashMap<String, String>) -> Vec<String> {
+    let mut chain: Vec<String> = Vec::new();
+    let mut todo = vec![alias.to_string()];
+    while let Some(next) = todo.pop() {
+        if chain.contains(&next) {
+            continue;
+        }
+        if let Some(spec) = jumps.get(&next) {
+            for hop in spec.split(',') {
+                let hop = hop.trim();
+                let hop = hop.rsplit_once('@').map_or(hop, |(_, h)| h);
+                let hop = hop.split_once(':').map_or(hop, |(h, _)| h);
+                if !hop.is_empty() {
+                    todo.push(hop.to_string());
+                }
+            }
+        }
+        chain.push(next);
+    }
+    chain
+}
+
+/// O veredito guardado do alias, se ainda vale em `now`; senão calcula e guarda.
+fn cached_key_locked(
+    cache: &LockedCache,
+    alias: &str,
+    now: Instant,
+    compute: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(&(at, locked)) = cache.lock().get(alias) {
+        if now.saturating_duration_since(at) < KEY_LOCKED_TTL {
+            return locked;
+        }
+    }
+    let locked = compute();
+    cache.lock().insert(alias.to_string(), (now, locked));
+    locked
+}
+
+/// A chave do Host é cifrada e o agente dele, que respondeu, não a tem.
 fn key_locked(alias: &str, path: &Path) -> bool {
     crate::ssh::test_conn::needs_passphrase(&crate::session::expand_home(path), || {
-        crate::ssh::agent_keys::list(Some(alias))
-            .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
-            .unwrap_or_default()
+        crate::ssh::agent_keys::fingerprints(alias)
     })
 }
 
@@ -246,17 +342,18 @@ mod tests {
 
     #[test]
     fn host_de_senha_sem_master_falha_na_hora() {
-        let err = require_session_with("vps-senha", || true, |_| false).unwrap_err();
+        let password = || Some(PASSWORD_NEEDS_SESSION);
+        let err = require_session_with("vps-senha", password, |_| false).unwrap_err();
         assert_eq!(err.code, "ssh.password_needs_session");
         assert_eq!(
             err.params.get("alias").map(String::as_str),
             Some("vps-senha")
         );
-        assert!(require_session_with("vps-senha", || true, |_| true).is_ok());
+        assert!(require_session_with("vps-senha", password, |_| true).is_ok());
         let mut asked = false;
         assert!(require_session_with(
             "vps-chave",
-            || false,
+            || None,
             |_| {
                 asked = true;
                 false
@@ -315,12 +412,15 @@ mod tests {
         let open = synthetic_key(dir.path(), "aberta", "").unwrap();
         let locked_out = |path: &Path, agent: Vec<String>| {
             let path = path.to_path_buf();
-            move || crate::ssh::test_conn::needs_passphrase(&path, move || agent)
+            move || {
+                crate::ssh::test_conn::needs_passphrase(&path, move || Some(agent))
+                    .then_some(KEY_NEEDS_SESSION)
+            }
         };
 
         let err = require_session_with("vps-cifrada", locked_out(&locked, vec![]), |_| false)
             .unwrap_err();
-        assert_eq!(err.code, "ssh.password_needs_session");
+        assert_eq!(err.code, "ssh.key_needs_session");
         assert!(
             require_session_with("vps-cifrada", locked_out(&locked, vec![]), |_| true).is_ok(),
             "com a sessão aberta o master já autenticou"
@@ -374,11 +474,73 @@ mod tests {
         set_key_files(Vec::new());
         assert_eq!(
             locked_err.unwrap_err().code,
-            "ssh.password_needs_session",
+            "ssh.key_needs_session",
             "alias sem master vivo com a chave sintética cifrada, fora de qualquer agente"
         );
         assert!(open_ok.is_ok());
         assert!(require_session_if_password("tyba-test-registro-cifrada").is_ok());
+    }
+
+    /// Chave trancada só no bastion também segura o Host que salta por ele,
+    /// inclusive com `user@` e porta no `ProxyJump`, e em cadeia.
+    #[test]
+    fn chave_trancada_no_salto_do_proxy_jump_pede_sessao() {
+        let keys: HashMap<String, PathBuf> = [
+            ("bastion".to_string(), PathBuf::from("/sintetica/bastion")),
+            ("vps".to_string(), PathBuf::from("/sintetica/vps")),
+        ]
+        .into();
+        let jumps: HashMap<String, String> = [
+            ("vps".to_string(), "deploy@bastion:2222".to_string()),
+            ("interno".to_string(), "fora-do-cadastro, vps".to_string()),
+            ("laco".to_string(), "laco".to_string()),
+        ]
+        .into();
+        let only_bastion = |a: &str, _: &Path| a == "bastion";
+        assert_eq!(
+            key_reason("vps", &keys, &jumps, only_bastion),
+            Some(KEY_NEEDS_SESSION)
+        );
+        assert_eq!(
+            key_reason("interno", &keys, &jumps, only_bastion),
+            Some(KEY_NEEDS_SESSION),
+            "o salto do salto também conta"
+        );
+        assert_eq!(key_reason("bastion", &keys, &jumps, |_, _| false), None);
+        assert_eq!(key_reason("laco", &keys, &jumps, |_, _| true), None);
+        assert_eq!(
+            jump_chain("interno", &jumps),
+            ["interno", "vps", "bastion", "fora-do-cadastro"]
+        );
+    }
+
+    /// O veredito vale `KEY_LOCKED_TTL` por alias; depois disso, recalcula.
+    #[test]
+    fn veredito_da_chave_fica_em_cache_por_pouco_tempo() {
+        let cache = LockedCache::default();
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0);
+        let compute = |v: bool| {
+            calls.set(calls.get() + 1);
+            v
+        };
+        assert!(cached_key_locked(&cache, "vps", t0, || compute(true)));
+        assert!(cached_key_locked(
+            &cache,
+            "vps",
+            t0 + Duration::from_secs(1),
+            || compute(false)
+        ));
+        assert_eq!(calls.get(), 1, "dentro do prazo não consulta de novo");
+        assert!(!cached_key_locked(&cache, "outro", t0, || compute(false)));
+        assert_eq!(calls.get(), 2, "o cache é por alias");
+        assert!(!cached_key_locked(
+            &cache,
+            "vps",
+            t0 + KEY_LOCKED_TTL,
+            || compute(false)
+        ));
+        assert_eq!(calls.get(), 3);
     }
 
     fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

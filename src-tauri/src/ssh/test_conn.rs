@@ -160,9 +160,11 @@ fn run_with(
                 return false;
             };
             needs_passphrase(&crate::session::expand_home(Path::new(path)), || {
-                crate::ssh::agent_keys::list_from_ssh_g(&resolved())
-                    .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
-                    .unwrap_or_default()
+                Some(
+                    crate::ssh::agent_keys::list_from_ssh_g(&resolved())
+                        .map(|l| l.keys.into_iter().map(|k| k.fingerprint).collect())
+                        .unwrap_or_default(),
+                )
             })
         },
     )
@@ -267,41 +269,78 @@ fn elapsed_ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Prazo de cada `ssh-keygen`: a chave é local, mas o caminho pode estar numa
+/// montagem pendurada.
+const KEYGEN_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Regra 25. `-y -P ""` só diz se a chave abre sem passphrase; o que ele
 /// imprime (a pública) é descartado sem ler. O agente só é consultado quando a
-/// chave é cifrada.
+/// chave é cifrada. Caminho que não é arquivo regular (FIFO, diretório) é
+/// recusado antes de rodar o `ssh-keygen`, que travaria lendo dele.
 pub(crate) fn needs_passphrase(
     path: &Path,
-    agent_fingerprints: impl FnOnce() -> Vec<String>,
+    agent_fingerprints: impl FnOnce() -> Option<Vec<String>>,
 ) -> bool {
-    let opens = crate::ssh::command::keygen_command()
-        .args(["-y", "-P", "", "-f"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !matches!(opens, Ok(s) if !s.success()) {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
     }
-    key_fingerprint(path).is_some_and(|fp| !agent_fingerprints().contains(&fp))
+    let opens = run_keygen(&["-y", "-P", "", "-f"], path, false, KEYGEN_DEADLINE);
+    if !matches!(opens, Some((false, _))) {
+        return false;
+    }
+    locked(key_fingerprint(path), agent_fingerprints)
+}
+
+/// Chave cifrada: trancada quando o agente respondeu e não a tem. Agente
+/// inalcançável (`None`) é "não sei" e não tranca. Sem digital (RSA em PEM
+/// antigo, sem `.pub`) não há o que comparar com o agente: trancada.
+fn locked(fingerprint: Option<String>, agent: impl FnOnce() -> Option<Vec<String>>) -> bool {
+    let Some(listed) = agent() else {
+        return false;
+    };
+    match fingerprint {
+        Some(fp) => !listed.contains(&fp),
+        None => true,
+    }
+}
+
+/// `ssh-keygen <args> <path>` com prazo: `Some((sucesso, stdout))`, ou `None`
+/// quando não rodou ou o prazo o matou.
+fn run_keygen(
+    args: &[&str],
+    path: &Path,
+    capture: bool,
+    deadline: Duration,
+) -> Option<(bool, String)> {
+    let mut child = crate::ssh::command::keygen_command()
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let status = crate::ssh::agent_keys::wait_with_deadline(&mut child, deadline)?;
+    // A saída do `-l` é uma linha: cabe no pipe sem ler antes de o processo sair.
+    let mut out = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(64 * 1024).read_to_string(&mut out);
+    }
+    Some((status.success(), out))
 }
 
 /// `ssh-keygen -l` lê a digital da parte pública, que o formato OpenSSH guarda
 /// em claro mesmo na chave cifrada.
 fn key_fingerprint(path: &Path) -> Option<String> {
-    let out = crate::ssh::command::keygen_command()
-        .args(["-l", "-E", "sha256", "-f"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let (success, out) = run_keygen(&["-l", "-E", "sha256", "-f"], path, true, KEYGEN_DEADLINE)?;
+    if !success {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
+    out.split_whitespace()
         .nth(1)
         .filter(|fp| fp.starts_with("SHA256:"))
         .map(str::to_string)
@@ -624,7 +663,7 @@ mod tests {
         };
         let open = keygen(dir.path(), "aberta", "").unwrap();
 
-        assert!(needs_passphrase(&locked, Vec::new));
+        assert!(needs_passphrase(&locked, || Some(Vec::new())));
         assert!(
             !needs_passphrase(&open, || panic!("chave aberta não consulta o agente")),
             "chave sem passphrase não é esse o motivo"
@@ -632,10 +671,100 @@ mod tests {
         let fp = key_fingerprint(&locked).expect("digital da privada cifrada");
         assert!(fp.starts_with("SHA256:"), "{fp}");
         assert!(
-            !needs_passphrase(&locked, || vec![fp.clone()]),
+            !needs_passphrase(&locked, || Some(vec![fp.clone()])),
             "no agente a chave já está destravada: o motivo da recusa é outro"
         );
-        assert!(!needs_passphrase(&dir.path().join("nao-existe"), Vec::new));
+        assert!(!needs_passphrase(&dir.path().join("nao-existe"), || {
+            Some(Vec::new())
+        }));
+        assert!(
+            !needs_passphrase(&locked, || None),
+            "agente inalcançável é \"não sei\": não tranca"
+        );
+    }
+
+    /// Os três estados do agente, e a chave sem digital legível.
+    #[test]
+    fn decisao_da_chave_cifrada_segue_o_agente() {
+        let fp = || Some("SHA256:sintetica".to_string());
+        assert!(locked(fp(), || Some(Vec::new())), "agente sem a chave");
+        assert!(
+            !locked(fp(), || Some(vec!["SHA256:sintetica".into()])),
+            "agente com a chave"
+        );
+        assert!(!locked(fp(), || None), "agente inalcançável: não sei");
+        assert!(
+            locked(None, || Some(vec!["SHA256:outra".into()])),
+            "sem digital não há o que comparar: trancada"
+        );
+        assert!(!locked(None, || None));
+    }
+
+    /// RSA cifrada em PEM antigo, sem `.pub`: o `-l` não lê a digital, e a
+    /// chave conta como trancada.
+    #[cfg(unix)]
+    #[test]
+    fn rsa_pem_cifrada_sem_pub_conta_como_trancada() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem");
+        let Ok(status) = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "rsa",
+                "-b",
+                "2048",
+                "-m",
+                "PEM",
+                "-C",
+                "descartavel",
+            ])
+            .args(["-N", "senha-descartavel-de-teste", "-f"])
+            .arg(&path)
+            .status()
+        else {
+            eprintln!("ssh-keygen ausente: teste pulado");
+            return;
+        };
+        assert!(status.success());
+        std::fs::remove_file(path.with_extension("pub")).unwrap();
+        assert_eq!(key_fingerprint(&path), None);
+        assert!(needs_passphrase(&path, || Some(Vec::new())));
+    }
+
+    /// FIFO no lugar da chave: recusada sem rodar o `ssh-keygen`, e o prazo
+    /// mata o `ssh-keygen` que mesmo assim abrisse uma.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_no_lugar_da_chave_nao_trava() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        assert!(!needs_passphrase(&fifo, || panic!(
+            "FIFO não consulta o agente"
+        )));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        if std::process::Command::new("ssh-keygen")
+            .arg("-?")
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let started = Instant::now();
+        assert_eq!(
+            run_keygen(
+                &["-y", "-P", "", "-f"],
+                &fifo,
+                false,
+                Duration::from_millis(300)
+            ),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
