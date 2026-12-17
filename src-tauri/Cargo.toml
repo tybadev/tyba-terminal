@@ -22,6 +22,9 @@ tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-window-state = "2"
 tauri-plugin-clipboard-manager = "2"
+# Lista de arquivos copiados no Finder/Explorer/Nautilus (`file_list`). Já
+# vem pelo plugin acima, que não expõe a lista; aqui só ganha nome direto.
+arboard = "3"
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
 # Auto-update (F2): só baixa e instala no clique, e só onde `update::install`

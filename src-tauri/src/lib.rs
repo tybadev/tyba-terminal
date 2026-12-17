@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod blocks;
 pub mod boot;
 pub mod cli;
+pub mod clipboard_paste;
 pub mod completion;
 pub mod config;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -8418,6 +8419,13 @@ async fn new_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// O que colar no painel: o texto da área de transferência ou, sem texto, o
+/// caminho de um PNG gravado com a imagem dela ([`clipboard_paste`]).
+#[tauri::command]
+async fn read_clipboard_paste(app: AppHandle) -> Result<clipboard_paste::ClipboardPaste, String> {
+    off_main(app, |app, _| clipboard_paste::read(app)).await?
+}
+
 /// O id do ícone do app em vigor (Configurações → Aparência).
 #[tauri::command]
 fn get_app_icon(state: State<'_, AppState>) -> &'static str {
@@ -16420,6 +16428,16 @@ pub fn run() {
             // `docker logs -f` órfãos de uma execução que não saiu direito
             // (crash, kill, reinício do dev): sem isto se acumulavam.
             std::thread::spawn(docker::logs::reap_orphan_followers);
+            // PNGs colados com mais de 7 dias (ver `clipboard_paste`).
+            if let Ok(dir) = clipboard_paste::paste_dir(app.handle()) {
+                std::thread::spawn(move || {
+                    clipboard_paste::sweep_old(
+                        &dir,
+                        std::time::SystemTime::now(),
+                        clipboard_paste::MAX_AGE,
+                    )
+                });
+            }
             splash::arm_ceiling(app.handle().clone());
             let (opened_store, store_degraded) = open_store(app.handle());
             let store = Arc::new(opened_store);
@@ -16978,6 +16996,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             boot_snapshot,
+            read_clipboard_paste,
             get_app_icon,
             set_app_icon,
             config_warnings,
