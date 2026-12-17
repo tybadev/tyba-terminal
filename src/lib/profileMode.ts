@@ -3,7 +3,7 @@
 // Qual perfil a pasta pega, reabrir o shell, decidir se pergunta: tudo no core.
 
 import type { ProfileRef } from "./accountProfile";
-import type { ProfileMode, Session } from "./ipc";
+import { leafSessions, paneSession, type ProfileMode, type Session, type Workspace } from "./ipc";
 
 export const AUTO_MODE: ProfileMode = { mode: "auto" };
 
@@ -100,6 +100,20 @@ export function tabProfileSession<S extends Pick<Session, "profile" | "profile_m
     }
   }
   return first;
+}
+
+/** A sessão cujo perfil o cartão da lateral mostra: o pane em foco da aba
+ *  ativa — a mesma aba de onde vêm a pasta e a branch do cartão. Outra aba
+ *  com perfil não empresta o dela; sem pane em foco, a primeira folha. */
+export function workspaceProfileSession<S>(
+  w: Pick<Workspace, "tabs" | "active_tab">,
+  byId: { get(id: string): S | undefined },
+): { id: string; session: S } | null {
+  const tab = w.tabs.find((tb) => tb.id === w.active_tab) ?? w.tabs[0];
+  if (!tab?.root) return null;
+  const id = (tab.active_pane ? paneSession(tab.root, tab.active_pane) : null) ?? leafSessions(tab.root)[0];
+  const session = id === undefined ? undefined : byId.get(id);
+  return session ? { id: id!, session } : null;
 }
 
 /** A sessão cujo perfil o menu da aba troca: só o pane em foco (o primeiro

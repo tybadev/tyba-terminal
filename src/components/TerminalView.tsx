@@ -407,7 +407,8 @@ interface Props {
   profileLogin?: { name: string; onBack: () => void } | null;
   /** Perfil na sessão (PerfilNaSessao 10): shell sem integração numa pasta
    * de outro perfil. A faixa oferece reabrir nele ou dispensar. */
-  profileHint?: { name: string; onReopen: () => void; onDismiss: () => void } | null;
+  /** `pinned`: a aba fixada noutro perfil; a ação volta ao Automático. */
+  profileHint?: { name: string; pinned: boolean; onReopen: () => void; onDismiss: () => void } | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -1526,7 +1527,7 @@ export function TerminalView({
         rect={rect}
         tone="cyan"
         message={i18n.t("profileHintNotice", { name: profileHint.name })}
-        actionLabel={i18n.t("profileHintReopen")}
+        actionLabel={i18n.t(profileHint.pinned ? "profileHintBackToAuto" : "profileHintReopen")}
         onAction={profileHint.onReopen}
         dismissLabel={i18n.t("profileHintDismiss")}
         onDismiss={profileHint.onDismiss}

@@ -474,7 +474,7 @@ import {
   type ProfileRef,
 } from "./lib/accountProfile";
 import { loginAccountKey, profileStartDir } from "./lib/accountProfileView";
-import { hintKey, profileHint, sessionProfileView, tabProfileSession } from "./lib/profileMode";
+import { hintKey, profileHint, sessionProfileView, workspaceProfileSession } from "./lib/profileMode";
 import { ProfileChip } from "./components/ProfileChip";
 import {
   SESSION_FILTER_KEYS,
@@ -7199,7 +7199,8 @@ export default function App() {
     const portsChip = chipText(ports);
     // Perfis (P4): a etiqueta do perfil na linha de estado; fixado leva o
     // pino, e fixado num perfil removido diz o que vale (PerfilNaSessao 11).
-    const wsProfileOf = isConfig || isWtView ? null : tabProfileSession([...workspaceSessions], sessionById);
+    // Só o pane em foco da aba ativa, o mesmo da pasta do cartão.
+    const wsProfileOf = isConfig || isWtView ? null : workspaceProfileSession(w, sessionById);
     const wsProfileView = wsProfileOf ? sessionProfileView(wsProfileOf.session, accountProfiles) : null;
     const wsProfile =
       wsProfileView?.kind === "gone" ? (
@@ -7907,6 +7908,7 @@ export default function App() {
               return hint
                 ? {
                     name: hint.name,
+                    pinned: s.profile_mode?.mode === "manual",
                     onReopen: () => void switchSessionProfile(s.id, { mode: "auto" }),
                     onDismiss: () =>
                       setDismissedHints((prev) => new Set(prev).add(hintKey(s.id, cwd))),

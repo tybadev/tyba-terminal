@@ -229,7 +229,9 @@ pub struct CwdProfile {
 
 /// No `EVENT_CWD_CHANGED`, com a cwd do kernel: em Auto com gancho o perfil
 /// efetivo passa a ser o da pasta; sem gancho ele fica, e a pasta vira dica.
-/// Em Manual nada muda.
+/// Em Manual o efetivo fica (o fixado é escolha da pessoa); só a pasta de
+/// outro perfil vira dica, para a faixa oferecer voltar ao Automático. Pasta
+/// sem perfil não pede nada a quem fixou.
 pub fn on_cwd_changed(
     profiles: &[AccountProfile],
     cwd: &Path,
@@ -242,12 +244,18 @@ pub fn on_cwd_changed(
         effective: current.map(str::to_string),
         hint: None,
     };
-    if !auto {
-        return keep;
-    }
     let wanted = resolve_cwd(profiles, cwd, home)
         .profile
         .map(|p| p.id.clone());
+    if !auto {
+        return match wanted {
+            Some(id) if Some(id.as_str()) != current => CwdProfile {
+                hint: Some(ProfileHint::Profile(id)),
+                ..keep
+            },
+            _ => keep,
+        };
+    }
     if follows_cd {
         return CwdProfile {
             effective: wanted,
@@ -529,6 +537,36 @@ mod tests {
         let manual = on_cwd_changed(&ps, &other, &home, false, true, Some("acme"));
         assert_eq!(manual.effective.as_deref(), Some("acme"));
         assert_eq!(manual.hint, None);
+    }
+
+    /// Fixado: o efetivo nunca muda; a pasta de outro perfil vira dica (a
+    /// faixa oferece voltar ao Automático), a do próprio ou sem perfil, não.
+    #[test]
+    fn pinned_session_keeps_its_profile_and_hints_only_another_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = mkdir(&tmp.path().join("home"));
+        let acme = mkdir(&home.join("acme/web"));
+        let pessoal = mkdir(&home.join("pessoal"));
+        let loose = mkdir(&home.join("solto"));
+        let ps = vec![
+            profile("acme", &["~/acme/*"], &[]),
+            profile("pessoal", &["~/pessoal"], &[]),
+        ];
+        for follows_cd in [true, false] {
+            let own = on_cwd_changed(&ps, &acme, &home, false, follows_cd, Some("acme"));
+            assert_eq!(own.effective.as_deref(), Some("acme"));
+            assert_eq!(own.hint, None);
+            let other = on_cwd_changed(&ps, &pessoal, &home, false, follows_cd, Some("acme"));
+            assert_eq!(other.effective.as_deref(), Some("acme"));
+            assert_eq!(other.hint, Some(ProfileHint::Profile("pessoal".into())));
+            let none = on_cwd_changed(&ps, &loose, &home, false, follows_cd, Some("acme"));
+            assert_eq!(none.effective.as_deref(), Some("acme"));
+            assert_eq!(none.hint, None);
+        }
+        // Padrão fixado: a pasta de um perfil também vira dica.
+        let default = on_cwd_changed(&ps, &acme, &home, false, false, None);
+        assert_eq!(default.effective, None);
+        assert_eq!(default.hint, Some(ProfileHint::Profile("acme".into())));
     }
 
     struct FakeHost {
