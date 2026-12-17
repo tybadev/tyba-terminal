@@ -721,9 +721,10 @@ import {
 import { changelogUrl } from "./lib/changelog";
 import { docsUrl, REPO_URL } from "./lib/links";
 import {
+  type ClipboardDelivery,
   flattenPaste,
   openExternalUrl,
-  readClipboardText,
+  readClipboardPaste,
   pasteKeyRoute,
   routePaste,
   sanitizePaste,
@@ -5622,13 +5623,13 @@ export default function App() {
     // O alvo é decidido ANTES de esperar a área de transferência: o foco pode
     // trocar de painel enquanto ela responde.
     const target = activeId;
-    let text = "";
+    let paste: ClipboardDelivery | null = null;
     try {
-      text = await readClipboardText();
+      paste = await readClipboardPaste();
     } catch {
       return;
     }
-    deliverPaste(target, text);
+    if (paste) deliverPaste(target, paste.text, paste.insert);
   }, [activeId, deliverPaste]);
 
   const confirmPaste = useCallback(

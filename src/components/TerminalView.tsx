@@ -34,7 +34,7 @@ import {
 } from "@/components/ui/context-menu";
 import {
   openExternalUrl,
-  readClipboardText,
+  readClipboardPaste,
   writeClipboardText,
 } from "../lib/clipboard";
 import {
@@ -327,7 +327,8 @@ interface Props {
   onBroadcastInput?: (data: string) => boolean;
   onExit?: () => void;
   onFocus?: () => void;
-  onPaste?: (sessionId: SessionId, text: string) => void;
+  /** `insert`: na linha do TYBA entra no cursor (caminho de imagem colada). */
+  onPaste?: (sessionId: SessionId, text: string, insert?: boolean) => void;
   onSearch?: () => void;
   /** `alternate` = vim/htop/less: a tela é do programa, o teclado também. */
   onAltScreen?: (alt: boolean) => void;
@@ -1298,7 +1299,16 @@ export function TerminalView({
       e.stopPropagation();
       if (nativePasteSuppressed()) return;
       const text = e.clipboardData?.getData("text") ?? "";
-      if (text) onPasteRef.current?.(sessionId, text);
+      if (text) {
+        onPasteRef.current?.(sessionId, text);
+        return;
+      }
+      // Sem texto (só imagem): o core lê a imagem e devolve o caminho.
+      void readClipboardPaste()
+        .then((paste) => {
+          if (paste) onPasteRef.current?.(sessionId, paste.text, paste.insert);
+        })
+        .catch(() => {});
     };
     window.addEventListener(RELAYOUT_EVENT, onRelayout);
     window.addEventListener(FONT_SIZE_EVENT, onFontSize);
@@ -1464,9 +1474,9 @@ export function TerminalView({
   };
 
   const pasteFromMenu = () => {
-    void readClipboardText()
-      .then((text) => {
-        if (text) onPasteRef.current?.(sessionId, text);
+    void readClipboardPaste()
+      .then((paste) => {
+        if (paste) onPasteRef.current?.(sessionId, paste.text, paste.insert);
       })
       .catch(() => {});
   };
