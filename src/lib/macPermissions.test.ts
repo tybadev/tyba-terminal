@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { PermissionId, PermissionsReport, PermissionState } from "./ipc";
-import { groupPermissions, inviteRows, newlyGranted, permissionAction, primaryPending } from "./macPermissions";
+import { groupPermissions, inviteRows, newlyGranted, permissionAction } from "./macPermissions";
 
 const report = (states: Partial<Record<PermissionId, PermissionState>>): PermissionsReport => ({
   items: Object.entries(states).map(([id, state]) => ({ id: id as PermissionId, state: state! })),
@@ -36,28 +36,6 @@ describe("groupPermissions", () => {
     const { recommended, whenNeeded } = groupPermissions(report({ notifications: "granted" }));
     expect(recommended).toEqual([{ id: "notifications", state: "granted" }]);
     expect(whenNeeded).toEqual([]);
-  });
-});
-
-describe("primaryPending", () => {
-  test("M1: o acesso ao disco que falta ganha o botão de marca", () => {
-    expect(primaryPending(M1)).toBe("full_disk_access");
-  });
-
-  test("M4: depois do disco, a próxima é Dados de outros apps, mesmo sem leitura", () => {
-    expect(primaryPending({ ...M1, items: M1.items.map((i) => (i.id === "full_disk_access" ? { ...i, state: "granted" } : i)) })).toBe(
-      "app_data",
-    );
-  });
-
-  test("pula a que se pede para pular", () => {
-    expect(primaryPending(M1, "full_disk_access")).toBe("app_data");
-  });
-
-  test("as de Quando precisar nunca ganham", () => {
-    expect(
-      primaryPending(report({ full_disk_access: "granted", notifications: "granted", app_data: "granted", microphone: "denied" })),
-    ).toBeNull();
   });
 });
 

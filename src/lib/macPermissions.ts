@@ -30,14 +30,6 @@ export function groupPermissions(report: PermissionsReport): {
   return { recommended: pick(RECOMMENDED), whenNeeded: pick(WHEN_NEEDED) };
 }
 
-/** A recomendada pendente que vem primeiro: é a que ganha o botão de marca
- *  (M1) e a "Próxima recomendada" (M4). "O macOS não informa" conta como
- *  pendente: o quadro M4 dá o botão de marca a Dados de outros apps. */
-export function primaryPending(report: PermissionsReport, skip?: PermissionId): PermissionId | null {
-  const { recommended } = groupPermissions(report);
-  return recommended.find((i) => i.state !== "granted" && i.id !== skip)?.id ?? null;
-}
-
 export type PermissionAction = "open" | "open_files" | "request";
 
 /** O botão da linha: concedida não tem; "Não pedido" de microfone e de

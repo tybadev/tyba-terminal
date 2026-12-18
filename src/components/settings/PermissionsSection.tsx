@@ -14,7 +14,6 @@ import {
   WifiHigh,
 } from "@phosphor-icons/react";
 
-import { Button } from "@/components/ui/button";
 import {
   permissionsOpen,
   permissionsReopenStale,
@@ -23,20 +22,14 @@ import {
   type PermissionId,
   type PermissionsReport,
 } from "../../lib/ipc";
-import {
-  RECOMMENDED,
-  groupPermissions,
-  newlyGranted,
-  permissionAction,
-  primaryPending,
-  type PermissionItem,
-} from "../../lib/macPermissions";
+import { groupPermissions, newlyGranted, permissionAction, type PermissionItem } from "../../lib/macPermissions";
 import { useRereadEvery } from "../../lib/rereadEvery";
 import { pushToast, toastError } from "../../lib/toast";
 import { useWindowActive } from "../../lib/useWindowActive";
 import { SettingButton, SettingGroup, SettingLine, SettingNote, SettingStatus } from "./rows";
 
-/** Ícone colorido de cada linha (quadro: `.pico`, 30px, glifo branco). */
+/** Ícone colorido de cada permissão no convite da primeira abertura (M3). A
+ *  seção não usa mais: o quadro da 2.2 tirou os blocos de ícone das linhas. */
 export const ICON: Record<PermissionId, { bg: string; glyph: React.ReactNode }> = {
   full_disk_access: { bg: "#8e8e93", glyph: <HardDrive size={16} /> },
   notifications: { bg: "#f0503c", glyph: <Bell size={16} /> },
@@ -55,7 +48,8 @@ const REREAD_MS = 1000;
 const MONO = <span className="font-mono" />;
 
 /**
- * Configurações › Permissões do Mac (quadro PermissoesMac, M1 e M4). O
+ * Configurações › Permissões do Mac (quadro Permissões do Mac 2.2, P1; M4 da
+ * 2.1 na volta dos Ajustes). O
  * estado vem do core (`permissions_status`), lido ao abrir a seção e quando
  * a janela volta ao foco (a volta dos Ajustes do Sistema); aqui só se
  * desenha e se pede para abrir o painel ou mostrar o pedido do macOS.
@@ -63,7 +57,7 @@ const MONO = <span className="font-mono" />;
 export function PermissionsSection() {
   const { t } = useTranslation();
   const [report, setReport] = useState<PermissionsReport | null>(null);
-  // M4: a que acabou de virar "Concedido" e se o contorno ainda está aceso.
+  // M4: a que acabou de virar "Ligado" e se o contorno ainda está aceso.
   const [fresh, setFresh] = useState<PermissionId | null>(null);
   const [lit, setLit] = useState(false);
   const [reopening, setReopening] = useState(false);
@@ -108,9 +102,6 @@ export function PermissionsSection() {
   if (!report) return null;
 
   const { recommended, whenNeeded } = groupPermissions(report);
-  const brand = primaryPending(report);
-  // M4: virou uma recomendada? A próxima que falta sobe para logo abaixo dela.
-  const next = fresh && RECOMMENDED.includes(fresh) ? primaryPending(report, fresh) : null;
 
   const act = (item: PermissionItem) => {
     const action = permissionAction(item);
@@ -148,83 +139,69 @@ export function PermissionsSection() {
           </SettingStatus>
         );
       case "not_asked":
-        return <span className="text-[13px] font-medium whitespace-nowrap text-tyba-text-faint">{t("permNotAsked")}</span>;
+        return (
+          <SettingStatus tone="faint" hollow>
+            {t("permNotAsked")}
+          </SettingStatus>
+        );
       case "unknown":
+        // Quadro: "Sem leitura" sem ponto, 500.
         return <span className="text-[13px] font-medium whitespace-nowrap text-tyba-text-faint">{t("permUnknown")}</span>;
     }
   };
 
-  const button = (item: PermissionItem, isBrand: boolean) => {
+  // "Ligar ↗" abre os Ajustes; sem a seta, é o pedido do próprio macOS.
+  const button = (item: PermissionItem) => {
     const action = permissionAction(item);
     if (!action) return null;
-    const label = t(action === "request" ? "permRequest" : action === "open_files" ? "permOpenFiles" : "permOpen");
-    const arrow = action === "request" ? null : <ArrowUpRight size={14} />;
-    if (isBrand) {
-      return (
-        <Button type="button" size="sm" onClick={() => act(item)}>
-          {label}
-          {arrow}
-        </Button>
-      );
-    }
     return (
       <SettingButton onClick={() => act(item)}>
-        {label}
-        {arrow}
+        {t("permTurnOn")}
+        {action !== "request" && <ArrowUpRight size={16} />}
       </SettingButton>
     );
   };
 
-  const line = (item: PermissionItem, isBrand: boolean, below?: React.ReactNode) => (
-    <SettingLine
-      key={item.id}
-      label={
-        <span className="flex items-center gap-2">
-          <span
-            className="mr-0.5 grid size-[30px] shrink-0 place-items-center rounded-[8px] text-white"
-            style={{ background: ICON[item.id].bg }}
-            aria-hidden
-          >
-            {ICON[item.id].glyph}
-          </span>
-          {t(`perm_${item.id}`)}
-        </span>
-      }
-      hint={<Trans i18nKey={`perm_${item.id}Hint`} components={{ m: MONO }} />}
-      below={below}
-    >
-      {status(item, item.id === fresh)}
-      {button(item, isBrand)}
-    </SettingLine>
-  );
-
   const appDataNote = report.local_signature ? (
-    <div className="mt-2 flex items-start gap-2 text-[12.5px] leading-[18px] text-tyba-amber">
+    <div className="-mt-1 flex items-start gap-2 text-[12.5px] leading-[18px] text-tyba-amber">
       <Warning size={14} className="mt-0.5 shrink-0" />
       <span>{t("permLocalSignature")}</span>
     </div>
   ) : undefined;
 
-  const plain = (item: PermissionItem) =>
-    line(item, item.id === brand, item.id === "app_data" ? appDataNote : undefined);
+  const line = (item: PermissionItem) => (
+    <SettingLine
+      key={item.id}
+      label={t(`perm_${item.id}`)}
+      hint={<Trans i18nKey={`perm_${item.id}Hint`} components={{ m: MONO }} />}
+      below={item.id === "app_data" ? appDataNote : undefined}
+    >
+      {status(item, item.id === fresh)}
+      {button(item)}
+    </SettingLine>
+  );
 
   // M4: a linha que acabou de virar, com o contorno inteiro (nunca barra de um
   // lado só) e, se for o disco, quantos panes abertos ainda rodam sem.
   const freshBlock = (item: PermissionItem) => {
     const stale = item.id === "full_disk_access" ? report.stale_panes.length : 0;
-    const nextItem = next ? recommended.find((i) => i.id === next) : undefined;
     return (
-      <div key={item.id} className="border-b border-[var(--tyba-line)] py-1">
+      // Aceso, o contorno faz as vezes da divisória (quadro `.lit`); apagado,
+      // volta a ser uma linha comum.
+      <div
+        key={item.id}
+        className={`border-b transition-[border-color] duration-700 ${lit ? "border-transparent" : "border-[var(--tyba-line)]"}`}
+      >
         <div
-          className={`-mx-[18px] rounded-[14px] px-[18px] py-1 transition-[background-color,box-shadow] duration-700 [&_[data-setting-row]]:border-b-0 ${
+          className={`-mx-[18px] rounded-[14px] px-[18px] transition-[background-color,box-shadow] duration-700 [&_[data-setting-row]]:border-b-0 ${
             lit
               ? "bg-[color-mix(in_srgb,var(--tyba-green)_7%,transparent)] shadow-[0_0_0_1px_color-mix(in_srgb,var(--tyba-green)_40%,transparent),0_0_30px_2px_color-mix(in_srgb,var(--tyba-green)_14%,transparent)]"
               : ""
           }`}
         >
-          {line(item, false)}
+          {line(item)}
           {stale > 0 && (
-            <div className="mt-0.5 mb-3 flex items-center gap-2.5 rounded-[10px] bg-[color-mix(in_srgb,var(--tyba-text)_4%,transparent)] px-3 py-2.5 text-[12.5px] text-tyba-text-muted">
+            <div className="mb-3 flex items-center gap-2.5 rounded-[10px] bg-[color-mix(in_srgb,var(--tyba-text)_4%,transparent)] px-3 py-2.5 text-[12.5px] text-tyba-text-muted">
               <Info size={15} className="shrink-0" />
               <span className="flex-1">{t("permStalePanes", { count: stale })}</span>
               <SettingButton onClick={reopen} disabled={reopening}>
@@ -234,27 +211,11 @@ export function PermissionsSection() {
             </div>
           )}
         </div>
-        {nextItem && (
-          <>
-            <div className="mt-[18px] text-[12px] tracking-[.02em] text-tyba-text-faint uppercase">
-              {t("permNextRecommended")}
-            </div>
-            <div className="opacity-90 [&_[data-setting-row]]:border-b-0">
-              {line(nextItem, true, nextItem.id === "app_data" ? appDataNote : undefined)}
-            </div>
-          </>
-        )}
       </div>
     );
   };
 
-  const rows = (items: PermissionItem[]) =>
-    items.flatMap((item) => {
-      if (item.id === fresh) return [freshBlock(item)];
-      // A próxima recomendada já foi desenhada embaixo da que virou.
-      if (item.id === next) return [];
-      return [plain(item)];
-    });
+  const rows = (items: PermissionItem[]) => items.map((item) => (item.id === fresh ? freshBlock(item) : line(item)));
 
   return (
     <>

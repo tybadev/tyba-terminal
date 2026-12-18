@@ -10379,16 +10379,16 @@ fn permission_helper_view() -> Option<permissions::helper::HelperView> {
     permissions::helper::view()
 }
 
-/// A janelinha das permissões: "Cancelar", "Ficar aqui", "Voltar ao TYBA".
+/// A janelinha das permissões: "Cancelar"/"Ficar", "Voltar agora"/"Pronto, liguei".
 #[tauri::command]
 fn permission_helper_act(app: AppHandle, action: permissions::helper::HelperAction) {
     permissions::helper::act(&app, action);
 }
 
-/// A janelinha das permissões mediu o cartão.
+/// A janelinha das permissões mediu a altura do cartão (a largura é única).
 #[tauri::command]
-fn permission_helper_fit(app: AppHandle, width: f64, height: f64) {
-    permissions::helper::fit(&app, width, height);
+fn permission_helper_fit(app: AppHandle, height: f64) {
+    permissions::helper::fit(&app, height);
 }
 
 /// A janelinha das permissões: o ícone começou a ser arrastado. Síncrono de
