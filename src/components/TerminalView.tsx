@@ -1299,12 +1299,17 @@ export function TerminalView({
       e.preventDefault();
       e.stopPropagation();
       if (nativePasteSuppressed()) return;
-      const text = e.clipboardData?.getData("text") ?? "";
+      // Arquivo copiado no Finder/Explorer: o sistema põe também o NOME como
+      // texto, e colar esse texto perderia o caminho. Com arquivo na área de
+      // transferência quem decide é o core, igual ao ⌘V do TYBA.
+      const types = Array.from(e.clipboardData?.types ?? []);
+      const hasFiles = types.includes("Files") || types.includes("text/uri-list");
+      const text = hasFiles ? "" : (e.clipboardData?.getData("text") ?? "");
       if (text) {
         onPasteRef.current?.(sessionId, text);
         return;
       }
-      // Sem texto (só imagem): o core lê a imagem e devolve o caminho.
+      // Sem texto (imagem ou arquivo): o core lê e devolve o caminho.
       void readClipboardPaste()
         .then((paste) => {
           if (paste) onPasteRef.current?.(sessionId, paste.text, paste.insert);

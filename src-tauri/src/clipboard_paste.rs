@@ -149,7 +149,13 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     }
     builder
         .create(dir)
-        .map_err(|e| format!("criar {}: {e}", dir.display()))
+        .map_err(|e| format!("criar {}: {e}", dir.display()))?;
+    // `mode` só vale na criação: uma pasta que já existia com outro modo
+    // (versão antiga, `umask`) ficaria aberta. Aperta para 0700 e recusa
+    // symlink ou pasta de outro usuário.
+    #[cfg(unix)]
+    crate::session::verify_private_dir(dir).map_err(|e| format!("pasta {}: {e}", dir.display()))?;
+    Ok(())
 }
 
 /// Lê a área de transferência do sistema e decide. Bloqueia (codificar o
@@ -268,6 +274,31 @@ mod tests {
             let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_paste_dir_that_already_existed_open_is_tightened_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("paste");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        save_png(&dir, &pixel()).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_paste_dir_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("paste");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_png(&link, &pixel()).is_err());
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
     }
 
     #[test]
