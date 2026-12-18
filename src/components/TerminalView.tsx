@@ -34,7 +34,7 @@ import {
 } from "@/components/ui/context-menu";
 import {
   openExternalUrl,
-  readClipboardText,
+  readClipboardPaste,
   writeClipboardText,
 } from "../lib/clipboard";
 import {
@@ -327,7 +327,8 @@ interface Props {
   onBroadcastInput?: (data: string) => boolean;
   onExit?: () => void;
   onFocus?: () => void;
-  onPaste?: (sessionId: SessionId, text: string) => void;
+  /** `insert`: na linha do TYBA entra no cursor (caminho de imagem colada). */
+  onPaste?: (sessionId: SessionId, text: string, insert?: boolean) => void;
   onSearch?: () => void;
   /** `alternate` = vim/htop/less: a tela é do programa, o teclado também. */
   onAltScreen?: (alt: boolean) => void;
@@ -406,7 +407,8 @@ interface Props {
   profileLogin?: { name: string; onBack: () => void } | null;
   /** Perfil na sessão (PerfilNaSessao 10): shell sem integração numa pasta
    * de outro perfil. A faixa oferece reabrir nele ou dispensar. */
-  profileHint?: { name: string; onReopen: () => void; onDismiss: () => void } | null;
+  /** `pinned`: a aba fixada noutro perfil; a ação volta ao Automático. */
+  profileHint?: { name: string; pinned: boolean; onReopen: () => void; onDismiss: () => void } | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -1297,8 +1299,22 @@ export function TerminalView({
       e.preventDefault();
       e.stopPropagation();
       if (nativePasteSuppressed()) return;
-      const text = e.clipboardData?.getData("text") ?? "";
-      if (text) onPasteRef.current?.(sessionId, text);
+      // Arquivo copiado no Finder/Explorer: o sistema põe também o NOME como
+      // texto, e colar esse texto perderia o caminho. Com arquivo na área de
+      // transferência quem decide é o core, igual ao ⌘V do TYBA.
+      const types = Array.from(e.clipboardData?.types ?? []);
+      const hasFiles = types.includes("Files") || types.includes("text/uri-list");
+      const text = hasFiles ? "" : (e.clipboardData?.getData("text") ?? "");
+      if (text) {
+        onPasteRef.current?.(sessionId, text);
+        return;
+      }
+      // Sem texto (imagem ou arquivo): o core lê e devolve o caminho.
+      void readClipboardPaste()
+        .then((paste) => {
+          if (paste) onPasteRef.current?.(sessionId, paste.text, paste.insert);
+        })
+        .catch(() => {});
     };
     window.addEventListener(RELAYOUT_EVENT, onRelayout);
     window.addEventListener(FONT_SIZE_EVENT, onFontSize);
@@ -1464,9 +1480,9 @@ export function TerminalView({
   };
 
   const pasteFromMenu = () => {
-    void readClipboardText()
-      .then((text) => {
-        if (text) onPasteRef.current?.(sessionId, text);
+    void readClipboardPaste()
+      .then((paste) => {
+        if (paste) onPasteRef.current?.(sessionId, paste.text, paste.insert);
       })
       .catch(() => {});
   };
@@ -1516,7 +1532,7 @@ export function TerminalView({
         rect={rect}
         tone="cyan"
         message={i18n.t("profileHintNotice", { name: profileHint.name })}
-        actionLabel={i18n.t("profileHintReopen")}
+        actionLabel={i18n.t(profileHint.pinned ? "profileHintBackToAuto" : "profileHintReopen")}
         onAction={profileHint.onReopen}
         dismissLabel={i18n.t("profileHintDismiss")}
         onDismiss={profileHint.onDismiss}

@@ -352,6 +352,13 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     },
   },
   "profile-hint": { profiles: true, branch: "main", sessions: { [ID.dev]: { profile_hint: { id: "acme" } } } },
+  "profile-hint-pinned": {
+    profiles: true,
+    branch: "main",
+    sessions: {
+      [ID.dev]: { profile: PESSOAL, profile_mode: { mode: "manual", id: "pessoal" }, profile_hint: { id: "acme" } },
+    },
+  },
   "profile-removed": {
     profiles: true,
     branch: "main",

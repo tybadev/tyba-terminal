@@ -474,10 +474,18 @@ export function TabBar({
                 />
               )
             : null;
-        const dot = <TabProfileDot view={profileView} />;
-        const hasDot = Boolean(
+        const showsProfile = Boolean(
           profileView && (profileView.kind === "gone" || ((profileView.kind === "auto" || profileView.kind === "pinned") && profileView.profile)),
         );
+        // Decisão do dono (2026-12-16) acima do quadro: com perfil criado, a
+        // aba de shell local sem perfil mostra o ponto vazio, para achar onde
+        // se troca; ele abre o mesmo menu.
+        const dot = showsProfile ? (
+          <TabProfileDot view={profileView} />
+        ) : (
+          <ProfileDot name={t("profileNone")} color={null} hollow />
+        );
+        const hasDot = showsProfile || Boolean(profileMenu);
         const onHost = onDetach ? hostDaemonSession(tab, byId) : null;
         const button = (
           <button

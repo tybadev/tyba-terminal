@@ -108,6 +108,18 @@ pub enum SessionStatus {
 }
 
 impl SessionStatus {
+    /// O estado para o log de diagnóstico: sem `hint` nem `summary`, que são
+    /// texto do agente.
+    fn diag_label(&self) -> String {
+        match self {
+            SessionStatus::Running => "running".into(),
+            SessionStatus::AwaitingInput { reason, .. } => format!("awaiting_input({reason:?})"),
+            SessionStatus::Idle { .. } => "idle".into(),
+            SessionStatus::Exited { code } => format!("exited({code})"),
+            SessionStatus::Failed { reason } => format!("failed({reason})"),
+        }
+    }
+
     fn redacted(self) -> Self {
         match self {
             SessionStatus::AwaitingInput { hint, reason } => SessionStatus::AwaitingInput {
@@ -1489,6 +1501,7 @@ impl SessionManager {
         }
         cmd.arg("--");
         cmd.arg(alias);
+        crate::ssh::command::diag_pty_options(alias);
         // Nonce novo a cada spawn: um marco que sobrou de outro Cano (num log,
         // num scrollback impresso) não conclui o login deste.
         let nonce = Uuid::new_v4().simple().to_string();
@@ -2160,6 +2173,13 @@ impl SessionManager {
 
     pub fn set_status(&self, app: &AppHandle, id: SessionId, status: SessionStatus) {
         if let Some((prev, session)) = self.apply_status(id, status) {
+            crate::diag!(
+                "status",
+                "sessão {id} ({:?}): {} -> {}",
+                session.kind,
+                prev.diag_label(),
+                session.status.diag_label()
+            );
             emit_status(app, &session);
             crate::agent::asking::on_status(app, id, &session.status);
             crate::agent::prompt_queue::on_status(app, id, &prev, &session.status);
@@ -4197,7 +4217,8 @@ pub(crate) mod tests {
     }
 
     /// No `EVENT_CWD_CHANGED`: Automático com gancho troca o perfil efetivo
-    /// (e grava); sem gancho, a pasta vira dica; Manual não muda.
+    /// (e grava); sem gancho, a pasta vira dica; Manual fica no fixado, e só
+    /// a pasta de outro perfil vira dica.
     #[test]
     fn cwd_change_updates_the_effective_profile_or_the_hint() {
         let (manager, tmp) = manager_with_profiles();
@@ -4263,9 +4284,26 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(got.profile_hint, None);
 
+        // Fixado: o efetivo fica e nada se grava; a pasta de outro perfil só
+        // vira dica (a faixa oferece voltar ao Automático).
+        let got = manager
+            .apply_cwd_profile(fixed.id, &profiles, &pessoal, home)
+            .unwrap();
+        assert_eq!(id_of(&got).as_deref(), Some("acme"));
+        assert_eq!(
+            got.profile_hint,
+            Some(ProfileHintView::Profile {
+                id: "pessoal".into()
+            })
+        );
         assert!(manager
             .apply_cwd_profile(fixed.id, &profiles, &pessoal, home)
             .is_none());
+        let got = manager
+            .apply_cwd_profile(fixed.id, &profiles, &loose, home)
+            .unwrap();
+        assert_eq!(id_of(&got).as_deref(), Some("acme"));
+        assert_eq!(got.profile_hint, None);
     }
 
     /// Mudar o modo de um shell com gancho sobe a geração; sem gancho, não.

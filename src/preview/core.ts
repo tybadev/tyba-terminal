@@ -190,14 +190,14 @@ const themeState = () => ({
 // O quadro mostra o Docker no header (o dono liga o ícone nas Configurações).
 export const PREFS: Record<string, string> = { "pref.code.show_containers": "on" };
 
-/** Quadro PermissoesMac M1: o estado lido do sistema. O cenário da M4 troca
+/** Quadro Permissões do Mac 2.2, P1: o estado lido do sistema. O cenário da M4 troca
  *  o disco para concedido antes da segunda leitura. */
 export const PERMISSIONS = {
   items: [
     { id: "full_disk_access", state: "denied" },
     { id: "notifications", state: "granted" },
     { id: "app_data", state: "unknown" },
-    { id: "screen_capture", state: "denied" },
+    { id: "screen_capture", state: "granted" },
     { id: "microphone", state: "not_asked" },
     { id: "local_network", state: "unknown" },
     { id: "developer_tools", state: "unknown" },

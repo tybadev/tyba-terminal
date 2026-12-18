@@ -1,6 +1,6 @@
 ---
 title: "Versión y diagnóstico"
-description: "Dónde ver la versión que estás ejecutando y cómo generar el bloque que se pega en una issue."
+description: "Dónde ver la versión que estás ejecutando, cómo generar el bloque y el log que se mandan con una issue, y cómo se actualiza TYBA."
 ---
 
 ## Dónde está
@@ -24,7 +24,7 @@ La paleta de acciones (`⌘P` / `Ctrl+Shift+P`) y el menú de la cuenta, en el a
 
 ## Qué muestra la pantalla
 
-{/* PRINT: configuracoes-sobre — Settings › About en el tema claro, tarjeta Version con "TYBA 2.1.0" e "It's the latest.", línea Diagnostics con un commit ficticio (a3f19c0) y el botón Copy, grupo Project debajo
+{/* PRINT: configuracoes-sobre — Settings › About en el tema claro, tarjeta Version con "TYBA 2.2.0" e "It's the latest.", línea Diagnostics con un commit ficticio (a3f19c0) y el botón Copy, grupo Project debajo
 <Frame>![Settings › About](/images/v2/configuracoes-sobre.png)</Frame> */}
 
 Son dos grupos.
@@ -38,10 +38,10 @@ Son dos grupos.
 
 **Project**: código abierto y su licencia, la **Documentation** y **What changed**, cada uno con **Open**.
 
-El commit es lo que más resuelve reportes de bugs. **Entre una versión y otra el número no cambia**: todo build hecho durante el ciclo de la `2.1.0` se llama `2.1.0`. El commit es lo que los separa — y si compilaste desde el código fuente, es lo único que identifica lo que tenés en la máquina.
+El commit es lo que más resuelve reportes de bugs. **Entre una versión y otra el número no cambia**: todo build hecho durante el ciclo de la `2.2.0` se llama `2.2.0`. El commit es lo que los separa — y si compilaste desde el código fuente, es lo único que identifica lo que tenés en la máquina.
 
 <Note>
-Si TYBA se compiló desde un paquete de código sin historial git, la línea muestra la versión en lugar del commit (`2.1.0 (release)`) y el bloque copiado sale sin la línea `commit`. No es un error: ese build no tiene esa información para dar.
+Si TYBA se compiló desde un paquete de código sin historial git, la línea muestra la versión en lugar del commit (`2.2.0 (release)`) y el bloque copiado sale sin la línea `commit`. No es un error: ese build no tiene esa información para dar.
 </Note>
 
 ## Copiar diagnóstico
@@ -49,7 +49,7 @@ Si TYBA se compiló desde un paquete de código sin historial git, la línea mue
 El botón **Copy**, en la línea Diagnostics, deja en el portapapeles un bloque listo para pegar:
 
 ```
-TYBA 2.1.0
+TYBA 2.2.0
 commit 710d7f1 (24/07/2026)
 macOS · aarch64
 webview 21624.2.5.11.4
@@ -60,12 +60,56 @@ locale es
 **Eso es todo lo que lleva.** No van rutas de carpeta, ni el nombre de tu cuenta local, ni nombres de repositorio o branch, ni sesiones abiertas, ni variables de entorno. El bloque está hecho para pegarse en una issue pública sin que tengas que releerlo línea por línea antes.
 </Note>
 
-## Cuando sale una versión nueva
+## Modo diagnóstico
 
-La línea de abajo de la tarjeta cambia a *Version X is out* y el botón **See what changed** queda destacado; abre el changelog en el navegador. También aparece un aviso en la esquina de la ventana.
+Para un problema que solo pasa en tu máquina (una sesión SSH detenida en *connecting…*, un pane que no abre), el bloque de arriba no alcanza. Justo debajo de **Diagnostics** está el interruptor **Diagnostic mode**, apagado por defecto. Encendido, TYBA graba un log detallado de lo que más falla en el uso real: la apertura de las sesiones, la línea de tiempo de la conexión SSH, los cambios de estado del agente y los comandos internos que fallaron.
+
+<Steps>
+  <Step title="Enciende el interruptor">
+    **Settings → About → Diagnostic mode**. Aparece el botón **Open logs folder**.
+  </Step>
+  <Step title="Reproduce el problema">
+    Repite lo que salió mal. El log solo registra lo que pasa con el interruptor encendido.
+  </Step>
+  <Step title="Toma el archivo">
+    **Open logs folder** muestra `tyba-diagnostico.log`. Revísalo y adjúntalo a la issue.
+  </Step>
+  <Step title="Apágalo">
+    Apagado, no se escribe nada más.
+  </Step>
+</Steps>
+
+El archivo llega hasta 2 MB; pasado eso, el actual pasa a ser `tyba-diagnostico.1.log` y empieza uno nuevo. Como mucho quedan esos dos en el disco. En macOS y Linux, la carpeta y el archivo solo los puede leer tu usuario.
 
 <Warning>
-TYBA **no descarga ni instala actualizaciones solo**. Avisa y abre el changelog; descargar la versión nueva es decisión tuya, en la [página de descarga](https://www.tyba.dev/download).
+**Lo que nunca entra:** lo que aparece en la terminal (scrollback, salida de comandos), variables de entorno, contraseñas, passphrases y claves. Cada línea pasa por la misma redacción de secretos que el resto de TYBA antes de llegar al disco.
+
+**Lo que sí entra y conviene revisar:** nombres de carpeta (con tu usuario en la ruta), alias y direcciones de servidores SSH y el usuario remoto. Reléelo antes de mandarle el archivo a alguien.
+</Warning>
+
+## Cuando sale una versión nueva
+
+TYBA consulta la versión más nueva al abrir y cada tanto después. Lo que pasa luego depende de cómo lo instalaste.
+
+### Windows (instalador `.exe`) y Linux (AppImage)
+
+La versión nueva se **descarga en segundo plano** y se verifica con la firma de TYBA. Cuando está lista, aparece un aviso en la esquina de la ventana: **Version X ready**, con **What changed** (abre el changelog) y **Restart**.
+
+- **Solo el clic en Restart instala.** Hasta entonces nada cambia: sigue trabajando y reinicia cuando quieras.
+- El aviso dice qué pasa con las terminales abiertas. En **Windows**, se cierran. En **Linux**, siguen vivas en la versión anterior pero no vuelven en la nueva; al abrir, TYBA muestra el aviso de [Sesiones en una versión anterior](/es/terminal/sesiones-que-siguen).
+- Cerrar el aviso descarta esa versión y borra lo descargado.
+- Si la descarga falla, el aviso vuelve a ser el de siempre (abajo), y TYBA lo intenta de nuevo más tarde.
+
+<Note>
+Un AppImage en una carpeta donde no tienes permiso de escritura no se puede reemplazar: en ese caso TYBA solo avisa, como con los otros paquetes.
+</Note>
+
+### macOS, `.deb`, `.rpm`, `.msi` y `.tar.gz`
+
+La línea de abajo de la tarjeta cambia a *Version X is out* y aparece un aviso en la esquina de la ventana, con **See what changed**. En estos casos TYBA no descarga nada: actualiza con tu gestor de paquetes o desde la [página de descarga](https://www.tyba.dev/download).
+
+<Warning>
+**Si vienes de la 2.1, descargas la 2.2 a mano, una vez.** La actualización automática llegó en la 2.2: las versiones anteriores solo saben avisar. De ahí en adelante, en Windows y en el AppImage, la próxima versión llega por el aviso.
 </Warning>
 
 ## Enlaces

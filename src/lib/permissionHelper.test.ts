@@ -9,7 +9,6 @@ const view = (over: Partial<PermissionHelperView> = {}): PermissionHelperView =>
   granted: false,
   return_in: null,
   stale_panes: 0,
-  settings_side: "left",
   ...over,
 });
 
@@ -18,13 +17,13 @@ describe("helperFooter", () => {
     expect(helperFooter(view())).toBe("waiting");
   });
 
-  it("pede 'Já liguei' quando o macOS não informa", () => {
+  it("pede 'Pronto, liguei' quando o macOS não informa", () => {
     expect(helperFooter(view({ id: "developer_tools", readable: false }))).toBe("manual");
   });
 
-  it("conta até voltar depois da confirmação, e para no 'Ficar aqui'", () => {
-    expect(helperFooter(view({ granted: true, return_in: 3 }))).toBe("counting");
-    expect(helperFooter(view({ granted: true, return_in: null }))).toBe("staying");
+  it("vira 'Pronto' depois da confirmação, com ou sem contagem", () => {
+    expect(helperFooter(view({ granted: true, return_in: 3 }))).toBe("done");
+    expect(helperFooter(view({ granted: true, return_in: null }))).toBe("done");
   });
 });
 

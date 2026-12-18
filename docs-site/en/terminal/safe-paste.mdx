@@ -13,6 +13,22 @@ TYBA doesn't solve this by asking for confirmation every time (you'd learn to cl
 
 Also via **right-click** → *Paste*. Both paths go through the same check — no shortcut jumps the queue.
 
+## Images and files
+
+Pasting follows the same logic as **dragging** onto the pane: whatever isn't text becomes a path.
+
+| On the clipboard | What reaches the pane |
+| --- | --- |
+| **Text** | The text, with the check below. |
+| **An image** (a screenshot, an image copied from the browser) | TYBA writes a PNG to its cache folder and pastes that file's **path**. |
+| **Files copied** in Finder, Explorer or the Linux file manager | The files' **paths**, separated by spaces. |
+
+The path goes in quoted, with a trailing space and **no Enter**, at the cursor. That's how Claude Code and Codex attach an image: paste the screenshot into the prompt and it becomes an attachment. It works from the shortcut, the right-click menu and, on macOS, **Edit → Paste**.
+
+- If there's text and an image at the same time, the text wins. Copied files win over text, because Finder also puts the file name on the clipboard as text.
+- Pasted PNGs stay in TYBA's cache, readable only by your user, and the ones older than 7 days are deleted when TYBA opens.
+- In an SSH session the pasted path is the **local** one, same as dragging: the program on the server can't see that file.
+
 ## The rule
 
 Every pasted text goes through three questions, in this order:

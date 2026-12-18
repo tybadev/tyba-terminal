@@ -14,9 +14,9 @@ La pantalla **Mac permissions** junta todo esto en un solo lugar. Solo aparece e
 
 ## La pantalla
 
-**Settings → Mac permissions**. Cada fila muestra el estado que informa macOS: **Granted**, **Not granted**, **Not asked** o **macOS doesn't say**. El estado se vuelve a leer cuando la pantalla se abre y cuando vuelves de los Ajustes.
+**Settings → Mac permissions**. Cada fila muestra el estado que informa macOS: **On**, **Off**, **Not asked yet** o **No reading**. El estado se vuelve a leer cuando la pantalla se abre y cuando vuelves de los Ajustes.
 
-{/* PRINT: configuracoes-permissoes — Settings › Mac permissions en el tema claro: grupo Recommended con Full Disk Access (Not granted, botón Open Settings), Notifications (Granted) y Other apps' data (macOS doesn't say, Open Files and Folders); grupo When you need it con los otros cuatro y la nota de alcance al final.
+{/* PRINT: configuracoes-permissoes — Settings › Mac permissions en el tema claro: grupo Recommended con Full Disk Access (Off, botón Turn on ↗), Notifications (On) y Other apps' data (No reading, Turn on ↗); grupo When you need it con los otros cuatro y la nota de alcance al final.
 <Frame>![Settings › Mac permissions](/images/v2/configuracoes-permissoes.png)</Frame> */}
 
 **Recommended**
@@ -31,40 +31,40 @@ La pantalla **Mac permissions** junta todo esto en un solo lugar. Solo aparece e
 
 | Permiso | Para qué |
 | --- | --- |
-| **Screen & system audio recording** | Agentes que sacan una captura de la pantalla o de una ventana, o graban el audio del sistema. |
+| **Screen recording** | Agentes que sacan una captura de la pantalla o de una ventana, o graban el audio del sistema. |
 | **Microphone** | El modo de voz de los CLIs de agente que corren en el pane. |
 | **Local network** | Comandos que hablan con aparatos de tu red: impresora, servidor de casa, otro Mac. |
 | **Developer tools** | Un binario recién compilado corre sin el chequeo de Gatekeeper en cada ejecución, como en Terminal. |
 
-El botón de cada fila es **Open Settings**, que lleva al panel de ese permiso. Dos excepciones: en **Microphone** y **Notifications** que todavía no se pidieron, el botón es **Ask**, y el propio macOS pregunta (antes del primer pedido, los Ajustes ni siquiera listan la app); en **Other apps' data**, el botón es **Open Files and Folders**, que es donde vive ese permiso.
+Toda fila que no está encendida tiene el botón **Turn on**. Con la flecha (↗), abre el panel de ese permiso en los Ajustes del Sistema; en **Other apps' data**, abre **Archivos y carpetas**, que es donde vive ese permiso. Sin la flecha, en **Microphone** y **Notifications** que todavía no se pidieron, pregunta el propio macOS (antes del primer pedido, los Ajustes ni siquiera listan la app).
 
 <Note>
-Para **Other apps' data**, **Local network** y **Developer tools**, macOS no dice si el permiso se dio, y la fila muestra **macOS doesn't say**. TYBA no inventa un estado que el sistema no dio.
+Para **Other apps' data**, **Local network** y **Developer tools**, macOS no dice si el permiso se dio, y la fila muestra **No reading**. TYBA no inventa un estado que el sistema no dio; revísalo en los Ajustes.
 </Note>
 
 ## La ventanita que muestra dónde hacer clic
 
-Full Disk Access, Screen & System Audio Recording y Developer Tools son paneles con una lista y un **+**, donde la app se agrega a mano. Para esos, TYBA abre el panel y le pega al lado una ventanita con tres pasos:
+Full Disk Access, Screen Recording y Developer Tools son paneles con una lista y un **+**, donde la app se agrega a mano. Para esos, TYBA abre el panel y le pega al lado una ventanita con tres pasos:
 
 <Steps>
   <Step title="Haz clic en + debajo de la lista">
     El botón está al pie de la lista del panel de los Ajustes.
   </Step>
-  <Step title="Arrastra el ícono">
-    La ventanita trae el ícono de TYBA listo para arrastrar hasta la ventana que abrió el **+**.
+  <Step title="Arrastra este ícono a la ventana">
+    La ventanita trae el ícono de TYBA listo para arrastrar hasta la ventana que abrió el **+**. Si el arrastre no agarra, avisa: mantén el clic en el ícono y arrastra de nuevo.
   </Step>
   <Step title="Deja encendido el interruptor de TYBA">
     La app entra en la lista; el interruptor de al lado tiene que quedar encendido.
   </Step>
 </Steps>
 
-La ventanita queda en *Waiting for macOS to confirm* y, cuando el sistema confirma, muestra el check y vuelve a TYBA sola en 3 segundos (**Stay here** la retiene). En Developer Tools, que macOS no informa, confirmas con **I turned it on**.
+La ventanita acompaña a los Ajustes: queda pegada al lado de su ventana (o abajo, con los Ajustes maximizados), encima solo mientras ellos están al frente, se oculta cuando los minimizas y se cierra cuando los cierras. Hacer clic o arrastrarla no trae TYBA al frente. Si la arrastras a otro lugar, deja de seguir a los Ajustes.
+
+Mientras espera, dice *Waiting for macOS…*, con **Cancel**. Cuando el sistema confirma, muestra el check y *Back to TYBA in 3 s*, con **Stay** (cierra y te deja en los Ajustes) y **Back now**. En Developer Tools, que macOS no informa, confirmas con **Done, it's on**. Solo **Back now** y el fin de la cuenta regresiva traen TYBA; **Stay**, **Cancel** y **Done, it's on** cierran la ventanita sin sacarte de los Ajustes.
 
 ## Los panes que ya estaban abiertos
 
-**Full Disk Access** vale para los **próximos** comandos. Un shell que ya estaba abierto sigue sin él hasta que se reabre. Cuando el permiso acaba de cambiar, la fila recibe un contorno verde, dice cuántos panes todavía corren sin él y ofrece **Reopen the N panes**. Los panes con un agente corriendo quedan afuera para no interrumpir el trabajo: reábrelos cuando el agente termine.
-
-Justo debajo aparece la **Next recommended** que todavía falta.
+**Full Disk Access** vale para los **próximos** comandos. Un shell que ya estaba abierto sigue sin él hasta que se reabre. Cuando el permiso acaba de cambiar, la fila dice **On just now** con un contorno verde, cuenta cuántos panes todavía corren sin él y ofrece **Reopen the N panes**. Los panes con un agente corriendo quedan afuera para no interrumpir el trabajo: reábrelos cuando el agente termine.
 
 ## La invitación de la primera apertura
 

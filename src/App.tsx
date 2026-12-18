@@ -98,6 +98,7 @@ import {
   workspaceRunningAgent,
 } from "./lib/closeGuard";
 import { pushToast, toastError } from "./lib/toast";
+import { listenThenRead, newerInstall, updateToastView } from "./lib/updateToast";
 import {
   hostingIntroToastInput,
   shouldShowHostingIntroToast,
@@ -415,6 +416,8 @@ import {
   onHostsChanged,
   appVersion,
   updateCheck,
+  updateInstallAndRestart,
+  onUpdateInstall,
   setAppMenu,
   setNotificationDenyLabel,
   onMenuAction,
@@ -441,6 +444,7 @@ import {
   updateDismiss,
   writeToSession,
   type UpdateStatus,
+  type UpdateInstall,
   type BootFailure,
   previousVersionSessions,
   otherInstanceSessions,
@@ -449,6 +453,7 @@ import {
   reopenShellTab,
   setSessionProfile,
   type ProfileMode,
+  diagnosticModeGet,
 } from "./lib/ipc";
 import { useDaemonLabels } from "./lib/daemonLabels";
 import { bootFailureTitleKey } from "./lib/bootFailure";
@@ -469,7 +474,7 @@ import {
   type ProfileRef,
 } from "./lib/accountProfile";
 import { loginAccountKey, profileStartDir } from "./lib/accountProfileView";
-import { hintKey, profileHint, sessionProfileView, tabProfileSession } from "./lib/profileMode";
+import { hintKey, profileHint, sessionProfileView, workspaceProfileSession } from "./lib/profileMode";
 import { ProfileChip } from "./components/ProfileChip";
 import {
   SESSION_FILTER_KEYS,
@@ -717,9 +722,10 @@ import {
 import { changelogUrl } from "./lib/changelog";
 import { docsUrl, REPO_URL } from "./lib/links";
 import {
+  type ClipboardDelivery,
   flattenPaste,
   openExternalUrl,
-  readClipboardText,
+  readClipboardPaste,
   pasteKeyRoute,
   routePaste,
   sanitizePaste,
@@ -733,7 +739,7 @@ import {
 } from "./lib/termRegistry";
 import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
-import { shellBootStep, type ShellBoot } from "./lib/loading";
+import { shellBootStep, showsBootLoader, type ShellBoot } from "./lib/loading";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_WIDTH_KEY,
@@ -1469,15 +1475,32 @@ export default function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const [updateInstall, setUpdateInstall] = useState<UpdateInstall | null>(null);
+  const applyUpdate = useCallback((status: UpdateStatus | null) => {
+    setUpdate(status);
+    if (status) setUpdateInstall((prev) => newerInstall(prev, status.install));
+  }, []);
 
   useEffect(() => {
     void appVersion()
       .then(setVersion)
       .catch(() => {});
-    void updateCheck()
-      .then(setUpdate)
-      .catch(() => {});
   }, []);
+  // F2: o download em fundo (onde o core instala no clique) avisa quando fica
+  // pronto ou falha. O check sai depois do `listen`: um evento que saísse
+  // antes de o front escutar vem na resposta dele.
+  useEffect(
+    () =>
+      listenThenRead(
+        () =>
+          onUpdateInstall((next) => setUpdateInstall((prev) => newerInstall(prev, next))),
+        () =>
+          void updateCheck()
+            .then(applyUpdate)
+            .catch(() => {}),
+      ),
+    [applyUpdate],
+  );
   const booted = useRef(false);
 
   // A decisão nasce em dois pontos — no snapshot, quando ele já vem pronto, e
@@ -1833,6 +1856,9 @@ export default function App() {
       });
     };
     void configWarnings().then(warn).catch(() => {});
+    // Modo diagnóstico ligado de uma execução anterior: os erros de IPC
+    // passam a ir ao log desde já.
+    void diagnosticModeGet().catch(() => {});
     const offWarnings = onConfigWarnings(warn);
     const offLayoutNotice = onLayoutNotice((message) =>
       pushToast({ tone: "warning", title: t("layoutNoticeTitle"), detail: message }),
@@ -4536,7 +4562,7 @@ export default function App() {
   // R2 decisão 8: Host de senha sem conexão aberta. O cartão fica no pane de
   // onde se pediu, até abrir a aba SSH ou fechar; nada pede nem guarda senha.
   const [passwordNote, setPasswordNote] = useState<
-    { sessionId: SessionId; hostId: string } | null
+    { sessionId: SessionId; hostId: string; passphrase: boolean } | null
   >(null);
 
   // Decisão 3: as abas de host que já tinham outro TYBA ao abrir (o core
@@ -4634,8 +4660,13 @@ export default function App() {
         }
         setPasswordNote((prev) => (prev?.hostId === hostId ? null : prev));
       } catch (e) {
-        if (errorCode(e) === "ssh.password_needs_session" && from) {
-          setPasswordNote({ sessionId: from, hostId });
+        const code = errorCode(e);
+        if ((code === "ssh.password_needs_session" || code === "ssh.key_needs_session") && from) {
+          setPasswordNote({
+            sessionId: from,
+            hostId,
+            passphrase: code === "ssh.key_needs_session",
+          });
           return;
         }
         toastError(t("remoteOpenFailed"), translateError(e, t));
@@ -5596,13 +5627,13 @@ export default function App() {
     // O alvo é decidido ANTES de esperar a área de transferência: o foco pode
     // trocar de painel enquanto ela responde.
     const target = activeId;
-    let text = "";
+    let paste: ClipboardDelivery | null = null;
     try {
-      text = await readClipboardText();
+      paste = await readClipboardPaste();
     } catch {
       return;
     }
-    deliverPaste(target, text);
+    if (paste) deliverPaste(target, paste.text, paste.insert);
   }, [activeId, deliverPaste]);
 
   const confirmPaste = useCallback(
@@ -6493,7 +6524,7 @@ export default function App() {
       } else if (id === "menu:checkUpdates") {
         // Abre as Configurações junto: sem versão nova o toast não aparece, e
         // um item de menu que não responde parece quebrado.
-        void updateCheck().then(setUpdate).catch(() => {});
+        void updateCheck().then(applyUpdate).catch(() => {});
         void openViewTab("settings").catch(() => {});
       } else if (id === "menu:docs") {
         void openExternalUrl(docsUrl(i18n.language)).catch(() => {});
@@ -6505,7 +6536,7 @@ export default function App() {
         if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
       }
     },
-    [i18n.language, openViewTab, fileSessionId],
+    [i18n.language, openViewTab, fileSessionId, applyUpdate],
   );
 
   // O menu nativo espelha os atalhos e o idioma correntes: rebind e troca de
@@ -7168,7 +7199,8 @@ export default function App() {
     const portsChip = chipText(ports);
     // Perfis (P4): a etiqueta do perfil na linha de estado; fixado leva o
     // pino, e fixado num perfil removido diz o que vale (PerfilNaSessao 11).
-    const wsProfileOf = isConfig || isWtView ? null : tabProfileSession([...workspaceSessions], sessionById);
+    // Só o pane em foco da aba ativa, o mesmo da pasta do cartão.
+    const wsProfileOf = isConfig || isWtView ? null : workspaceProfileSession(w, sessionById);
     const wsProfileView = wsProfileOf ? sessionProfileView(wsProfileOf.session, accountProfiles) : null;
     const wsProfile =
       wsProfileView?.kind === "gone" ? (
@@ -7668,6 +7700,7 @@ export default function App() {
                 <div className="absolute inset-x-0 top-0 z-20">
                   <RemotePasswordNote
                     alias={host.alias}
+                    passphrase={passwordNote.passphrase}
                     onOpenSsh={() => {
                       setPasswordNote(null);
                       void connectToHost(host);
@@ -7680,11 +7713,14 @@ export default function App() {
           {/* Sessão abrindo (o shell ainda não chegou ao prompt): o Loader do
               quadro Main no meio do painel, com a etapa que o core mandou. */}
           {!bare &&
-            s.kind.type !== "agent" &&
-            line?.state === "waiting" &&
-            promptModes[s.id] !== true &&
-            !isFinishedStatus(s.status) &&
-            (blocks[s.id]?.length ?? 0) === 0 && (
+            showsBootLoader({
+              kind: s.kind,
+              integration: integrations[s.id],
+              lineState: line?.state,
+              promptMode: promptModes[s.id],
+              finished: isFinishedStatus(s.status),
+              blockCount: blocks[s.id]?.length ?? 0,
+            }) && (
               <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center">
                 {(() => {
                   const step = shellBootStep(
@@ -7872,6 +7908,7 @@ export default function App() {
               return hint
                 ? {
                     name: hint.name,
+                    pinned: s.profile_mode?.mode === "manual",
                     onReopen: () => void switchSessionProfile(s.id, { mode: "auto" }),
                     onDismiss: () =>
                       setDismissedHints((prev) => new Set(prev).add(hintKey(s.id, cwd))),
@@ -8226,12 +8263,17 @@ export default function App() {
         )}
         <HandoffSheet onOpened={adoptHandoffSession} />
         <UpdateToast
-          status={update}
-          onDismiss={() => {
+          view={updateToastView(update, updateInstall)}
+          onDismiss={(version) => {
             if (!update) return;
-            void updateDismiss(update.info.version).catch(() => {});
+            void updateDismiss(version).catch(() => {});
             setUpdate({ ...update, dismissed: true });
           }}
+          onRestart={() =>
+            updateInstallAndRestart().catch((e) => {
+              toastError(t("updateInstallFailed"), e);
+            })
+          }
         />
         <NotificationToaster
           sessions={sessions}

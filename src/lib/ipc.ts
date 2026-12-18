@@ -2,7 +2,7 @@
 // Princípio #1 do CLAUDE.md: nenhuma lógica de sessão aqui —
 // só serialização de intenções e subscrição de eventos.
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as rawInvoke } from "@tauri-apps/api/core";
 import type { ShellBoot } from "./loading";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -10,6 +10,25 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { MenuSpec } from "./appMenu";
 import type { QueueState } from "./promptQueue";
 import type { ProfileRef } from "./accountProfile";
+import { errorCode, errorDetailLength } from "./errors";
+
+// Modo diagnóstico: com ele ligado, o command que falha vai também ao log do
+// core (`diagnostic_ipc_error`) — só o nome, o `code` do erro e o tamanho do
+// detalhe, nunca o texto. Desligado, o `invoke` é o de sempre.
+let reportIpcErrors = false;
+
+function invoke<T>(...args: Parameters<typeof rawInvoke>): Promise<T> {
+  const call = rawInvoke<T>(...args);
+  if (!reportIpcErrors) return call;
+  return call.catch((e: unknown) => {
+    void rawInvoke("diagnostic_ipc_error", {
+      command: args[0],
+      code: errorCode(e),
+      detailLen: errorDetailLength(e),
+    }).catch(() => {});
+    throw e;
+  });
+}
 
 export type SessionId = string;
 
@@ -1317,7 +1336,7 @@ export const permissionsInvite = () => invoke<PermissionsReport | null>("permiss
  * estado vem pronto do core, a cada segundo. */
 export interface PermissionHelperView {
   id: PermissionId;
-  /** O macOS informa o estado; senão o botão é "Já liguei". */
+  /** O macOS informa o estado; senão o botão é "Pronto, liguei". */
   readable: boolean;
   /** O macOS confirmou (M2b). */
   granted: boolean;
@@ -1325,10 +1344,10 @@ export interface PermissionHelperView {
   return_in: number | null;
   /** Panes abertos que ainda rodam sem (só o disco). */
   stale_panes: number;
-  /** De que lado estão os Ajustes: para lá desliza o ícone. */
-  settings_side: "left" | "right";
 }
-export type PermissionHelperAction = "cancel" | "stay" | "return";
+/** "cancel" fecha sem trazer o TYBA (Cancelar, Ficar e Pronto, liguei);
+ *  "return" fecha e traz o TYBA na seção de permissões (só Voltar agora). */
+export type PermissionHelperAction = "cancel" | "return";
 export const permissionHelperView = () => invoke<PermissionHelperView | null>("permission_helper_view");
 export const onPermissionHelperView = (
   handler: (view: PermissionHelperView) => void,
@@ -1336,8 +1355,8 @@ export const onPermissionHelperView = (
   listen<PermissionHelperView>("permission-helper://view", (e) => handler(e.payload));
 export const permissionHelperAct = (action: PermissionHelperAction) =>
   invoke<void>("permission_helper_act", { action });
-export const permissionHelperFit = (width: number, height: number) =>
-  invoke<void>("permission_helper_fit", { width, height });
+export const permissionHelperFit = (height: number) =>
+  invoke<void>("permission_helper_fit", { height });
 /** Começa o arraste nativo do TYBA.app; chamar com o botão do mouse apertado. */
 export const permissionHelperDrag = () => invoke<void>("permission_helper_drag");
 
@@ -1974,6 +1993,7 @@ export type IntegrationReason =
   | "host-switch-off"
   | "unsupported-shell"
   | "undetected"
+  | "unreachable"
   | "from-before";
 
 /**
@@ -3834,9 +3854,19 @@ export interface UpdateInfo {
   published_at: string | null;
 }
 
+/** F2: o download em fundo onde o app instala no clique (o core decide
+ * onde). `seq` ordena evento e resposta de comando. */
+export type UpdateInstall = { seq: number } & (
+  | { state: "none" }
+  | { state: "downloading"; version: string }
+  | { state: "ready"; version: string; terminals: "closed" | "not_restored" }
+  | { state: "error"; version: string; message: string }
+);
+
 export interface UpdateStatus {
   info: UpdateInfo;
   dismissed: boolean;
+  install: UpdateInstall;
 }
 
 export const appVersion = () => invoke<string>("app_version");
@@ -3852,10 +3882,32 @@ export interface BuildInfo {
 
 export const appBuildInfo = () => invoke<BuildInfo>("app_build_info");
 
+/** Modo diagnóstico (log detalhado em arquivo, no core). */
+export const diagnosticModeGet = () =>
+  invoke<boolean>("diagnostic_mode_get").then((on) => {
+    reportIpcErrors = on;
+    return on;
+  });
+
+export const diagnosticModeSet = (enabled: boolean) =>
+  invoke<void>("diagnostic_mode_set", { enabled }).then(() => {
+    reportIpcErrors = enabled;
+  });
+
+/** Revela o arquivo de log (ou abre a pasta) no gerenciador de arquivos. */
+export const diagnosticRevealLogs = () => invoke<void>("diagnostic_reveal_logs");
+
 export const updateCheck = () => invoke<UpdateStatus | null>("update_check");
 
 export const updateDismiss = (version: string) =>
   invoke<void>("update_dismiss", { version });
+
+export const updateInstallAndRestart = () => invoke<void>("update_install_and_restart");
+
+export const onUpdateInstall = (
+  handler: (install: UpdateInstall) => void,
+): Promise<UnlistenFn> =>
+  listen<UpdateInstall>("update://install", (e) => handler(e.payload));
 
 export type FilesKind = "agent_worktree" | "repo" | "outside_repo";
 

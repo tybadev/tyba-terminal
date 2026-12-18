@@ -6,10 +6,12 @@ pub mod approvals;
 pub mod blocks;
 pub mod boot;
 pub mod cli;
+pub mod clipboard_paste;
 pub mod completion;
 pub mod config;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod daemon;
+pub mod diag;
 pub mod docker;
 pub mod editor;
 pub mod error;
@@ -982,6 +984,11 @@ fn gc_host(state: &State<'_, AppState>, alias: &str) {
         state.sessions.list().into_iter().map(|s| s.id).collect();
     let alias = alias.to_string();
     std::thread::spawn(move || {
+        // Roda junto do pane que pede a senha ou a passphrase: sem master, o
+        // `tmux ls` em `BatchMode` seria uma recusa a mais no servidor.
+        if crate::ssh::command::require_session_if_password(&alias).is_err() {
+            return;
+        }
         let collected = crate::ssh::tmux::collect_orphans(&alias, &install, &known);
         if !collected.is_empty() {
             eprintln!(
@@ -1022,7 +1029,9 @@ fn end_ssh_session_on_host(state: &State<'_, AppState>, session: &session::Sessi
         for t in &tunnels {
             let _ = crate::ssh::tunnel::close_on_master(&alias, &t.tunnel);
         }
-        let _ = crate::ssh::tmux::kill_remote(&alias, &name);
+        if crate::ssh::command::require_session_if_password(&alias).is_ok() {
+            let _ = crate::ssh::tmux::kill_remote(&alias, &name);
+        }
     });
 }
 
@@ -1762,6 +1771,7 @@ fn host_exit_of(pool: &pty::PtyPool, kind: &SessionKind, id: SessionId) -> Optio
 }
 
 fn session_exited(app: &AppHandle, id: SessionId) {
+    crate::diag!("session", "sessão {id}: processo saiu");
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(id) else {
         return;
@@ -1955,8 +1965,19 @@ fn integration_plan(state: &AppState, host: &crate::ssh::Host) -> crate::ssh::In
             crate::ssh::Persistence::Unknown,
         );
     }
-    let probe = state.host_queries.get(&host.id, &host.alias).host_probe();
-    crate::ssh::IntegrationPlan::from_probe(true, probe)
+    let plan = match state.host_queries.get(&host.id, &host.alias).host_probe() {
+        Ok(probe) => {
+            crate::diag!("ssh", "{}: sonda do host {probe:?}", host.alias);
+            crate::ssh::IntegrationPlan::from_probe(true, probe)
+        }
+        // Nem houve canal: o motivo é a conexão, não o shell.
+        Err(e) => {
+            crate::diag!("ssh", "{}: sonda do host falhou: {e:?}", host.alias);
+            crate::ssh::IntegrationPlan::unreachable()
+        }
+    };
+    crate::diag!("ssh", "{}: plano de integração {plan:?}", host.alias);
+    plan
 }
 
 /// Primeira conexão de uma sessão nova (criar sessão, abrir grupo).
@@ -1967,6 +1988,13 @@ fn open_ssh_session(
     cols: u16,
     rows: u16,
 ) -> Result<Session, String> {
+    crate::diag!(
+        "ssh",
+        "{}: abrindo sessão host_id={} integração={}",
+        host.alias,
+        host.id,
+        host.integration_enabled
+    );
     let login_app = app.clone();
     let exit_app = app.clone();
     let home = crate::ssh::home_dir();
@@ -1984,13 +2012,17 @@ fn open_ssh_session(
             move |id| cano_logged_in(&login_app, id),
             move |id, outcome| cano_exited(&exit_app, id, outcome),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            crate::diag!("ssh", "{}: create_ssh_session falhou: {e}", host.alias);
+            e.to_string()
+        })?;
     emit_integration(app, session.id);
     gc_host(state, &host.alias);
     Ok(session)
 }
 
 fn cano_logged_in(app: &AppHandle, id: SessionId) {
+    crate::diag!("ssh", "sessão {id}: login confirmado");
     let state = app.state::<AppState>();
     state.sessions.cano_logged_in(app, id, chrono::Utc::now());
     // Túnel de sessão pede o master, e o master só existe depois do login.
@@ -2052,6 +2084,16 @@ fn emit_remote_chips(app: &AppHandle, id: SessionId) {
 }
 
 fn cano_exited(app: &AppHandle, id: SessionId, outcome: session::cano::CanoOutcome) {
+    // Nunca o `tail`: é saída de terminal.
+    crate::diag!(
+        "ssh",
+        "sessão {id}: ssh saiu, {}",
+        match &outcome {
+            session::cano::CanoOutcome::LoggedIn => "depois do login".to_string(),
+            session::cano::CanoOutcome::NotLoggedIn { tail } =>
+                format!("sem login ({} bytes de saída, não gravados)", tail.len()),
+        }
+    );
     let state = app.state::<AppState>();
     if state.sessions.get(id).is_none() {
         return;
@@ -2088,6 +2130,11 @@ impl session::cano::CanoPorts for AppCanoPorts {
     }
 
     fn probe(&self, (_, alias, name): &Self::Target) -> crate::ssh::tmux::Probe {
+        // Sem master, Host de senha ou de chave trancada não autentica em
+        // `BatchMode`: "não sei", sem gastar uma recusa no servidor.
+        if crate::ssh::command::require_session_if_password(alias).is_err() {
+            return crate::ssh::tmux::Probe::Unknown;
+        }
         let verdict = crate::ssh::tmux::probe(alias, name);
         if verdict == crate::ssh::tmux::Probe::NoTmux {
             eprintln!("{alias}: host sem tmux — sessão sem persistência");
@@ -2702,6 +2749,28 @@ async fn create_session(
     state: State<'_, AppState>,
     opts: CreateSessionOpts,
 ) -> Result<Session, String> {
+    crate::diag!(
+        "session",
+        "create_session kind={:?} attach_existing={} cwd={:?} size={}x{}",
+        opts.kind,
+        opts.attach_existing,
+        opts.cwd,
+        opts.cols,
+        opts.rows
+    );
+    let result = create_session_inner(app, state, opts).await;
+    match &result {
+        Ok(s) => crate::diag!("session", "create_session ok id={}", s.id),
+        Err(e) => crate::diag!("session", "create_session falhou: {e}"),
+    }
+    result
+}
+
+async fn create_session_inner(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: CreateSessionOpts,
+) -> Result<Session, String> {
     // Leitura devolve "carregando"; escrita espera. Criar sessão antes do boot
     // terminar seria criá-la para o `load_remapped` da thread de boot passar por
     // cima logo em seguida — o pane nasceria apontando para o nada.
@@ -3118,7 +3187,7 @@ fn notify_hosts_changed(app: &AppHandle) {
 }
 
 /// Derivados do banco: `tyba.conf`, `.pub` das chaves de agente e o registro
-/// de Hosts de senha que as conexões de fundo consultam.
+/// de Hosts de senha e de chave em arquivo que as conexões de fundo consultam.
 fn install_hosts(
     home: Option<&std::path::Path>,
     hosts: &[crate::ssh::Host],
@@ -3129,6 +3198,23 @@ fn install_hosts(
             .filter(|h| h.auth_method == crate::ssh::AuthMethod::Password)
             .map(|h| h.alias.clone()),
     );
+    crate::ssh::command::set_key_files(hosts.iter().filter_map(|h| {
+        let path = h
+            .identity_file
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())?;
+        // `Auto` também: a `identity_file` do próprio Host entra no bloco
+        // (a do `~/.ssh/config` do dono fica fora).
+        matches!(
+            h.auth_method,
+            crate::ssh::AuthMethod::File | crate::ssh::AuthMethod::Auto
+        )
+        .then(|| (h.alias.clone(), std::path::PathBuf::from(path)))
+    }));
+    crate::ssh::command::set_proxy_jumps(hosts.iter().filter_map(|h| {
+        let jump = h.proxy_jump.as_deref().filter(|j| !j.trim().is_empty())?;
+        Some((h.alias.clone(), jump.to_string()))
+    }));
     if let Some(home) = home {
         crate::ssh::config::materialize(home, hosts)?;
     }
@@ -8362,6 +8448,13 @@ async fn new_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// O que colar no painel: o texto da área de transferência ou, sem texto, o
+/// caminho de um PNG gravado com a imagem dela ([`clipboard_paste`]).
+#[tauri::command]
+async fn read_clipboard_paste(app: AppHandle) -> Result<clipboard_paste::ClipboardPaste, String> {
+    off_main(app, |app, _| clipboard_paste::read(app)).await?
+}
+
 /// O id do ícone do app em vigor (Configurações → Aparência).
 #[tauri::command]
 fn get_app_icon(state: State<'_, AppState>) -> &'static str {
@@ -8554,14 +8647,42 @@ fn app_build_info() -> BuildInfo {
 }
 
 #[tauri::command]
-async fn update_check(state: State<'_, AppState>) -> Result<Option<update::UpdateStatus>, String> {
+async fn update_check(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<update::UpdateStatus>, String> {
     let now = chrono::Utc::now().timestamp();
-    Ok(update::check(&state.store, env!("CARGO_PKG_VERSION"), now).await)
+    let mut status = update::check(&state.store, env!("CARGO_PKG_VERSION"), now).await;
+    if let Some(status) = status.as_mut() {
+        // F2: onde vale, baixa no fundo (uma vez por versão); fora, nada.
+        if !status.dismissed {
+            update::install::start(&app, &status.info.version);
+        }
+        status.install = update::install::snapshot();
+    }
+    Ok(status)
 }
 
 #[tauri::command]
-fn update_dismiss(state: State<'_, AppState>, version: String) -> Result<(), String> {
+fn update_dismiss(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version: String,
+) -> Result<(), String> {
+    update::install::dismiss(&app, &version);
     update::dismiss(&state.store, &version)
+}
+
+/// Só o clique em "Reiniciar" do toast chega aqui: nada instala sozinho. E só
+/// da janela principal (não da de permissões nem de outra).
+#[tauri::command]
+async fn update_install_and_restart(app: AppHandle, window: tauri::Window) -> Result<(), String> {
+    if !update::install::is_main_window(window.label()) {
+        return Err("só a janela principal instala a atualização".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || update::install::install_and_restart(&app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Fatia 5: os pedidos de permissão em aberto (o card "pedindo algo"), mais
@@ -10258,16 +10379,33 @@ fn permission_helper_view() -> Option<permissions::helper::HelperView> {
     permissions::helper::view()
 }
 
-/// A janelinha das permissões: "Cancelar", "Ficar aqui", "Voltar ao TYBA".
-#[tauri::command]
-fn permission_helper_act(app: AppHandle, action: permissions::helper::HelperAction) {
-    permissions::helper::act(&app, action);
+/// Os comandos da janelinha das permissões só valem vindos dela.
+fn only_permission_helper(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == permissions::helper::LABEL {
+        Ok(())
+    } else {
+        Err("só a janelinha das permissões".into())
+    }
 }
 
-/// A janelinha das permissões mediu o cartão.
+/// A janelinha das permissões: "Cancelar"/"Ficar"/"Pronto, liguei" fecham;
+/// "Voltar agora" fecha e traz o TYBA.
 #[tauri::command]
-fn permission_helper_fit(app: AppHandle, width: f64, height: f64) {
-    permissions::helper::fit(&app, width, height);
+fn permission_helper_act(
+    window: tauri::WebviewWindow,
+    action: permissions::helper::HelperAction,
+) -> Result<(), String> {
+    only_permission_helper(&window)?;
+    permissions::helper::act(window.app_handle(), action);
+    Ok(())
+}
+
+/// A janelinha das permissões mediu a altura do cartão (a largura é única).
+#[tauri::command]
+fn permission_helper_fit(window: tauri::WebviewWindow, height: f64) -> Result<(), String> {
+    only_permission_helper(&window)?;
+    permissions::helper::fit(window.app_handle(), height);
+    Ok(())
 }
 
 /// A janelinha das permissões: o ícone começou a ser arrastado. Síncrono de
@@ -11080,18 +11218,19 @@ async fn subagent_context(
             .subagents
             .resolve_transcript_path(session_id, &agent_id)
             .ok_or("subagente sem transcript disponível")?;
-        let (model, cwd) = status::subagent_context::transcript_context(&path);
-        let mut ctx = match cwd {
-            Some(cwd) => {
+        let found = status::subagent_context::transcript_context(&path);
+        let dir = status::subagent_context::working_dir(&found.work_paths, found.cwd.as_deref());
+        let mut ctx = match dir {
+            Some(dir) => {
                 let parent = session_repo_context(&state, session_id).ok();
                 status::subagent_context::git_context(
-                    std::path::Path::new(&cwd),
+                    &dir,
                     parent.as_ref().map(|p| p.path.as_path()),
                 )
             }
             None => Default::default(),
         };
-        ctx.model = model;
+        ctx.model = found.model;
         Ok(ctx)
     })
     .await?
@@ -12961,6 +13100,50 @@ fn orbit_note_reveal(
         .ok_or("grafo não encontrado")?;
     let path = notes.reveal_path(&graph_id, &stored.value.dir, &node_id)?;
     tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+/// Modo diagnóstico ([`diag`]): ligado ou não.
+#[tauri::command]
+fn diagnostic_mode_get() -> bool {
+    diag::enabled()
+}
+
+/// Liga/desliga o modo diagnóstico e guarda a escolha. `async` (como os dois
+/// abaixo): grava em disco, e command síncrono roda na main thread.
+#[tauri::command]
+async fn diagnostic_mode_set(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state
+        .store
+        .set_setting(diag::KEY_ENABLED, if enabled { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    diag::global().set_enabled(enabled);
+    Ok(())
+}
+
+/// "Abrir pasta dos logs": revela o arquivo atual no gerenciador de arquivos
+/// (ou abre a pasta, se ele ainda não existe).
+#[tauri::command]
+async fn diagnostic_reveal_logs() -> Result<(), String> {
+    let target = diag::reveal_target().ok_or("pasta de logs indisponível")?;
+    if target.is_file() {
+        tauri_plugin_opener::reveal_item_in_dir(target).map_err(|e| e.to_string())
+    } else {
+        diag::create_log_dir(&target).map_err(|e| e.to_string())?;
+        tauri_plugin_opener::open_path(target, None::<&str>).map_err(|e| e.to_string())
+    }
+}
+
+/// Um command que o webview viu falhar, para o log de diagnóstico. O front só
+/// chama com o modo ligado. Nunca o texto do erro (um stderr de hook pode
+/// levar segredo sem padrão conhecido): só o `code` do [`AppError`], se tem,
+/// e o tamanho do detalhe.
+#[tauri::command]
+async fn diagnostic_ipc_error(command: String, code: Option<String>, detail_len: usize) {
+    crate::diag!(
+        "ipc",
+        "{command} falhou: code={} detalhe={detail_len} caracteres (não gravado)",
+        code.as_deref().unwrap_or("-")
+    );
 }
 
 /// "Abrir no editor" do `.md` da nota: a aba de editor de uma sessão local
@@ -16233,6 +16416,8 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        // Sem permissão no webview: só `update::install` (core) o usa.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             // Clicar no aviso do sistema traz a janela: a primeira volta de
             // foco depois dele vai ao nó do Orbit que ainda espera o dono.
@@ -16289,6 +16474,16 @@ pub fn run() {
             // `docker logs -f` órfãos de uma execução que não saiu direito
             // (crash, kill, reinício do dev): sem isto se acumulavam.
             std::thread::spawn(docker::logs::reap_orphan_followers);
+            // PNGs colados com mais de 7 dias (ver `clipboard_paste`).
+            if let Ok(dir) = clipboard_paste::paste_dir(app.handle()) {
+                std::thread::spawn(move || {
+                    clipboard_paste::sweep_old(
+                        &dir,
+                        std::time::SystemTime::now(),
+                        clipboard_paste::MAX_AGE,
+                    )
+                });
+            }
             splash::arm_ceiling(app.handle().clone());
             let (opened_store, store_degraded) = open_store(app.handle());
             let store = Arc::new(opened_store);
@@ -16303,6 +16498,11 @@ pub fn run() {
                 eprintln!("[tyba] {message}");
                 boot_gate.note_failure(message);
             }
+            // Modo diagnóstico: a pasta de logs do app e o estado salvo.
+            if let Ok(dir) = app.path().app_log_dir() {
+                let on = store.get_setting(diag::KEY_ENABLED).ok().flatten();
+                diag::init(dir, on.as_deref() == Some("true"));
+            }
 
             let pty_pool: SharedPtyPool = Arc::new(pty::PtyPool::new());
             // Os PTYs moram no daemon (macOS e Linux). Sem ele (não subiu,
@@ -16310,7 +16510,10 @@ pub fn run() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             match daemon::client::connect_or_start(&daemon::resolve_daemon_socket_path()) {
                 Ok(client) => pty_pool.set_daemon(client),
-                Err(e) => eprintln!("[tyba] daemon indisponível, PTYs no app: {e}"),
+                Err(e) => {
+                    eprintln!("[tyba] daemon indisponível, PTYs no app: {e}");
+                    crate::diag!("pty", "daemon indisponível, PTYs no app: {e}");
+                }
             }
             // Sobra de um processo que morreu: nenhum turno atravessa o boot.
             agent::turn::sweep(&agent::turn::private_root());
@@ -16839,6 +17042,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             boot_snapshot,
+            read_clipboard_paste,
             get_app_icon,
             set_app_icon,
             config_warnings,
@@ -17162,6 +17366,10 @@ pub fn run() {
             orbit_note_resolve,
             orbit_note_rewrite,
             orbit_note_reveal,
+            diagnostic_mode_get,
+            diagnostic_mode_set,
+            diagnostic_reveal_logs,
+            diagnostic_ipc_error,
             orbit_note_open_editor,
             orbit_note_remove,
             orbit_run_start,
@@ -17271,6 +17479,7 @@ pub fn run() {
             app_build_info,
             update_check,
             update_dismiss,
+            update_install_and_restart,
             set_pref,
             list_editors,
             list_shells,
@@ -17334,50 +17543,57 @@ pub fn run() {
                 }
             }
             if matches!(event, tauri::RunEvent::Exit) {
-                // Antes do `kill_all`: o run fecha como "o TYBA fechou", e a
-                // saída dos processos mortos aqui não vira "falhou". O run com
-                // agente que segue no daemon fica aberto: o boot o religa.
-                // D6: o contêiner que o Orbit subiu só fica de pé se alguma
-                // sessão do Orbit segue viva no daemon (sem ele, nenhuma).
-                let orbit_survives = app_handle
-                    .try_state::<orbit::run::SharedRuns>()
-                    .is_some_and(|runs| runs.close_for_quit());
-                if let Some(state) = app_handle.try_state::<AppState>() {
-                    // S3b: a gravação do layout em segundo plano não
-                    // sobrevive ao processo — o que está à espera vai agora.
-                    state.layout.flush_now();
-                    // D4: o que mora no daemon só desliga — o processo segue
-                    // lá e o próximo boot o religa (as do Orbit também, ao
-                    // nó delas: D5).
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    state
-                        .pty_pool
-                        .detach_daemon(std::time::Duration::from_millis(500));
-                    state.pty_pool.kill_all();
-                    state.docker_logs.stop_all();
-                }
-                // Spike da proposta 13: nenhum `codex app-server` fica órfão.
-                #[cfg(unix)]
-                agent::codex_app_server::stop_all();
-                if let Some(logs) = app_handle.try_state::<orbit::service::ServiceLogs>() {
-                    logs.0.stop_all();
-                }
-                // ⌘Q com nada do Orbit vivo: o contêiner que o Orbit subiu
-                // nesta execução do TYBA para; o que já rodava antes não é
-                // tocado.
-                if let (Some(started), Some(state)) = (
-                    app_handle.try_state::<orbit::service::StartedContainers>(),
-                    app_handle.try_state::<AppState>(),
-                ) {
-                    let ids = started.take_for_quit(orbit_survives);
-                    if !ids.is_empty() {
-                        if let Err(e) = state.docker.stop_many(&ids) {
-                            eprintln!("[orbit] parar contêineres do Orbit na saída: {e}");
-                        }
-                    }
-                }
+                shutdown_for_exit(app_handle);
             }
         });
+}
+
+/// O fim do app (`RunEvent::Exit`). Também roda antes do setup NSIS do
+/// auto-update no Windows, que sai com `process::exit` sem esse evento
+/// ([`update::install`]).
+fn shutdown_for_exit(app_handle: &AppHandle) {
+    // Antes do `kill_all`: o run fecha como "o TYBA fechou", e a
+    // saída dos processos mortos aqui não vira "falhou". O run com
+    // agente que segue no daemon fica aberto: o boot o religa.
+    // D6: o contêiner que o Orbit subiu só fica de pé se alguma
+    // sessão do Orbit segue viva no daemon (sem ele, nenhuma).
+    let orbit_survives = app_handle
+        .try_state::<orbit::run::SharedRuns>()
+        .is_some_and(|runs| runs.close_for_quit());
+    if let Some(state) = app_handle.try_state::<AppState>() {
+        // S3b: a gravação do layout em segundo plano não
+        // sobrevive ao processo — o que está à espera vai agora.
+        state.layout.flush_now();
+        // D4: o que mora no daemon só desliga — o processo segue
+        // lá e o próximo boot o religa (as do Orbit também, ao
+        // nó delas: D5).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        state
+            .pty_pool
+            .detach_daemon(std::time::Duration::from_millis(500));
+        state.pty_pool.kill_all();
+        state.docker_logs.stop_all();
+    }
+    // Spike da proposta 13: nenhum `codex app-server` fica órfão.
+    #[cfg(unix)]
+    agent::codex_app_server::stop_all();
+    if let Some(logs) = app_handle.try_state::<orbit::service::ServiceLogs>() {
+        logs.0.stop_all();
+    }
+    // ⌘Q com nada do Orbit vivo: o contêiner que o Orbit subiu
+    // nesta execução do TYBA para; o que já rodava antes não é
+    // tocado.
+    if let (Some(started), Some(state)) = (
+        app_handle.try_state::<orbit::service::StartedContainers>(),
+        app_handle.try_state::<AppState>(),
+    ) {
+        let ids = started.take_for_quit(orbit_survives);
+        if !ids.is_empty() {
+            if let Err(e) = state.docker.stop_many(&ids) {
+                eprintln!("[orbit] parar contêineres do Orbit na saída: {e}");
+            }
+        }
+    }
 }
 
 /// Todo `git` que a suíte dispara — helper de teste ou builder de produção

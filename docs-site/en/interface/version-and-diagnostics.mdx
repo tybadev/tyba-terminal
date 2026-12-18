@@ -1,6 +1,6 @@
 ---
 title: "Version and diagnostics"
-description: "Where to see the version you are running, and how to generate the block you paste into an issue."
+description: "Where to see the version you are running, how to generate the block and the log you send with an issue, and how TYBA updates itself."
 ---
 
 ## Where it lives
@@ -24,7 +24,7 @@ The action palette (`⌘P` / `Ctrl+Shift+P`) and the account menu, on the avatar
 
 ## What the screen shows
 
-{/* PRINT: configuracoes-sobre — Settings › About in the light theme, Version card with "TYBA 2.1.0" and "It's the latest.", Diagnostics line with a fictitious commit (a3f19c0) and the Copy button, Project group below
+{/* PRINT: configuracoes-sobre — Settings › About in the light theme, Version card with "TYBA 2.2.0" and "It's the latest.", Diagnostics line with a fictitious commit (a3f19c0) and the Copy button, Project group below
 <Frame>![Settings › About](/images/v2/configuracoes-sobre.png)</Frame> */}
 
 There are two groups.
@@ -38,10 +38,10 @@ There are two groups.
 
 **Project**: open source and its license, the **Documentation** and **What changed**, each with **Open**.
 
-The commit is what settles most bug reports. **The version number does not move between releases**: every build made during the `2.1.0` cycle calls itself `2.1.0`. The commit is what tells them apart — and if you built from source, it is the only thing that identifies what you have on your machine.
+The commit is what settles most bug reports. **The version number does not move between releases**: every build made during the `2.2.0` cycle calls itself `2.2.0`. The commit is what tells them apart — and if you built from source, it is the only thing that identifies what you have on your machine.
 
 <Note>
-If TYBA was built from a source tarball with no git history, the line shows the version in place of the commit (`2.1.0 (release)`) and the copied block leaves out the `commit` line. That is not an error: that build has no such information to give.
+If TYBA was built from a source tarball with no git history, the line shows the version in place of the commit (`2.2.0 (release)`) and the copied block leaves out the `commit` line. That is not an error: that build has no such information to give.
 </Note>
 
 ## Copy diagnostics
@@ -49,7 +49,7 @@ If TYBA was built from a source tarball with no git history, the line shows the 
 The **Copy** button, on the Diagnostics line, puts a ready-to-paste block on your clipboard:
 
 ```
-TYBA 2.1.0
+TYBA 2.2.0
 commit 710d7f1 (07/24/2026)
 macOS · aarch64
 webview 21624.2.5.11.4
@@ -60,12 +60,56 @@ locale en
 **That is all it carries.** No folder paths, no local account name, no repository or branch names, no open sessions, no environment variables. The block is built to be pasted into a public issue without you having to read it line by line first.
 </Note>
 
-## When a new version is out
+## Diagnostic mode
 
-The card's bottom line changes to *Version X is out* and the **See what changed** button is highlighted; it opens the changelog in your browser. A notice also shows up in the corner of the window.
+For a problem that only happens on your machine (an SSH session stuck on *connecting…*, a pane that won't open), the block above isn't enough. Right below **Diagnostics** sits the **Diagnostic mode** switch, off by default. Turned on, TYBA writes a detailed log of what breaks most often in the field: sessions opening, the timeline of an SSH connection, agent state changes and internal commands that failed.
+
+<Steps>
+  <Step title="Turn the switch on">
+    **Settings → About → Diagnostic mode**. The **Open logs folder** button shows up.
+  </Step>
+  <Step title="Reproduce the problem">
+    Do again whatever went wrong. The log only captures what happens while the switch is on.
+  </Step>
+  <Step title="Grab the file">
+    **Open logs folder** reveals `tyba-diagnostico.log`. Review it and attach it to the issue.
+  </Step>
+  <Step title="Turn it off">
+    Once it's off, nothing else is written.
+  </Step>
+</Steps>
+
+The file grows up to 2 MB; past that, the current one becomes `tyba-diagnostico.1.log` and a new one starts. At most those two stay on disk. On macOS and Linux, the folder and the file are readable only by your user.
 
 <Warning>
-TYBA **never downloads or installs an update on its own**. It tells you and opens the changelog; downloading the new version is your call, on the [download page](https://www.tyba.dev/en/download).
+**What never goes in:** what shows in the terminal (scrollback, command output), environment variables, passwords, passphrases and keys. Every line goes through the same secret redaction as the rest of TYBA before it hits the disk.
+
+**What does go in, and you should check:** folder names (with your username in the path), SSH server aliases and addresses, and the remote user. Read it before sending the file to anyone.
+</Warning>
+
+## When a new version is out
+
+TYBA checks for the latest version when it opens and every so often after that. What happens next depends on how you installed it.
+
+### Windows (`.exe` installer) and Linux (AppImage)
+
+The new version is **downloaded in the background** and checked against TYBA's signature. When it's ready, a notice shows up in the corner of the window: **Version X ready**, with **What changed** (opens the changelog) and **Restart**.
+
+- **Only clicking Restart installs it.** Until then nothing changes: keep working and restart whenever you like.
+- The notice says what happens to the open terminals. On **Windows**, they are closed. On **Linux**, they keep running in the previous version but don't come back in the new one; when it opens, TYBA shows the [Sessions in a previous version](/en/terminal/sessions-keep-running) notice.
+- Closing the notice skips that version and deletes what was downloaded.
+- If the download fails, the notice falls back to the usual one (below), and TYBA tries again later.
+
+<Note>
+An AppImage in a folder you can't write to can't be replaced: in that case TYBA only lets you know, as with the other packages.
+</Note>
+
+### macOS, `.deb`, `.rpm`, `.msi` and `.tar.gz`
+
+The card's bottom line changes to *Version X is out* and a notice shows up in the corner of the window, with **See what changed**. TYBA doesn't download anything in these cases: update through your package manager or the [download page](https://www.tyba.dev/en/download).
+
+<Warning>
+**Coming from 2.1, you download 2.2 by hand, once.** Automatic updates arrived in 2.2: earlier versions only know how to tell you. From then on, on Windows and AppImage, the next version arrives through the notice.
 </Warning>
 
 ## Links

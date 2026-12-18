@@ -1,6 +1,6 @@
 [package]
 name = "tyba"
-version = "2.1.2"
+version = "2.2.0"
 description = "TYBA — seu ambiente, tudo conectado. Terminal orientado a agentes."
 authors = ["TYBA contributors"]
 license = "Apache-2.0"
@@ -22,8 +22,18 @@ tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-window-state = "2"
 tauri-plugin-clipboard-manager = "2"
+# Lista de arquivos copiados no Finder/Explorer/Nautilus (`file_list`). Já
+# vem pelo plugin acima, que não expõe a lista; aqui só ganha nome direto.
+arboard = "3"
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
+# Auto-update (F2): só baixa e instala no clique, e só onde `update::install`
+# decide. Sem as features padrão: o `rustls-tls` dele liga o `ring` no rustls
+# ao lado do aws-lc do nosso reqwest (o mesmo crate, que já traz o TLS), e o
+# `zip` só serve aos pacotes zipados do updater v1, que não publicamos. A
+# conferência extra do nome assinado usa o mesmo minisign do plugin.
+tauri-plugin-updater = { version = "2.12", default-features = false }
+minisign-verify = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
@@ -85,7 +95,7 @@ rustix = { version = "1", features = ["fs"] }
 security-framework = "3"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSArray", "NSURL", "NSURLRequest", "NSError", "NSGeometry", "NSProcessInfo", "NSValue", "NSDictionary", "NSBundle", "NSSet"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSImage", "NSDockTile", "NSView", "NSWindow", "NSEvent", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "NSWorkspace", "block2", "NSRunningApplication", "libc", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSPasteboard"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSImage", "NSDockTile", "NSView", "NSWindow", "NSEvent", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "NSWorkspace", "block2", "NSRunningApplication", "libc", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSPasteboard", "NSScreen", "NSColor"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKUIDelegate", "WKFrameInfo", "WKSecurityOrigin", "WKOpenPanelParameters", "WKNavigationAction", "WKNavigation", "WKWindowFeatures", "WKWebViewConfiguration", "WKSnapshotConfiguration", "WKContentWorld", "WKUserScript", "WKUserContentController"] }
 block2 = "0.6"
 # "Avisos do macOS: Permitidos" (`notifications::permission`) e o aviso com

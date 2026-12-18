@@ -5,18 +5,22 @@ import { HardDrives, Info, Key } from "@phosphor-icons/react";
  * Host de senha sem conexão aberta (decisão 8 do R2, quadro 8 do RemotoR2):
  * a sessão do daemon não pede nem guarda senha. A peça é a do aviso do `ssh`
  * digitado (`SshTypedNote`); o botão abre a aba SSH de hoje, onde o login
- * acontece.
+ * acontece. `passphrase`: a chave do Host tem passphrase fora do agente
+ * (`ssh.key_needs_session`), e o texto fala dela em vez de senha.
  */
 export function RemotePasswordNote({
   alias,
+  passphrase = false,
   onOpenSsh,
   onClose,
 }: {
   alias: string;
+  passphrase?: boolean;
   onOpenSsh: () => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const copy = passphrase ? "remotePassphrase" : "remotePassword";
   return (
     <div
       role="status"
@@ -26,10 +30,10 @@ export function RemotePasswordNote({
         <Key size={16} />
       </span>
       <div className="text-[13px] font-medium text-tyba-text">
-        {t("remotePasswordTitle", { host: alias })}
+        {t(`${copy}Title`, { host: alias })}
       </div>
       <p className="m-0 text-[12px] leading-[18px] text-tyba-text-muted">
-        {t("remotePasswordText", { host: alias })}
+        {t(`${copy}Text`, { host: alias })}
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         <button
@@ -48,7 +52,7 @@ export function RemotePasswordNote({
       </div>
       <p className="m-0 mt-0.5 flex items-center gap-1.5 text-[11.5px] text-tyba-text-faint">
         <Info size={12} className="shrink-0" />
-        <span>{t("remotePasswordFoot")}</span>
+        <span>{t(`${copy}Foot`)}</span>
       </p>
     </div>
   );

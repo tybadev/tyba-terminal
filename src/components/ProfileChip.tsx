@@ -57,17 +57,31 @@ export function ProfileChip({
 
 /** O ponto da cor do perfil na aba (quadro P4, `.pdot`). Fixado: um anel em
  *  volta de um ponto menor (quadro PerfilNaSessao, prancha 8); `color` nulo é
- *  o perfil removido, cinza. */
+ *  o perfil removido, cinza. `hollow`: o contorno vazio (`.pdot.hollow`) da
+ *  aba sem perfil, que só mostra onde o perfil se troca. */
 export function ProfileDot({
   name,
   color,
   ring = false,
+  hollow = false,
 }: {
   name: string;
   color: ProfileColor | null;
   ring?: boolean;
+  hollow?: boolean;
 }) {
   const fill = fillOf(color);
+  if (hollow) {
+    return (
+      <span
+        role="img"
+        aria-label={name}
+        title={name}
+        className="block size-[7px] shrink-0 rounded-full"
+        style={{ boxShadow: `inset 0 0 0 1.5px ${fillOf(null)}` }}
+      />
+    );
+  }
   return (
     <span
       role="img"
