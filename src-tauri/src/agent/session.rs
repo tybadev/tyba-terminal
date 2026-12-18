@@ -3308,7 +3308,9 @@ fn with_tyba_theme(
     let Some(home) = home.or_else(crate::ssh::home_dir) else {
         return settings;
     };
-    let config_dir = config_dir.filter(|d| !d.is_empty()).map(Path::new);
+    // Relativo ou vazio: o claude não usaria contra o cwd do core; vale `~`
+    // (o mesmo filtro de `credentials::claude_config_dir`).
+    let config_dir = config_dir.map(Path::new).filter(|p| p.is_absolute());
     let light = crate::theme::tyba_is_light(app);
     let theme = crate::agent::hooks_settings::claude_theme(config_dir, &home, light);
     crate::agent::hooks_settings::with_claude_theme(settings, theme)

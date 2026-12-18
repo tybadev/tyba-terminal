@@ -282,6 +282,10 @@ pub fn guard_only_settings(hook_cmd: &str) -> Value {
 /// senão `~/.claude.json`) ou no `settings.json` do usuário — o `--settings`
 /// passaria por cima dos dois. Arquivo ausente, ilegível ou JSON inválido
 /// conta como "não escolheu"; nunca falha. Só lê: nada é escrito ali.
+/// Teto da leitura do `.claude.json`/`settings.json` em [`claude_theme`]: o
+/// `.claude.json` cresce com o histórico de projetos (centenas de KB).
+const CLAUDE_JSON_MAX: u64 = 4 * 1024 * 1024;
+
 pub fn claude_theme(config_dir: Option<&Path>, home: &Path, light: bool) -> Option<&'static str> {
     let (global, user_settings) = match config_dir {
         Some(dir) => (dir.join(".claude.json"), dir.join("settings.json")),
@@ -290,10 +294,14 @@ pub fn claude_theme(config_dir: Option<&Path>, home: &Path, light: bool) -> Opti
             home.join(".claude").join("settings.json"),
         ),
     };
+    // Leitura com teto, sem travar em FIFO e só de arquivo comum da pessoa
+    // (`fsguard`): isto roda no caminho do spawn. Qualquer falha é "não
+    // escolheu".
     let chose = |path: &Path| {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        path.parent()
+            .and_then(|dir| crate::config::fsguard::read_linked(dir, path, CLAUDE_JSON_MAX).ok())
+            .flatten()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .is_some_and(|v| v.get("theme").is_some_and(|t| !t.is_null()))
     };
     if chose(&global) || chose(&user_settings) {
@@ -714,5 +722,28 @@ mod tests {
         assert_eq!(themed["theme"], "light");
         assert_eq!(themed["hooks"], settings["hooks"]);
         assert_eq!(with_claude_theme(settings.clone(), None), settings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_theme_never_reads_a_fifo_or_a_link_to_a_device() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        // FIFO no lugar do `.claude.json`: não trava, conta como "não escolheu".
+        let fifo = std::ffi::CString::new(h.join(".claude.json").to_str().unwrap()).unwrap();
+        // SAFETY: caminho C válido; mkfifo não tem outra pré-condição.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(claude_theme(None, h, true), Some("light"));
+        // Symlink para um dispositivo (`/dev/zero`) no `settings.json`: idem.
+        std::fs::create_dir_all(h.join(".claude")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", h.join(".claude/settings.json")).unwrap();
+        assert_eq!(claude_theme(None, h, false), Some("dark"));
+        // Symlink para um arquivo comum da pessoa (dotfiles) continua valendo.
+        let dotfiles = tempfile::tempdir().unwrap();
+        let real = dotfiles.path().join("settings.json");
+        std::fs::write(&real, r#"{"theme":"auto"}"#).unwrap();
+        std::fs::remove_file(h.join(".claude/settings.json")).unwrap();
+        std::os::unix::fs::symlink(&real, h.join(".claude/settings.json")).unwrap();
+        assert_eq!(claude_theme(None, h, true), None);
     }
 }
