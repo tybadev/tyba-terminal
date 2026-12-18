@@ -275,17 +275,19 @@ pub fn guard_only_settings(hook_cmd: &str) -> Value {
     })
 }
 
+/// Teto da leitura do `.claude.json`/`settings.json` em [`claude_theme`]: o
+/// `.claude.json` cresce com o histórico de projetos (centenas de KB).
+const CLAUDE_JSON_MAX: u64 = 4 * 1024 * 1024;
+
 /// O `theme` do Claude Code que o TYBA põe no `--settings` de um claude que
 /// ele abre: o tema efetivo do TYBA (`light`), para o claude não desenhar a
 /// paleta escura (o padrão dele) sobre o pane claro. Só quando a pessoa não
 /// escolheu um: `theme` no `.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`,
 /// senão `~/.claude.json`) ou no `settings.json` do usuário — o `--settings`
 /// passaria por cima dos dois. Arquivo ausente, ilegível ou JSON inválido
-/// conta como "não escolheu"; nunca falha. Só lê: nada é escrito ali.
-/// Teto da leitura do `.claude.json`/`settings.json` em [`claude_theme`]: o
-/// `.claude.json` cresce com o histórico de projetos (centenas de KB).
-const CLAUDE_JSON_MAX: u64 = 4 * 1024 * 1024;
-
+/// conta como "não escolheu"; nunca falha. `"auto"` também: é "acompanhar o
+/// terminal", e o terminal é o TYBA — e o auto do Claude Code (2.1.353) não
+/// segue o fundo do terminal, fica na paleta escura. Só lê: nada é escrito ali.
 pub fn claude_theme(config_dir: Option<&Path>, home: &Path, light: bool) -> Option<&'static str> {
     let (global, user_settings) = match config_dir {
         Some(dir) => (dir.join(".claude.json"), dir.join("settings.json")),
@@ -302,7 +304,11 @@ pub fn claude_theme(config_dir: Option<&Path>, home: &Path, light: bool) -> Opti
             .and_then(|dir| crate::config::fsguard::read_linked(dir, path, CLAUDE_JSON_MAX).ok())
             .flatten()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .is_some_and(|v| v.get("theme").is_some_and(|t| !t.is_null()))
+            .is_some_and(|v| {
+                v.get("theme").is_some_and(|t| {
+                    !t.is_null() && !t.as_str().is_some_and(|t| t.eq_ignore_ascii_case("auto"))
+                })
+            })
     };
     if chose(&global) || chose(&user_settings) {
         return None;
@@ -689,6 +695,16 @@ mod tests {
         // `.claude.json` sem `theme` (ou com `null`): segue o TYBA.
         std::fs::write(h.join(".claude.json"), r#"{"numStartups":3,"theme":null}"#).unwrap();
         assert_eq!(claude_theme(None, h, true), Some("light"));
+        // "auto" (qualquer caixa) é acompanhar o terminal, que é o TYBA: segue o TYBA.
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"auto"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, true), Some("light"));
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"AUTO"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, false), Some("dark"));
+        // Escolheu light ou dark: nada.
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, false), None);
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, true), None);
         // Escolheu no `.claude.json`: nada.
         std::fs::write(h.join(".claude.json"), r#"{"theme":"dark-daltonized"}"#).unwrap();
         assert_eq!(claude_theme(None, h, true), None);
@@ -741,7 +757,7 @@ mod tests {
         // Symlink para um arquivo comum da pessoa (dotfiles) continua valendo.
         let dotfiles = tempfile::tempdir().unwrap();
         let real = dotfiles.path().join("settings.json");
-        std::fs::write(&real, r#"{"theme":"auto"}"#).unwrap();
+        std::fs::write(&real, r#"{"theme":"light"}"#).unwrap();
         std::fs::remove_file(h.join(".claude/settings.json")).unwrap();
         std::os::unix::fs::symlink(&real, h.join(".claude/settings.json")).unwrap();
         assert_eq!(claude_theme(None, h, true), None);
