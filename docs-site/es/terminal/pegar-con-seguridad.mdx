@@ -13,6 +13,22 @@ TYBA no resuelve esto pidiendo confirmación siempre (aprenderías a hacer clic 
 
 También con el **botón derecho** → *Paste*. Los dos caminos pasan por la misma comprobación — no hay atajo que se salte la fila.
 
+## Imágenes y archivos
+
+Pegar sigue la misma lógica que **arrastrar** al pane: lo que no es texto se vuelve una ruta.
+
+| En el portapapeles | Lo que llega al pane |
+| --- | --- |
+| **Texto** | El texto, con la verificación de abajo. |
+| **Una imagen** (una captura, una imagen copiada del navegador) | TYBA guarda un PNG en su carpeta de caché y pega la **ruta** de ese archivo. |
+| **Archivos copiados** en Finder, el Explorador o el gestor de archivos de Linux | Las **rutas** de los archivos, separadas por espacio. |
+
+La ruta entra entre comillas, con un espacio al final y **sin Enter**, donde está el cursor. Así es como Claude Code y Codex adjuntan una imagen: pega la captura en el prompt y se vuelve un adjunto. Funciona con el atajo, con el clic derecho y, en macOS, con **Edit → Paste**.
+
+- Si hay texto e imagen a la vez, gana el texto. Los archivos copiados ganan sobre el texto, porque Finder también pone el nombre del archivo como texto.
+- Los PNG pegados quedan en la caché de TYBA, legibles solo por tu usuario, y los de más de 7 días se borran cuando TYBA abre.
+- En una sesión SSH la ruta pegada es la **local**, igual que al arrastrar: el programa en el servidor no ve ese archivo.
+
 ## La regla
 
 Todo texto pegado pasa por tres preguntas, en este orden:

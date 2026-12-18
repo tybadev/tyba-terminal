@@ -89,6 +89,7 @@ The **GitHub access** segment chooses how the profile's git pushes and pulls:
 The default is **Automatic**: open a session in one of the profile's folders and you're done, nothing asks you to pick. The pane's shell, the `claude` or `codex` you type in it, the agent TYBA opens and the Orbit agent all start with the accounts of the folder's profile.
 
 - The **tab** gets a dot in the profile's color, and the **sidebar** and the pane's path show its name.
+- The workspace card, in the sidebar, shows the profile of the **active tab** (in a split, of the focused pane). Switch tabs and the card switches along.
 - In `⌘T`, each folder in the list says which profile it will get; your home folder shows as *no profile*.
 - A split inherits the mode of the pane it came from.
 - **New session in this profile**, in the details, opens a shell in the profile's first folder.
@@ -99,7 +100,7 @@ On the shell row of `⌘T`, to the right, sits the profile picker. It always ope
 
 ### Switch on an open tab
 
-Click the tab's **dot** (or right-click the tab and choose **Session profile**). The menu shows the state (*Automatic · now: Acme* or *Pinned to Acme*) and lists **Automatic**, the profiles, **Default (no profile)** and **Manage profiles…**, which opens **Settings → Profiles**.
+Once any profile exists, **every local shell tab has the dot**: filled with color when the tab has a profile, **hollow** (just the outline) when it doesn't. Click the tab's **dot** (or right-click the tab and choose **Session profile**). The menu shows the state (*Automatic · now: Acme* or *Pinned to Acme*) and lists **Automatic**, the profiles, **Default (no profile)** and **Manage profiles…**, which opens **Settings → Profiles**.
 
 - Pinned, the dot becomes a **ring** around a smaller dot, and the sidebar and path labels get the pin.
 - The menu only shows on a **local shell** tab. Agent, SSH and remote tabs have no menu; in a split, the focused pane counts.
@@ -111,6 +112,8 @@ Click the tab's **dot** (or right-click the tab and choose **Session profile**).
 ### Automatic follows `cd`
 
 In **Automatic**, the profile follows the folder: `cd` into a profile folder and the next command already runs with its accounts; step back out and it returns to Default. The tab's dot, the sidebar label and the path label change along, with no notice. A pinned session doesn't change on `cd`.
+
+**Pinned tab in another profile's folder:** if a pinned tab walks into a folder that belongs to **another** profile, the banner *This folder belongs to the Acme profile* shows at the top of the pane, with **Back to Automatic** and **Dismiss**. The pinned profile stays in effect until you click: TYBA respects your choice. **Back to Automatic** reopens the shell following the folder, with the same question as above if something is running. In a folder with no profile, no banner shows.
 
 The shell only switches accounts if it has TYBA's integration (zsh and bash). In **fish** and other shells without it, `cd` switches nothing: a banner at the top of the pane says *This folder belongs to the Acme profile* and offers **Reopen in profile**. **Dismiss** hides the banner for that folder in that pane.
 

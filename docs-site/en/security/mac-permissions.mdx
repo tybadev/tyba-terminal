@@ -14,9 +14,9 @@ The **Mac permissions** screen puts all of this in one place. It only shows up o
 
 ## The screen
 
-**Settings → Mac permissions**. Each row shows the state macOS reports: **Granted**, **Not granted**, **Not asked** or **macOS doesn't say**. The state is read again when the screen opens and when you come back from System Settings.
+**Settings → Mac permissions**. Each row shows the state macOS reports: **On**, **Off**, **Not asked yet** or **No reading**. The state is read again when the screen opens and when you come back from System Settings.
 
-{/* PRINT: configuracoes-permissoes — Settings › Mac permissions in the light theme: Recommended group with Full Disk Access (Not granted, Open Settings button), Notifications (Granted) and Other apps' data (macOS doesn't say, Open Files and Folders); When you need it group with the other four and the scope note at the end.
+{/* PRINT: configuracoes-permissoes — Settings › Mac permissions in the light theme: Recommended group with Full Disk Access (Off, Turn on ↗ button), Notifications (On) and Other apps' data (No reading, Turn on ↗); When you need it group with the other four and the scope note at the end.
 <Frame>![Settings › Mac permissions](/images/v2/configuracoes-permissoes.png)</Frame> */}
 
 **Recommended**
@@ -31,40 +31,40 @@ The **Mac permissions** screen puts all of this in one place. It only shows up o
 
 | Permission | What for |
 | --- | --- |
-| **Screen & system audio recording** | Agents that take a screenshot of the screen or a window, or record system audio. |
+| **Screen recording** | Agents that take a screenshot of the screen or a window, or record system audio. |
 | **Microphone** | Voice mode of the agent CLIs running in the pane. |
 | **Local network** | Commands that talk to devices on your network: printer, home server, another Mac. |
 | **Developer tools** | A freshly built binary runs without the Gatekeeper check on every run, as in Terminal. |
 
-Each row's button is **Open Settings**, which goes to that permission's pane. Two exceptions: for **Microphone** and **Notifications** that haven't been asked yet, the button is **Ask**, and macOS itself asks (before the first request, System Settings doesn't even list the app); for **Other apps' data**, the button is **Open Files and Folders**, which is where that permission lives.
+Every row that isn't on has a **Turn on** button. With the arrow (↗), it opens that permission's pane in System Settings; for **Other apps' data**, it opens **Files and Folders**, which is where that permission lives. Without the arrow, for **Microphone** and **Notifications** that haven't been asked yet, macOS itself asks (before the first request, System Settings doesn't even list the app).
 
 <Note>
-For **Other apps' data**, **Local network** and **Developer tools**, macOS doesn't tell whether the permission was given, and the row shows **macOS doesn't say**. TYBA doesn't guess a state the system didn't give.
+For **Other apps' data**, **Local network** and **Developer tools**, macOS doesn't tell whether the permission was given, and the row shows **No reading**. TYBA doesn't guess a state the system didn't give; check in System Settings.
 </Note>
 
 ## The small window that shows where to click
 
-Full Disk Access, Screen & System Audio Recording and Developer Tools are panes with a list and a **+**, where the app has to be added by hand. For those, TYBA opens the pane and docks a small window next to it with three steps:
+Full Disk Access, Screen Recording and Developer Tools are panes with a list and a **+**, where the app has to be added by hand. For those, TYBA opens the pane and docks a small window next to it with three steps:
 
 <Steps>
   <Step title="Click + below the list">
     The button sits at the bottom of the list in the System Settings pane.
   </Step>
-  <Step title="Drag the icon">
-    The small window holds the TYBA icon, ready to drag into the window the **+** opened.
+  <Step title="Drag this icon into the window">
+    The small window holds the TYBA icon, ready to drag into the window the **+** opened. If the drag doesn't start, it tells you: hold the click on the icon and drag again.
   </Step>
   <Step title="Leave the TYBA switch on">
     The app joins the list; the switch next to it has to stay on.
   </Step>
 </Steps>
 
-The window sits at *Waiting for macOS to confirm* and, once the system confirms, shows the check and goes back to TYBA by itself in 3 seconds (**Stay here** holds it). For Developer Tools, which macOS doesn't report, you confirm with **I turned it on**.
+The window follows System Settings: it sits right beside its window (or along the bottom, with System Settings maximized), stays on top only while System Settings is in front, hides when you minimize it and closes when you close it. Clicking or dragging it doesn't bring TYBA forward. If you drag it somewhere else, it stops following System Settings.
+
+While it waits, it says *Waiting for macOS…*, with **Cancel**. Once the system confirms, it shows the check and *Back to TYBA in 3 s*, with **Stay** (closes and leaves you in System Settings) and **Back now**. For Developer Tools, which macOS doesn't report, you confirm with **Done, it's on**. Only **Back now** and the end of the countdown bring TYBA back; **Stay**, **Cancel** and **Done, it's on** close the window without taking you out of System Settings.
 
 ## Panes that were already open
 
-**Full Disk Access** applies to **new** commands. A shell that was already open keeps running without it until it is reopened. When the permission has just flipped, the row gets a green outline, says how many panes still run without it and offers **Reopen the N panes**. Panes with a running agent are left out so the work isn't interrupted: reopen them when the agent finishes.
-
-Right below, the **Next recommended** one still missing shows up.
+**Full Disk Access** applies to **new** commands. A shell that was already open keeps running without it until it is reopened. When the permission has just flipped, the row says **On just now** with a green outline, counts how many panes still run without it and offers **Reopen the N panes**. Panes with a running agent are left out so the work isn't interrupted: reopen them when the agent finishes.
 
 ## The first-launch invite
 

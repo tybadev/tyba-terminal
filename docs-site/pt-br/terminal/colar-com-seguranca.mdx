@@ -13,6 +13,22 @@ O TYBA não resolve isso pedindo confirmação sempre (você aprenderia a clicar
 
 Também pelo **botão direito** → *Colar*. Os dois caminhos passam pela mesma checagem — não existe atalho que fure a fila.
 
+## Imagens e arquivos
+
+Colar segue a mesma lógica de **arrastar** para o pane: o que não é texto vira caminho.
+
+| Na área de transferência | O que entra no pane |
+| --- | --- |
+| **Texto** | O texto, com a checagem abaixo. |
+| **Uma imagem** (um print, uma imagem copiada do navegador) | O TYBA grava um PNG na pasta de cache dele e cola o **caminho** desse arquivo. |
+| **Arquivos copiados** no Finder, no Explorer ou no gerenciador de arquivos do Linux | Os **caminhos** dos arquivos, separados por espaço. |
+
+O caminho entra entre aspas, com um espaço no fim e **sem Enter**, no ponto do cursor. É assim que o Claude Code e o Codex anexam uma imagem: cole o print no prompt e ele vira um anexo. Vale pelo atalho, pelo botão direito e, no macOS, pelo menu **Editar → Colar**.
+
+- Se há texto e imagem ao mesmo tempo, o texto ganha. Arquivos copiados ganham do texto, porque o Finder põe também o nome do arquivo como texto.
+- Os PNGs colados ficam no cache do TYBA, só legíveis pelo seu usuário, e os com mais de 7 dias são apagados quando o TYBA abre.
+- Numa sessão SSH o caminho colado é o **local**, igual a arrastar: o programa no servidor não enxerga esse arquivo.
+
 ## A regra
 
 Todo texto colado passa por três perguntas, nesta ordem:

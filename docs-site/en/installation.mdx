@@ -16,8 +16,8 @@ The `.dmg` is not on the download page yet: it only ships signed and notarized b
 Download the `.deb`, `.rpm` or `.AppImage`:
 
 ```bash
-sudo apt install ./Tyba_2.1.0_amd64.deb     # Debian / Ubuntu
-sudo dnf install ./Tyba-2.1.0-1.x86_64.rpm  # Fedora
+sudo apt install ./Tyba_2.2.0_amd64.deb     # Debian / Ubuntu
+sudo dnf install ./Tyba-2.2.0-1.x86_64.rpm  # Fedora
 ```
 
 On Arch and derivatives, use the `.AppImage`: there is no AUR package.
@@ -46,6 +46,10 @@ Download the `.exe` or the `.msi`:
 </Warning>
 </Tab>
 </Tabs>
+
+## Updating
+
+On **Windows** (`.exe` installer) and with the **AppImage**, TYBA downloads the new version in the background and tells you when it's ready; only clicking **Restart** installs it. With the other packages, it tells you and you update the way you installed: `apt`/`dnf` with the new package, or the download page. Coming from 2.1, you download 2.2 by hand once. See [Version and diagnostics](/en/interface/version-and-diagnostics).
 
 ## Install an agent
 

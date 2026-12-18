@@ -89,6 +89,7 @@ El segmento **GitHub access** elige cómo el git del perfil hace push y pull:
 Lo predeterminado es **Automatic**: abre una sesión en una carpeta del perfil y listo, nada te pide elegir. El shell del pane, el `claude` o el `codex` que escribas en él, el agente que abre TYBA y el agente del Orbit nacen con las cuentas del perfil de la carpeta.
 
 - La **pestaña** recibe un punto del color del perfil, y la **barra lateral** y la ruta del pane muestran su nombre.
+- La tarjeta del espacio de trabajo, en la barra lateral, muestra el perfil de la **pestaña activa** (en un split, del pane enfocado). Cambias de pestaña y la tarjeta cambia con ella.
 - En `⌘T`, cada carpeta de la lista dice qué perfil va a tomar; tu carpeta personal aparece como *no profile*.
 - Un split hereda el modo del pane del que salió.
 - **New session in this profile**, en el detalle, abre un shell en la primera carpeta del perfil.
@@ -99,7 +100,7 @@ En la fila del shell de `⌘T`, a la derecha, está el selector de perfil. Siemp
 
 ### Cambiar en una pestaña abierta
 
-Haz clic en el **punto** de la pestaña (o clic derecho en la pestaña y **Session profile**). El menú dice el estado (*Automatic · now: Acme* o *Pinned to Acme*) y lista **Automatic**, los perfiles, **Default (no profile)** y **Manage profiles…**, que abre **Settings → Profiles**.
+Con algún perfil creado, **toda pestaña de shell local tiene el punto**: de color cuando la pestaña tiene perfil, **hueco** (solo el contorno) cuando no. Haz clic en el **punto** de la pestaña (o clic derecho en la pestaña y **Session profile**). El menú dice el estado (*Automatic · now: Acme* o *Pinned to Acme*) y lista **Automatic**, los perfiles, **Default (no profile)** y **Manage profiles…**, que abre **Settings → Profiles**.
 
 - Fijado, el punto se vuelve un **anillo** alrededor de un punto más pequeño, y la etiqueta de la barra lateral y de la ruta recibe el pin.
 - El menú solo aparece en una pestaña de **shell local**. Las pestañas de agente, SSH o remotas no tienen menú; en un split, vale el pane enfocado.
@@ -111,6 +112,8 @@ Haz clic en el **punto** de la pestaña (o clic derecho en la pestaña y **Sessi
 ### Automatic sigue el `cd`
 
 En **Automatic**, el perfil acompaña a la carpeta: haz `cd` a una carpeta del perfil y el próximo comando ya sale con sus cuentas; sal de ella y vuelve a Default. El punto de la pestaña, la etiqueta de la barra lateral y la de la ruta cambian a la vez, sin aviso. Una sesión fijada no cambia con el `cd`.
+
+**Pestaña fijada en una carpeta de otro perfil:** si una pestaña fijada entra en una carpeta de **otro** perfil, aparece arriba del pane la franja *This folder belongs to the Acme profile*, con **Back to Automatic** y **Dismiss**. El perfil fijado sigue valiendo hasta que hagas clic: TYBA respeta tu elección. **Back to Automatic** reabre el shell siguiendo la carpeta, con la misma pregunta de antes si hay algo corriendo. En una carpeta sin perfil, la franja no aparece.
 
 El shell solo cambia las cuentas si tiene la integración de TYBA (zsh y bash). En **fish** y otros shells sin ella, el `cd` no cambia nada: una franja arriba del pane avisa *This folder belongs to the Acme profile* y ofrece **Reopen in profile**. **Dismiss** oculta la franja para esa carpeta en ese pane.
 

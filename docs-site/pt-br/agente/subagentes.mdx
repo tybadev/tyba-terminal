@@ -54,6 +54,8 @@ Ele se lê como o terminal do Claude:
 
 No topo, **Tudo · Só comandos · Só edições** filtra os passos, ao lado da contagem de ferramentas. Logo abaixo do título, a linha de contexto diz onde e com quê ele trabalha: o **modelo**, o **worktree** ou a **pasta**, a **branch** (lida pelo git na pasta do subagente, não a da sessão) e **N arquivos mudados** — *até agora*, enquanto ele roda.
 
+A pasta e a branch seguem **onde o subagente trabalha**, não onde ele começou: um `cd` para outro worktree no começo dos comandos, ou um arquivo editado ou criado em outro repositório, muda a linha para lá. Só ler arquivos de outro repositório não muda nada. Sem nenhum desses sinais, vale a pasta de início.
+
 O scroll acompanha o fim como um `tail -f`: role para cima para ler algo que passou, e ele para de seguir até você voltar ao fim. O rodapé diz **Segue o fim sozinho** enquanto o subagente roda; quando termina, **Resultado entregue ao claude principal** e **Copiar resultado**, que copia a última fala dele (ou o relatório que ele entregou). O **Resumo** do que ele fez fica em destaque.
 
 **Ampliar** (`⤢`) leva o detalhe para a área inteira do pane, com a trilha `claude › Agentes › tarefa`. **Voltar ao terminal** (`←`) ou `Esc` voltam ao terminal; **Reduzir** (`⤡`) devolve o detalhe à lateral.

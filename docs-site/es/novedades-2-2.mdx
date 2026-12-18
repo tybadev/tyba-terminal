@@ -1,0 +1,38 @@
+---
+title: "Qué hay de nuevo en 2.2"
+sidebarTitle: "Novedades de 2.2"
+description: "La puerta de entrada de la versión 2.2: actualizaciones que se descargan solas y solo se instalan con tu clic, pegar imágenes y archivos, modo diagnóstico, el perfil en la pestaña, claves SSH con passphrase y la nueva ventanita de los permisos del Mac."
+---
+
+Cada sección resume una novedad de 2.2 y lleva a la página que la explica de principio a fin. Para lo que llegó en 2.1, ver [Novedades de 2.1](/es/novedades-2-1).
+
+## Actualizaciones que se descargan solas
+
+En Windows (instalador `.exe`) y en Linux con el AppImage, TYBA descarga la versión nueva en segundo plano, verifica la firma y avisa: **Version X ready**, con **What changed** y **Restart**. Nada se instala sin tu clic, y el aviso dice antes qué pasa con las terminales abiertas. En macOS, `.deb`, `.rpm`, `.msi` y `.tar.gz`, TYBA sigue solo avisando. Si vienes de la 2.1, descargas la 2.2 a mano una vez; de ahí en adelante, llega por el aviso. Ver [Versión y diagnóstico](/es/interfaz/version-y-diagnostico).
+
+## Pegar imágenes y archivos
+
+`⌘V` (`Ctrl+Shift+V` en Windows y Linux) con una captura en el portapapeles pega la ruta de un PNG, y Claude Code y Codex adjuntan la imagen. Los archivos copiados en Finder o en el Explorador pegan sus rutas, igual que al arrastrarlos. Ver [Pegar con seguridad](/es/terminal/pegar-con-seguridad).
+
+## Modo diagnóstico
+
+Para el problema que solo pasa en tu máquina: **Settings → About → Diagnostic mode** graba un log detallado (apertura de sesiones, la línea de tiempo de la conexión SSH, cambios de estado del agente) y **Open logs folder** te lleva al archivo para adjuntarlo a la issue. Viene apagado. Nunca graba lo que aparece en la terminal, variables de entorno ni contraseñas, y todo pasa por la redacción de secretos. Ver [Versión y diagnóstico](/es/interfaz/version-y-diagnostico).
+
+## El perfil en la pestaña
+
+Con algún perfil creado, toda pestaña de shell local tiene el punto de perfil (hueco cuando la pestaña no tiene perfil), y el clic lo cambia. La tarjeta del espacio de trabajo muestra el perfil de la pestaña activa. Una pestaña fijada que entra en la carpeta de otro perfil recibe la franja *This folder belongs to the X profile*, con **Back to Automatic**. Ver [Perfiles](/es/agente/perfiles).
+
+## SSH: claves con passphrase y servidores inalcanzables
+
+- **Clave con passphrase que no está en el agente:** el pane pide la passphrase al conectar, en lugar de quedarse en *connecting…*. TYBA ya no hace conexiones de fondo a ese host antes del login, para que el servidor no te bloquee por intentos rechazados.
+- **Servidor que no responde:** la franja dice *TYBA could not reach the server yet*, en lugar de culpar al shell, y el pane no queda escondido detrás de la animación de carga.
+
+Ver [Hosts y grupos](/es/ssh/hosts-y-grupos).
+
+## Permisos del Mac, rediseñados
+
+La pantalla sigue el estilo del resto de Settings, con los estados **On**, **Off**, **Not asked yet** y **No reading** y un botón **Turn on** en cada fila. La ventanita que muestra dónde hacer clic acompaña a los Ajustes del Sistema: queda pegada a ellos, se oculta cuando ellos se ocultan y no trae TYBA al frente mientras trabajas ahí. Ver [Permisos del Mac](/es/seguridad/permisos-del-mac).
+
+## Más a mano
+
+- **Subagente:** la carpeta y la branch en el detalle siguen donde trabaja el subagente (un `cd` a otro worktree, un archivo editado en otro repositorio), no la carpeta donde empezó. Ver [Subagentes](/es/agente/subagentes).

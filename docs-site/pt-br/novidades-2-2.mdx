@@ -1,0 +1,38 @@
+---
+title: "O que há de novo no 2.2"
+sidebarTitle: "Novidades do 2.2"
+description: "A porta de entrada da versão 2.2: atualização que baixa sozinha e só instala no seu clique, colar imagem e arquivos, modo diagnóstico, perfil na aba, SSH com passphrase e a janelinha nova das permissões do Mac."
+---
+
+Cada parágrafo abaixo resume uma novidade do 2.2 e leva para a página que explica do começo ao fim. Para o que entrou no 2.1, ver [Novidades do 2.1](/pt-br/novidades-2-1).
+
+## Atualização que baixa sozinha
+
+No Windows (instalador `.exe`) e no Linux com AppImage, o TYBA baixa a versão nova no fundo, confere a assinatura e avisa: **Versão X pronta**, com **O que mudou** e **Reiniciar**. Nada é instalado sem o seu clique, e o aviso diz antes o que acontece com os terminais abertos. No macOS, `.deb`, `.rpm`, `.msi` e `.tar.gz`, o TYBA continua só avisando. Quem está na 2.1 baixa a 2.2 à mão uma vez; daí em diante, ela chega pelo aviso. Ver [Versão e diagnóstico](/pt-br/interface/versao-e-diagnostico).
+
+## Colar imagem e arquivos
+
+`⌘V` (`Ctrl+Shift+V` no Windows e no Linux) com um print na área de transferência cola o caminho de um PNG, e o Claude Code e o Codex anexam a imagem. Arquivos copiados no Finder ou no Explorer colam os caminhos, igual a arrastar. Ver [Colar com segurança](/pt-br/terminal/colar-com-seguranca).
+
+## Modo diagnóstico
+
+Para o problema que só acontece na sua máquina: **Configurações → Sobre → Modo diagnóstico** grava um log detalhado (abertura de sessões, a linha do tempo da conexão SSH, mudanças de estado do agente) e **Abrir pasta dos logs** leva ao arquivo para anexar na issue. Vem desligado. Nunca grava o que aparece no terminal, variáveis de ambiente nem senhas, e passa tudo pela redação de secrets. Ver [Versão e diagnóstico](/pt-br/interface/versao-e-diagnostico).
+
+## Perfil na aba
+
+Com algum perfil criado, toda aba de shell local tem o ponto de perfil (vazado quando a aba está sem perfil), e o clique troca. O cartão da área de trabalho mostra o perfil da aba ativa. Uma aba fixada que entra na pasta de outro perfil ganha a faixa *Esta pasta é do perfil X*, com **Voltar ao Automático**. Ver [Perfis](/pt-br/agente/perfis).
+
+## SSH: chave com passphrase e servidor fora de alcance
+
+- **Chave com passphrase fora do agente:** o pane pede a passphrase ao conectar, em vez de ficar parado em *conectando…*. O TYBA não faz mais conexão de fundo nesse host antes do login, para o servidor não bloquear você por tentativas recusadas.
+- **Servidor que não responde:** a faixa diz *o TYBA ainda não conseguiu falar com o servidor*, em vez de culpar o shell, e o pane não fica escondido atrás da animação de carregamento.
+
+Ver [Hosts e grupos](/pt-br/ssh/hosts-e-grupos).
+
+## Permissões do Mac, redesenhadas
+
+A tela segue o visual das outras Configurações, com os estados **Ligado**, **Desligado**, **Ainda não pedido** e **Sem leitura** e um botão **Ligar** em cada linha. A janelinha que mostra onde clicar acompanha os Ajustes do Sistema: fica colada neles, some quando eles somem e não traz o TYBA para a frente enquanto você mexe neles. Ver [Permissões do Mac](/pt-br/seguranca/permissoes-do-mac).
+
+## Mais à mão
+
+- **Subagente:** a pasta e a branch no detalhe seguem onde o subagente trabalha (um `cd` para outro worktree, um arquivo editado em outro repositório), não a pasta onde ele começou. Ver [Subagentes](/pt-br/agente/subagentes).
