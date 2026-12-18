@@ -14,9 +14,9 @@ A tela **Permissões do Mac** junta isso num lugar só. Ela só aparece no macOS
 
 ## A tela
 
-**Configurações → Permissões do Mac**. Cada linha mostra o estado que o macOS informa: **Concedido**, **Não concedido**, **Não pedido** ou **O macOS não informa**. O estado é relido quando a tela abre e quando você volta dos Ajustes.
+**Configurações → Permissões do Mac**. Cada linha mostra o estado que o macOS informa: **Ligado**, **Desligado**, **Ainda não pedido** ou **Sem leitura**. O estado é relido quando a tela abre e quando você volta dos Ajustes.
 
-{/* PRINT: configuracoes-permissoes — Configurações › Permissões do Mac no tema claro: grupo Recomendadas com Acesso total ao disco (Não concedido, botão Abrir Ajustes), Notificações (Concedido) e Dados de outros apps (O macOS não informa, Abrir Arquivos e pastas); grupo Quando precisar com as outras quatro e a nota de escopo no fim.
+{/* PRINT: configuracoes-permissoes — Configurações › Permissões do Mac no tema claro: grupo Recomendadas com Acesso total ao disco (Desligado, botão Ligar ↗), Notificações (Ligado) e Dados de outros apps (Sem leitura, Ligar ↗); grupo Quando precisar com as outras quatro e a nota de escopo no fim.
 <Frame>![Configurações › Permissões do Mac](/images/v2/configuracoes-permissoes.png)</Frame> */}
 
 **Recomendadas**
@@ -31,40 +31,40 @@ A tela **Permissões do Mac** junta isso num lugar só. Ela só aparece no macOS
 
 | Permissão | Para quê |
 | --- | --- |
-| **Gravação de tela e áudio** | Agentes que tiram print da tela, de uma janela, ou gravam o áudio do sistema. |
+| **Gravação de tela** | Agentes que tiram print da tela, de uma janela, ou gravam o áudio do sistema. |
 | **Microfone** | O modo de voz dos CLIs de agente que rodam no pane. |
 | **Rede local** | Comandos que falam com aparelhos da sua rede: impressora, servidor de casa, outro Mac. |
 | **Ferramentas de desenvolvedor** | Binário recém-compilado roda sem a checagem do Gatekeeper a cada execução, como no Terminal. |
 
-O botão de cada linha é **Abrir Ajustes**, que leva ao painel daquela permissão. Duas exceções: em **Microfone** e **Notificações** que ainda não foram pedidas, o botão é **Pedir**, e o próprio macOS pergunta (antes do primeiro pedido, os Ajustes nem listam o app); em **Dados de outros apps**, o botão é **Abrir Arquivos e pastas**, onde essa liberação mora.
+Toda linha que não está ligada tem o botão **Ligar**. Com a seta (↗), ele abre o painel daquela permissão nos Ajustes do Sistema; em **Dados de outros apps**, abre **Arquivos e pastas**, onde essa liberação mora. Sem a seta, em **Microfone** e **Notificações** que ainda não foram pedidas, quem pergunta é o próprio macOS (antes do primeiro pedido, os Ajustes nem listam o app).
 
 <Note>
-Para **Dados de outros apps**, **Rede local** e **Ferramentas de desenvolvedor** o macOS não diz se a permissão foi dada, e a linha mostra **O macOS não informa**. O TYBA não chuta um estado que o sistema não deu.
+Para **Dados de outros apps**, **Rede local** e **Ferramentas de desenvolvedor** o macOS não diz se a permissão foi dada, e a linha mostra **Sem leitura**. O TYBA não chuta um estado que o sistema não deu; confira nos Ajustes.
 </Note>
 
 ## A janelinha que mostra onde clicar
 
-Acesso total ao disco, Gravação de tela e áudio e Ferramentas de desenvolvedor são painéis com uma lista e um **+**, em que o app tem de ser adicionado à mão. Para esses, o TYBA abre o painel e encosta nele uma janelinha com três passos:
+Acesso total ao disco, Gravação de tela e Ferramentas de desenvolvedor são painéis com uma lista e um **+**, em que o app tem de ser adicionado à mão. Para esses, o TYBA abre o painel e encosta nele uma janelinha com três passos:
 
 <Steps>
   <Step title="Clique em + embaixo da lista">
     O botão fica no pé da lista do painel dos Ajustes.
   </Step>
-  <Step title="Arraste o ícone">
-    A janelinha traz o ícone do TYBA pronto para arrastar até a janela que o **+** abriu.
+  <Step title="Arraste este ícone para a janela">
+    A janelinha traz o ícone do TYBA pronto para arrastar até a janela que o **+** abriu. Se o arraste não pegar, ela avisa: segure o clique no ícone e arraste de novo.
   </Step>
   <Step title="Deixe a chave do TYBA ligada">
     O app entra na lista; a chave ao lado dele tem de ficar ligada.
   </Step>
 </Steps>
 
-A janelinha fica em *Esperando o macOS confirmar* e, quando o sistema confirma, mostra o check e volta ao TYBA sozinha em 3 segundos (**Ficar aqui** segura). Em Ferramentas de desenvolvedor, que o macOS não informa, você confirma com **Já liguei**.
+A janelinha acompanha os Ajustes: fica colada ao lado da janela deles (ou embaixo, com os Ajustes maximizados), por cima só enquanto eles estão na frente, some quando você os minimiza e fecha quando você os fecha. Clicar ou arrastar nela não traz o TYBA para a frente. Se você a arrastar para outro lugar, ela para de seguir os Ajustes.
+
+Enquanto espera, ela diz *Aguardando o macOS…*, com **Cancelar**. Quando o sistema confirma, mostra o check e *Voltando ao TYBA em 3 s*, com **Ficar** (fecha e deixa você nos Ajustes) e **Voltar agora**. Em Ferramentas de desenvolvedor, que o macOS não informa, você confirma com **Pronto, liguei**. Só **Voltar agora** e o fim da contagem trazem o TYBA; **Ficar**, **Cancelar** e **Pronto, liguei** fecham a janelinha sem tirar você dos Ajustes.
 
 ## Os panes que já estavam abertos
 
-O **Acesso total ao disco** vale para os **próximos** comandos. Um shell que já estava aberto continua sem ele até ser reaberto. Quando a permissão acaba de virar, a linha ganha um contorno verde, diz quantos panes ainda rodam sem e oferece **Reabrir os N panes**. Panes com agente rodando ficam de fora, para não interromper o trabalho: reabra quando o agente terminar.
-
-Logo abaixo aparece a **Próxima recomendada** que ainda falta.
+O **Acesso total ao disco** vale para os **próximos** comandos. Um shell que já estava aberto continua sem ele até ser reaberto. Quando a permissão acaba de virar, a linha diz **Ligado agora** com um contorno verde, conta quantos panes ainda rodam sem e oferece **Reabrir os N panes**. Panes com agente rodando ficam de fora, para não interromper o trabalho: reabra quando o agente terminar.
 
 ## O convite da primeira abertura
 

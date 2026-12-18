@@ -89,6 +89,7 @@ O segmento **Acesso ao GitHub** escolhe como o git do perfil faz push e pull:
 O padrão é **Automático**: abra uma sessão numa pasta do perfil e pronto, nada pede escolha. O shell do pane, o `claude` ou o `codex` que você digitar nele, o agente que o TYBA abre e o agente do Orbit nascem com as contas do perfil da pasta.
 
 - A **aba** ganha um ponto na cor do perfil, e a **barra lateral** e o caminho do pane mostram o nome dele.
+- O cartão da área de trabalho, na barra lateral, mostra o perfil da **aba ativa** (num split, do pane em foco). Trocou de aba, o cartão troca junto.
 - No `⌘T`, cada pasta da lista diz qual perfil vai pegar; a sua pasta pessoal aparece como *sem perfil*.
 - Um split herda o modo do pane de onde saiu.
 - **Nova sessão neste perfil**, no detalhe, abre um shell na primeira pasta do perfil.
@@ -99,7 +100,7 @@ Na linha do shell do `⌘T`, à direita, fica o seletor de perfil. Ele abre semp
 
 ### Trocar numa aba aberta
 
-Clique no **ponto** da aba (ou use o clique direito na aba e **Perfil da sessão**). O menu diz o estado (*Automático · agora: Acme* ou *Fixado em Acme*) e lista **Automático**, os perfis, **Padrão (sem perfil)** e **Gerenciar perfis…**, que abre **Configurações → Perfis**.
+Com algum perfil criado, **toda aba de shell local tem o ponto**: colorido quando a aba tem perfil, **vazado** (só o contorno) quando não tem. Clique no **ponto** da aba (ou use o clique direito na aba e **Perfil da sessão**). O menu diz o estado (*Automático · agora: Acme* ou *Fixado em Acme*) e lista **Automático**, os perfis, **Padrão (sem perfil)** e **Gerenciar perfis…**, que abre **Configurações → Perfis**.
 
 - Fixado, o ponto vira um **anel** em volta de um ponto menor, e a etiqueta da barra lateral e do caminho ganha o pino.
 - O menu só aparece em aba de **shell local**. Aba de agente, de SSH ou remota não tem menu; num split, vale o pane em foco.
@@ -111,6 +112,8 @@ Clique no **ponto** da aba (ou use o clique direito na aba e **Perfil da sessão
 ### Automático segue o `cd`
 
 Em **Automático**, o perfil acompanha a pasta: dê `cd` para uma pasta do perfil e o próximo comando já sai com as contas dele; volte para fora e ele volta para o Padrão. O ponto da aba, a etiqueta da barra lateral e a do caminho mudam junto, sem aviso. Sessão fixada não muda no `cd`.
+
+**Aba fixada numa pasta de outro perfil:** se uma aba fixada entra numa pasta de **outro** perfil, a faixa *Esta pasta é do perfil Acme* aparece no topo do pane, com **Voltar ao Automático** e **Dispensar**. O perfil fixado continua valendo até você clicar: o TYBA respeita a escolha. **Voltar ao Automático** reabre o shell seguindo a pasta, com a mesma pergunta de antes se houver algo rodando. Numa pasta sem perfil, a faixa não aparece.
 
 O shell só troca as contas se tiver a integração do TYBA (zsh e bash). No **fish** e em outros shells sem ela, o `cd` não troca nada: uma faixa no topo do pane avisa *Esta pasta é do perfil Acme* e oferece **Reabrir no perfil**. **Dispensar** esconde a faixa para aquela pasta naquele pane.
 

@@ -160,6 +160,34 @@ O campo **Autenticação** do cadastro decide o que vai nesse bloco:
 
 Como não há onde perguntar a senha numa conexão de fundo, um host de **Senha** só serve para os arquivos do servidor, o [Docker remoto](/pt-br/docker/docker-remoto) e os túneis **por cima de uma sessão SSH aberta nele** (a conexão reaproveitada do multiplexing acima). Sem sessão aberta — e sempre no Windows, que não tem `ControlMaster` — o TYBA recusa na hora: *"usa senha: abra uma sessão SSH nesse host antes"*.
 
+**Chave com passphrase que não está no agente** segue a mesma regra. Sem a passphrase, cada conexão de fundo seria uma autenticação recusada, e servidores com `PerSourcePenalties` (ligado por padrão desde o OpenSSH 9.8) ou fail2ban passam a derrubar a sua origem, inclusive a conexão do pane, que é a única que pediria a passphrase. Por isso o TYBA não tenta nada no fundo antes de você entrar:
+
+<Steps>
+  <Step title="Abra a sessão">
+    O pane abre como terminal comum, com a faixa *o TYBA ainda não conseguiu falar com o servidor*, e o `ssh` pede a passphrase ali.
+  </Step>
+  <Step title="Digite a passphrase">
+    Com o login, a chave entra no agente (`AddKeysToAgent yes`).
+  </Step>
+  <Step title="O resto volta">
+    Arquivos do servidor, Docker remoto e túneis passam a funcionar, e a próxima sessão nesse host já abre integrada.
+  </Step>
+</Steps>
+
+Antes disso, eles recusam com *"A chave de … tem passphrase: abra uma sessão SSH nesse host antes"*.
+
+## Quando a sessão abre como terminal comum
+
+Se a sessão não pôde ser integrada, uma faixa no topo do pane diz o motivo. O terminal funciona normalmente; só faltam blocos, a linha do TYBA e o resto da integração.
+
+| Faixa | O que fazer |
+| --- | --- |
+| *o TYBA ainda não conseguiu falar com o servidor* | O TYBA não abriu conexão com o host antes do pane: servidor fora do ar ou lento, firewall, ou uma chave/senha que só o pane pode pedir. Se o pane também não sai de *conectando…*, o problema é de rede: confira com `ssh` num terminal e, se precisar reportar, ligue o [Modo diagnóstico](/pt-br/interface/versao-e-diagnostico). |
+| *não deu para descobrir qual é o shell do servidor* | A conexão abriu, mas o servidor não respondeu qual shell usa. |
+| *o shell do servidor não é bash nem zsh* | O TYBA integra só bash e zsh. |
+| *a integração do TYBA está desligada neste host* | A chave **Integração do TYBA** do cadastro está desligada. |
+| *esta sessão é anterior à integração* | A próxima sessão que você abrir já vem integrada. |
+
 **Não há `ForwardAgent` configurável.** Se você precisa disso, ponha no seu `~/.ssh/config` — ele é lido normalmente pelo `ssh`, e o `Include` do TYBA convive com ele.
 
 ## Veja também

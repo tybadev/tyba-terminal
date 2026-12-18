@@ -54,6 +54,8 @@ It reads like Claude's own terminal:
 
 At the top, **All · Commands only · Edits only** filters the steps, next to the tool count. Right under the title, the context line says where and with what it works: the **model**, the **worktree** or **folder**, the **branch** (read by git in the subagent's folder, not the session's) and **N files changed** — *so far*, while it runs.
 
+The folder and branch follow **where the subagent works**, not where it started: a `cd` into another worktree at the start of its commands, or a file edited or created in another repository, moves the line there. Just reading files from another repository changes nothing. With none of those signals, the starting folder stands.
+
 The scroll follows the end like `tail -f`: scroll up to read something that went by, and it stops following until you're back at the end. The footer says **Follows the end on its own** while the subagent runs; when it finishes, **Result delivered to the main claude** and **Copy result**, which copies its last message (or the report it handed back). The **Summary** of what it did is highlighted.
 
 **Expand** (`⤢`) takes the detail to the whole pane area, with the trail `claude › Agents › task`. **Back to terminal** (`←`) or `Esc` go back to the terminal; **Reduce** (`⤡`) puts the detail back in the side panel.

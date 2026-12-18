@@ -160,6 +160,34 @@ El campo **Authentication** del registro decide qué va en ese bloque:
 
 Como una conexión de fondo no tiene dónde pedir contraseña, un host con **Password** solo sirve para los archivos del servidor, el [Docker remoto](/es/docker/docker-remoto) y los túneles **encima de una sesión SSH abierta en él** (la conexión reutilizada del multiplexing de arriba). Sin sesión abierta — y siempre en Windows, que no tiene `ControlMaster` — TYBA lo rechaza en el acto: *"uses a password: open an SSH session on that host first"*.
 
+**Una clave con passphrase que no está en el agente** sigue la misma regla. Sin la passphrase, cada conexión de fondo sería una autenticación rechazada, y los servidores con `PerSourcePenalties` (activado por defecto desde OpenSSH 9.8) o fail2ban empiezan a cortar tu origen, incluida la conexión del pane, que es la única que pediría la passphrase. Por eso TYBA no intenta nada de fondo hasta que entres:
+
+<Steps>
+  <Step title="Abre la sesión">
+    El pane abre como terminal común, con la franja *TYBA could not reach the server yet*, y `ssh` pide la passphrase ahí.
+  </Step>
+  <Step title="Escribe la passphrase">
+    Con el login, la clave entra al agente (`AddKeysToAgent yes`).
+  </Step>
+  <Step title="Lo demás vuelve">
+    Los archivos del servidor, el Docker remoto y los túneles empiezan a funcionar, y la próxima sesión en ese host ya abre integrada.
+  </Step>
+</Steps>
+
+Hasta entonces, lo rechazan con *"The key for … has a passphrase: open an SSH session on that host first"*.
+
+## Cuando la sesión abre como terminal común
+
+Si la sesión no se pudo integrar, una franja arriba del pane dice el motivo. La terminal funciona normal; solo faltan los bloques, la línea de TYBA y el resto de la integración.
+
+| Franja | Qué hacer |
+| --- | --- |
+| *TYBA could not reach the server yet* | TYBA no logró abrir conexión con el host antes del pane: servidor caído o lento, un firewall, o una clave/contraseña que solo el pane puede pedir. Si el pane tampoco sale de *connecting…*, es un problema de red: pruébalo con `ssh` en una terminal y, si necesitas reportarlo, enciende el [modo diagnóstico](/es/interfaz/version-y-diagnostico). |
+| *could not find out which shell the server uses* | La conexión abrió, pero el servidor no dijo qué shell usa. |
+| *the server's shell is neither bash nor zsh* | TYBA solo integra bash y zsh. |
+| *TYBA's integration is off for this host* | El interruptor **TYBA integration** del registro está apagado. |
+| *this session predates the integration* | La próxima sesión que abras ya viene integrada. |
+
 **No hay `ForwardAgent` configurable.** Si lo necesitas, ponlo en tu `~/.ssh/config` — `ssh` lo lee con normalidad, y el `Include` de TYBA convive con él.
 
 ## Ver también

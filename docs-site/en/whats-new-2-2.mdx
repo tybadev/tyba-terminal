@@ -1,0 +1,38 @@
+---
+title: "What's new in 2.2"
+sidebarTitle: "What's new in 2.2"
+description: "The front door to version 2.2: updates that download by themselves and only install on your click, pasting images and files, diagnostic mode, the profile on the tab, SSH keys with a passphrase and the new Mac permissions window."
+---
+
+Each section below sums up something new in 2.2 and points to the page that explains it end to end. For what came in 2.1, see [What's new in 2.1](/en/whats-new-2-1).
+
+## Updates that download by themselves
+
+On Windows (`.exe` installer) and on Linux with the AppImage, TYBA downloads the new version in the background, checks its signature and lets you know: **Version X ready**, with **What changed** and **Restart**. Nothing installs without your click, and the notice tells you beforehand what happens to the open terminals. On macOS, `.deb`, `.rpm`, `.msi` and `.tar.gz`, TYBA still only lets you know. Coming from 2.1, you download 2.2 by hand once; after that, it arrives through the notice. See [Version and diagnostics](/en/interface/version-and-diagnostics).
+
+## Paste images and files
+
+`⌘V` (`Ctrl+Shift+V` on Windows and Linux) with a screenshot on the clipboard pastes the path of a PNG, and Claude Code and Codex attach the image. Files copied in Finder or Explorer paste their paths, same as dragging them. See [Safe paste](/en/terminal/safe-paste).
+
+## Diagnostic mode
+
+For the problem that only happens on your machine: **Settings → About → Diagnostic mode** writes a detailed log (sessions opening, the timeline of an SSH connection, agent state changes) and **Open logs folder** takes you to the file to attach to the issue. It ships off. It never records what shows in the terminal, environment variables or passwords, and everything goes through secret redaction. See [Version and diagnostics](/en/interface/version-and-diagnostics).
+
+## The profile on the tab
+
+Once any profile exists, every local shell tab has the profile dot (hollow when the tab has no profile), and clicking it switches. The workspace card shows the active tab's profile. A pinned tab that walks into another profile's folder gets the banner *This folder belongs to the X profile*, with **Back to Automatic**. See [Profiles](/en/agent/profiles).
+
+## SSH: keys with a passphrase and unreachable servers
+
+- **A key with a passphrase that isn't in the agent:** the pane asks for the passphrase when connecting, instead of sitting on *connecting…*. TYBA no longer makes background connections to that host before you log in, so the server doesn't lock you out over refused attempts.
+- **A server that doesn't answer:** the banner says *TYBA could not reach the server yet*, instead of blaming the shell, and the pane isn't hidden behind the loading animation.
+
+See [Hosts and groups](/en/ssh/hosts-and-groups).
+
+## Mac permissions, redesigned
+
+The screen follows the look of the rest of Settings, with the states **On**, **Off**, **Not asked yet** and **No reading** and a **Turn on** button on each row. The small window that shows where to click follows System Settings: it sits right next to it, hides when it hides and doesn't bring TYBA forward while you work in it. See [Mac permissions](/en/security/mac-permissions).
+
+## Closer at hand
+
+- **Subagent:** the folder and branch in the details follow where the subagent works (a `cd` into another worktree, a file edited in another repository), not the folder it started in. See [Subagents](/en/agent/subagents).
