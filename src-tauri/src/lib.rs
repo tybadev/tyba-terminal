@@ -10379,16 +10379,33 @@ fn permission_helper_view() -> Option<permissions::helper::HelperView> {
     permissions::helper::view()
 }
 
-/// A janelinha das permissões: "Cancelar", "Ficar aqui", "Voltar ao TYBA".
-#[tauri::command]
-fn permission_helper_act(app: AppHandle, action: permissions::helper::HelperAction) {
-    permissions::helper::act(&app, action);
+/// Os comandos da janelinha das permissões só valem vindos dela.
+fn only_permission_helper(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == permissions::helper::LABEL {
+        Ok(())
+    } else {
+        Err("só a janelinha das permissões".into())
+    }
 }
 
-/// A janelinha das permissões mediu o cartão.
+/// A janelinha das permissões: "Cancelar"/"Ficar"/"Pronto, liguei" fecham;
+/// "Voltar agora" fecha e traz o TYBA.
 #[tauri::command]
-fn permission_helper_fit(app: AppHandle, width: f64, height: f64) {
-    permissions::helper::fit(&app, width, height);
+fn permission_helper_act(
+    window: tauri::WebviewWindow,
+    action: permissions::helper::HelperAction,
+) -> Result<(), String> {
+    only_permission_helper(&window)?;
+    permissions::helper::act(window.app_handle(), action);
+    Ok(())
+}
+
+/// A janelinha das permissões mediu a altura do cartão (a largura é única).
+#[tauri::command]
+fn permission_helper_fit(window: tauri::WebviewWindow, height: f64) -> Result<(), String> {
+    only_permission_helper(&window)?;
+    permissions::helper::fit(window.app_handle(), height);
+    Ok(())
 }
 
 /// A janelinha das permissões: o ícone começou a ser arrastado. Síncrono de

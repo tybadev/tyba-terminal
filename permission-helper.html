@@ -1,14 +1,27 @@
 <!doctype html>
 <!--
   A janelinha encostada nos Ajustes do Sistema (Permissões do Mac, quadro
-  PermissoesMac M2a e M2b): label `permission-helper`, aberta pelo core em
-  src-tauri/src/permissions/helper.rs. Só desenha o estado que chega de lá.
+  Permissões do Mac 2.2, P2–P4): label `permission-helper`, aberta pelo core
+  em src-tauri/src/permissions/helper.rs. Só desenha o estado que chega de lá.
 -->
-<html lang="pt-BR">
+<html lang="pt-BR" data-page="permission-helper">
   <head>
     <meta charset="UTF-8" />
     <meta name="color-scheme" content="dark light" />
     <title>Tyba</title>
+    <!--
+      A janela é do tamanho do cartão e o cartão tem raio de 14 px: fora dele,
+      a página é transparente, para os cantos saírem redondos (a janela nativa
+      precisa ser transparente também). O seletor com o atributo vence o
+      `html, body, #root` do styles.css, que pinta o fundo do app.
+    -->
+    <style>
+      html[data-page="permission-helper"],
+      html[data-page="permission-helper"] body,
+      html[data-page="permission-helper"] #root {
+        background: transparent;
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>

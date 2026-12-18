@@ -1,7 +1,7 @@
 import type { PermissionHelperView } from "./ipc";
 
 /**
- * A janelinha encostada nos Ajustes (quadro PermissoesMac, M2a e M2b): o
+ * A janelinha encostada nos Ajustes (quadro Permissões do Mac 2.2, P2–P4): o
  * que a página decide a partir da vista que o core manda. Estado, contagem
  * e confirmação vêm prontos de lá.
  */
@@ -13,17 +13,15 @@ export const RETURN_SECS = 3;
 export const DRAG_THRESHOLD = 4;
 
 export type HelperFooter =
-  /** Esperando o macOS confirmar: spinner e "Cancelar". */
+  /** Esperando o macOS confirmar: spinner, "Aguardando o macOS…" e "Cancelar". */
   | "waiting"
-  /** O macOS não informa: "Cancelar" e "Já liguei". */
+  /** O macOS não informa: aviso, "Cancelar" e "Pronto, liguei". */
   | "manual"
-  /** Confirmada, contando: "Ficar aqui" e "Voltar ao TYBA". */
-  | "counting"
-  /** Confirmada, depois de "Ficar aqui": só "Voltar ao TYBA". */
-  | "staying";
+  /** Confirmada: contagem (se houver), "Ficar" e "Voltar agora". */
+  | "done";
 
 export function helperFooter(view: PermissionHelperView): HelperFooter {
-  if (view.granted) return view.return_in === null ? "staying" : "counting";
+  if (view.granted) return "done";
   return view.readable ? "waiting" : "manual";
 }
 
