@@ -205,6 +205,11 @@ fn same_layout(old: &AnyClass, new: &AnyClass) -> bool {
         && offset(old) == offset(new)
 }
 
+/// O nome da classe da janela do tao. Só ela troca de classe: uma subclasse
+/// (o `NSKVONotifying_*` de quem observa a janela, por exemplo) ou outra
+/// classe qualquer fica janela comum.
+const TAO_WINDOW: &std::ffi::CStr = c"TaoWindow";
+
 /// Faz da janela do Tauri (`TaoWindow`) um painel que não ativa o TYBA:
 /// clicar ou arrastar nela não traz o app para a frente. Como o
 /// tauri-nspanel: troca a classe do objeto por uma subclasse de `NSPanel` e
@@ -223,14 +228,29 @@ pub fn make_panel(ns_window: *mut c_void) -> bool {
     let object: &AnyObject = window;
     let old = object.class();
     if !std::ptr::eq(old, panel) {
-        if !same_layout(old, panel) {
+        if old.name() != TAO_WINDOW || !same_layout(old, panel) {
             return false;
         }
-        // SAFETY: mesma memória (`same_layout`): mesmo tamanho, o único ivar
-        // da classe antiga no mesmo lugar e com o mesmo tipo; os métodos
-        // trocados têm a mesma assinatura. Main thread, antes de a janela
-        // aparecer; nada mais troca a classe desta janela.
-        unsafe { AnyObject::set_class(object, panel) };
+        // SAFETY: o contrato do `set_class` do objc2 (a classe nova é
+        // subclasse da atual e não acrescenta ivars) NÃO é cumprido ao pé da
+        // letra: `TybaPermissionPanel` é irmã da `TaoWindow` (as duas
+        // descendem de `NSWindow`) e declara o seu próprio `focusable`. O que
+        // o substitui: a classe atual é exatamente a `TaoWindow` (conferido
+        // pelo nome acima, sem subclasse no meio); a memória é a mesma
+        // (`same_layout`: tamanho igual e o `focusable`, único ivar da
+        // `TaoWindow`, no mesmo offset e com o mesmo tipo, então o tao lê e
+        // grava o mesmo byte); os métodos que o tao chama e que a classe nova
+        // redefine têm a mesma assinatura; é a mesma técnica do
+        // tauri-nspanel. Main thread, antes de a janela aparecer; nada mais
+        // troca a classe desta janela, e o retorno é conferido abaixo.
+        let prev = unsafe { AnyObject::set_class(object, panel) };
+        if !std::ptr::eq(prev, old) {
+            // Alguém trocou a classe no meio: devolve a que estava e fica
+            // janela comum.
+            // SAFETY: volta à classe que o objeto tinha um instante atrás.
+            unsafe { AnyObject::set_class(object, prev) };
+            return false;
+        }
     }
     window.setStyleMask(window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
     window.setHidesOnDeactivate(false);
@@ -283,6 +303,23 @@ pub fn refresh_shadow(ns_window: *mut c_void) {
     // SAFETY: `ns_window` é a NSWindow viva da janelinha, na main thread.
     let window: &NSWindow = unsafe { &*ns_window.cast::<NSWindow>() };
     window.invalidateShadow();
+}
+
+/// Muda o tamanho da janela (`w` × `h`, pontos) numa operação só, com o
+/// topo fixo: o `setContentSize` do tao mantém a base, e o topo andaria. Só
+/// na main thread.
+pub fn resize_keep_top(ns_window: *mut c_void, w: f64, h: f64) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: `ns_window` é a NSWindow viva da janelinha, na main thread.
+    let window: &NSWindow = unsafe { &*ns_window.cast::<NSWindow>() };
+    let old = window.frame();
+    // Sem moldura: o frame é o conteúdo. Origem do Cocoa embaixo: a base
+    // desce o que a altura cresce.
+    let top = old.origin.y + old.size.height;
+    let frame = NSRect::new(NSPoint::new(old.origin.x, top - h), NSSize::new(w, h));
+    window.setFrame_display(frame, true);
 }
 
 /// Mostra a janela sem ativar o app nem torná-la chave. Só na main thread.

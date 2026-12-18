@@ -38,7 +38,7 @@ const TIP =
  * 2.2: P2 esperando, P3 pronto, P4 manual). Tudo vem do core
  * (`permissions::helper`): qual permissão, se o macOS já confirmou e a
  * contagem até voltar ao TYBA. Daqui só saem intenções: arrastar o app,
- * cancelar (Cancelar e Ficar) e voltar.
+ * cancelar (Cancelar, Ficar e Pronto, liguei) e voltar (só Voltar agora).
  */
 function PermissionHelper() {
   const { t } = useTranslation();
@@ -176,7 +176,8 @@ function PermissionHelper() {
             <Button type="button" size="sm" variant="ghost" className="w-full" onClick={() => act("cancel")}>
               {t("permHelperCancel")}
             </Button>
-            <Button type="button" size="sm" className="w-full" onClick={() => act("return")}>
+            {/* Só fecha: quem traz o TYBA é "Voltar agora" e o fim da contagem. */}
+            <Button type="button" size="sm" className="w-full" onClick={() => act("cancel")}>
               {t("permHelperManualDone")}
             </Button>
           </div>

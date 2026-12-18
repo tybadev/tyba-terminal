@@ -2,9 +2,10 @@
 //! M2b): abre junto com o painel das permissões que se ligam arrastando o
 //! app para uma lista, relê o estado a cada segundo, mostra "Pronto" quando o
 //! macOS confirma e, 3 s depois, fecha e traz o TYBA para a frente. É um
-//! painel que não ativa o TYBA: só "Voltar agora", "Pronto, liguei" e o fim
-//! da contagem o trazem; fica por cima só com os Ajustes na frente, some com
-//! eles fora da tela e fecha quando eles fecham.
+//! painel que não ativa o TYBA: só "Voltar agora" e o fim da contagem o
+//! trazem ("Cancelar", "Ficar" e "Pronto, liguei" só fecham); fica por cima
+//! só com os Ajustes na frente, some com eles fora da tela e fecha quando
+//! eles fecham.
 //!
 //! O estado (qual permissão, se já confirmou, a contagem) mora aqui; a página
 //! (`permission-helper.html`) só desenha a [`HelperView`] e devolve intenções
@@ -50,12 +51,13 @@ const MAX_H: f64 = 560.0;
 /// Quanto a posição pode diferir da última que o core pôs sem contar como
 /// arraste da pessoa (arredondamento dos pixels).
 const DRAG_SLACK: f64 = 1.0;
-/// Voltas (segundos) que a janelinha espera os Ajustes abrirem.
-const SETTINGS_WAIT: u32 = 2;
+/// Voltas (segundos) que a janelinha espera os Ajustes abrirem e mostrarem
+/// a janela: a primeira partida deles pode ser lenta. Sem isso, fecha.
+const SETTINGS_WAIT: u32 = 10;
 
 /// As permissões cujo painel é uma lista com "+", onde o TYBA entra
 /// arrastado. Nas outras o app aparece sozinho na lista (ou há pedido
-/// nativo) e "Abrir Ajustes" só abre o painel.
+/// nativo) e "Ligar" só abre o painel (ou faz o pedido).
 pub fn has_helper(id: PermissionId) -> bool {
     matches!(
         id,
@@ -64,7 +66,7 @@ pub fn has_helper(id: PermissionId) -> bool {
 }
 
 /// O macOS dá o estado desta permissão. Sem isso a janelinha não espera
-/// confirmação: o botão vira "Já liguei".
+/// confirmação: pede "Pronto, liguei", que só fecha.
 pub fn readable(id: PermissionId) -> bool {
     !matches!(
         id,
@@ -131,9 +133,10 @@ impl HelperView {
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum HelperAction {
-    /// "Cancelar" e "Ficar": fecha, o TYBA fica onde está.
+    /// "Cancelar", "Ficar" e "Pronto, liguei": fecha, o TYBA fica onde está.
     Cancel,
-    /// "Voltar agora" e "Pronto, liguei": fecha e traz o TYBA.
+    /// Só "Voltar agora": fecha e traz o TYBA (o fim da contagem faz o mesmo
+    /// pelo core, sem passar por aqui).
     Return,
 }
 
@@ -162,21 +165,28 @@ pub fn top_origin(x: f64, y: f64, w: f64, h: f64, primary_h: f64) -> Rect {
 /// (`settings`): à direita, com o topo alinhado ao deles; não cabe, à
 /// esquerda; não cabe de nenhum lado, por cima da barra lateral deles (a
 /// borda direita da janelinha na borda da barra), nunca da lista com o "+".
-/// Sempre dentro de `area`, a parte visível da tela (sem barra de menus e
-/// sem Dock); a janelinha nunca encolhe.
+/// Se nem isso cabe (a barra começa perto demais da borda da área, como com
+/// os Ajustes maximizados), o empurrão para dentro da área a levaria para
+/// cima da lista: vai para a parte de baixo dos Ajustes, alinhada à esquerda
+/// deles e com a base 12 acima da base deles, longe da lista, que fica no
+/// alto do painel. Sempre dentro de `area`, a parte visível da tela (sem
+/// barra de menus e sem Dock); a janelinha nunca encolhe.
 pub fn place(settings: Rect, area: Rect, w: f64, h: f64) -> (f64, f64) {
     let s = settings;
     let right = s.x + s.w + GAP;
     let left = s.x - GAP - w;
-    let x = if right + w <= area.x + area.w {
-        right
+    let sidebar = s.x + SETTINGS_SIDEBAR - w;
+    let (x, y) = if right + w <= area.x + area.w {
+        (right, s.y)
     } else if left >= area.x {
-        left
+        (left, s.y)
+    } else if sidebar >= area.x {
+        (sidebar, s.y)
     } else {
-        s.x + SETTINGS_SIDEBAR - w
+        (s.x.max(area.x), s.y + s.h - h - GAP)
     };
     let x = x.min(area.x + area.w - w).max(area.x);
-    let y = s.y.min(area.y + area.h - h).max(area.y);
+    let y = y.min(area.y + area.h - h).max(area.y);
     (x, y)
 }
 
@@ -193,14 +203,25 @@ pub fn clamp_height(h: f64) -> f64 {
 const DEFAULT_HEIGHT: f64 = 260.0;
 
 /// Se a janelinha ainda segue os Ajustes: segue até a pessoa arrastá-la.
+/// Só o laço grava a posição posta ([`Follow::next`]); [`fit`] só avisa que
+/// o tamanho mudou.
 #[derive(Default, Debug, PartialEq)]
 pub struct Follow {
     /// A última posição que o core pôs.
     placed: Option<(f64, f64)>,
     dragged: bool,
+    /// O tamanho mudou desde a última leitura: a próxima diferença de
+    /// posição pode ser do AppKit, não da pessoa.
+    resized: bool,
 }
 
 impl Follow {
+    /// A janela mudou de tamanho: a próxima comparação não conta como
+    /// arraste.
+    pub fn resized(&mut self) {
+        self.resized = true;
+    }
+
     /// O core pôs a janelinha em `at`.
     pub fn placed_at(&mut self, at: (f64, f64)) {
         self.placed = Some(at);
@@ -214,7 +235,8 @@ impl Follow {
         let far = |a: (f64, f64), b: (f64, f64)| {
             (a.0 - b.0).abs() > DRAG_SLACK || (a.1 - b.1).abs() > DRAG_SLACK
         };
-        if !self.dragged && self.placed.is_some_and(|p| far(p, now)) {
+        let resized = std::mem::take(&mut self.resized);
+        if !self.dragged && !resized && self.placed.is_some_and(|p| far(p, now)) {
             self.dragged = true;
         }
         let spot = match target {
@@ -246,7 +268,7 @@ fn current() -> std::sync::MutexGuard<'static, Option<Current>> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Um "Abrir Ajustes" de `id` vindo da janela `origin`: com janelinha, ela
+/// Um "Ligar" de `id` vindo da janela `origin`: com janelinha, ela
 /// passa a ser desta permissão (geração nova, mesma altura, volta a seguir
 /// os Ajustes); sem, a que
 /// estava aberta sai, para não ficar encostada no painel errado. `true`:
@@ -295,22 +317,27 @@ pub enum Show {
     Move,
     /// Os Ajustes saíram da tela: esconder até voltarem.
     Hide,
-    /// Fechada por fora (menu "Fechar janela") ou os Ajustes fecharam:
-    /// conta como "Cancelar".
+    /// Fechada por fora (menu "Fechar janela"), os Ajustes fecharam ou
+    /// nunca apareceram: conta como "Cancelar".
     Close,
 }
 
-/// `seen`: esta geração já viu a janela viva. Os Ajustes levam um instante
-/// para abrir: a janelinha espera até [`SETTINGS_WAIT`] segundos pelo
-/// processo deles; depois, sem ele, fecha.
-pub fn show_step(seen: bool, exists: bool, settings: &Settings, ticks: u32) -> Show {
+/// `seen`: esta geração já viu a janela viva. `ran`: esta geração já viu os
+/// Ajustes rodando (com janela à vista ou não). Os Ajustes podem demorar a
+/// abrir: até [`SETTINGS_WAIT`] voltas a janelinha espera o processo deles
+/// e a janela deles à vista; sem nenhuma janelinha criada até lá, fecha.
+/// Processo sumido depois de visto rodando: a pessoa fechou os Ajustes, a
+/// janelinha fecha junto. Já criada, Ajustes fora da tela só escondem.
+pub fn show_step(seen: bool, exists: bool, settings: &Settings, ran: bool, ticks: u32) -> Show {
     if seen && !exists {
         return Show::Close;
     }
+    let gave_up = ticks >= SETTINGS_WAIT;
     match settings {
-        Settings::Gone if seen || exists || ticks >= SETTINGS_WAIT => Show::Close,
+        Settings::Gone if ran || gave_up => Show::Close,
         Settings::Gone => Show::Wait,
         Settings::Hidden if exists => Show::Hide,
+        Settings::Hidden if gave_up => Show::Close,
         Settings::Hidden => Show::Wait,
         Settings::Shown { .. } if exists => Show::Move,
         Settings::Shown { .. } => Show::Build,
@@ -378,6 +405,7 @@ where
 {
     let mut ticks = 0u32;
     let mut seen = false;
+    let mut ran = false;
     loop {
         let Some(id) = current()
             .as_ref()
@@ -402,7 +430,7 @@ where
         // AppKit (telas, app da frente) só na main thread; sem resposta,
         // esta volta só relê o estado.
         if let Some(settings) = on_main(app, super::helper_macos::observe) {
-            if !show(app, generation, settings, ticks, &mut seen) {
+            if !show(app, generation, settings, ticks, &mut seen, &mut ran) {
                 return;
             }
         }
@@ -456,10 +484,18 @@ fn order_front(window: &tauri::WebviewWindow) {
 /// Uma volta da janela: cria, encosta, esconde ou fecha conforme os Ajustes.
 /// `false`: a janelinha acabou, o laço sai.
 #[cfg(target_os = "macos")]
-fn show(app: &AppHandle, generation: u64, settings: Settings, ticks: u32, seen: &mut bool) -> bool {
+fn show(
+    app: &AppHandle,
+    generation: u64,
+    settings: Settings,
+    ticks: u32,
+    seen: &mut bool,
+    ran: &mut bool,
+) -> bool {
     let window = app.get_webview_window(LABEL);
-    let step = show_step(*seen, window.is_some(), &settings, ticks);
+    let step = show_step(*seen, window.is_some(), &settings, *ran, ticks);
     *seen |= window.is_some();
+    *ran |= settings != Settings::Gone;
     let (frame, area, front) = match (step, settings) {
         (Show::Wait, _) => return true,
         (Show::Close, _) => {
@@ -623,24 +659,22 @@ pub fn act(app: &AppHandle, action: HelperAction) {
 
 /// A página mediu a altura do cartão: a janela fica dessa altura, na
 /// largura única, com o topo no mesmo lugar (encostada nos Ajustes, ou onde
-/// a pessoa a soltou). Roda na main thread (comando síncrono).
+/// a pessoa a soltou). Não grava posição: quem encosta é só o laço; aqui o
+/// tamanho muda numa operação só, com o topo fixo, e o [`Follow`] fica
+/// avisado para a próxima comparação não contar como arraste. Roda na main
+/// thread (comando síncrono).
 pub fn fit(app: &AppHandle, h: f64) {
     let h = clamp_height(h);
-    let Some(()) = current().as_mut().map(|c| c.height = h) else {
+    let Some(()) = current().as_mut().map(|c| {
+        c.height = h;
+        c.follow.resized();
+    }) else {
         return;
     };
     #[cfg(target_os = "macos")]
     if let Some(window) = app.get_webview_window(LABEL) {
-        let now = position(&window);
-        let target = match super::helper_macos::observe() {
-            Some(Settings::Shown { frame, area, .. }) => Some(place(frame, area, WIDTH, h)),
-            _ => None,
-        };
-        let _ = window.set_size(tauri::LogicalSize::new(WIDTH, h));
-        // O AppKit muda a altura mantendo a borda de baixo: o topo volta.
-        let spot = now.and_then(|now| current().as_mut().map(|c| c.follow.next(now, target)));
-        if let Some((x, y)) = spot {
-            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+        if let Ok(ns_window) = window.ns_window() {
+            super::helper_macos::resize_keep_top(ns_window, WIDTH, h);
         }
         refresh_shadow(&window);
     }
@@ -719,19 +753,46 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_settings_then_builds_beside_them() {
+    fn waits_for_a_slow_settings_start_then_builds_beside_them() {
         let gone = &Settings::Gone;
         let hidden = &Settings::Hidden;
-        // Até dois segundos esperando o processo dos Ajustes.
-        assert_eq!(show_step(false, false, gone, 0), Show::Wait);
-        assert_eq!(show_step(false, false, gone, 1), Show::Wait);
-        assert_eq!(show_step(false, false, gone, 2), Show::Close);
+        // Partida lenta: espera o processo dos Ajustes até o limite.
+        for t in 0..SETTINGS_WAIT {
+            assert_eq!(show_step(false, false, gone, false, t), Show::Wait, "{t}");
+        }
+        assert_eq!(
+            show_step(false, false, gone, false, SETTINGS_WAIT),
+            Show::Close
+        );
         // Rodando sem janela à vista: espera a janela, sem lugar para ir.
-        assert_eq!(show_step(false, false, hidden, 9), Show::Wait);
-        assert_eq!(show_step(false, false, &shown(true), 0), Show::Build);
-        assert_eq!(show_step(true, true, &shown(false), 5), Show::Move);
+        assert_eq!(show_step(false, false, hidden, true, 9), Show::Wait);
+        assert_eq!(show_step(false, false, &shown(true), false, 0), Show::Build);
+        // A janela deles aparece no fim da espera: ainda cria.
+        assert_eq!(
+            show_step(false, false, &shown(true), true, SETTINGS_WAIT),
+            Show::Build
+        );
+        assert_eq!(show_step(true, true, &shown(false), true, 5), Show::Move);
         // Reaproveitada de outra geração: já existe, só encosta.
-        assert_eq!(show_step(false, true, &shown(true), 0), Show::Move);
+        assert_eq!(show_step(false, true, &shown(true), false, 0), Show::Move);
+    }
+
+    #[test]
+    fn settings_never_on_screen_end_the_loop_without_a_window() {
+        // Rodando, mas sem janela à vista desde o começo: no limite, fecha
+        // sem nunca ter criado a janelinha.
+        let hidden = &Settings::Hidden;
+        assert_eq!(
+            show_step(false, false, hidden, true, SETTINGS_WAIT - 1),
+            Show::Wait
+        );
+        assert_eq!(
+            show_step(false, false, hidden, true, SETTINGS_WAIT),
+            Show::Close
+        );
+        // Já criada: Ajustes fora da tela só escondem, por mais que demore.
+        assert_eq!(show_step(true, true, hidden, true, 99), Show::Hide);
+        assert_eq!(show_step(false, true, hidden, true, 99), Show::Hide);
     }
 
     #[test]
@@ -739,19 +800,24 @@ mod tests {
         let gone = &Settings::Gone;
         let hidden = &Settings::Hidden;
         // Minimizados ou noutro espaço: esconde; voltaram: aparece.
-        assert_eq!(show_step(true, true, hidden, 5), Show::Hide);
-        assert_eq!(show_step(false, true, hidden, 0), Show::Hide);
-        assert_eq!(show_step(true, true, &shown(true), 6), Show::Move);
-        // Ajustes fechados: fecha, mesmo dentro da espera inicial.
-        assert_eq!(show_step(true, true, gone, 1), Show::Close);
-        assert_eq!(show_step(false, true, gone, 0), Show::Close);
+        assert_eq!(show_step(true, true, hidden, true, 5), Show::Hide);
+        assert_eq!(show_step(false, true, hidden, true, 0), Show::Hide);
+        assert_eq!(show_step(true, true, &shown(true), true, 6), Show::Move);
+        // Ajustes fechados depois de vistos rodando: fecha, mesmo dentro da
+        // espera inicial.
+        assert_eq!(show_step(true, true, gone, true, 1), Show::Close);
+        assert_eq!(show_step(false, false, gone, true, 1), Show::Close);
+        assert_eq!(show_step(false, true, gone, true, 0), Show::Close);
     }
 
     #[test]
     fn closed_from_outside_counts_as_cancel_and_is_not_rebuilt() {
         // Já vista e sumiu: fechada por fora, nunca recriada.
-        assert_eq!(show_step(true, false, &shown(true), 5), Show::Close);
-        assert_eq!(show_step(true, false, &Settings::Hidden, 9), Show::Close);
+        assert_eq!(show_step(true, false, &shown(true), true, 5), Show::Close);
+        assert_eq!(
+            show_step(true, false, &Settings::Hidden, true, 9),
+            Show::Close
+        );
     }
 
     #[test]
@@ -767,6 +833,26 @@ mod tests {
         // A pessoa arrastou: fica onde foi solta, até fechar.
         assert_eq!(f.next((400.0, 300.0), Some((950.0, 140.0))), (400.0, 300.0));
         assert_eq!(f.next((420.0, 310.0), Some((950.0, 140.0))), (420.0, 310.0));
+        assert!(f.dragged);
+    }
+
+    #[test]
+    fn a_resize_is_not_a_drag_but_a_real_move_is() {
+        let mut f = Follow::default();
+        assert_eq!(f.next((0.0, 0.0), Some((852.0, 100.0))), (852.0, 100.0));
+        // Mudou de tamanho: o AppKit pode ter mexido no topo; não é arraste,
+        // e volta para o lugar.
+        f.resized();
+        assert_eq!(f.next((852.0, 160.0), Some((852.0, 100.0))), (852.0, 100.0));
+        assert!(!f.dragged);
+        // O aviso vale uma comparação só.
+        assert_eq!(f.next((852.0, 100.0), Some((852.0, 100.0))), (852.0, 100.0));
+        // Moveu de verdade: é arraste.
+        assert_eq!(f.next((500.0, 300.0), Some((852.0, 100.0))), (500.0, 300.0));
+        assert!(f.dragged);
+        // Arrastada, mudar de tamanho não a devolve aos Ajustes.
+        f.resized();
+        assert_eq!(f.next((500.0, 340.0), Some((852.0, 100.0))), (500.0, 340.0));
         assert!(f.dragged);
     }
 
@@ -845,9 +931,27 @@ mod tests {
             place(middle, AREA, WIDTH, 260.0),
             (300.0 + SETTINGS_SIDEBAR - WIDTH, 100.0)
         );
-        // Encostada na borda esquerda: não sai da área visível.
+        // A barra começa perto demais da borda: na parte de baixo dos
+        // Ajustes, alinhada à esquerda deles, base 12 acima da deles.
+        let near_edge = rect(50.0, 100.0, 1300.0, 600.0);
+        assert_eq!(
+            place(near_edge, AREA, WIDTH, 260.0),
+            (50.0, 100.0 + 600.0 - 260.0 - 12.0)
+        );
+    }
+
+    #[test]
+    fn maximized_settings_get_it_at_the_bottom_not_over_the_list() {
+        // Antes: (0, 25), em cima da lista com o "+". Agora embaixo, à
+        // esquerda, base 12 acima da dos Ajustes.
         let full = rect(0.0, 25.0, 1440.0, 800.0);
-        assert_eq!(place(full, AREA, WIDTH, 260.0), (0.0, 25.0));
+        assert_eq!(
+            place(full, AREA, WIDTH, 260.0),
+            (0.0, 25.0 + 800.0 - 260.0 - 12.0)
+        );
+        // Mais alta que os Ajustes baixos: presa à área visível.
+        let short = rect(0.0, 25.0, 1440.0, 200.0);
+        assert_eq!(place(short, AREA, WIDTH, 260.0), (0.0, 25.0));
     }
 
     #[test]

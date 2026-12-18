@@ -1345,8 +1345,8 @@ export interface PermissionHelperView {
   /** Panes abertos que ainda rodam sem (só o disco). */
   stale_panes: number;
 }
-/** "cancel" fecha sem trazer o TYBA (Cancelar e Ficar); "return" fecha e
- *  traz o TYBA na seção de permissões (Voltar agora, Pronto, liguei). */
+/** "cancel" fecha sem trazer o TYBA (Cancelar, Ficar e Pronto, liguei);
+ *  "return" fecha e traz o TYBA na seção de permissões (só Voltar agora). */
 export type PermissionHelperAction = "cancel" | "return";
 export const permissionHelperView = () => invoke<PermissionHelperView | null>("permission_helper_view");
 export const onPermissionHelperView = (
