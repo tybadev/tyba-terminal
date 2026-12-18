@@ -285,6 +285,46 @@ describe("rótulo de espera existe em pt-BR e en", () => {
 
 // A fase do Cano só chegava à tela num refresh incidental da lista: o listener
 // descartava o evento como "nada mudou" porque status e atenção não mexem.
+describe("mergeSessionUpdate e o perfil da sessão", () => {
+  const shell = (over: Partial<Session> = {}): Session => ({
+    id: "s1",
+    kind: { type: "shell" },
+    title: "web",
+    repo_root: null,
+    worktree: null,
+    status: { state: "running" },
+    attention: false,
+    created_at: "",
+    observed: null,
+    profile: null,
+    profile_mode: { mode: "auto" },
+    ...over,
+  });
+  const acme = { id: "acme", name: "Acme", color: "blue" } as const;
+
+  // O `cd` muda só o perfil efetivo: antes o evento era descartado como
+  // "nada mudou" e a aba ficava sem o ponto.
+  test("o perfil que entrou pelo cd chega à sessão", () => {
+    const merged = mergeSessionUpdate(shell(), shell({ profile: acme }));
+    expect(merged?.profile).toEqual(acme);
+    expect(mergeSessionUpdate(merged!, shell({ profile: acme }))).toBeNull();
+    expect(mergeSessionUpdate(merged!, shell())?.profile).toBeNull();
+  });
+
+  test("fixar sem reabrir (só o modo muda) chega à sessão", () => {
+    const pinned = { mode: "manual", id: "acme" } as const;
+    const before = shell({ profile: acme });
+    const merged = mergeSessionUpdate(before, shell({ profile: acme, profile_mode: pinned }));
+    expect(merged?.profile_mode).toEqual(pinned);
+  });
+
+  test("a dica do shell sem gancho chega e some", () => {
+    const merged = mergeSessionUpdate(shell(), shell({ profile_hint: { id: "acme" } }));
+    expect(merged?.profile_hint).toEqual({ id: "acme" });
+    expect(mergeSessionUpdate(merged!, shell({ profile_hint: null }))?.profile_hint).toBeNull();
+  });
+});
+
 describe("mergeSessionUpdate e a fase do Cano", () => {
   const ssh = (over: Partial<Session> = {}): Session => ({
     id: "s1",
