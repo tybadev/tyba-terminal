@@ -222,6 +222,7 @@ pub fn handle(
                 &resolved.args,
                 runner,
                 tools,
+                crate::agent::process_probe::env_var(peer_pid, "CLAUDE_CONFIG_DIR").as_deref(),
             ) {
                 // Agente livre: nunca jaulado.
                 Ok(plan_path) => {
