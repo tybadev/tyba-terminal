@@ -128,6 +128,13 @@ pub fn login_shell_vars() -> Option<std::collections::HashMap<String, String>> {
     )
 }
 
+/// O PATH do shell de login lido agora, sem cache (até 3 s): Configurações ›
+/// CLI quer ver a linha que o dono acabou de pôr no rc. `None` se o shell
+/// não respondeu.
+pub fn login_path_now() -> Option<String> {
+    resolve_login_env()?.path
+}
+
 /// Resolvido uma vez. Variável que o login shell não trouxe cai na do processo.
 pub fn login_env() -> LoginEnv {
     with_process_fallback(resolved(), |name| std::env::var(name).ok())
