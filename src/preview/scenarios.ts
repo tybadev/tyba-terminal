@@ -8,7 +8,7 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { NotificationEntry, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
-import { PERMISSIONS, PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
+import { CLI_INSTALL, PERMISSIONS, PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
@@ -608,6 +608,16 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     remove.click();
   },
   "new-session-remote": () => menu("newSession"),
+  // Quadro "Configurações › CLI · 2.2": S1, S2 e S3 (S4 é o S3 no tema escuro).
+  "settings-cli": () => settingsPage("CLI"),
+  "settings-cli-installed": () => {
+    Object.assign(CLI_INSTALL, { command: { kind: "installed" }, on_path: true, skill: "installed" });
+    return settingsPage("CLI");
+  },
+  "settings-cli-path": () => {
+    Object.assign(CLI_INSTALL, { command: { kind: "installed" }, on_path: false, skill: "installed" });
+    return settingsPage("CLI");
+  },
   "settings-profiles": async () => {
     await settingsPage("Perfis");
     (await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Abrir o detalhe do perfil"]'))).click();

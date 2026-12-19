@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod blocks;
 pub mod boot;
 pub mod cli;
+pub mod cli_install;
 pub mod clipboard_paste;
 pub mod completion;
 pub mod config;
@@ -10324,6 +10325,39 @@ async fn notification_permission() -> Option<notifications::permission::NotifyPe
         .flatten()
 }
 
+/// Configurações › CLI: o `tyba` em `~/.local/bin`, o PATH do shell de login
+/// e a skill. Ver [`cli_install`].
+#[tauri::command]
+async fn cli_install_status() -> Result<cli_install::CliInstallReport, String> {
+    tauri::async_runtime::spawn_blocking(cli_install::status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Grava `~/.local/bin/tyba` (nunca por cima de um `tyba` de outro).
+#[tauri::command]
+async fn cli_install_command() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(cli_install::install_live)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Apaga `~/.local/bin/tyba` só se foi o TYBA que pôs.
+#[tauri::command]
+async fn cli_uninstall_command() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(cli_install::uninstall_live)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// O mesmo que `tyba skill install`.
+#[tauri::command]
+async fn cli_install_skill() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(cli_install::install_skill_live)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// "Permissões do Mac": o estado de cada uma, o aviso de assinatura local e
 /// os panes abertos antes do acesso total ao disco. Vazio fora do macOS.
 #[tauri::command]
@@ -17516,6 +17550,10 @@ pub fn run() {
             set_notification_deny_label,
             notification_permission,
             permissions_status,
+            cli_install_status,
+            cli_install_command,
+            cli_uninstall_command,
+            cli_install_skill,
             permissions_open,
             permissions_request,
             permissions_reopen_stale,

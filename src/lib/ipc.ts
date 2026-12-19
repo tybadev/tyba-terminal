@@ -1328,6 +1328,31 @@ export interface ReopenReport {
   skipped_agents: number;
 }
 export const permissionsReopenStale = () => invoke<ReopenReport>("permissions_reopen_stale");
+
+/** Espelha `cli_install::CommandState`: o `~/.local/bin/tyba` visto por este app. */
+export type CliCommandState =
+  | { kind: "unsupported" }
+  | { kind: "not_installed" }
+  | { kind: "installed" }
+  | { kind: "other_app"; target: string }
+  | { kind: "broken"; target: string }
+  | { kind: "foreign" };
+export type CliSkillState = "no_agent" | "not_installed" | "installed";
+export interface CliInstallReport {
+  command: CliCommandState;
+  /** `~/.local/bin` está no PATH do shell de login. */
+  on_path: boolean;
+  path_hint: { shell: string | null; line: string; rc_file: string | null };
+  skill: CliSkillState;
+}
+/** Configurações › CLI: o comando, o PATH e a skill (lê o shell de login, até 3 s). */
+export const cliInstallStatus = () => invoke<CliInstallReport>("cli_install_status");
+/** Grava `~/.local/bin/tyba`; recusa por cima de um `tyba` de outro. */
+export const cliInstallCommand = () => invoke<void>("cli_install_command");
+/** Apaga `~/.local/bin/tyba` só se foi o TYBA que pôs. */
+export const cliUninstallCommand = () => invoke<void>("cli_uninstall_command");
+/** O mesmo que `tyba skill install`. */
+export const cliInstallSkill = () => invoke<void>("cli_install_skill");
 /** Convite da primeira abertura no Mac: o relatório se ele aparece agora,
  * `null` nas outras vezes (o core decide e grava que já apareceu). */
 export const permissionsInvite = () => invoke<PermissionsReport | null>("permissions_invite");
