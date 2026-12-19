@@ -6,7 +6,7 @@ import type { Session, Tab } from "../lib/ipc";
 // O i18n de verdade lê `localStorage` e, carregado, traduz os testes dos
 // outros arquivos; aqui basta um `t` que devolve a chave.
 mock.module("../i18n", () => ({ default: { t: (key: string) => key } }));
-const { tabIcon } = await import("./TabBar");
+const { tabIcon, tabLabel } = await import("./TabBar");
 
 const session = (id: string): Session =>
   ({
@@ -106,5 +106,13 @@ describe("ícone nas abas do tailnet (T4)", () => {
     expect(laptop).toContain("text-tyba-blue");
     expect(isShell(laptop)).toBe(false);
     expect(isShell(icon(session("s1"), new Set(["s9"])))).toBe(true);
+  });
+});
+
+describe("rótulo da aba", () => {
+  test("o título dado à aba vence a pasta; sem ele, a pasta", () => {
+    const cwds = { s1: { cwd: "/home/dev/tyba-service" } } as never;
+    expect(tabLabel(tab(1), sessions, cwds)).toBe("aba 1");
+    expect(tabLabel({ ...tab(1), title: null }, sessions, cwds)).toBe("tyba-service");
   });
 });

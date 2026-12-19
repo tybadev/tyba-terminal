@@ -18,6 +18,9 @@ The `tyba` CLI is in every TYBA pane and talks to the open app. The reference fo
 | `tyba capture <pane> --trim --unwrap` | Reads what showed up in the pane, without the blank lines at the end and with lines broken by width joined back |
 | `tyba events --json` | One JSON line per change: pane opened, closed, moved, agent changed state |
 | `tyba send <pane> <text>` | Hands the text to the pane's agent, when it is idle waiting for you |
+| `tyba split [<pane>] [--down] [-- <cmd>]` | Splits a pane (yours, without `<pane>`), opens a shell in the new one and prints its id |
+| `tyba new-tab [-s <session>] [-- <cmd>]` | Opens a tab with a shell and prints the pane id |
+| `tyba rename <pane> <name>` | Names the pane (with `-t` or `-s`, the tab or the session), to find it by name later |
 
 Everything these outputs carry is already **redacted**: keys and tokens come out masked.
 
@@ -100,6 +103,18 @@ echo "after the fix: $?"
 
 Always pass `--cwd`: without it, the new tab doesn't inherit the caller's folder. The `--idempotency-key` on the second `run` makes sure that, if you run the script again within the next 10 minutes, it doesn't start a second `claude`: it gets the first one's pane.
 
+## Setting up the screen first
+
+To keep `claude` next to the script, and not in a tab you have to look for, split the pane instead of opening a tab, and name what you opened:
+
+```bash
+agente=$(tyba split -- 'claude "run bun test and fix whatever fails"')
+tyba rename "$agente" fixer
+tyba capture fixer --lines 20 --trim
+```
+
+`split` without `<pane>` splits the pane the script runs in, in its folder, and the focus stays with you. With the name, the other commands find the pane as `fixer`, without keeping the id. `tyba new-tab` does the same in a new tab, and `tyba rename -t <tab> <name>` names the tab, which shows in the tab bar instead of the folder.
+
 ## Exit codes
 
 The script decides by the code. The CLI's codes:
@@ -118,7 +133,7 @@ In `run --wait` and `wait`, the code is that of the command that ran in the pane
 
 ## What the CLI refuses
 
-- **`run` and `send` go through the guardrail.** `tyba run -- 'gh pr merge 42'` exits with 1 and the message *"TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA)…"* (TYBA prints guardrail messages in Portuguese). The shell that `run` opens is born with TYBA's `pre-push` hook: pushing to `main`/`master` is refused.
+- **`run`, `split`, `new-tab` and `send` go through the guardrail.** `tyba run -- 'gh pr merge 42'` exits with 1 and the message *"TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA)…"* (TYBA prints guardrail messages in Portuguese). The shell that `run`, `split` and `new-tab` open is born with TYBA's `pre-push` hook: pushing to `main`/`master` is refused.
 - **One line only.** A line break, TAB or control character in the command exits with 2.
 - **`send` doesn't approve anything.** Agent working, at a permission prompt or in a regular shell: `send` refuses and says why. Text starting with `!` or `/`, or that is just `exit`/`quit`, too.
 
