@@ -97,6 +97,7 @@ import {
 } from "../lib/keys";
 import { getTerminalTheme, onTerminalThemeChange } from "../theme";
 import { MIN_CONTRAST, transparentOf } from "../lib/contrast";
+import { ColorQueryTerminators, colorQueryReply } from "../lib/colorQueryReply";
 import { nodeFontSize, nodeGrid, nodeLiveClip, nodeZoomStyle, type Cell } from "../lib/nodeTerminal";
 
 export const RELAYOUT_EVENT = "tyba:relayout";
@@ -679,6 +680,9 @@ export function TerminalView({
     // carrega o RGB do papel, para o contraste mínimo medir contra ele.
     const initial = getTerminalTheme();
     const theme = { ...initial, background: transparentOf(initial.background) };
+    // O papel de verdade, para responder `OSC 10/11;?` (ver o handler abaixo).
+    let paper = initial;
+    const terminators = new ColorQueryTerminators();
     const term = new Terminal({
       theme,
       allowTransparency: true,
@@ -752,10 +756,22 @@ export function TerminalView({
               }),
             ),
       ),
+      // Fora do controle, `OSC 10/11;?` recebe a cor do papel do tema: é por
+      // ela que o Claude Code com tema "auto" escolhe claro ou escuro. Sai pelo
+      // `onData`, o mesmo caminho da resposta do próprio xterm. O resto (OSC 4,
+      // 12, lista de cores) continua com o xterm.
       ...COLOR_QUERY_OSC.map((ident) =>
-        term.parser.registerOscHandler(ident, (data) =>
-          silenceOscReply({ transport: transportRef.current, ident, data }),
-        ),
+        term.parser.registerOscHandler(ident, (data) => {
+          const asks = (ident === 10 || ident === 11) && data === "?";
+          const terminator = asks ? terminators.next() : "st";
+          if (silenceOscReply({ transport: transportRef.current, ident, data })) {
+            return true;
+          }
+          const reply = colorQueryReply({ ident, data, colors: paper, terminator });
+          if (reply === null) return false;
+          term.input(reply, false);
+          return true;
+        }),
       ),
     ];
 
@@ -793,6 +809,7 @@ export function TerminalView({
 
     el.style.backgroundColor = theme.background ?? "";
     const offTheme = onTerminalThemeChange((next) => {
+      paper = next;
       const themed = { ...next, background: transparentOf(next.background) };
       term.options.theme = themed;
       el.style.backgroundColor = themed.background;
@@ -930,6 +947,7 @@ export function TerminalView({
       addUnlistener(
         await onPtyOutput(sessionId, (bytes) => {
           if (disposed) return;
+          terminators.feed(bytes);
           if (held) held.push(bytes);
           else term.write(bytes);
         }),
