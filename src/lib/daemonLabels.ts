@@ -25,7 +25,10 @@ export function sessionLabels(
     for (const tab of workspace.tabs) {
       if (!tab.root || tab.view) continue;
       // A pasta de cada sessão é a dela: numa aba dividida entre um painel
-      // local e um do servidor, o nome da pasta local não vai para lá.
+      // local e um do servidor, o nome da pasta local não vai para lá. O
+      // título dado à aba (`tyba rename -t`, config de lançamento) vai a
+      // todos os painéis dela: é nome escolhido pelo dono, não pasta local,
+      // e o core o redige antes de entregar ao daemon.
       for (const id of leafSessions(tab.root)) {
         const own = cwds[id];
         labels.set(id, tabLabel(tab, sessions, own ? { [id]: own } : {}));

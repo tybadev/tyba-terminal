@@ -1384,15 +1384,12 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
 fn cli_rename(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlResponse {
     use cli::{ControlResponse, RenameTarget, EXIT_FAILURE};
 
-    let name = match cli::checked_name(request) {
-        Ok(name) => name,
-        Err(response) => return response,
-    };
     let state = app.state::<AppState>();
-    let target = match cli::resolve_rename(&state.layout.state(), &state.sessions.list(), request) {
-        Ok(target) => target,
-        Err(response) => return response,
-    };
+    let (target, name) =
+        match cli::checked_rename(&state.layout.state(), &state.sessions.list(), request) {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
     let gone = || ControlResponse::error(cli::EXIT_TARGET, "it is no longer on screen");
     let done = match &target {
         RenameTarget::Pane(id) => match SessionId::parse_str(id) {
@@ -1408,8 +1405,19 @@ fn cli_rename(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
             Err(_) => return gone(),
         },
     };
-    if let Err(e) = done {
-        return ControlResponse::error(EXIT_FAILURE, e.to_string());
+    // O `LayoutError` fala português (é do app): a CLI responde em inglês.
+    match done {
+        Ok(()) => {}
+        Err(layout::LayoutError::TabNotFound(_) | layout::LayoutError::WorkspaceNotFound(_)) => {
+            return gone()
+        }
+        Err(layout::LayoutError::NameTooLong(max)) => {
+            return ControlResponse::error(
+                cli::EXIT_USAGE,
+                format!("the name is longer than {max} bytes"),
+            )
+        }
+        Err(_) => return ControlResponse::error(EXIT_FAILURE, "TYBA could not save the new name"),
     }
     emit_layout(app, &state);
     match serde_json::to_value(target.result(name)) {
@@ -1509,8 +1517,10 @@ fn cli_run(
     };
     // O foco volta a quem tinha: no `--split`, o pane de quem chamou; no
     // `tyba split`, o pane em foco antes (pode ser outro, numa outra aba).
+    // Com uma aba de tela (Git, PRs, diff) em foco não há pane a devolver: o
+    // foco não muda, e o dono não é puxado para a aba do pane dividido.
     let refocus = match request.op.as_str() {
-        "split" => state.layout.focused_pane().or(split_origin),
+        "split" => state.layout.focused_pane(),
         _ => split_origin,
     };
     // `-s`/`-t`: onde abrir (a sessão da tela, e a aba cujo pane em foco o
@@ -1559,9 +1569,36 @@ fn cli_run(
         .as_deref()
         .and_then(|pane| SessionId::parse_str(pane).ok());
     let split_source = split_source_id.map(|id| state.sessions.get(id));
-    // `tyba split` herda a pasta viva do pane dividido, como o split do app.
+    // `tyba split` só divide pane local: o de servidor ou de container
+    // ganharia um shell daqui, na home.
+    if request.op == "split" {
+        if let Some(reason) = split_source
+            .as_ref()
+            .and_then(|s| s.as_ref())
+            .and_then(|s| cli::split_refusal(&s.kind))
+        {
+            return ControlResponse::error(cli::EXIT_USAGE, reason);
+        }
+    }
+    // `tyba split` herda a pasta viva do pane dividido; sem leitura dela, a
+    // raiz do repo da sessão — o mesmo do split do app.
     let cwd = match (request.op.as_str(), split_source_id) {
-        ("split", Some(src)) => inherited_shell_cwd(cwd, session_foreground_cwd(&state, src)),
+        ("split", Some(src)) => {
+            let repo_root = state
+                .layout
+                .workspace_of_session(src)
+                .and_then(|ws| {
+                    state
+                        .layout
+                        .state()
+                        .workspaces
+                        .into_iter()
+                        .find(|w| w.id == ws)
+                })
+                .and_then(|w| w.repo_root)
+                .map(std::path::PathBuf::from);
+            inherited_shell_cwd(cwd.or(repo_root), session_foreground_cwd(&state, src))
+        }
         _ => cwd,
     };
     // Redige ANTES de cortar: cortada no meio, a senha de uma URL perde o `@`
@@ -1619,7 +1656,16 @@ fn cli_run(
         // Dividido, e o foco volta a quem tinha: o dono (ou o agente) segue
         // digitando no pane dele, não no shell novo.
         (Some(origin), _) => match state.layout.split_pane(origin, split_kind, id) {
-            Ok(_) => state.layout.focus_pane(refocus.unwrap_or(origin)),
+            // Devolver o foco é melhor esforço: o pane novo já existe e não
+            // pode virar erro (nem ficar órfão) porque o foco falhou.
+            Ok(_) => {
+                if let Some(back) = refocus {
+                    if let Err(e) = state.layout.focus_pane(back) {
+                        eprintln!("[tyba] split: o foco não voltou ({e})");
+                    }
+                }
+                Ok(())
+            }
             Err(e) => {
                 // O pane sumiu entre achar e dividir: o shell novo não fica
                 // rodando fora da tela.

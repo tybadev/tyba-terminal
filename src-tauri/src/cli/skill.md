@@ -120,7 +120,10 @@ it): the screen does not draw the zoom yet, so do not count on the person
 seeing it.
 
 `split` and `new-tab` print the new pane's id; `split` leaves the focus where
-it was. Their `-- <command>` goes through the same guardrail as `run`.
+it was. Their `-- <command>` goes through the same guardrail as `run`. `split`
+refuses SSH and container panes. `rename -t <tab> ""` clears a tab's name;
+`rename` refuses names of digits only or that read as an id (they would
+capture other commands' targets).
 
 `close` refuses a pane whose agent is running or waiting for the person: ask
 them.

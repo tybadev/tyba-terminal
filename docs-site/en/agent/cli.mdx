@@ -102,7 +102,9 @@ tyba rename -s web frontend       # session web
 
 `split` splits `<pane>` — without it, yours, from `TYBA_PANE`; outside a pane, name one — and opens a shell in the new pane, in the folder of the pane it split. `--right` (the default) puts the new one beside it; `--down`, below. The focus stays where it was. `new-tab` opens a tab in the active session, or in the one given with `-s`. Both print the new pane's id and, with `-- <command>`, type the command into it like `run` (no `--wait`: to wait, use `tyba wait` with that id). Both accept `--idempotency-key`.
 
-`rename` goes by what it gets: `<pane> <name>` renames the pane (its label in `tyba ls`), and then `-s`/`-t` only say where to look for the pane; without `<pane>`, it renames the `-t` tab or, without it, the `-s` session. Quote a name with spaces. A name given to a tab shows in the tab bar instead of the folder.
+`rename` goes by what it gets: `<pane> <name>` renames the pane (its label in `tyba ls`), and then `-s`/`-t` only say where to look for the pane; without `<pane>`, it renames the `-t` tab or, without it, the `-s` session. Quote a name with spaces. A name given to a tab shows in the tab bar instead of the folder. `tyba rename -t <tab> ""` clears the name, and the tab shows its folder again. A name that starts with `-` goes after `--` (`tyba rename 2 -- -build`).
+
+`split` refuses a server (SSH) or container pane, with code 2: for now, split those from the app. `rename` refuses a name with invisible or text-direction characters, a name of digits only, and a name that reads as the id (or the end of an id) of a session, tab or pane — otherwise another agent's `tyba close 2` would land on the renamed pane.
 
 ## `tyba wait`
 

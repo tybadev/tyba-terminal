@@ -3168,7 +3168,6 @@ fn rename_args_name_a_pane_a_tab_or_a_session() {
         &["rename", "build"],
         &["rename", "1", "my", "build"],
         &["rename", "1", "x", "--lines", "3"],
-        &["rename", "1", "--", "x"],
     ] {
         assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
     }
@@ -3287,9 +3286,20 @@ fn rename_resolves_a_pane_a_tab_or_a_session_like_the_other_commands() {
 
 #[test]
 fn rename_name_is_one_trimmed_line_within_the_registry_cap() {
-    let name = |text: &str| checked_name(&rename_request(Some("1"), None, None, text));
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let pane = RenameTarget::Pane("p".into());
+    let name = |text: &str| {
+        checked_name(
+            &rename_request(Some("1"), None, None, text),
+            &listing,
+            &pane,
+        )
+    };
     assert_eq!(name("  build  ").unwrap(), "build");
     assert_eq!(name("api server").unwrap(), "api server");
+    // Emoji montado com ZWJ e seletor de variação passa.
+    assert!(name("dev 👩\u{200D}💻 ⚙\u{FE0F}").is_ok());
     for bad in ["", "   ", "a\nb", "a\tb", "a\u{1b}[31m"] {
         assert_eq!(name(bad).unwrap_err().code, Some(EXIT_USAGE), "{bad:?}");
     }
@@ -3302,6 +3312,129 @@ fn rename_name_is_one_trimmed_line_within_the_registry_cap() {
 }
 
 #[test]
+fn rename_refuses_invisible_bidi_and_stacked_marks() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let pane = RenameTarget::Pane("p".into());
+    let name = |text: &str| {
+        checked_name(
+            &rename_request(Some("1"), None, None, text),
+            &listing,
+            &pane,
+        )
+    };
+    for bad in [
+        "build\u{202E}gnp",
+        "a\u{2066}b\u{2069}",
+        "zero\u{200B}width",
+        "rtl\u{200F}",
+        "tag\u{E0041}\u{E0042}",
+        // Zalgo: além do teto do T8 num caractere só.
+        &format!("a{}", "\u{0301}".repeat(tyba_redact::MAX_MARKS + 1)),
+    ] {
+        assert_eq!(name(bad).unwrap_err().code, Some(EXIT_USAGE), "{bad:?}");
+    }
+    // Escrita real com algumas marcas passa.
+    assert!(name("cafe\u{0301}").is_ok());
+}
+
+#[test]
+fn rename_refuses_a_name_that_would_hijack_another_target() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let pane = RenameTarget::Pane("p".into());
+    let name = |text: &str| {
+        checked_name(
+            &rename_request(Some("1"), None, None, text),
+            &listing,
+            &pane,
+        )
+    };
+    // Só dígitos viraria posição: `tyba close 2` cairia no renomeado.
+    for digits in ["2", "007", " 3 "] {
+        assert_eq!(name(digits).unwrap_err().code, Some(EXIT_USAGE), "{digits}");
+    }
+    let ws = &listing.workspaces[0];
+    let ids = [ws.id.clone(), ws.tabs[1].id.clone(), ws.panes[1].id.clone()];
+    for id in &ids {
+        let simple: String = id.chars().filter(|c| *c != '-').collect();
+        for shadow in [
+            id.clone(),
+            id.to_uppercase(),
+            simple.clone(),
+            simple[simple.len() - 8..].to_string(),
+        ] {
+            assert_eq!(
+                name(&shadow).unwrap_err().code,
+                Some(EXIT_USAGE),
+                "{shadow}"
+            );
+        }
+    }
+    // Hexa que não é fim de id nenhum passa (`cafe`, se nenhum id termina assim).
+    let free = ["cafe", "beef", "dad", "fade"]
+        .into_iter()
+        .find(|w| !target::shadows_id(ids.iter().map(String::as_str), w))
+        .unwrap();
+    assert!(name(free).is_ok());
+}
+
+#[test]
+fn only_a_tab_name_can_be_cleared() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let request = rename_request(None, None, Some("1"), "");
+    assert_eq!(
+        checked_name(&request, &listing, &RenameTarget::Tab("t".into())).unwrap(),
+        ""
+    );
+    for what in [
+        RenameTarget::Pane("p".into()),
+        RenameTarget::Session("s".into()),
+    ] {
+        assert_eq!(
+            checked_name(&request, &listing, &what).unwrap_err().code,
+            Some(EXIT_USAGE)
+        );
+    }
+    // E o parse aceita o `""` e o `--` antes de um nome com `-`.
+    let cleared = parse_args(&args(&["rename", "-s", "api", "-t", "2", ""])).unwrap();
+    assert_eq!(cleared.request.text.as_deref(), Some(""));
+    let dashed = parse_args(&args(&["rename", "2", "--", "-build-"])).unwrap();
+    assert_eq!(dashed.request.target.as_deref(), Some("2"));
+    assert_eq!(dashed.request.text.as_deref(), Some("-build-"));
+    let tab = parse_args(&args(&["rename", "-t", "1", "--", "-x"])).unwrap();
+    assert_eq!(tab.request.text.as_deref(), Some("-x"));
+    assert!(parse_args(&args(&["rename", "2", "-build-"])).is_err());
+}
+
+#[test]
+fn split_refuses_remote_and_container_panes() {
+    assert!(split_refusal(&SessionKind::Shell).is_none());
+    let agent = SessionKind::Agent {
+        runner: AgentRunnerKind::ClaudeCode,
+    };
+    assert!(split_refusal(&agent).is_none());
+    for remote in [
+        SessionKind::Ssh {
+            host_id: "h".into(),
+        },
+        SessionKind::Remote {
+            host_id: "h".into(),
+        },
+    ] {
+        assert!(split_refusal(&remote).unwrap().contains("remote pane"));
+    }
+    let container = SessionKind::Container {
+        host_id: None,
+        container_id: "c".into(),
+    };
+    assert!(split_refusal(&container)
+        .unwrap()
+        .contains("container pane"));
+}
+
+#[test]
 fn a_renamed_tab_shows_its_title_in_the_listing() {
     let (_, sessions) = fixture();
     let mgr = LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()));
@@ -3310,12 +3443,12 @@ fn a_renamed_tab_shows_its_title_in_the_listing() {
     mgr.rename_tab(tab, "  servidor  ").unwrap();
     let listing = build_listing(&mgr.state(), &sessions);
     assert_eq!(listing.workspaces[0].tabs[0].label, "servidor");
-    // Vazio não apaga; aba que não existe é erro; nome acima do teto, também.
+    // Vazio limpa: a aba volta ao rótulo automático (o do pane).
     mgr.rename_tab(tab, " ").unwrap();
-    assert_eq!(
-        mgr.state().workspaces[0].tabs[0].title.as_deref(),
-        Some("servidor")
-    );
+    assert_eq!(mgr.state().workspaces[0].tabs[0].title, None);
+    let listing = build_listing(&mgr.state(), &sessions);
+    assert_eq!(listing.workspaces[0].tabs[0].label, sessions[0].title);
+    // Aba que não existe é erro; nome acima do teto, também.
     assert!(mgr.rename_tab(uuid::Uuid::new_v4(), "x").is_err());
     let long = "x".repeat(tyba_registry::layout::MAX_LABEL_BYTES + 1);
     assert!(mgr.rename_tab(tab, &long).is_err());

@@ -61,7 +61,8 @@ Agents
 Options
   -s, --session <S>     Look for <pane> in session S (`run`, `new-tab`:
                         open there)
-  -t, --tab <T>         Look for <pane> in tab T (`run`: split it)
+  -t, --tab <T>         Look for <pane> in tab T (`run`: split it;
+                        `rename` without <pane>: rename T)
   -S, --server <D>      Read paired device D over the tailnet (`ls`
                         commands, `capture`, `wait`, `events`)
   --json                Machine-readable output (every command)
@@ -398,13 +399,20 @@ Examples
 const RENAME: &str = "\
 tyba rename — rename a pane, a tab or a session
 
-Usage: tyba rename [-s S] [-t T] <pane> <name> [--json]
-       tyba rename [-s S] -t T <name> [--json]
-       tyba rename -s S <name> [--json]
+Usage: tyba rename [-s S] [-t T] <pane> [--] <name> [--json]
+       tyba rename [-s S] -t T [--] <name> [--json]
+       tyba rename -s S [--] <name> [--json]
 
 With <pane>, renames the pane (its label in `tyba ls`), and -s/-t only say
 where to look for it. Without <pane>, renames tab T, or else session S.
-Quote a name with spaces. Prints nothing on success.
+Quote a name with spaces; put -- before a name that starts with -. An
+empty name (\"\") clears a tab's name: it shows its folder again. Prints
+nothing on success.
+
+Limits
+  One line, no invisible or text-direction characters. A name of digits
+  only, or one that reads as an id (or the end of an id) of a session, tab
+  or pane, is refused: other commands would find it instead.
 
 Options
   -s, --session S    The session (or where to look for <pane> or T)
@@ -415,6 +423,7 @@ Options
 Examples
   tyba rename 2 build
   tyba rename -t 1 'api server'
+  tyba rename -t 1 ''
   tyba rename -s web frontend";
 
 const FOCUS: &str = "\

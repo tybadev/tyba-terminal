@@ -102,7 +102,9 @@ tyba rename -s web frontend       # la sesión web
 
 `split` divide el `<panel>` — sin él, el tuyo, por `TYBA_PANE`; fuera de un panel, di cuál — y abre un shell en el panel nuevo, en la carpeta del panel dividido. `--right` (el predeterminado) pone el nuevo al lado; `--down`, abajo. El foco queda donde estaba. `new-tab` abre una pestaña en la sesión activa, o en la de `-s`. Los dos imprimen el id del panel nuevo y, con `-- <comando>`, escriben el comando en él como `run` (sin `--wait`: para esperar, usa `tyba wait` con ese id). Los dos aceptan `--idempotency-key`.
 
-`rename` decide por lo que recibe: `<panel> <nombre>` renombra el panel (su etiqueta en `tyba ls`), y entonces `-s`/`-t` solo dicen dónde buscar el panel; sin `<panel>`, renombra la pestaña de `-t` o, sin ella, la sesión de `-s`. Un nombre con espacios va entre comillas. El nombre dado a una pestaña aparece en la barra en lugar de la carpeta.
+`rename` decide por lo que recibe: `<panel> <nombre>` renombra el panel (su etiqueta en `tyba ls`), y entonces `-s`/`-t` solo dicen dónde buscar el panel; sin `<panel>`, renombra la pestaña de `-t` o, sin ella, la sesión de `-s`. Un nombre con espacios va entre comillas. El nombre dado a una pestaña aparece en la barra en lugar de la carpeta. `tyba rename -t <pestaña> ""` borra el nombre, y la pestaña vuelve a mostrar la carpeta. Un nombre que empieza con `-` va después de `--` (`tyba rename 2 -- -build`).
+
+`split` rechaza un panel de servidor (SSH) o de contenedor, con el código 2: por ahora, divide esos desde la app. `rename` rechaza un nombre con caracteres invisibles o que invierten la dirección del texto, un nombre solo de dígitos y un nombre que se lee como el id (o el final de un id) de una sesión, pestaña o panel; si no, un `tyba close 2` de otro agente caería en el panel renombrado.
 
 ## `tyba wait`
 

@@ -759,6 +759,20 @@ pub fn checked_open_command(request: &ControlRequest) -> Result<Option<String>, 
     checked_run_command(request).map(Some)
 }
 
+/// O `tyba split` só divide pane local: o shell novo nasceria aqui, na home,
+/// ao lado de um pane de servidor ou de container, sem como garantir a pasta.
+pub fn split_refusal(kind: &SessionKind) -> Option<&'static str> {
+    match kind {
+        SessionKind::Ssh { .. } | SessionKind::Remote { .. } => {
+            Some("splitting a remote pane is not supported from the CLI yet; use the app")
+        }
+        SessionKind::Container { .. } => {
+            Some("splitting a container pane is not supported from the CLI yet; use the app")
+        }
+        _ => None,
+    }
+}
+
 /// O lado do pane novo no `tyba split`: `right` (padrão) é lado a lado,
 /// `down` é embaixo.
 pub fn split_kind(direction: Option<&str>) -> Result<crate::layout::SplitKind, ControlResponse> {
@@ -772,28 +786,69 @@ pub fn split_kind(direction: Option<&str>) -> Result<crate::layout::SplitKind, C
     }
 }
 
-/// O nome do `tyba rename`, conferido: uma linha, sem controle, nem vazio nem
-/// maior que o teto do registro.
-pub fn checked_name(request: &ControlRequest) -> Result<String, ControlResponse> {
+/// O nome do `tyba rename` para `target`, conferido sobre o `listing`:
+/// - vazio só na aba, e limpa o título dela (volta ao rótulo automático);
+/// - uma linha, sem controle, sem invisível nem troca de direção (a mesma
+///   lista do T8, `tyba_redact::invisible`; ZWJ e seletor que montam emoji
+///   ficam) e sem marcas empilhadas além do teto do T8;
+/// - até o teto do registro;
+/// - nunca lido como outro alvo: só dígitos seria uma posição, e um id (ou
+///   o fim de um) de sessão, aba ou pane faria `tyba close <isso>` cair aqui
+///   — o rótulo vem antes da posição e do sufixo no resolvedor.
+pub fn checked_name(
+    request: &ControlRequest,
+    listing: &Listing,
+    what: &RenameTarget,
+) -> Result<String, ControlResponse> {
+    let usage = |message: &str| Err(ControlResponse::error(EXIT_USAGE, message.to_string()));
     let raw = request.text.as_deref().unwrap_or("");
     let name = raw.trim();
-    if name.is_empty() {
-        return Err(ControlResponse::error(EXIT_USAGE, "missing name"));
-    }
     if raw.chars().any(char::is_control) {
-        return Err(ControlResponse::error(
-            EXIT_USAGE,
-            "the name has a newline, TAB or control character",
-        ));
+        return usage("the name has a newline, TAB or control character");
+    }
+    if name.is_empty() {
+        return match what {
+            RenameTarget::Tab(_) => Ok(String::new()),
+            _ => usage("missing name (only a tab's name can be cleared with \"\")"),
+        };
+    }
+    if name
+        .chars()
+        .any(|c| tyba_redact::invisible(c) && !tyba_redact::composes(c))
+    {
+        return usage("the name has invisible or text-direction characters");
+    }
+    if tyba_redact::stacked_marks(name) {
+        return usage("the name stacks too many combining marks");
     }
     let max = tyba_registry::layout::MAX_LABEL_BYTES;
     if name.len() > max {
-        return Err(ControlResponse::error(
-            EXIT_USAGE,
-            format!("the name is longer than {max} bytes"),
-        ));
+        return usage(&format!("the name is longer than {max} bytes"));
+    }
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        return usage("a name made only of digits would read as a position; add a letter");
+    }
+    let ids = listing.workspaces.iter().flat_map(|w| {
+        std::iter::once(w.id.as_str())
+            .chain(w.tabs.iter().map(|t| t.id.as_str()))
+            .chain(w.panes.iter().map(|p| p.id.as_str()))
+    });
+    if target::shadows_id(ids, name) {
+        return usage("the name reads as the id (or the end of an id) of a session, tab or pane");
     }
     Ok(name.to_string())
+}
+
+/// O alvo e o nome do `tyba rename`, sobre uma leitura só do layout.
+pub fn checked_rename(
+    layout: &LayoutState,
+    sessions: &[Session],
+    request: &ControlRequest,
+) -> Result<(RenameTarget, String), ControlResponse> {
+    let listing = build_listing(layout, sessions);
+    let target = resolve_rename_in(&listing, request)?;
+    let name = checked_name(request, &listing, &target)?;
+    Ok((target, name))
 }
 
 /// O que o `tyba rename` renomeia, já resolvido para o id.
@@ -811,11 +866,17 @@ pub fn resolve_rename(
     sessions: &[Session],
     request: &ControlRequest,
 ) -> Result<RenameTarget, ControlResponse> {
-    let listing = build_listing(layout, sessions);
+    resolve_rename_in(&build_listing(layout, sessions), request)
+}
+
+fn resolve_rename_in(
+    listing: &Listing,
+    request: &ControlRequest,
+) -> Result<RenameTarget, ControlResponse> {
     if let Some(target) = request.target.as_deref() {
-        return resolve_pane(&listing, request, target).map(RenameTarget::Pane);
+        return resolve_pane(listing, request, target).map(RenameTarget::Pane);
     }
-    let scope = resolve_scope(&listing, request)?;
+    let scope = resolve_scope(listing, request)?;
     let ws = scope.session.and_then(|s| listing.workspaces.get(s));
     match (ws, scope.tab) {
         (Some(ws), Some((_, t))) => ws
@@ -1476,6 +1537,11 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                         .join(dir)
                 };
                 cwd = Some(dir.to_string_lossy().into_owned());
+                continue;
+            }
+            // `rename`: depois do `--`, o resto é posicional (nome com `-`).
+            "--" if op == "rename" => {
+                positional.extend(rest.by_ref().cloned());
                 continue;
             }
             "--" if matches!(op.as_str(), "run" | "send" | "split" | "new-tab") => {
