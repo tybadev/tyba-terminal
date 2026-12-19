@@ -47,6 +47,9 @@ pub enum CommandState {
     },
     /// Um `tyba` que não fomos nós que pusemos (arquivo, link, pasta).
     Foreign,
+    /// O app roda do DMG ou em quarentena (App Translocation): mover para
+    /// Aplicativos antes de instalar.
+    MoveAppFirst,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -84,18 +87,59 @@ pub fn bin_dir(home: &Path) -> PathBuf {
     home.join(".local").join("bin")
 }
 
-/// O binário que o script deve chamar: o do app rodando. No AppImage o
-/// `current_exe` mora num mount temporário que some ao fechar; o arquivo
-/// de verdade vem em `APPIMAGE`.
+/// O binário que o script deve chamar: o do app rodando.
 pub fn app_binary() -> Option<PathBuf> {
-    if cfg!(target_os = "linux") {
-        if let Some(image) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
-            if image.is_absolute() {
-                return Some(image);
-            }
-        }
+    let exe = std::env::current_exe().ok()?;
+    if !cfg!(target_os = "linux") {
+        return Some(exe);
     }
-    std::env::current_exe().ok()
+    pick_app_binary(
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("APPDIR").as_deref(),
+        exe,
+    )
+}
+
+/// No AppImage o `current_exe` mora num mount temporário que some ao fechar;
+/// o arquivo de verdade vem em `APPIMAGE`, conferido pela mesma regra do
+/// updater ([`crate::update::install::running_appimage`]): um `APPIMAGE`
+/// herdado de outro app (ex.: um .deb aberto de um pane do TYBA AppImage)
+/// não vale, e fica o `current_exe`. Dentro de um mount sem `APPIMAGE`
+/// conferível não há caminho estável: `None`.
+fn pick_app_binary(
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+    exe: PathBuf,
+) -> Option<PathBuf> {
+    if let Some(image) = crate::update::install::running_appimage(appimage, appdir, &exe) {
+        return Some(image);
+    }
+    let in_mount = exe.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|n| n.starts_with(".mount_"))
+    });
+    (!in_mount).then_some(exe)
+}
+
+/// macOS: o app aberto direto do DMG (`/Volumes/...`) ou em quarentena
+/// (`.../AppTranslocation/...`) roda de um caminho que some; o script
+/// apontaria para o nada.
+pub fn unstable_app_path(app: &Path) -> bool {
+    app.starts_with("/Volumes")
+        || app
+            .components()
+            .any(|c| c.as_os_str() == "AppTranslocation")
+}
+
+/// [`command_state`] com o caminho do app conferido: num caminho que some
+/// não se instala (de outro continua de outro).
+pub fn decide(bin_dir: &Path, app: &Path) -> CommandState {
+    match command_state(bin_dir, app) {
+        CommandState::Foreign => CommandState::Foreign,
+        _ if unstable_app_path(app) => CommandState::MoveAppFirst,
+        state => state,
+    }
 }
 
 /// O conteúdo do script para `app`. `None` se o caminho tem quebra de linha
@@ -201,19 +245,24 @@ pub fn path_hint(shell: Option<&str>) -> PathHint {
 /// Grava o script em `<bin_dir>/tyba` (cria a pasta). Recusa por cima de um
 /// `tyba` que não é nosso.
 pub fn install(bin_dir: &Path, app: &Path) -> Result<(), String> {
-    if command_state(bin_dir, app) == CommandState::Foreign {
-        return Err(format!(
-            "{} já existe e não foi o TYBA que pôs; nada foi mudado",
-            bin_dir.join("tyba").display()
-        ));
+    match decide(bin_dir, app) {
+        CommandState::Foreign => {
+            return Err(format!(
+                "{} já existe e não foi o TYBA que pôs; nada foi mudado",
+                bin_dir.join("tyba").display()
+            ))
+        }
+        CommandState::MoveAppFirst => {
+            return Err("mova o TYBA para Aplicativos antes de instalar o comando".into())
+        }
+        _ => {}
     }
     let script = script_for(app).ok_or("o caminho do app não cabe no script")?;
     std::fs::create_dir_all(bin_dir).map_err(|e| format!("{}: {e}", bin_dir.display()))?;
     // Arquivo novo ao lado e `rename`: quem roda `tyba` no meio nunca vê um
     // script pela metade.
     let tmp = bin_dir.join(format!(".tyba.{}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, script)
-        .and_then(|()| set_executable(&tmp))
+    let written = write_new_executable(&tmp, script.as_bytes())
         .and_then(|()| std::fs::rename(&tmp, bin_dir.join("tyba")));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -237,15 +286,19 @@ pub fn uninstall(bin_dir: &Path) -> Result<(), String> {
     std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-#[cfg(unix)]
-fn set_executable(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-}
-
-#[cfg(not(unix))]
-fn set_executable(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+/// Cria `path` do zero (nunca abre um que já existe nem segue link) já com
+/// 0755, e grava. Um temporário plantado como link não leva a escrita para
+/// outro arquivo.
+fn write_new_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o755).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 /// O estado da skill nas pastas `(agente, home)` de [`crate::cli::skill_homes`].
@@ -281,9 +334,14 @@ pub fn live_skill_homes() -> Vec<(&'static str, PathBuf)> {
     )
 }
 
-/// O relatório inteiro. Lê o PATH do shell de login agora, sem cache (até
-/// 3 s): quem acabou de pôr a linha no rc quer ver "Instalado" ao voltar.
-pub fn status() -> CliInstallReport {
+/// Releitura por foco da janela: no máximo uma por este intervalo (cada uma
+/// roda o rc interativo inteiro do dono).
+const FOCUS_REREAD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// O relatório inteiro. O PATH do shell de login é relido (até 3 s, uma
+/// leitura por vez): `fresh` depois de uma ação do dono; senão vale a última
+/// leitura de menos de [`FOCUS_REREAD`].
+pub fn status(fresh: bool) -> CliInstallReport {
     let skill = skill_state(&live_skill_homes());
     let shell = std::env::var("SHELL").ok();
     let path_hint = path_hint(shell.as_deref());
@@ -296,11 +354,16 @@ pub fn status() -> CliInstallReport {
         };
     };
     let dir = bin_dir(&home);
-    let path = crate::shell_path::login_path_now()
+    let max_age = if fresh {
+        std::time::Duration::ZERO
+    } else {
+        FOCUS_REREAD
+    };
+    let path = crate::shell_path::login_path_now(max_age)
         .or_else(|| crate::shell_path::login_env().path)
         .unwrap_or_default();
     CliInstallReport {
-        command: command_state(&dir, &app),
+        command: decide(&dir, &app),
         on_path: path_contains(&path, &dir),
         path_hint,
         skill,
@@ -486,8 +549,7 @@ mod tests {
         // O script de verdade, rodando: chama `<app> _cli <args>`.
         let tmp = tempfile::tempdir().unwrap();
         let app = tmp.path().join("fake app");
-        std::fs::write(&app, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
-        set_executable(&app).unwrap();
+        write_new_executable(&app, b"#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
         let bin = tmp.path().join("bin");
         install(&bin, &app).unwrap();
         let out = std::process::Command::new(bin.join("tyba"))
@@ -500,6 +562,74 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(4));
+    }
+
+    #[test]
+    fn dmg_e_quarentena_nao_instalam() {
+        assert!(unstable_app_path(Path::new(
+            "/Volumes/TYBA/TYBA.app/Contents/MacOS/tyba"
+        )));
+        assert!(unstable_app_path(Path::new(
+            "/private/var/folders/xy/T/AppTranslocation/ABC/d/TYBA.app/Contents/MacOS/tyba"
+        )));
+        assert!(!unstable_app_path(Path::new(
+            "/Applications/TYBA.app/Contents/MacOS/tyba"
+        )));
+        assert!(!unstable_app_path(Path::new("/VolumesX/tyba")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let dmg = Path::new("/Volumes/TYBA/TYBA.app/Contents/MacOS/tyba");
+        assert_eq!(decide(&bin, dmg), CommandState::MoveAppFirst);
+        assert!(install(&bin, dmg).is_err());
+        assert!(!bin.join("tyba").exists());
+        // De outro continua de outro: a nota certa é a dele.
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tyba"), "outro").unwrap();
+        assert_eq!(decide(&bin, dmg), CommandState::Foreign);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporario_plantado_como_link_nao_e_seguido() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "intacto").unwrap();
+        let link = tmp.path().join("tmp-link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(write_new_executable(&link, b"x").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intacto");
+    }
+
+    #[test]
+    fn appimage_herdado_nao_vale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("Tyba_2.2.0_amd64.AppImage");
+        std::fs::write(&image, "x").unwrap();
+        let mount = Path::new("/tmp/.mount_TybaAb12");
+        let inside = mount.join("usr/bin/tyba");
+        // Rodando de dentro da AppImage: o arquivo da AppImage.
+        assert_eq!(
+            pick_app_binary(
+                Some(image.as_os_str()),
+                Some(mount.as_os_str()),
+                inside.clone()
+            ),
+            Some(image.clone())
+        );
+        // Um .deb aberto de um shell que herdou APPIMAGE/APPDIR: o próprio binário.
+        let deb = PathBuf::from("/usr/bin/tyba");
+        assert_eq!(
+            pick_app_binary(
+                Some(image.as_os_str()),
+                Some(mount.as_os_str()),
+                deb.clone()
+            ),
+            Some(deb.clone())
+        );
+        assert_eq!(pick_app_binary(None, None, deb.clone()), Some(deb));
+        // Dentro do mount sem APPIMAGE conferível: nenhum caminho estável.
+        assert_eq!(pick_app_binary(None, Some(mount.as_os_str()), inside), None);
     }
 
     #[test]

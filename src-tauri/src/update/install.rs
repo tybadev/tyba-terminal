@@ -119,6 +119,19 @@ pub fn checked_appimage(
     appdir: Option<&OsStr>,
     exe: &Path,
 ) -> Option<PathBuf> {
+    let path = running_appimage(appimage, appdir, exe)?;
+    dir_accepts_writes(path.parent()?).then_some(path)
+}
+
+/// A AppImage de onde este app roda, conferida como em [`checked_appimage`]
+/// mas sem exigir pasta gravável: o executável sob a montagem dela (`APPDIR`,
+/// a pasta `.mount_*` do runtime) e `APPIMAGE` um arquivo comum — não link —
+/// terminado em `.AppImage`. Um `APPIMAGE` herdado de outro app não passa.
+pub fn running_appimage(
+    appimage: Option<&OsStr>,
+    appdir: Option<&OsStr>,
+    exe: &Path,
+) -> Option<PathBuf> {
     let appdir = Path::new(appdir?);
     let mount = appdir.file_name()?.to_str()?;
     if !mount.starts_with(".mount_") || !exe.starts_with(appdir) {
@@ -133,10 +146,7 @@ pub fn checked_appimage(
         return None;
     }
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.file_type().is_file() || !dir_accepts_writes(path.parent()?) {
-        return None;
-    }
-    Some(path)
+    meta.file_type().is_file().then_some(path)
 }
 
 /// Confere de verdade: cria e apaga um arquivo de prova na pasta.

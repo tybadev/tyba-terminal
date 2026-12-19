@@ -3335,6 +3335,10 @@ const resources = {
       cliBrokenNote: "O tyba em ~/.local/bin chama o TYBA em {{target}}, que não existe mais. Reinstalar aponta para este.",
       cliForeign: "Outro tyba já está em ~/.local/bin",
       cliForeignNote: "O TYBA não mexe nele. Para instalar o deste app, apague ou renomeie esse arquivo.",
+      cliMoveApp: "Fora de Aplicativos",
+      cliMoveAppNote: "Mova o TYBA para Aplicativos antes de instalar o comando: aberto do DMG ou em quarentena, o caminho dele some.",
+      cliChecking: "Verificando…",
+      cliStatusFailed: "Não deu para ler o estado do CLI",
       cliUnsupported: "Ainda não no Windows",
       cliUnsupportedNote: "No Windows o tyba ainda só existe dentro dos painéis do TYBA; a instalação no sistema não existe lá.",
       cliOffPathNote:
@@ -7328,6 +7332,10 @@ const resources = {
       cliBrokenNote: "The tyba in ~/.local/bin runs the TYBA at {{target}}, which no longer exists. Reinstall to point it at this one.",
       cliForeign: "Another tyba is already in ~/.local/bin",
       cliForeignNote: "TYBA leaves it alone. To install this app's, delete or rename that file.",
+      cliMoveApp: "Outside Applications",
+      cliMoveAppNote: "Move TYBA to Applications before installing the command: opened from the DMG or in quarantine, its path goes away.",
+      cliChecking: "Checking…",
+      cliStatusFailed: "Could not read the CLI status",
       cliUnsupported: "Not on Windows yet",
       cliUnsupportedNote: "On Windows tyba still only exists inside TYBA's panes; installing it on the system is not available there.",
       cliOffPathNote:

@@ -10328,8 +10328,11 @@ async fn notification_permission() -> Option<notifications::permission::NotifyPe
 /// Configurações › CLI: o `tyba` em `~/.local/bin`, o PATH do shell de login
 /// e a skill. Ver [`cli_install`].
 #[tauri::command]
-async fn cli_install_status() -> Result<cli_install::CliInstallReport, String> {
-    tauri::async_runtime::spawn_blocking(cli_install::status)
+/// `fresh`: depois de uma ação do dono (relê o shell de login já); sem ele,
+/// a releitura por foco respeita o intervalo mínimo.
+async fn cli_install_status(fresh: Option<bool>) -> Result<cli_install::CliInstallReport, String> {
+    let fresh = fresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || cli_install::status(fresh))
         .await
         .map_err(|e| e.to_string())
 }

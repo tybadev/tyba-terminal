@@ -1336,7 +1336,8 @@ export type CliCommandState =
   | { kind: "installed" }
   | { kind: "other_app"; target: string }
   | { kind: "broken"; target: string }
-  | { kind: "foreign" };
+  | { kind: "foreign" }
+  | { kind: "move_app_first" };
 export type CliSkillState = "no_agent" | "not_installed" | "installed";
 export interface CliInstallReport {
   command: CliCommandState;
@@ -1345,8 +1346,10 @@ export interface CliInstallReport {
   path_hint: { shell: string | null; line: string; rc_file: string | null };
   skill: CliSkillState;
 }
-/** Configurações › CLI: o comando, o PATH e a skill (lê o shell de login, até 3 s). */
-export const cliInstallStatus = () => invoke<CliInstallReport>("cli_install_status");
+/** Configurações › CLI: o comando, o PATH e a skill (lê o shell de login, até
+ *  3 s, uma leitura por vez). `fresh` depois de uma ação; por foco, no máximo
+ *  uma releitura a cada 10 s (o core decide). */
+export const cliInstallStatus = (fresh = false) => invoke<CliInstallReport>("cli_install_status", { fresh });
 /** Grava `~/.local/bin/tyba`; recusa por cima de um `tyba` de outro. */
 export const cliInstallCommand = () => invoke<void>("cli_install_command");
 /** Apaga `~/.local/bin/tyba` só se foi o TYBA que pôs. */

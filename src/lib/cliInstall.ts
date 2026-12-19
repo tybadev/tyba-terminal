@@ -37,6 +37,8 @@ export function commandView(report: CliInstallReport): CommandView {
       return { tone: "red", hollow: false, status: "cliBroken", action: "reinstall", note: "cliBrokenNote", pathHint: false };
     case "foreign":
       return { tone: "amber", hollow: true, status: "cliForeign", action: null, note: "cliForeignNote", pathHint: false };
+    case "move_app_first":
+      return { tone: "amber", hollow: true, status: "cliMoveApp", action: null, note: "cliMoveAppNote", pathHint: false };
     case "unsupported":
       return { tone: "faint", hollow: true, status: "cliUnsupported", action: null, note: "cliUnsupportedNote", pathHint: false };
   }

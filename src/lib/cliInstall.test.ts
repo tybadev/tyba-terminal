@@ -34,6 +34,7 @@ describe("commandView", () => {
   test("de outro e Windows não têm botão", () => {
     expect(commandView(report({ kind: "foreign" })).action).toBeNull();
     expect(commandView(report({ kind: "unsupported" })).action).toBeNull();
+    expect(commandView(report({ kind: "move_app_first" }))).toMatchObject({ action: null, note: "cliMoveAppNote" });
     expect(commandTarget(report({ kind: "foreign" }))).toBeNull();
   });
 });

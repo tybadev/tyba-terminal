@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ArrowUpRight, Check, Copy, Info, Warning } from "@phosphor-icons/react";
 
@@ -30,7 +30,7 @@ const CODE_BOX =
   "overflow-x-auto rounded-[9px] bg-[color-mix(in_srgb,var(--tyba-text)_5%,transparent)] px-3 py-2.5 font-mono text-[12px] leading-[18px] whitespace-pre text-tyba-text-muted";
 
 /** "Copiar" que vira "Copiado" por um instante. */
-function CopyButton({ text }: { text: string }) {
+function CopyButton({ text, onCopied }: { text: string; onCopied?: () => void }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   return (
@@ -39,6 +39,7 @@ function CopyButton({ text }: { text: string }) {
       onClick={() =>
         void writeClipboardText(text).then(() => {
           setCopied(true);
+          onCopied?.();
           setTimeout(() => setCopied(false), 1500);
         })
       }
@@ -59,10 +60,20 @@ export function CliSection() {
   const [report, setReport] = useState<CliInstallReport | null>(null);
   const [busy, setBusy] = useState(false);
   const active = useWindowActive();
+  // Copiou a linha do shell: a volta do terminal relê já, sem o intervalo.
+  const freshOnFocus = useRef(false);
 
-  const load = useCallback(() => cliInstallStatus().then(setReport).catch(() => {}), []);
+  const load = useCallback(
+    (fresh: boolean) =>
+      cliInstallStatus(fresh)
+        .then(setReport)
+        .catch((e) => toastError(t("cliStatusFailed"), e)),
+    [t],
+  );
   useEffect(() => {
-    if (active) void load();
+    if (!active) return;
+    void load(freshOnFocus.current);
+    freshOnFocus.current = false;
   }, [active, load]);
 
   const act = (run: () => Promise<void>, failure: string) => {
@@ -71,11 +82,17 @@ export function CliSection() {
       .catch((e) => toastError(t(failure), e))
       .finally(() => {
         setBusy(false);
-        void load();
+        void load(true);
       });
   };
 
   const view = report ? commandView(report) : null;
+  // O primeiro estado espera o shell de login (até 3 s).
+  const checking = (
+    <SettingStatus tone="faint" hollow>
+      {t("cliChecking")}
+    </SettingStatus>
+  );
   const target = report ? commandTarget(report) : null;
   const hint = report?.path_hint;
 
@@ -91,7 +108,7 @@ export function CliSection() {
       </div>
       <div className="flex items-center gap-2">
         <div className={`${CODE_BOX} flex-1 text-tyba-text`}>{hint.line}</div>
-        <CopyButton text={hint.line} />
+        <CopyButton text={hint.line} onCopied={() => (freshOnFocus.current = true)} />
       </div>
     </div>
   );
@@ -118,6 +135,7 @@ export function CliSection() {
             ) : undefined
           }
         >
+          {!report && checking}
           {view && (
             <SettingStatus tone={view.tone} hollow={view.hollow}>
               {t(view.status)}
@@ -143,6 +161,7 @@ export function CliSection() {
           label={t("cliSkill")}
           hint={<Trans i18nKey="cliSkillHint" components={{ cmd: <Cmd /> }} />}
         >
+          {!report && checking}
           {report?.skill === "installed" && (
             <>
               <SettingStatus tone="green">{t("cliSkillInstalled")}</SettingStatus>
