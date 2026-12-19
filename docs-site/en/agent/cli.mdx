@@ -16,6 +16,9 @@ The CLI speaks English: help, output and error messages. Only the app's interfac
 | `tyba whoami` | Tells which pane you are in: session, tab, folder, and whether it still exists |
 | `tyba capture <pane> [--trim] [--unwrap]` | Shows what appeared in the pane, with secrets already redacted |
 | `tyba run [--wait] [--split] [--cwd <dir>] -- <command>` | Opens a tab with a shell and runs the command in it |
+| `tyba split [<pane>] [--right\|--down] [-- <command>]` | Splits a pane (yours, without `<pane>`) and opens a shell in the new one, or runs the command in it |
+| `tyba new-tab [-s <session>] [-- <command>]` | Opens a tab with a shell, empty or already running the command |
+| `tyba rename <pane> <name>` | Renames the pane; with `-t <tab>` or `-s <session>` instead of the pane, renames the tab or the session |
 | `tyba wait <pane> [--for <duration>]` | Waits for the command running in the pane to finish and exits with its code |
 | `tyba events` | Prints one line per change: pane opened, closed, agent changed state |
 | `tyba focus <pane>` | Moves focus to the pane |
@@ -86,6 +89,21 @@ Opens a new tab, waits for the shell to be ready and types the command. With `--
 
 You see the command running in the tab, and the caller gets the result.
 
+## `tyba split`, `new-tab` and `rename`
+
+```bash
+tyba split --down                 # split your pane, the new one below
+tyba split api -- bun dev         # split pane api and run bun dev in the new one
+tyba new-tab -s web               # a tab with a shell in session web
+tyba rename 2 build               # pane 2 is now called build
+tyba rename -s api -t 2 server    # the second tab of session api
+tyba rename -s web frontend       # session web
+```
+
+`split` splits `<pane>` — without it, yours, from `TYBA_PANE`; outside a pane, name one — and opens a shell in the new pane, in the folder of the pane it split. `--right` (the default) puts the new one beside it; `--down`, below. The focus stays where it was. `new-tab` opens a tab in the active session, or in the one given with `-s`. Both print the new pane's id and, with `-- <command>`, type the command into it like `run` (no `--wait`: to wait, use `tyba wait` with that id). Both accept `--idempotency-key`.
+
+`rename` goes by what it gets: `<pane> <name>` renames the pane (its label in `tyba ls`), and then `-s`/`-t` only say where to look for the pane; without `<pane>`, it renames the `-t` tab or, without it, the `-s` session. Quote a name with spaces. A name given to a tab shows in the tab bar instead of the folder.
+
 ## `tyba wait`
 
 ```bash
@@ -114,7 +132,7 @@ delivered to e5f6a7b8-…
 
 Delivers the text to the pane's Claude Code or Codex and waits up to 10 seconds for the agent to start its turn. If it doesn't, it exits with code 1.
 
-`run` and `send` accept `--idempotency-key <key>`: repeating the same request with the same key within 10 minutes returns the first answer instead of typing again. Useful for an agent that retries after a timeout.
+`run`, `split`, `new-tab` and `send` accept `--idempotency-key <key>`: repeating the same request with the same key within 10 minutes returns the first answer instead of typing again. Useful for an agent that retries after a timeout.
 
 ## `tyba focus`, `close` and `resize`
 
@@ -167,9 +185,9 @@ With `-S` it is read-only: `session ls`, `tab ls`, `pane ls`, `capture`, `wait` 
 
 The CLI goes through the same guard rail as agents:
 
-- **`run` and `send` refuse** what the guard rail refuses: merging and approving PRs, and disabling the `pre-push` hook (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`).
-- **The `run` shell starts with TYBA's `pre-push` hook**, like an agent session. Pushing to main or master is refused.
-- **`run` and `send` take a single line**, with no TAB and no control characters.
+- **`run`, `split`, `new-tab` and `send` refuse** what the guard rail refuses: merging and approving PRs, and disabling the `pre-push` hook (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`).
+- **The shell of `run`, `split` and `new-tab` starts with TYBA's `pre-push` hook**, like an agent session. Pushing to main or master is refused.
+- **The command of `run`, `split` and `new-tab`, and the text of `send`, are a single line**, with no TAB and no control characters.
 - **`send` only writes to an idle agent waiting for you.** It refuses:
   - a plain shell, which has no hook. To run a command, use `tyba run`;
   - an agent that is working or showing a permission prompt. The CLI never approves anything;

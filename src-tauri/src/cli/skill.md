@@ -92,13 +92,18 @@ tyba send <pane> 'run the tests and tell me if they pass'
 Only delivers to a Claude Code or Codex that is **idle waiting**. Exits with 1
 if the agent is working, at a permission prompt, or if the pane is a shell.
 
-Going to repeat a `run` or `send` (timeout, dropped connection)? Pass
-`--idempotency-key <key>` both times: with the same key and the same request,
-the second call returns the first answer instead of running again.
+Going to repeat a `run`, `send`, `split` or `new-tab` (timeout, dropped
+connection)? Pass `--idempotency-key <key>` both times: with the same key and
+the same request, the second call returns the first answer instead of running
+again.
 
 ## Arrange panes
 
 ```bash
+tyba split --down        # split your pane (below; --right is the default), empty shell
+tyba split api -- bun dev   # split pane `api` and run a command in the new pane
+tyba new-tab -s web      # a tab with a shell in session `web` (also takes -- <command>)
+tyba rename <pane> build # rename a pane; -t <tab> <name> or -s <session> <name>
 tyba focus <pane>        # take the person to the pane
 tyba resize <pane> 30    # the pane takes 30% of its split (10–90)
 tyba close <pane>        # close it, like the × in the app
@@ -114,13 +119,16 @@ zoom <pane>` only marks the pane as maximized in the app's state (again undoes
 it): the screen does not draw the zoom yet, so do not count on the person
 seeing it.
 
+`split` and `new-tab` print the new pane's id; `split` leaves the focus where
+it was. Their `-- <command>` goes through the same guardrail as `run`.
+
 `close` refuses a pane whose agent is running or waiting for the person: ask
 them.
 
 ## Limits (do not try to get around them)
 
-- `run` and `send` refuse merging and approving PRs, `--no-verify`, touching
-  `core.hooksPath`/`GIT_CONFIG_*`. The `run` shell has the hook that blocks
+- `run`, `split`, `new-tab` and `send` refuse merging and approving PRs, `--no-verify`, touching
+  `core.hooksPath`/`GIT_CONFIG_*`. Their shells have the hook that blocks
   pushes to main. The refusal is final: tell the person instead of looking for
   another way.
 - `send` does not take text starting with `!` or `/`, nor `exit`/`quit`, and

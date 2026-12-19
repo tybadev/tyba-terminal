@@ -2224,6 +2224,35 @@ impl LayoutManager {
         )
     }
 
+    /// O título de uma aba (`tyba rename -t`): vence o rótulo que a barra
+    /// deduz da pasta ou do pane. Vazio não muda nada, como o do workspace.
+    pub fn rename_tab(&self, tab: TabId, title: &str) -> Result<(), LayoutError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(());
+        }
+        if title.len() > tyba_registry::layout::MAX_LABEL_BYTES {
+            return Err(LayoutError::NameTooLong(
+                tyba_registry::layout::MAX_LABEL_BYTES,
+            ));
+        }
+        self.mutate(|layout, _| {
+            let found = layout
+                .sessions
+                .iter_mut()
+                .flat_map(|s| s.tabs.iter_mut())
+                .find(|t| t.id == tab)
+                .ok_or(LayoutError::TabNotFound(tab))?;
+            found.title = Some(title.to_string());
+            Ok(())
+        })
+    }
+
+    /// O pane com o foco na tela (sessão ativa → aba ativa → pane ativo).
+    pub fn focused_pane(&self) -> Option<PaneId> {
+        self.read(|layout| layout.focused_pane())
+    }
+
     pub fn set_workspace_color(
         &self,
         id: WorkspaceId,

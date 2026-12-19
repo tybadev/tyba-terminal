@@ -2597,6 +2597,28 @@ impl SessionManager {
             .collect()
     }
 
+    /// Troca o título da sessão (`tyba rename <pane>`): o rótulo do pane no
+    /// `tyba ls` e no app. Vai ao SQLite (redigido lá). `false` se a sessão
+    /// não existe.
+    pub fn set_title(&self, app: &AppHandle, id: SessionId, title: &str) -> bool {
+        let Some(session) = self.apply_title(id, title) else {
+            return self.sessions.read().contains_key(&id);
+        };
+        self.persist(&session);
+        emit_status(app, &session);
+        true
+    }
+
+    fn apply_title(&self, id: SessionId, title: &str) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if s.title == title {
+            return None;
+        }
+        s.title = title.to_string();
+        Some(s.clone())
+    }
+
     /// Põe ou tira a nota de atividade da sessão. Não vai ao SQLite.
     pub fn set_status_note(&self, app: &AppHandle, id: SessionId, note: Option<&str>) {
         if let Some(session) = self.apply_status_note(id, note) {
