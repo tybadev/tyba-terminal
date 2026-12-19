@@ -5,7 +5,8 @@
 /// Os comandos que a CLI conhece, na ordem do `--help`.
 pub const COMMANDS: &[&str] = &[
     "ls", "session", "tab", "pane", "hosts", "whoami", "capture", "events", "run", "wait", "send",
-    "focus", "resize", "swap", "move", "close", "zoom", "skill", "help",
+    "split", "new-tab", "rename", "focus", "resize", "swap", "move", "close", "zoom", "skill",
+    "help",
 ];
 
 /// Os comandos que são grupo (`tyba session ls`) e os subcomandos de cada.
@@ -43,6 +44,9 @@ Run
   send <pane> <text>    Message an idle agent (Claude Code, Codex)
 
 Layout
+  split [<pane>]        Split a pane (yours by default) and open a shell
+  new-tab               Open a tab with a shell
+  rename <pane> <name>  Rename a pane; -t T or -s S rename a tab or session
   focus <pane>          Bring a pane to the front
   resize <pane> <N>     Make a pane take N% of its split
   swap <pane> <pane>    Swap two panes
@@ -55,8 +59,10 @@ Agents
   skill [install]       Print or install the skill for Claude Code and Codex
 
 Options
-  -s, --session <S>     Look for <pane> in session S (`run`: open there)
-  -t, --tab <T>         Look for <pane> in tab T (`run`: split it)
+  -s, --session <S>     Look for <pane> in session S (`run`, `new-tab`:
+                        open there)
+  -t, --tab <T>         Look for <pane> in tab T (`run`: split it;
+                        `rename` without <pane>: rename T)
   -S, --server <D>      Read paired device D over the tailnet (`ls`
                         commands, `capture`, `wait`, `events`)
   --json                Machine-readable output (every command)
@@ -338,6 +344,88 @@ Limits
 Example
   tyba send 2 'run the tests and tell me if they pass'";
 
+const SPLIT: &str = "\
+tyba split — split a pane and open a shell in the new one
+
+Usage: tyba split [-s S] [-t T] [<pane>] [--right|--down]
+                  [--idempotency-key K] [--json] [-- <command>]
+
+Splits <pane> (yours, from TYBA_PANE, when left out) and opens a shell in
+the new pane, in the folder of the pane it split. With -- <command>, types
+the command into it like `tyba run`. Prints the new pane's id. The focus
+stays where it was.
+
+Options
+  --right                The new pane goes to the right (default)
+  --down                 The new pane goes below
+  -s, --session S        Look for <pane> in session S (a number counts in S)
+  -t, --tab T            Look for <pane> in tab T (a number counts in T)
+  --idempotency-key K    Same key and request: returns the first answer
+                         instead of opening again (for 10 min)
+  --json                 {\"pane\": …}
+
+Limits
+  <command> goes through the same guardrail as `tyba run` (see `tyba run
+  --help`): one line, nothing the guardrail refuses. The shell starts with
+  TYBA's pre-push hook. Outside a TYBA pane, name the pane.
+
+Examples
+  tyba split --down
+  tyba split api -- bun dev";
+
+const NEW_TAB: &str = "\
+tyba new-tab — open a tab with a shell
+
+Usage: tyba new-tab [-s S] [--idempotency-key K] [--json] [-- <command>]
+
+Opens a new tab with a shell, in the active session or in S. With
+-- <command>, types the command into it like `tyba run`. Prints the new
+pane's id.
+
+Options
+  -s, --session S        Open the tab in session S
+  --idempotency-key K    Same key and request: returns the first answer
+                         instead of opening again (for 10 min)
+  --json                 {\"pane\": …}
+
+Limits
+  <command> goes through the same guardrail as `tyba run` (see `tyba run
+  --help`). The shell starts with TYBA's pre-push hook.
+
+Examples
+  tyba new-tab
+  tyba new-tab -s web -- bun dev";
+
+const RENAME: &str = "\
+tyba rename — rename a pane, a tab or a session
+
+Usage: tyba rename [-s S] [-t T] <pane> [--] <name> [--json]
+       tyba rename [-s S] -t T [--] <name> [--json]
+       tyba rename -s S [--] <name> [--json]
+
+With <pane>, renames the pane (its label in `tyba ls`), and -s/-t only say
+where to look for it. Without <pane>, renames tab T, or else session S.
+Quote a name with spaces; put -- before a name that starts with -. An
+empty name (\"\") clears a tab's name: it shows its folder again. Prints
+nothing on success.
+
+Limits
+  One line, no invisible or text-direction characters. A name of digits
+  only, or one that reads as an id (or the end of an id) of a session, tab
+  or pane, is refused: other commands would find it instead.
+
+Options
+  -s, --session S    The session (or where to look for <pane> or T)
+  -t, --tab T        The tab (or where to look for <pane>)
+  --json             {\"kind\": \"pane\"|\"tab\"|\"session\", \"id\": …,
+                     \"name\": …}
+
+Examples
+  tyba rename 2 build
+  tyba rename -t 1 'api server'
+  tyba rename -t 1 ''
+  tyba rename -s web frontend";
+
 const FOCUS: &str = "\
 tyba focus — bring a pane to the front
 
@@ -460,6 +548,9 @@ pub fn command(command: &str) -> Option<&'static str> {
         "run" => RUN,
         "wait" => WAIT,
         "send" => SEND,
+        "split" => SPLIT,
+        "new-tab" => NEW_TAB,
+        "rename" => RENAME,
         "focus" => FOCUS,
         "resize" => RESIZE,
         "swap" => SWAP,

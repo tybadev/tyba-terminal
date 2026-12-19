@@ -3073,3 +3073,442 @@ fn hosts_lists_the_paired_devices() {
     assert_eq!(hosts.len(), 2);
     assert_eq!(run_capture(&["hosts", "extra"], &socket).0, EXIT_USAGE);
 }
+
+// ====================== `tyba split`, `new-tab`, `rename` ======================
+
+#[test]
+fn split_args_take_an_optional_pane_a_side_and_an_optional_command() {
+    let bare = parse_args(&args(&["split"])).unwrap();
+    assert_eq!(bare.request.op, "split");
+    // Sem `<pane>`, o `run` preenche com o `TYBA_PANE`.
+    assert_eq!(bare.request.target, None);
+    assert_eq!(bare.request.direction, None);
+    assert_eq!(bare.request.command, None);
+    assert!(!bare.split);
+
+    let full = parse_args(&args(&[
+        "split",
+        "-s",
+        "api",
+        "2",
+        "--down",
+        "--idempotency-key",
+        "k",
+        "--json",
+        "--",
+        "bun",
+        "dev",
+    ]))
+    .unwrap();
+    assert_eq!(full.request.target.as_deref(), Some("2"));
+    assert_eq!(full.request.session.as_deref(), Some("api"));
+    assert_eq!(full.request.direction.as_deref(), Some("down"));
+    assert_eq!(full.request.command.as_deref(), Some("bun dev"));
+    assert_eq!(full.request.idempotency_key.as_deref(), Some("k"));
+    assert!(full.json);
+    // Depois do `--`, `--down` é do comando.
+    let after = parse_args(&args(&["split", "--", "ls", "--down"])).unwrap();
+    assert_eq!(after.request.direction, None);
+    assert_eq!(after.request.command.as_deref(), Some("ls --down"));
+
+    for bad in [
+        &["split", "1", "2"][..],
+        &["split", "--right", "--down"],
+        &["split", "--left"],
+        &["split", "--up"],
+        &["split", "--"],
+        &["split", "--", " "],
+        &["split", "--wait"],
+        &["split", "--split"],
+        &["split", "--lines", "3"],
+        // `-s/-t` só dizem onde achar o pane: sem ele, não há o que dividir.
+        &["split", "-s", "api"],
+        &["split", "-t", "1"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn new_tab_args_take_a_session_and_an_optional_command() {
+    let bare = parse_args(&args(&["new-tab"])).unwrap();
+    assert_eq!(bare.request.op, "new-tab");
+    assert_eq!((bare.request.session, bare.request.command), (None, None));
+    let full = parse_args(&args(&["new-tab", "-s", "web", "--", "bun", "dev"])).unwrap();
+    assert_eq!(full.request.session.as_deref(), Some("web"));
+    assert_eq!(full.request.command.as_deref(), Some("bun dev"));
+    for bad in [
+        &["new-tab", "1"][..],
+        &["new-tab", "-t", "1"],
+        &["new-tab", "--down"],
+        &["new-tab", "--"],
+        &["new-tab", "--wait", "--", "ls"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn rename_args_name_a_pane_a_tab_or_a_session() {
+    let pane = parse_args(&args(&["rename", "2", "build"])).unwrap();
+    assert_eq!(pane.request.op, "rename");
+    assert_eq!(pane.request.target.as_deref(), Some("2"));
+    assert_eq!(pane.request.text.as_deref(), Some("build"));
+    let tab = parse_args(&args(&["rename", "-s", "api", "-t", "1", "api server"])).unwrap();
+    assert_eq!(tab.request.target, None);
+    assert_eq!(tab.request.tab.as_deref(), Some("1"));
+    assert_eq!(tab.request.text.as_deref(), Some("api server"));
+    let ws = parse_args(&args(&["rename", "-s", "web", "frontend", "--json"])).unwrap();
+    assert_eq!(ws.request.session.as_deref(), Some("web"));
+    assert_eq!(ws.request.text.as_deref(), Some("frontend"));
+    assert!(ws.json);
+    for bad in [
+        &["rename"][..],
+        // Um só argumento sem -s/-t: falta o pane ou o nome.
+        &["rename", "build"],
+        &["rename", "1", "my", "build"],
+        &["rename", "1", "x", "--lines", "3"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn split_and_new_tab_commands_go_through_the_run_guard_rail() {
+    let with = |op: &str, command: Option<&str>| ControlRequest {
+        op: op.into(),
+        command: command.map(Into::into),
+        ..run_request("")
+    };
+    for op in ["split", "new-tab"] {
+        // Sem comando: shell vazio, nada a conferir.
+        assert_eq!(checked_open_command(&with(op, None)).unwrap(), None);
+        assert_eq!(
+            checked_open_command(&with(op, Some(" make "))).unwrap(),
+            Some("make".into())
+        );
+        for command in [
+            "gh pr merge 12",
+            "git push --no-verify origin feat",
+            "git -c core.hooksPath=/dev/null push",
+        ] {
+            let response = checked_open_command(&with(op, Some(command))).unwrap_err();
+            // A mesma recusa, com o mesmo texto, que o `run` dá.
+            assert_eq!(
+                Some(response),
+                checked_run_command(&run_request(command)).err(),
+                "{op} {command}"
+            );
+        }
+        let response = checked_open_command(&with(op, Some("ls\ngh pr merge 1"))).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_USAGE));
+    }
+    // No `run`, o comando segue obrigatório.
+    assert!(checked_open_command(&with("run", None)).is_err());
+}
+
+#[test]
+fn split_side_is_right_by_default_and_down_below() {
+    assert_eq!(split_kind(None).unwrap(), SplitKind::V);
+    assert_eq!(split_kind(Some("right")).unwrap(), SplitKind::V);
+    assert_eq!(split_kind(Some("down")).unwrap(), SplitKind::H);
+    assert_eq!(split_kind(Some("up")).unwrap_err().code, Some(EXIT_USAGE));
+}
+
+fn rename_request(
+    target: Option<&str>,
+    session: Option<&str>,
+    tab: Option<&str>,
+    name: &str,
+) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "rename".into(),
+        target: target.map(Into::into),
+        session: session.map(Into::into),
+        tab: tab.map(Into::into),
+        text: Some(name.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn rename_resolves_a_pane_a_tab_or_a_session_like_the_other_commands() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let api = &listing.workspaces[0];
+    // `<pane>` com -s/-t só de escopo: o segundo pane de `api`.
+    assert_eq!(
+        resolve_rename(
+            &layout,
+            &sessions,
+            &rename_request(Some("2"), Some("api"), None, "x")
+        ),
+        Ok(RenameTarget::Pane(api.panes[1].id.clone()))
+    );
+    // `-t` (com -s): a aba.
+    assert_eq!(
+        resolve_rename(
+            &layout,
+            &sessions,
+            &rename_request(None, Some("api"), Some("2"), "x")
+        ),
+        Ok(RenameTarget::Tab(api.tabs[1].id.clone()))
+    );
+    // Só `-s`: a sessão.
+    assert_eq!(
+        resolve_rename(
+            &layout,
+            &sessions,
+            &rename_request(None, Some("web"), None, "x")
+        ),
+        Ok(RenameTarget::Session(listing.workspaces[1].id.clone()))
+    );
+    // Nada a renomear, ou alvo que não existe: o contrato de sempre.
+    let code = |request: ControlRequest| {
+        resolve_rename(&layout, &sessions, &request)
+            .unwrap_err()
+            .code
+    };
+    assert_eq!(
+        code(rename_request(None, None, None, "x")),
+        Some(EXIT_USAGE)
+    );
+    assert_eq!(
+        code(rename_request(Some("nada"), None, None, "x")),
+        Some(EXIT_TARGET)
+    );
+    assert_eq!(
+        code(rename_request(None, Some("nenhuma"), None, "x")),
+        Some(EXIT_TARGET)
+    );
+}
+
+#[test]
+fn rename_name_is_one_trimmed_line_within_the_registry_cap() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let pane = RenameTarget::Pane("p".into());
+    let name = |text: &str| {
+        checked_name(
+            &rename_request(Some("1"), None, None, text),
+            &listing,
+            &pane,
+        )
+    };
+    assert_eq!(name("  build  ").unwrap(), "build");
+    assert_eq!(name("api server").unwrap(), "api server");
+    // Emoji montado com ZWJ e seletor de variação passa.
+    assert!(name("dev 👩\u{200D}💻 ⚙\u{FE0F}").is_ok());
+    for bad in ["", "   ", "a\nb", "a\tb", "a\u{1b}[31m"] {
+        assert_eq!(name(bad).unwrap_err().code, Some(EXIT_USAGE), "{bad:?}");
+    }
+    let max = tyba_registry::layout::MAX_LABEL_BYTES;
+    assert!(name(&"x".repeat(max)).is_ok());
+    assert_eq!(
+        name(&"x".repeat(max + 1)).unwrap_err().code,
+        Some(EXIT_USAGE)
+    );
+}
+
+#[test]
+fn rename_refuses_invisible_bidi_and_stacked_marks() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let pane = RenameTarget::Pane("p".into());
+    let name = |text: &str| {
+        checked_name(
+            &rename_request(Some("1"), None, None, text),
+            &listing,
+            &pane,
+        )
+    };
+    for bad in [
+        "build\u{202E}gnp",
+        "a\u{2066}b\u{2069}",
+        "zero\u{200B}width",
+        "rtl\u{200F}",
+        "tag\u{E0041}\u{E0042}",
+        // Zalgo: além do teto do T8 num caractere só.
+        &format!("a{}", "\u{0301}".repeat(tyba_redact::MAX_MARKS + 1)),
+    ] {
+        assert_eq!(name(bad).unwrap_err().code, Some(EXIT_USAGE), "{bad:?}");
+    }
+    // Escrita real com algumas marcas passa.
+    assert!(name("cafe\u{0301}").is_ok());
+}
+
+#[test]
+fn rename_refuses_a_name_that_would_hijack_another_target() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let pane = RenameTarget::Pane("p".into());
+    let name = |text: &str| {
+        checked_name(
+            &rename_request(Some("1"), None, None, text),
+            &listing,
+            &pane,
+        )
+    };
+    // Só dígitos viraria posição: `tyba close 2` cairia no renomeado.
+    for digits in ["2", "007", " 3 "] {
+        assert_eq!(name(digits).unwrap_err().code, Some(EXIT_USAGE), "{digits}");
+    }
+    let ws = &listing.workspaces[0];
+    let ids = [ws.id.clone(), ws.tabs[1].id.clone(), ws.panes[1].id.clone()];
+    for id in &ids {
+        let simple: String = id.chars().filter(|c| *c != '-').collect();
+        for shadow in [
+            id.clone(),
+            id.to_uppercase(),
+            simple.clone(),
+            simple[simple.len() - 8..].to_string(),
+        ] {
+            assert_eq!(
+                name(&shadow).unwrap_err().code,
+                Some(EXIT_USAGE),
+                "{shadow}"
+            );
+        }
+    }
+    // Hexa que não é fim de id nenhum passa (`cafe`, se nenhum id termina assim).
+    let free = ["cafe", "beef", "dad", "fade"]
+        .into_iter()
+        .find(|w| !target::shadows_id(ids.iter().map(String::as_str), w))
+        .unwrap();
+    assert!(name(free).is_ok());
+}
+
+#[test]
+fn only_a_tab_name_can_be_cleared() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let request = rename_request(None, None, Some("1"), "");
+    assert_eq!(
+        checked_name(&request, &listing, &RenameTarget::Tab("t".into())).unwrap(),
+        ""
+    );
+    for what in [
+        RenameTarget::Pane("p".into()),
+        RenameTarget::Session("s".into()),
+    ] {
+        assert_eq!(
+            checked_name(&request, &listing, &what).unwrap_err().code,
+            Some(EXIT_USAGE)
+        );
+    }
+    // E o parse aceita o `""` e o `--` antes de um nome com `-`.
+    let cleared = parse_args(&args(&["rename", "-s", "api", "-t", "2", ""])).unwrap();
+    assert_eq!(cleared.request.text.as_deref(), Some(""));
+    let dashed = parse_args(&args(&["rename", "2", "--", "-build-"])).unwrap();
+    assert_eq!(dashed.request.target.as_deref(), Some("2"));
+    assert_eq!(dashed.request.text.as_deref(), Some("-build-"));
+    let tab = parse_args(&args(&["rename", "-t", "1", "--", "-x"])).unwrap();
+    assert_eq!(tab.request.text.as_deref(), Some("-x"));
+    assert!(parse_args(&args(&["rename", "2", "-build-"])).is_err());
+}
+
+#[test]
+fn split_refuses_remote_and_container_panes() {
+    assert!(split_refusal(&SessionKind::Shell).is_none());
+    let agent = SessionKind::Agent {
+        runner: AgentRunnerKind::ClaudeCode,
+    };
+    assert!(split_refusal(&agent).is_none());
+    for remote in [
+        SessionKind::Ssh {
+            host_id: "h".into(),
+        },
+        SessionKind::Remote {
+            host_id: "h".into(),
+        },
+    ] {
+        assert!(split_refusal(&remote).unwrap().contains("remote pane"));
+    }
+    let container = SessionKind::Container {
+        host_id: None,
+        container_id: "c".into(),
+    };
+    assert!(split_refusal(&container)
+        .unwrap()
+        .contains("container pane"));
+}
+
+#[test]
+fn a_renamed_tab_shows_its_title_in_the_listing() {
+    let (_, sessions) = fixture();
+    let mgr = LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()));
+    mgr.create_workspace("api", None, sessions[0].id).unwrap();
+    let tab = mgr.state().workspaces[0].tabs[0].id;
+    mgr.rename_tab(tab, "  servidor  ").unwrap();
+    let listing = build_listing(&mgr.state(), &sessions);
+    assert_eq!(listing.workspaces[0].tabs[0].label, "servidor");
+    // Vazio limpa: a aba volta ao rótulo automático (o do pane).
+    mgr.rename_tab(tab, " ").unwrap();
+    assert_eq!(mgr.state().workspaces[0].tabs[0].title, None);
+    let listing = build_listing(&mgr.state(), &sessions);
+    assert_eq!(listing.workspaces[0].tabs[0].label, sessions[0].title);
+    // Aba que não existe é erro; nome acima do teto, também.
+    assert!(mgr.rename_tab(uuid::Uuid::new_v4(), "x").is_err());
+    let long = "x".repeat(tyba_registry::layout::MAX_LABEL_BYTES + 1);
+    assert!(mgr.rename_tab(tab, &long).is_err());
+}
+
+#[test]
+fn focused_pane_is_the_active_pane_of_the_active_tab() {
+    let (_, sessions) = fixture();
+    let mgr = LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()));
+    mgr.create_workspace("api", None, sessions[0].id).unwrap();
+    let first = mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
+    assert_eq!(mgr.focused_pane(), Some(first));
+    mgr.split_pane(first, SplitKind::H, sessions[1].id).unwrap();
+    let second = mgr.pane_of_session(sessions[1].id).unwrap();
+    assert_eq!(mgr.focused_pane(), Some(second));
+}
+
+#[test]
+fn split_and_new_tab_print_the_new_pane_and_rename_prints_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let seen: Arc<Mutex<Vec<ControlRequest>>> = Arc::default();
+    let log = seen.clone();
+    let handler: ControlHandler = Arc::new(move |req, _| {
+        log.lock().unwrap().push(req.clone());
+        if req.op == "rename" {
+            return ControlResponse::ok(serde_json::json!({
+                "kind": "pane", "id": "p-1", "name": "build"
+            }));
+        }
+        ControlResponse::ok(serde_json::json!({"pane": "p-new"}))
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    assert_eq!(
+        run_capture(&["split", "api", "--down"], &socket),
+        (EXIT_OK, "p-new\n".into(), String::new())
+    );
+    assert_eq!(
+        run_capture(&["new-tab", "--", "make"], &socket),
+        (EXIT_OK, "p-new\n".into(), String::new())
+    );
+    assert_eq!(
+        run_capture(&["rename", "api", "build"], &socket),
+        (EXIT_OK, String::new(), String::new())
+    );
+    let (code, out, _) = run_capture(&["rename", "api", "build", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(
+        serde_json::from_str::<RenameResult>(&out).unwrap(),
+        RenameResult {
+            kind: "pane".into(),
+            id: "p-1".into(),
+            name: "build".into()
+        }
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].op, "split");
+    assert_eq!(seen[0].target.as_deref(), Some("api"));
+    assert_eq!(seen[0].direction.as_deref(), Some("down"));
+    assert_eq!(seen[1].op, "new-tab");
+    assert_eq!(seen[1].command.as_deref(), Some("make"));
+    assert_eq!(seen[2].text.as_deref(), Some("build"));
+}

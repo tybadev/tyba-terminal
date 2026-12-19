@@ -18,6 +18,9 @@ A CLI `tyba` existe em todo pane do TYBA e fala com o app aberto. A referência 
 | `tyba capture <pane> --trim --unwrap` | Lê o que apareceu no pane, sem as linhas em branco do fim e com as linhas quebradas pela largura juntadas |
 | `tyba events --json` | Uma linha JSON a cada mudança: pane abriu, fechou, mudou de lugar, agente mudou de estado |
 | `tyba send <pane> <texto>` | Entrega o texto ao agente do pane, quando ele está parado esperando você |
+| `tyba split [<pane>] [--down] [-- <cmd>]` | Divide um pane (o seu, sem `<pane>`), abre um shell no novo e imprime o id dele |
+| `tyba new-tab [-s <sessão>] [-- <cmd>]` | Abre uma aba com um shell e imprime o id do pane |
+| `tyba rename <pane> <nome>` | Dá nome ao pane (com `-t` ou `-s`, à aba ou à sessão), para achar ele depois pelo nome |
 
 Tudo que essas saídas trazem já vem **redigido**: chave e token saem mascarados.
 
@@ -100,6 +103,18 @@ echo "depois da correção: $?"
 
 Passe sempre `--cwd`: sem ele, a aba nova não herda a pasta de quem chamou. O `--idempotency-key` no segundo `run` garante que, se você rodar o script de novo nos 10 minutos seguintes, ele não sobe um segundo `claude`: recebe o pane do primeiro.
 
+## Arrumar a tela antes
+
+Para o `claude` ficar ao lado do script, e não numa aba que você precisa procurar, divida o pane em vez de abrir aba, e dê nome ao que abriu:
+
+```bash
+agente=$(tyba split -- 'claude "rode bun test e corrija o que falhar"')
+tyba rename "$agente" corretor
+tyba capture corretor --lines 20 --trim
+```
+
+O `split` sem `<pane>` divide o pane de onde o script roda, na pasta dele, e o foco continua com você. Com o nome, os outros comandos acham o pane por `corretor`, sem guardar o id. O `tyba new-tab` faz o mesmo numa aba nova, e `tyba rename -t <aba> <nome>` dá nome à aba, que aparece na barra no lugar da pasta.
+
 ## Códigos de saída
 
 O script decide pelo código. Os da CLI:
@@ -118,7 +133,7 @@ No `run --wait` e no `wait`, o código é o do comando que rodou no pane.
 
 ## O que a CLI recusa
 
-- **`run` e `send` passam pelo guarda-corpo.** `tyba run -- 'gh pr merge 42'` sai com 1 e a mensagem *"TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA)…"*. O shell que o `run` abre nasce com o hook `pre-push` do TYBA: push para `main`/`master` é recusado.
+- **`run`, `split`, `new-tab` e `send` passam pelo guarda-corpo.** `tyba run -- 'gh pr merge 42'` sai com 1 e a mensagem *"TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA)…"*. O shell que o `run`, o `split` e o `new-tab` abrem nasce com o hook `pre-push` do TYBA: push para `main`/`master` é recusado.
 - **Uma linha só.** Quebra de linha, TAB ou caractere de controle no comando saem com 2.
 - **O `send` não aprova nada.** Agente trabalhando, num prompt de permissão ou num shell comum: o `send` recusa e diz por quê. Texto que começa com `!` ou `/`, ou que é só `exit`/`quit`, também.
 

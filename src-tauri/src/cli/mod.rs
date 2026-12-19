@@ -46,7 +46,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const SUBCOMMANDS: &[&str] = &[
     "ls", "session", "tab", "pane", "hosts", "capture", "run", "events", "send", "skill", "focus",
-    "close", "resize", "zoom", "swap", "move", "whoami", "wait", "help", "--help", "-h",
+    "close", "resize", "zoom", "swap", "move", "whoami", "wait", "split", "new-tab", "rename",
+    "help", "--help", "-h",
 ];
 /// Os comandos (fora os `ls`) que aceitam `-S/--server` (S6b): só os de
 /// leitura. `run` e `send` escreveriam pelo tailnet: ficam de fora.
@@ -56,7 +57,8 @@ pub const SERVER_ONLY: &str =
     "-S/--server works only with `tyba session|tab|pane ls`, `capture`, `wait` and `events`";
 /// Os comandos que recebem `<pane>` e, com ele, `-s/--session` e `-t/--tab`.
 const PANE_OPS: &[&str] = &[
-    "capture", "wait", "send", "focus", "zoom", "swap", "move", "close", "resize",
+    "capture", "wait", "send", "focus", "zoom", "swap", "move", "close", "resize", "split",
+    "rename",
 ];
 const CLI_MODE: &str = "_cli";
 /// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
@@ -87,7 +89,8 @@ pub struct ControlRequest {
     /// `wait --for`: quanto esperar, em ms. Sem ele, até o comando acabar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// `run`: a linha de shell a digitar no pane novo.
+    /// `run` (e `split`/`new-tab`, opcional): a linha de shell a digitar no
+    /// pane novo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// `run --cwd`: a pasta do pane novo.
@@ -103,13 +106,14 @@ pub struct ControlRequest {
     /// `resize`: a parte do split, em %, que o pane passa a ocupar (10–90).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<u8>,
-    /// `send`: o texto a entregar ao agente do pane.
+    /// `send`: o texto a entregar ao agente do pane; `rename`: o nome novo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// `swap`: o segundo pane; `move`: a âncora. Como o dono digitou.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other: Option<String>,
-    /// `move`: o lado da âncora; `focus --<direção>`: a direção, ou `back`.
+    /// `move`: o lado da âncora; `focus --<direção>`: a direção, ou `back`;
+    /// `split`: `right` ou `down`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
     /// `run`/`send --idempotency-key`: repetir a chave com o mesmo pedido
@@ -745,6 +749,173 @@ pub fn checked_run_command(request: &ControlRequest) -> Result<String, ControlRe
     Ok(command.to_string())
 }
 
+/// O comando de quem abre um shell (`run`, `split`, `new-tab`): no `run` ele
+/// é obrigatório; no `split` e no `new-tab`, sem ele o shell abre vazio. Com
+/// ele, o mesmo [`checked_run_command`] do `run`.
+pub fn checked_open_command(request: &ControlRequest) -> Result<Option<String>, ControlResponse> {
+    if request.op != "run" && request.command.is_none() {
+        return Ok(None);
+    }
+    checked_run_command(request).map(Some)
+}
+
+/// O `tyba split` só divide pane local: o shell novo nasceria aqui, na home,
+/// ao lado de um pane de servidor ou de container, sem como garantir a pasta.
+pub fn split_refusal(kind: &SessionKind) -> Option<&'static str> {
+    match kind {
+        SessionKind::Ssh { .. } | SessionKind::Remote { .. } => {
+            Some("splitting a remote pane is not supported from the CLI yet; use the app")
+        }
+        SessionKind::Container { .. } => {
+            Some("splitting a container pane is not supported from the CLI yet; use the app")
+        }
+        _ => None,
+    }
+}
+
+/// O lado do pane novo no `tyba split`: `right` (padrão) é lado a lado,
+/// `down` é embaixo.
+pub fn split_kind(direction: Option<&str>) -> Result<crate::layout::SplitKind, ControlResponse> {
+    match direction {
+        None | Some("right") => Ok(crate::layout::SplitKind::V),
+        Some("down") => Ok(crate::layout::SplitKind::H),
+        Some(_) => Err(ControlResponse::error(
+            EXIT_USAGE,
+            "the side is --right or --down",
+        )),
+    }
+}
+
+/// O nome do `tyba rename` para `target`, conferido sobre o `listing`:
+/// - vazio só na aba, e limpa o título dela (volta ao rótulo automático);
+/// - uma linha, sem controle, sem invisível nem troca de direção (a mesma
+///   lista do T8, `tyba_redact::invisible`; ZWJ e seletor que montam emoji
+///   ficam) e sem marcas empilhadas além do teto do T8;
+/// - até o teto do registro;
+/// - nunca lido como outro alvo: só dígitos seria uma posição, e um id (ou
+///   o fim de um) de sessão, aba ou pane faria `tyba close <isso>` cair aqui
+///   — o rótulo vem antes da posição e do sufixo no resolvedor.
+pub fn checked_name(
+    request: &ControlRequest,
+    listing: &Listing,
+    what: &RenameTarget,
+) -> Result<String, ControlResponse> {
+    let usage = |message: &str| Err(ControlResponse::error(EXIT_USAGE, message.to_string()));
+    let raw = request.text.as_deref().unwrap_or("");
+    let name = raw.trim();
+    if raw.chars().any(char::is_control) {
+        return usage("the name has a newline, TAB or control character");
+    }
+    if name.is_empty() {
+        return match what {
+            RenameTarget::Tab(_) => Ok(String::new()),
+            _ => usage("missing name (only a tab's name can be cleared with \"\")"),
+        };
+    }
+    if name
+        .chars()
+        .any(|c| tyba_redact::invisible(c) && !tyba_redact::composes(c))
+    {
+        return usage("the name has invisible or text-direction characters");
+    }
+    if tyba_redact::stacked_marks(name) {
+        return usage("the name stacks too many combining marks");
+    }
+    let max = tyba_registry::layout::MAX_LABEL_BYTES;
+    if name.len() > max {
+        return usage(&format!("the name is longer than {max} bytes"));
+    }
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        return usage("a name made only of digits would read as a position; add a letter");
+    }
+    let ids = listing.workspaces.iter().flat_map(|w| {
+        std::iter::once(w.id.as_str())
+            .chain(w.tabs.iter().map(|t| t.id.as_str()))
+            .chain(w.panes.iter().map(|p| p.id.as_str()))
+    });
+    if target::shadows_id(ids, name) {
+        return usage("the name reads as the id (or the end of an id) of a session, tab or pane");
+    }
+    Ok(name.to_string())
+}
+
+/// O alvo e o nome do `tyba rename`, sobre uma leitura só do layout.
+pub fn checked_rename(
+    layout: &LayoutState,
+    sessions: &[Session],
+    request: &ControlRequest,
+) -> Result<(RenameTarget, String), ControlResponse> {
+    let listing = build_listing(layout, sessions);
+    let target = resolve_rename_in(&listing, request)?;
+    let name = checked_name(request, &listing, &target)?;
+    Ok((target, name))
+}
+
+/// O que o `tyba rename` renomeia, já resolvido para o id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameTarget {
+    Pane(String),
+    Tab(String),
+    Session(String),
+}
+
+/// `rename <pane> NAME` (com `-s/-t` só escopo do pane), `rename -t T NAME`
+/// (a aba; `-s` é o escopo dela) ou `rename -s S NAME` (a sessão).
+pub fn resolve_rename(
+    layout: &LayoutState,
+    sessions: &[Session],
+    request: &ControlRequest,
+) -> Result<RenameTarget, ControlResponse> {
+    resolve_rename_in(&build_listing(layout, sessions), request)
+}
+
+fn resolve_rename_in(
+    listing: &Listing,
+    request: &ControlRequest,
+) -> Result<RenameTarget, ControlResponse> {
+    if let Some(target) = request.target.as_deref() {
+        return resolve_pane(listing, request, target).map(RenameTarget::Pane);
+    }
+    let scope = resolve_scope(listing, request)?;
+    let ws = scope.session.and_then(|s| listing.workspaces.get(s));
+    match (ws, scope.tab) {
+        (Some(ws), Some((_, t))) => ws
+            .tabs
+            .get(t)
+            .map(|tab| RenameTarget::Tab(tab.id.clone()))
+            .ok_or_else(|| ControlResponse::error(EXIT_TARGET, "the tab is gone")),
+        (Some(ws), None) => Ok(RenameTarget::Session(ws.id.clone())),
+        _ => Err(ControlResponse::error(
+            EXIT_USAGE,
+            "say what to rename: <pane>, -t <tab> or -s <session>",
+        )),
+    }
+}
+
+/// A saída do `tyba rename --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameResult {
+    /// `pane`, `tab` ou `session`.
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+}
+
+impl RenameTarget {
+    pub fn result(&self, name: String) -> RenameResult {
+        let (kind, id) = match self {
+            RenameTarget::Pane(id) => ("pane", id),
+            RenameTarget::Tab(id) => ("tab", id),
+            RenameTarget::Session(id) => ("session", id),
+        };
+        RenameResult {
+            kind: kind.into(),
+            id: id.clone(),
+            name,
+        }
+    }
+}
+
 /// A linha que o `run` digita: o comando inteiro entre aspas simples, dentro
 /// de um `eval`. O shell interativo expande histórico (`!#:1`, `!?texto?`)
 /// na linha DIGITADA, antes de rodar — o guarda-corpo veria uma coisa e o
@@ -1263,6 +1434,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
     };
     let takes_session = PANE_OPS.contains(&op.as_str())
         || op == "run"
+        || op == "new-tab"
         || matches!(list, Some(ListView::Tabs | ListView::Panes));
     let takes_tab = PANE_OPS.contains(&op.as_str()) || op == "run" || list == Some(ListView::Panes);
     // `-S` (S6): só leitura — os `ls`, o `capture`, o `wait` e o `events`.
@@ -1345,7 +1517,14 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 direction = Some(flag.trim_start_matches('-').into());
                 continue;
             }
-            "--idempotency-key" if op == "run" || op == "send" => {
+            flag @ ("--right" | "--down") if op == "split" => {
+                if direction.is_some() {
+                    return Err("`tyba split` takes --right or --down, not both".into());
+                }
+                direction = Some(flag.trim_start_matches('-').into());
+                continue;
+            }
+            "--idempotency-key" if matches!(op.as_str(), "run" | "send" | "split" | "new-tab") => {
                 let key = rest.next().ok_or("--idempotency-key takes a key")?;
                 if !idempotency::valid_key(key) {
                     return Err(format!(
@@ -1369,7 +1548,12 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 cwd = Some(dir.to_string_lossy().into_owned());
                 continue;
             }
-            "--" if op == "run" || op == "send" => {
+            // `rename`: depois do `--`, o resto é posicional (nome com `-`).
+            "--" if op == "rename" => {
+                positional.extend(rest.by_ref().cloned());
+                continue;
+            }
+            "--" if matches!(op.as_str(), "run" | "send" | "split" | "new-tab") => {
                 let words: Vec<&str> = rest.by_ref().map(String::as_str).collect();
                 command = Some(words.join(" "));
                 continue;
@@ -1413,7 +1597,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             list: Some(view),
         });
     }
-    if direction.is_some() && (session.is_some() || tab.is_some()) {
+    if op == "focus" && direction.is_some() && (session.is_some() || tab.is_some()) {
         return Err(
             "`tyba focus --<direction>` takes no -s/-t: it starts from the focused pane".into(),
         );
@@ -1574,10 +1758,76 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             })
         }
         ("resize", _) => Err("usage: `tyba resize <pane> <10–90>`".into()),
+        // Sem `<pane>`, o seu: o `TYBA_PANE`, preenchido no [`run`].
+        ("split", [] | [_]) if lines.is_none() => {
+            if positional.is_empty() && (session.is_some() || tab.is_some()) {
+                return Err("-s/-t only narrow where <pane> is looked for: name the pane".into());
+            }
+            Ok(Invocation {
+                request: ControlRequest {
+                    direction,
+                    command: open_command(command, "split")?,
+                    idempotency_key,
+                    ..request("split", positional.first().cloned())
+                },
+                json,
+                split: false,
+                list: None,
+            })
+        }
+        ("split", _) => Err("usage: `tyba split [<pane>] [--right|--down] [-- <command>]`".into()),
+        ("new-tab", []) if lines.is_none() => Ok(Invocation {
+            request: ControlRequest {
+                command: open_command(command, "new-tab")?,
+                idempotency_key,
+                ..request("new-tab", None)
+            },
+            json,
+            split: false,
+            list: None,
+        }),
+        ("new-tab", _) => Err("usage: `tyba new-tab [-s <session>] [-- <command>]`".into()),
+        // Dois: `<pane> NAME`. Um: o NAME da aba (`-t`) ou da sessão (`-s`).
+        ("rename", [pane, name]) if lines.is_none() => Ok(Invocation {
+            request: ControlRequest {
+                text: Some(name.clone()),
+                ..request("rename", Some(pane.clone()))
+            },
+            json,
+            split: false,
+            list: None,
+        }),
+        ("rename", [name]) if lines.is_none() && (session.is_some() || tab.is_some()) => {
+            Ok(Invocation {
+                request: ControlRequest {
+                    text: Some(name.clone()),
+                    ..request("rename", None)
+                },
+                json,
+                split: false,
+                list: None,
+            })
+        }
+        ("rename", _) => Err(
+            "usage: `tyba rename <pane> <name>`, `tyba rename -t <tab> <name>` or \
+             `tyba rename -s <session> <name>` (quote a name with spaces)"
+                .into(),
+        ),
         ("run", _) => {
             Err("`tyba run` takes no pane and no --lines; the command goes after `--`".into())
         }
         (other, _) => Err(format!("unknown command '{other}'")),
+    }
+}
+
+/// O comando depois do `--` no `split`/`new-tab`: opcional, mas o `--` sem
+/// nada depois é erro, não um shell vazio por engano.
+fn open_command(command: Option<String>, op: &str) -> Result<Option<String>, String> {
+    match command {
+        Some(c) if c.trim().is_empty() => Err(format!(
+            "missing command after `--`: `tyba {op} -- <command>`"
+        )),
+        other => Ok(other),
     }
 }
 
@@ -1721,6 +1971,19 @@ pub fn run_styled(
             }
         }
     }
+    if invocation.request.op == "split" && invocation.request.target.is_none() {
+        match split_origin(std::env::var("TYBA_PANE").ok()) {
+            Ok(pane) => invocation.request.target = Some(pane),
+            Err(_) => {
+                let _ = writeln!(
+                    err,
+                    "tyba: outside a TYBA pane (TYBA_PANE is not set), name the pane: \
+                     `tyba split <pane>`"
+                );
+                return EXIT_USAGE;
+            }
+        }
+    }
     if invocation.request.op == "events" {
         return events::watch(
             socket,
@@ -1805,7 +2068,7 @@ pub fn run_styled(
     } else if invocation.request.op == "capture" {
         serde_json::from_value::<CaptureResult>(result)
             .map(|c| c.lines.iter().map(|l| format!("{l}\n")).collect::<String>())
-    } else if invocation.request.op == "run" {
+    } else if matches!(invocation.request.op.as_str(), "run" | "split" | "new-tab") {
         serde_json::from_value::<RunResult>(result).map(|r| match r.lines {
             Some(lines) => lines.iter().map(|l| format!("{l}\n")).collect(),
             None => format!("{}\n", r.pane),
@@ -1830,7 +2093,7 @@ pub fn run_styled(
         })
     } else if matches!(
         invocation.request.op.as_str(),
-        "focus" | "close" | "resize" | "zoom" | "swap" | "move"
+        "focus" | "close" | "resize" | "zoom" | "swap" | "move" | "rename"
     ) {
         // Deu certo, nada a dizer (como o `mv`); o `--json` leva o pane.
         Ok(String::new())
