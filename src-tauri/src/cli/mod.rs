@@ -1148,7 +1148,7 @@ fn cli_args(mut args: Vec<String>) -> Option<Vec<String>> {
 
 /// Onde cada agente lê skills: o Claude Code em `CLAUDE_CONFIG_DIR` (senão
 /// `~/.claude`), o Codex em `CODEX_HOME` (senão `~/.codex`).
-fn skill_homes(
+pub(crate) fn skill_homes(
     env: impl Fn(&str) -> Option<String>,
     home: Option<PathBuf>,
 ) -> Vec<(&'static str, PathBuf)> {
@@ -1167,10 +1167,19 @@ fn skill_homes(
     .collect()
 }
 
+/// Um `SKILL.md` que o `tyba skill` escreveu (de qualquer versão).
+pub(crate) fn is_our_skill(text: &str) -> bool {
+    text.contains(SKILL_MARKER) || text.contains(LEGACY_SKILL_MARKER)
+}
+
 /// `tyba skill install`: grava a skill em `<home>/skills/tyba/SKILL.md` de
 /// cada agente instalado (a pasta dele existe). Agente ausente é pulado; um
 /// `SKILL.md` que não é nosso fica como está e a saída é 1.
-fn install_skill(homes: &[(&str, PathBuf)], out: &mut impl Write, err: &mut impl Write) -> i32 {
+pub(crate) fn install_skill(
+    homes: &[(&str, PathBuf)],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
     let mut installed = 0;
     let mut refused = false;
     for (agent, home) in homes {
@@ -1181,7 +1190,7 @@ fn install_skill(homes: &[(&str, PathBuf)], out: &mut impl Write, err: &mut impl
         let dir = home.join("skills").join("tyba");
         let file = dir.join("SKILL.md");
         if let Ok(existing) = std::fs::read_to_string(&file) {
-            if !existing.contains(SKILL_MARKER) && !existing.contains(LEGACY_SKILL_MARKER) {
+            if !is_our_skill(&existing) {
                 let _ = writeln!(
                     err,
                     "tyba: {agent}: {} was not written by tyba; left it alone",

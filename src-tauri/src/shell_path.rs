@@ -128,6 +128,35 @@ pub fn login_shell_vars() -> Option<std::collections::HashMap<String, String>> {
     )
 }
 
+/// A última leitura de [`login_path_now`] e quando terminou. O mutex é também
+/// a fila: uma leitura por vez.
+static PATH_NOW: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+
+/// O PATH do shell de login relido, fora do cache de [`login_env`] (até 3 s):
+/// Configurações › CLI quer ver a linha que o dono acabou de pôr no rc. Cada
+/// leitura roda o rc interativo inteiro, então: uma por vez (quem chega com
+/// uma rodando espera e reaproveita o resultado dela) e uma leitura de menos
+/// de `max_age` vale (`ZERO` força uma nova, salvo a que terminou depois do
+/// pedido). `None` se o shell não respondeu.
+pub fn login_path_now(max_age: Duration) -> Option<String> {
+    let asked = Instant::now();
+    let mut last = PATH_NOW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, path)) = last.as_ref() {
+        if reuse_path_read(*at, asked, Instant::now(), max_age) {
+            return path.clone();
+        }
+    }
+    let path = resolve_login_env().and_then(|env| env.path);
+    *last = Some((Instant::now(), path.clone()));
+    path
+}
+
+/// A leitura que terminou em `at` serve a quem pediu em `asked`? Serve se
+/// terminou depois do pedido (a que estava rodando) ou é nova o bastante.
+fn reuse_path_read(at: Instant, asked: Instant, now: Instant, max_age: Duration) -> bool {
+    at >= asked || now.saturating_duration_since(at) < max_age
+}
+
 /// Resolvido uma vez. Variável que o login shell não trouxe cai na do processo.
 pub fn login_env() -> LoginEnv {
     with_process_fallback(resolved(), |name| std::env::var(name).ok())
@@ -156,7 +185,8 @@ fn resolve_login_env_with(shell: &Path, timeout: Duration) -> Option<LoginEnv> {
     if !shell.is_absolute() {
         return None;
     }
-    let mut child = Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .arg("-lic")
         .arg(format!(
             "printf '{MARKER}%s{MARKER}{SOCK_MARKER}%s{SOCK_MARKER}' \"$PATH\" \"$SSH_AUTH_SOCK\"; \
@@ -165,9 +195,16 @@ fn resolve_login_env_with(shell: &Path, timeout: Duration) -> Option<LoginEnv> {
         .env(RESOLVING_VAR, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    // Grupo próprio: no prazo estourado o kill leva junto o que o rc deixou
+    // rodando segurando o stdout (ssh-agent, um fetch), não só o shell
+    // (princípio 9).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
 
     // Lê a saída enquanto espera: com o env inteiro passando de 64 KB, o
     // pipe enche e o shell trava escrevendo se ninguém lê.
@@ -180,7 +217,7 @@ fn resolve_login_env_with(shell: &Path, timeout: Duration) -> Option<LoginEnv> {
         let _ = tx.send(out);
     });
     let Ok(out) = rx.recv_timeout(timeout) else {
-        let _ = child.kill();
+        kill_group(&mut child);
         let _ = child.wait();
         return None;
     };
@@ -192,6 +229,20 @@ fn resolve_login_env_with(shell: &Path, timeout: Duration) -> Option<LoginEnv> {
         ssh_auth_sock: parse_between(&stdout, SOCK_MARKER),
         vars: parse_env_block(&stdout),
     })
+}
+
+#[cfg(unix)]
+fn kill_group(child: &mut std::process::Child) {
+    // SAFETY: o pgid é o pid do nosso filho, líder do próprio grupo
+    // (`process_group(0)`).
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(child: &mut std::process::Child) {
+    let _ = child.kill();
 }
 
 /// O `env -0` entre os marcadores: `NOME=valor` separados por NUL. Bloco
@@ -271,6 +322,55 @@ e linha'\n\
             1,
             "um shell de login só, para as duas variáveis"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prazo_estourado_mata_o_grupo_do_rc() {
+        // O rc deixa um filho em segundo plano segurando o stdout: matar só o
+        // shell deixaria esse filho vivo (e o pipe aberto).
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let hangs = fake_login_shell(
+            dir.path(),
+            &format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+        );
+        assert_eq!(
+            resolve_login_env_with(&hangs, Duration::from_millis(500)),
+            None
+        );
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..40 {
+            // SAFETY: só sonda se o pid existe (sinal 0).
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(gone, "o filho do rc sobreviveu ao prazo");
+    }
+
+    #[test]
+    fn leitura_do_path_reaproveitada() {
+        let t0 = Instant::now();
+        let t = |s: u64| t0 + Duration::from_secs(s);
+        // Terminou depois do pedido (a que estava rodando): serve até forçando.
+        assert!(reuse_path_read(t(5), t(4), t(5), Duration::ZERO));
+        // Anterior ao pedido: só dentro do intervalo.
+        assert!(reuse_path_read(t(0), t(4), t(4), Duration::from_secs(10)));
+        assert!(!reuse_path_read(
+            t(0),
+            t(11),
+            t(11),
+            Duration::from_secs(10)
+        ));
+        assert!(!reuse_path_read(t(0), t(4), t(4), Duration::ZERO));
     }
 
     #[cfg(unix)]

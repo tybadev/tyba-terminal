@@ -4,7 +4,7 @@
 
 import { emit } from "@tauri-apps/api/event";
 
-import type { DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
+import type { CliInstallReport, DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
 import type { Graph, Run } from "../lib/orbit";
 import type { AccountProfileView, AccountStatus } from "../lib/accountProfile";
 import type { Template } from "../lib/orbitTemplate";
@@ -204,6 +204,13 @@ export const PERMISSIONS = {
   ],
   local_signature: true,
   stale_panes: [] as string[],
+};
+/** Quadro "Configurações › CLI · 2.2": S1 de partida; os cenários S2 e S3 trocam. */
+export const CLI_INSTALL: CliInstallReport = {
+  command: { kind: "not_installed" },
+  on_path: false,
+  path_hint: { shell: "zsh", line: 'export PATH="$HOME/.local/bin:$PATH"', rc_file: "~/.zshrc" },
+  skill: "not_installed",
 };
 const LSP_READY = { state: "ready", server: "typescript", diagnostics: 0, truncated: false };
 
@@ -424,6 +431,19 @@ const handlers: Record<string, Handler> = {
   // Quadro SettingsSpecimen: "Permitidos." e "Dois aprovados."
   notification_permission: () => "granted",
   permissions_status: () => structuredClone(PERMISSIONS),
+  cli_install_status: () => structuredClone(CLI_INSTALL),
+  cli_install_command: () => {
+    CLI_INSTALL.command = { kind: "installed" };
+    return null;
+  },
+  cli_uninstall_command: () => {
+    CLI_INSTALL.command = { kind: "not_installed" };
+    return null;
+  },
+  cli_install_skill: () => {
+    CLI_INSTALL.skill = "installed";
+    return null;
+  },
   permissions_open: () => null,
   permissions_request: () => "granted",
   list_approved_configs: () => [
