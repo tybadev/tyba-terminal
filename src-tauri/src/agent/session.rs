@@ -2341,6 +2341,9 @@ fn hosted_plan_from(
 /// `runner`: `Codex` só chega aqui com `orbit_tools` (o `codex` digitado no
 /// nó Terminal, [`build_hosted_codex_command`]); o resto é o `claude`.
 ///
+/// `claude_config_dir`: o `CLAUDE_CONFIG_DIR` do env do `_jail` (o do shell
+/// do pane, perfil incluso) — só para achar o tema que a pessoa escolheu.
+///
 /// Devolve o caminho do plano escrito (0600 via [`crate::session::write_private_bytes`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn prepare_hosted_agent(
@@ -2350,6 +2353,7 @@ pub fn prepare_hosted_agent(
     args: &[String],
     runner: AgentRunnerKind,
     orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
+    claude_config_dir: Option<&str>,
 ) -> Result<PathBuf, String> {
     let runtime = runtime_dir(id)?;
     let socket_path = runtime.join(HOOK_SOCKET_FILE);
@@ -2379,9 +2383,14 @@ pub fn prepare_hosted_agent(
         _ => {
             let claude = build_runner(&AgentRunnerKind::ClaudeCode)?;
             let hook_cmd = observer_hook_command(&exe);
-            let settings = observer_session_settings(
-                &hook_cmd,
-                session_statusline(&exe, &user_env, &[&cwd, &main_repo_root(&cwd)]),
+            let settings = with_tyba_theme(
+                &ctx.app,
+                observer_session_settings(
+                    &hook_cmd,
+                    session_statusline(&exe, &user_env, &[&cwd, &main_repo_root(&cwd)]),
+                ),
+                claude_config_dir,
+                agent_home(&user_env),
             );
             let settings_body = serde_json::to_string_pretty(&settings)
                 .map_err(|e| format!("settings de hooks: {e}"))?;
@@ -2981,9 +2990,14 @@ pub fn spawn_free_agent(
         }
     }
     if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
-        let settings = observer_session_settings(
-            &hook_cmd,
-            session_statusline(&exe, &env, &[&spec.cwd, &main_repo_root(&spec.cwd)]),
+        let settings = with_tyba_theme(
+            &ctx.app,
+            observer_session_settings(
+                &hook_cmd,
+                session_statusline(&exe, &env, &[&spec.cwd, &main_repo_root(&spec.cwd)]),
+            ),
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            agent_home(&env),
         );
         let settings_body = serde_json::to_string_pretty(&settings)
             .map_err(|e| format!("settings de hooks: {e}"))?;
@@ -3282,6 +3296,26 @@ fn session_statusline(
     crate::agent::statusline::statusline_settings(exe, user.as_ref())
 }
 
+/// O `--settings` do claude com o tema efetivo do TYBA, quando a pessoa não
+/// escolheu um no Claude Code ([`crate::agent::hooks_settings::claude_theme`]).
+/// Os hooks ficam exatamente os mesmos: o tema é só uma chave a mais.
+fn with_tyba_theme(
+    app: &AppHandle,
+    settings: serde_json::Value,
+    config_dir: Option<&str>,
+    home: Option<PathBuf>,
+) -> serde_json::Value {
+    let Some(home) = home.or_else(crate::ssh::home_dir) else {
+        return settings;
+    };
+    // Relativo ou vazio: o claude não usaria contra o cwd do core; vale `~`
+    // (o mesmo filtro de `credentials::claude_config_dir`).
+    let config_dir = config_dir.map(Path::new).filter(|p| p.is_absolute());
+    let light = crate::theme::tyba_is_light(app);
+    let theme = crate::agent::hooks_settings::claude_theme(config_dir, &home, light);
+    crate::agent::hooks_settings::with_claude_theme(settings, theme)
+}
+
 fn agent_home(env: &HashMap<String, String>) -> Option<PathBuf> {
     env.get("HOME")
         .map(PathBuf::from)
@@ -3520,19 +3554,6 @@ fn spawn_prepared(
     } else {
         hook_command(&exe)
     };
-    if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
-        let status_line =
-            session_statusline(&exe, &std::env::vars().collect(), &[&worktree.path, &root]);
-        let settings = if free {
-            observer_session_settings(&hook_cmd, status_line)
-        } else {
-            claude_session_settings(&hook_cmd, status_line)
-        };
-        let settings_body = serde_json::to_string_pretty(&settings)
-            .map_err(|e| format!("settings de hooks: {e}"))?;
-        crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
-            .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
-    }
     let hook_setup = HookSetup {
         settings_path: runtime.join(HOOK_SETTINGS_FILE),
         hook_command: hook_cmd,
@@ -3581,6 +3602,27 @@ fn spawn_prepared(
         apply_git_overrides(&mut env);
         env
     };
+    // O `--settings` vem depois do env: o tema do TYBA olha o
+    // `CLAUDE_CONFIG_DIR` que o claude vai receber (o do perfil, se houver).
+    if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
+        let status_line =
+            session_statusline(&exe, &std::env::vars().collect(), &[&worktree.path, &root]);
+        let settings = if free {
+            observer_session_settings(&hook_setup.hook_command, status_line)
+        } else {
+            claude_session_settings(&hook_setup.hook_command, status_line)
+        };
+        let settings = with_tyba_theme(
+            &ctx.app,
+            settings,
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            agent_home(&env),
+        );
+        let settings_body = serde_json::to_string_pretty(&settings)
+            .map_err(|e| format!("settings de hooks: {e}"))?;
+        crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
+            .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
+    }
     if matches!(runner.kind(), AgentRunnerKind::Opencode) {
         crate::agent::opencode_hooks::prepare(&mut env, &exe)?;
     }

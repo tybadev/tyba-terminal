@@ -275,6 +275,55 @@ pub fn guard_only_settings(hook_cmd: &str) -> Value {
     })
 }
 
+/// Teto da leitura do `.claude.json`/`settings.json` em [`claude_theme`]: o
+/// `.claude.json` cresce com o histórico de projetos (centenas de KB).
+const CLAUDE_JSON_MAX: u64 = 4 * 1024 * 1024;
+
+/// O `theme` do Claude Code que o TYBA põe no `--settings` de um claude que
+/// ele abre: o tema efetivo do TYBA (`light`), para o claude não desenhar a
+/// paleta escura (o padrão dele) sobre o pane claro. Só quando a pessoa não
+/// escolheu um: `theme` no `.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`,
+/// senão `~/.claude.json`) ou no `settings.json` do usuário — o `--settings`
+/// passaria por cima dos dois. Arquivo ausente, ilegível ou JSON inválido
+/// conta como "não escolheu"; nunca falha. `"auto"` também: é "acompanhar o
+/// terminal", e o terminal é o TYBA — e o auto do Claude Code (2.1.353) não
+/// segue o fundo do terminal, fica na paleta escura. Só lê: nada é escrito ali.
+pub fn claude_theme(config_dir: Option<&Path>, home: &Path, light: bool) -> Option<&'static str> {
+    let (global, user_settings) = match config_dir {
+        Some(dir) => (dir.join(".claude.json"), dir.join("settings.json")),
+        None => (
+            home.join(".claude.json"),
+            home.join(".claude").join("settings.json"),
+        ),
+    };
+    // Leitura com teto, sem travar em FIFO e só de arquivo comum da pessoa
+    // (`fsguard`): isto roda no caminho do spawn. Qualquer falha é "não
+    // escolheu".
+    let chose = |path: &Path| {
+        path.parent()
+            .and_then(|dir| crate::config::fsguard::read_linked(dir, path, CLAUDE_JSON_MAX).ok())
+            .flatten()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|v| {
+                v.get("theme").is_some_and(|t| {
+                    !t.is_null() && !t.as_str().is_some_and(|t| t.eq_ignore_ascii_case("auto"))
+                })
+            })
+    };
+    if chose(&global) || chose(&user_settings) {
+        return None;
+    }
+    Some(if light { "light" } else { "dark" })
+}
+
+/// Põe o [`claude_theme`] no `--settings`; `None` deixa como está.
+pub fn with_claude_theme(mut settings: Value, theme: Option<&str>) -> Value {
+    if let (Some(theme), Some(obj)) = (theme, settings.as_object_mut()) {
+        obj.insert("theme".into(), json!(theme));
+    }
+    settings
+}
+
 /// A montagem, sem a pergunta de versão — testável.
 pub fn compose_session_settings(hook_cmd: &str, blocks: bool, status_line: Value) -> Value {
     let mut settings = hooks_settings_json(hook_cmd);
@@ -633,5 +682,84 @@ mod tests {
         assert!(!joined.contains("StopFailure"), "{joined}");
         assert!(!joined.contains("statusLine"), "{joined}");
         assert!(!joined.contains("_statusline"), "{joined}");
+    }
+
+    /// Fixtures sintéticas, numa pasta temporária: nunca o `.claude.json` real.
+    #[test]
+    fn claude_theme_follows_tyba_only_when_the_person_never_chose_one() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        // Nada escrito: segue o TYBA.
+        assert_eq!(claude_theme(None, h, true), Some("light"));
+        assert_eq!(claude_theme(None, h, false), Some("dark"));
+        // `.claude.json` sem `theme` (ou com `null`): segue o TYBA.
+        std::fs::write(h.join(".claude.json"), r#"{"numStartups":3,"theme":null}"#).unwrap();
+        assert_eq!(claude_theme(None, h, true), Some("light"));
+        // "auto" (qualquer caixa) é acompanhar o terminal, que é o TYBA: segue o TYBA.
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"auto"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, true), Some("light"));
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"AUTO"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, false), Some("dark"));
+        // Escolheu light ou dark: nada.
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, false), None);
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, true), None);
+        // Escolheu no `.claude.json`: nada.
+        std::fs::write(h.join(".claude.json"), r#"{"theme":"dark-daltonized"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, true), None);
+        // Arquivo quebrado conta como "não escolheu", sem erro.
+        std::fs::write(h.join(".claude.json"), "{ quebrado").unwrap();
+        assert_eq!(claude_theme(None, h, true), Some("light"));
+        // Escolheu no `settings.json` do usuário: nada.
+        std::fs::create_dir_all(h.join(".claude")).unwrap();
+        std::fs::write(h.join(".claude/settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(claude_theme(None, h, true), None);
+    }
+
+    #[test]
+    fn claude_theme_reads_the_config_dir_of_the_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        // O de casa escolheu; o perfil (`CLAUDE_CONFIG_DIR`) não: vale o perfil.
+        std::fs::write(home.path().join(".claude.json"), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(
+            claude_theme(Some(profile.path()), home.path(), true),
+            Some("light")
+        );
+        std::fs::write(profile.path().join(".claude.json"), r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(claude_theme(Some(profile.path()), home.path(), false), None);
+    }
+
+    #[test]
+    fn the_theme_is_one_more_key_and_the_hooks_stay_the_same() {
+        let settings = compose_session_settings("x _hook --observe", false, Value::Null);
+        let themed = with_claude_theme(settings.clone(), Some("light"));
+        assert_eq!(themed["theme"], "light");
+        assert_eq!(themed["hooks"], settings["hooks"]);
+        assert_eq!(with_claude_theme(settings.clone(), None), settings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_theme_never_reads_a_fifo_or_a_link_to_a_device() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        // FIFO no lugar do `.claude.json`: não trava, conta como "não escolheu".
+        let fifo = std::ffi::CString::new(h.join(".claude.json").to_str().unwrap()).unwrap();
+        // SAFETY: caminho C válido; mkfifo não tem outra pré-condição.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(claude_theme(None, h, true), Some("light"));
+        // Symlink para um dispositivo (`/dev/zero`) no `settings.json`: idem.
+        std::fs::create_dir_all(h.join(".claude")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", h.join(".claude/settings.json")).unwrap();
+        assert_eq!(claude_theme(None, h, false), Some("dark"));
+        // Symlink para um arquivo comum da pessoa (dotfiles) continua valendo.
+        let dotfiles = tempfile::tempdir().unwrap();
+        let real = dotfiles.path().join("settings.json");
+        std::fs::write(&real, r#"{"theme":"light"}"#).unwrap();
+        std::fs::remove_file(h.join(".claude/settings.json")).unwrap();
+        std::os::unix::fs::symlink(&real, h.join(".claude/settings.json")).unwrap();
+        assert_eq!(claude_theme(None, h, true), None);
     }
 }
