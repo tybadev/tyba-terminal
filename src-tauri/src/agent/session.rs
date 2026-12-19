@@ -407,6 +407,10 @@ pub(crate) fn notify_native_shown(
 ) -> bool {
     let focused = main_window_focused(app);
     let viewed = viewed_session(app);
+    // Fechado e guardado para o "Desfazer": parado, não precisa de ninguém.
+    if crate::parked::holds(id) {
+        return false;
+    }
     if notify_suppressed(focused, viewed, id) {
         eprintln!("[tyba] aviso {kind:?} de {id} calado: a sessão está na tela");
         return false;

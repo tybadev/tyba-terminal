@@ -186,6 +186,54 @@ impl Session {
     }
 }
 
+/// O lugar de onde fechar tirou um pane ou uma aba: o que o "Desfazer"
+/// precisa para recolocar ([`Layout::put_back`]). Só em memória, nunca vai
+/// ao disco. `Debug` à mão, mais abaixo: sem o rótulo.
+#[derive(Clone, PartialEq)]
+pub struct Hole {
+    /// A sessão (da lateral) de onde saiu.
+    pub session: SessionId,
+    /// Rótulo e pasta dela, para o caso raro de não sobrar sessão nenhuma.
+    pub label: String,
+    pub repo_root: Option<String>,
+    pub spot: Spot,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Spot {
+    /// O pane saiu de uma aba que ficou: a árvore de antes e a que o
+    /// fechamento deixou. Volta no lugar só se a aba ainda tem `after`.
+    Pane {
+        tab: TabId,
+        pane: PaneId,
+        before: PaneNode,
+        after: PaneNode,
+    },
+    /// A aba inteira saiu (fechar a aba, ou o último pane dela) da posição
+    /// `index` da sessão.
+    Tab { index: usize, tab: Tab },
+}
+
+impl Hole {
+    /// Os PTYs que saíram com o buraco.
+    pub fn ptys(&self) -> Vec<PtyId> {
+        match &self.spot {
+            Spot::Pane { pane, before, .. } => before.leaf_pty(*pane).into_iter().collect(),
+            Spot::Tab { tab, .. } => tab.ptys(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Hole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hole")
+            .field("session", &self.session)
+            .field("label", &hidden(Some(&self.label)))
+            .field("spot", &self.spot)
+            .finish_non_exhaustive()
+    }
+}
+
 /// O texto livre no `Debug`: só se havia algo, nunca o quê. Rótulo, título
 /// e pasta podem trazer segredo (vêm do terminal, OSC 0/2) e o `Debug` cai
 /// em log e em mensagem de pânico (princípio 10).
@@ -599,6 +647,142 @@ impl Layout {
             }
         }
         Ok(vec![pty])
+    }
+
+    // ---- desfazer fechamento ----
+
+    /// [`Self::close_pane`] que devolve também o buraco que ficou, para o
+    /// "Desfazer" ([`Self::put_back`]).
+    pub fn take_pane(&mut self, pane: PaneId) -> Result<(Vec<PtyId>, Hole), RegistryError> {
+        let (si, ti) = self
+            .locate_leaf(pane)
+            .ok_or(RegistryError::PaneNotFound(pane))?;
+        let session = &self.sessions[si];
+        let before = session.tabs[ti].clone();
+        let (home, label, repo_root) =
+            (session.id, session.label.clone(), session.repo_root.clone());
+        let ptys = self.close_pane(pane)?;
+        let left = self
+            .session(home)
+            .and_then(|s| s.tabs.iter().find(|t| t.id == before.id))
+            .and_then(|t| t.root.clone());
+        let spot = match (left, before.root) {
+            (Some(after), Some(root)) => Spot::Pane {
+                tab: before.id,
+                pane,
+                before: root,
+                after,
+            },
+            // O último pane da aba levou a aba junto: o buraco é a aba.
+            (_, root) => Spot::Tab {
+                index: ti,
+                tab: Tab { root, ..before },
+            },
+        };
+        Ok((
+            ptys,
+            Hole {
+                session: home,
+                label,
+                repo_root,
+                spot,
+            },
+        ))
+    }
+
+    /// [`Self::close_tab`] que devolve também o buraco que ficou.
+    pub fn take_tab(&mut self, tab: TabId) -> Result<(Vec<PtyId>, Hole), RegistryError> {
+        let (si, ti) = self.tab_index(tab)?;
+        let session = &self.sessions[si];
+        let hole = Hole {
+            session: session.id,
+            label: session.label.clone(),
+            repo_root: session.repo_root.clone(),
+            spot: Spot::Tab {
+                index: ti,
+                tab: session.tabs[ti].clone(),
+            },
+        };
+        let ptys = self.close_tab(tab)?;
+        Ok((ptys, hole))
+    }
+
+    /// Recoloca o que [`Self::take_pane`]/[`Self::take_tab`] tirou. No mesmo
+    /// lugar quando ele ainda existe: a aba com a árvore exatamente como o
+    /// fechamento a deixou (o pane volta com os ratios de antes), ou a
+    /// sessão (a aba volta na posição dela). Senão, aba nova na sessão; sem
+    /// a sessão, na ativa; sem sessão nenhuma, numa sessão nova com o rótulo
+    /// da antiga. O recolocado fica com o foco.
+    pub fn put_back(&mut self, hole: Hole) -> Result<(), RegistryError> {
+        for pty in hole.ptys() {
+            self.ensure_unbound(pty)?;
+        }
+        let Hole {
+            session,
+            label,
+            repo_root,
+            spot,
+        } = hole;
+        let home = self.session_index(session).ok();
+        let tab = match spot {
+            Spot::Pane {
+                tab,
+                pane,
+                before,
+                after,
+            } => {
+                let in_place = home.and_then(|si| {
+                    self.sessions[si]
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == tab && t.root.as_ref() == Some(&after))
+                        .map(|ti| (si, ti))
+                });
+                if let Some((si, ti)) = in_place {
+                    let t = &mut self.sessions[si].tabs[ti];
+                    t.root = Some(before);
+                    t.active_pane = Some(pane);
+                    t.zoomed = None;
+                    self.sessions[si].set_active_tab(tab);
+                    self.active_session = Some(session);
+                    return Ok(());
+                }
+                let pty = before
+                    .leaf_pty(pane)
+                    .ok_or(RegistryError::PaneNotFound(pane))?;
+                Tab::from_pty(pty)
+            }
+            Spot::Tab { index, tab } => {
+                if let Some(si) = home {
+                    let s = &mut self.sessions[si];
+                    let id = tab.id;
+                    s.tabs.insert(index.min(s.tabs.len()), tab);
+                    s.set_active_tab(id);
+                    self.active_session = Some(session);
+                    return Ok(());
+                }
+                tab
+            }
+        };
+        let target = home.or_else(|| {
+            self.active_session
+                .and_then(|id| self.session_index(id).ok())
+        });
+        match target {
+            Some(si) => {
+                let s = &mut self.sessions[si];
+                let id = tab.id;
+                s.tabs.push(tab);
+                s.set_active_tab(id);
+                self.active_session = Some(s.id);
+            }
+            None => {
+                let s = Session::new(&label, repo_root, tab, Tag::default());
+                self.active_session = Some(s.id);
+                self.sessions.push(s);
+            }
+        }
+        Ok(())
     }
 
     /// Foca o pane: aba e sessão dele viram as ativas.
@@ -1557,5 +1741,165 @@ pub(crate) mod tests {
         assert_eq!(session.tabs[0].active_pane, Some(a));
         assert_eq!(session.tabs[1].active_pane, Some(b));
         assert_eq!(l.focused_pane(), Some(b));
+    }
+
+    // ---- desfazer fechamento ----
+
+    /// Três panes lado a lado, com o divisor do primeiro arrastado: fechar
+    /// reparte a fileira, desfazer devolve a árvore de antes (ratio junto).
+    #[test]
+    fn put_back_returns_the_pane_to_its_place_with_its_ratios() {
+        let mut l = Layout::default();
+        let (s, p0) = one(&mut l);
+        let a = l.locate_pty(p0).unwrap().2;
+        let b = l.split_pane(a, SplitKind::V, pty()).unwrap();
+        let c = l.split_pane(b, SplitKind::V, pty()).unwrap();
+        let root_split = l.session(s).unwrap().tabs[0].root.as_ref().unwrap().id();
+        l.set_split_ratio(root_split, 0.7).unwrap();
+        l.focus_pane(a).unwrap();
+        let before = l.session(s).unwrap().tabs[0].root.clone();
+
+        let (ptys, hole) = l.take_pane(b).unwrap();
+        assert_eq!(ptys, hole.ptys());
+        assert!(matches!(hole.spot, Spot::Pane { .. }));
+        assert!(!l.session(s).unwrap().tabs[0]
+            .root
+            .as_ref()
+            .unwrap()
+            .contains(b));
+
+        l.put_back(hole).unwrap();
+        let tab = &l.session(s).unwrap().tabs[0];
+        assert_eq!(tab.root, before, "a árvore de antes, ratios inclusive");
+        assert_eq!(tab.active_pane, Some(b));
+        assert_eq!(l.focused_pane(), Some(b));
+        assert!(tab.root.as_ref().unwrap().contains(c));
+    }
+
+    /// O split mudou depois do fechamento: o pane volta como aba nova.
+    #[test]
+    fn put_back_opens_a_new_tab_when_the_split_changed() {
+        let mut l = Layout::default();
+        let (s, p0) = one(&mut l);
+        let a = l.locate_pty(p0).unwrap().2;
+        let b = l.split_pane(a, SplitKind::V, pty()).unwrap();
+        let pb = l.session(s).unwrap().tabs[0]
+            .root
+            .as_ref()
+            .unwrap()
+            .leaf_pty(b)
+            .unwrap();
+        let (_, hole) = l.take_pane(b).unwrap();
+        l.split_pane(a, SplitKind::H, pty()).unwrap();
+
+        l.put_back(hole).unwrap();
+        let session = l.session(s).unwrap();
+        assert_eq!(session.tabs.len(), 2);
+        assert_eq!(session.tabs[1].ptys(), vec![pb]);
+        assert_eq!(session.active_tab, Some(session.tabs[1].id));
+        assert_eq!(l.locate_pty(pb).map(|p| p.0), Some(s));
+    }
+
+    /// A aba fechada volta na posição dela, com os panes e o título.
+    #[test]
+    fn put_back_returns_a_tab_to_its_index() {
+        let mut l = Layout::default();
+        let (s, _) = one(&mut l);
+        let middle = l.create_tab(pty(), Some(s)).unwrap();
+        l.create_tab(pty(), Some(s)).unwrap();
+        let pane = l.session(s).unwrap().tabs[1].active_pane.unwrap();
+        l.split_pane(pane, SplitKind::H, pty()).unwrap();
+        l.sessions[0].tabs[1].title = Some("api".into());
+        let before = l.session(s).unwrap().tabs[1].clone();
+
+        let (ptys, hole) = l.take_tab(middle).unwrap();
+        assert_eq!(ptys.len(), 2);
+        assert_eq!(l.session(s).unwrap().tabs.len(), 2);
+        l.put_back(hole).unwrap();
+        let session = l.session(s).unwrap();
+        assert_eq!(session.tabs[1], before);
+        assert_eq!(session.active_tab, Some(middle));
+    }
+
+    /// O último pane da aba leva a aba; sem a sessão, volta na ativa.
+    #[test]
+    fn put_back_falls_into_the_active_session_when_its_own_is_gone() {
+        let mut l = Layout::default();
+        let (gone, p0) = one(&mut l);
+        let (other, _) = one(&mut l);
+        let lone = l.locate_pty(p0).unwrap().2;
+        let (_, hole) = l.take_pane(lone).unwrap();
+        assert!(matches!(hole.spot, Spot::Tab { .. }));
+        assert!(l.session(gone).is_none(), "a sessão sem aba saiu");
+
+        l.put_back(hole).unwrap();
+        assert_eq!(l.locate_pty(p0).map(|p| p.0), Some(other));
+        assert_eq!(l.focused_pane(), l.locate_pty(p0).map(|p| p.2));
+    }
+
+    /// Sem sessão nenhuma: uma nova, com o rótulo da antiga.
+    #[test]
+    fn put_back_into_an_empty_layout_makes_a_session() {
+        let mut l = Layout::default();
+        let (_, p0) = one(&mut l);
+        let tab = l.sessions[0].tabs[0].id;
+        let (_, hole) = l.take_tab(tab).unwrap();
+        assert!(l.sessions.is_empty());
+        l.put_back(hole).unwrap();
+        assert_eq!(l.sessions.len(), 1);
+        assert_eq!(l.sessions[0].label, "dev");
+        assert_eq!(l.locate_pty(p0).map(|p| p.0), l.active_session);
+    }
+
+    /// Dois fechados seguidos na mesma aba: desfeitos do último para o
+    /// primeiro, cada um acha a árvore que deixou e a aba volta inteira; na
+    /// ordem contrária, o primeiro não a acha mais e vira aba nova, e o
+    /// segundo volta ao lugar dele.
+    #[test]
+    fn put_back_of_two_in_a_row_restores_each() {
+        let three = |l: &mut Layout| {
+            let (s, p0) = one(l);
+            let a = l.locate_pty(p0).unwrap().2;
+            let b = l.split_pane(a, SplitKind::V, pty()).unwrap();
+            let c = l.split_pane(b, SplitKind::V, pty()).unwrap();
+            (s, b, c)
+        };
+        let mut l = Layout::default();
+        let (s, b, c) = three(&mut l);
+        let whole = l.session(s).unwrap().tabs[0].root.clone();
+        let (_, first) = l.take_pane(b).unwrap();
+        let (_, second) = l.take_pane(c).unwrap();
+        l.put_back(second).unwrap();
+        l.put_back(first).unwrap();
+        assert_eq!(l.session(s).unwrap().tabs.len(), 1);
+        assert_eq!(l.session(s).unwrap().tabs[0].root, whole);
+
+        let mut l = Layout::default();
+        let (s, b, c) = three(&mut l);
+        let (pb, first) = l.take_pane(b).unwrap();
+        let (_, second) = l.take_pane(c).unwrap();
+        l.put_back(first).unwrap();
+        l.put_back(second).unwrap();
+        let session = l.session(s).unwrap();
+        assert_eq!(session.tabs.len(), 2, "o primeiro achou a árvore mudada");
+        assert_eq!(session.tabs[1].ptys(), pb);
+        assert!(session.tabs[0].root.as_ref().unwrap().contains(c));
+    }
+
+    /// Recolocar um PTY que já tem pane é recusa, e nada muda.
+    #[test]
+    fn put_back_refuses_a_pty_already_on_screen() {
+        let mut l = Layout::default();
+        let (s, p0) = one(&mut l);
+        let a = l.locate_pty(p0).unwrap().2;
+        let b = l.split_pane(a, SplitKind::V, pty()).unwrap();
+        let (ptys, hole) = l.take_pane(b).unwrap();
+        l.create_tab(ptys[0], Some(s)).unwrap();
+        let snapshot = l.clone();
+        assert!(matches!(
+            l.put_back(hole),
+            Err(RegistryError::PtyAlreadyBound(_))
+        ));
+        assert_eq!(l, snapshot);
     }
 }

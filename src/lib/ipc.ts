@@ -2822,6 +2822,27 @@ export const splitPane = (
 export const closePane = (paneId: PaneId) =>
   invoke<void>("close_pane", { paneId });
 
+/** Pane ou aba fechada que o core guarda (parada) à espera do "Desfazer". */
+export interface ParkedNotice {
+  id: string;
+  what: "pane" | "tab";
+  hold_ms: number;
+}
+
+/** "Desfazer" do toast: o core retoma o processo e recoloca no lugar. */
+export const undoClose = (id: string) => invoke<void>("undo_close", { id });
+
+export const onParked = (
+  handler: (notice: ParkedNotice) => void,
+): Promise<UnlistenFn> =>
+  listen<ParkedNotice>("layout://parked", (e) => handler(e.payload));
+
+/** O guardado saiu da espera (desfeito, prazo vencido, processo morto). */
+export const onUnparked = (
+  handler: (id: string) => void,
+): Promise<UnlistenFn> =>
+  listen<string>("layout://unparked", (e) => handler(e.payload));
+
 export const focusPane = (paneId: PaneId) =>
   invoke<void>("focus_pane", { paneId });
 

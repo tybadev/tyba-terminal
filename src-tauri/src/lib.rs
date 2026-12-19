@@ -26,6 +26,7 @@ pub mod lsp;
 pub mod menu;
 pub mod notifications;
 pub mod orbit;
+pub mod parked;
 pub mod permissions;
 pub mod profile;
 pub mod pty;
@@ -1912,6 +1913,10 @@ fn host_exit_of(pool: &pty::PtyPool, kind: &SessionKind, id: SessionId) -> Optio
 
 fn session_exited(app: &AppHandle, id: SessionId) {
     crate::diag!("session", "sessão {id}: processo saiu");
+    // Morreu guardado (desfazer fechamento): o guardado fecha de vez.
+    if parked::exited(&parked::BOOK, &ParkHands(app), id) {
+        return;
+    }
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(id) else {
         return;
@@ -8474,6 +8479,16 @@ fn close_tab(app: AppHandle, state: State<'_, AppState>, id: layout::TabId) -> R
         .find(|t| t.id == id)
         .and_then(|t| t.view.clone());
     refuse_closing_elsewhere(&state, |s| state.layout.tab_of_session(s) == Some(id))?;
+    // Desfazer fechamento (2.2): a aba de terminal local fica guardada.
+    let on_screen = tab_sessions(&state, id);
+    if view.is_none() && parkable(&state, &on_screen) {
+        let (bound, hole) = state.layout.park_tab(id).map_err(|e| e.to_string())?;
+        let hands = ParkHands(&app);
+        let now = std::time::Instant::now();
+        parked::park(&parked::BOOK, &hands, parked::What::Tab, bound, hole, now);
+        emit_layout(&app, &state);
+        return Ok(());
+    }
     let bound = state.layout.close_tab(id).map_err(|e| e.to_string())?;
     if let Some(view) = view {
         release_content_view(&state, &view);
@@ -9002,6 +9017,23 @@ fn close_pane_now(
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
     refuse_closing_elsewhere(state, |s| state.layout.pane_of_session(s) == Some(pane_id))?;
+    // Desfazer fechamento (2.2): o pane de terminal local fica guardado.
+    let on_screen: Vec<SessionId> = state.layout.session_of_pane(pane_id).into_iter().collect();
+    if parkable(state, &on_screen) {
+        let (unbound, hole) = state.layout.park_pane(pane_id).map_err(|e| e.to_string())?;
+        let hands = ParkHands(app);
+        let now = std::time::Instant::now();
+        parked::park(
+            &parked::BOOK,
+            &hands,
+            parked::What::Pane,
+            unbound,
+            hole,
+            now,
+        );
+        emit_layout(app, state);
+        return Ok(());
+    }
     let unbound = state
         .layout
         .close_pane(pane_id)
@@ -9009,6 +9041,124 @@ fn close_pane_now(
     dispose_shells(state, &unbound);
     emit_layout(app, state);
     Ok(())
+}
+
+/// Os PTYs nos panes da aba `tab`.
+fn tab_sessions(state: &AppState, tab: layout::TabId) -> Vec<SessionId> {
+    let mut out = Vec::new();
+    if let Some(root) = state
+        .layout
+        .state()
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter())
+        .find(|t| t.id == tab)
+        .and_then(|t| t.root.as_ref())
+    {
+        root.leaf_sessions(&mut out);
+    }
+    out
+}
+
+/// O fechamento destes PTYs pode ser desfeito: todos são shell local (o
+/// agente digitado mora num). Host, SSH, contêiner e agente aberto pelo TYBA
+/// fecham como sempre.
+fn parkable(state: &AppState, sessions: &[SessionId]) -> bool {
+    cfg!(unix)
+        && !sessions.is_empty()
+        && sessions.iter().all(|id| {
+            state
+                .sessions
+                .get(*id)
+                .is_some_and(|s| matches!(s.kind, SessionKind::Shell))
+        })
+}
+
+/// O que a máquina do desfazer ([`parked`]) pede ao app.
+struct ParkHands<'a>(&'a AppHandle);
+
+impl parked::Hands for ParkHands<'_> {
+    fn hold(&self, session: SessionId, stop: bool) -> Result<(), String> {
+        #[cfg(unix)]
+        return self
+            .0
+            .state::<AppState>()
+            .pty_pool
+            .hold(session, stop)
+            .map_err(|e| e.to_string());
+        #[cfg(not(unix))]
+        {
+            let _ = (session, stop);
+            Err("sem SIGSTOP fora do Unix".into())
+        }
+    }
+
+    fn dispose(&self, sessions: &[SessionId]) {
+        dispose_shells(&self.0.state::<AppState>(), sessions);
+    }
+
+    fn put_back(&self, hole: tyba_registry::Hole) -> Result<(), String> {
+        let state = self.0.state::<AppState>();
+        state.layout.put_back(hole).map_err(|e| e.to_string())?;
+        emit_layout(self.0, &state);
+        Ok(())
+    }
+
+    fn remember(&self, parked: &[SessionId]) {
+        let state = self.0.state::<AppState>();
+        if let Ok(json) = serde_json::to_string(parked) {
+            if let Err(e) = state.store.set_setting(parked::KEY_PARKED, &json) {
+                eprintln!("[tyba] desfazer: as sessões guardadas não foram anotadas ({e})");
+            }
+        }
+    }
+
+    fn notify(&self, event: parked::Event) {
+        let _ = match event {
+            parked::Event::Parked(notice) => self.0.emit(parked::EVENT_PARKED, notice),
+            parked::Event::Gone(id) => self.0.emit(parked::EVENT_UNPARKED, id),
+        };
+    }
+}
+
+/// "Desfazer" do toast de pane/aba fechada.
+#[tauri::command]
+fn undo_close(app: AppHandle, window: tauri::Window, id: uuid::Uuid) -> Result<(), String> {
+    // O foco no recolocado vale para esta janela (S3).
+    let _in_window = layout::in_window(window.label());
+    parked::undo(&parked::BOOK, &ParkHands(&app), id)
+}
+
+/// O prazo do desfazer: o que venceu fecha pelo caminho de sempre.
+fn spawn_parked_expiry(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        parked::expire(&parked::BOOK, &ParkHands(&app), std::time::Instant::now());
+    });
+}
+
+/// O app caiu com panes guardados: o processo parado (no daemon local ele
+/// sobrevive ao app) fecha agora, como fecharia no fim do prazo.
+fn end_parked_left_behind(
+    store: &Store,
+    sessions: &SharedSessionManager,
+    pty_pool: &SharedPtyPool,
+) {
+    let left: Vec<SessionId> = store
+        .get_setting(parked::KEY_PARKED)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if left.is_empty() {
+        return;
+    }
+    for id in left {
+        sessions.dispose(pty_pool, id);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _ = pty_pool.kill_unclaimed(id);
+    }
+    let _ = store.set_setting(parked::KEY_PARKED, "[]");
 }
 
 #[tauri::command]
@@ -15418,6 +15568,7 @@ fn run_boot(
     )]
     let sessions_read = sessions.restore().is_ok();
     span.end();
+    end_parked_left_behind(&store, &sessions, &pty_pool);
 
     // D4: o que seguiu vivo no daemon com o app fechado, das sessões que o
     // banco conhece. D5: o do Orbit (nunca no banco) vai ao run. D6: o da
@@ -17036,6 +17187,8 @@ pub fn run() {
                         // A pasta de cada pane é a que ele mostra agora (`OSC 7`
                         // ou o processo do agente), não a do spawn.
                         let mut sessions = state.sessions.list();
+                        // O pane guardado para o "Desfazer" não está na tela.
+                        sessions.retain(|s| !parked::holds(s.id));
                         for s in &mut sessions {
                             if let Some(shown) = state.pty_pool.shown_cwd(s.id) {
                                 s.cwd = Some(std::path::PathBuf::from(shown.cwd));
@@ -17073,6 +17226,7 @@ pub fn run() {
             }
 
             spawn_agents_panel_closer(app.handle().clone());
+            spawn_parked_expiry(app.handle().clone());
 
             // Fim de subagente async detectado por arquivo desce a sessão a Idle
             // — mas só se ela ainda estiver segurada em Running (não pisa em
@@ -17645,6 +17799,7 @@ pub fn run() {
             open_session_in_tab,
             split_pane,
             close_pane,
+            undo_close,
             focus_pane,
             toggle_pane_zoom,
             swap_panes,
@@ -17745,6 +17900,8 @@ fn shutdown_for_exit(app_handle: &AppHandle) {
     let orbit_survives = app_handle
         .try_state::<orbit::run::SharedRuns>()
         .is_some_and(|runs| runs.close_for_quit());
+    // O que esperava o "Desfazer" fecha de vez (killpg), antes do detach.
+    parked::end_all(&parked::BOOK, &ParkHands(app_handle));
     if let Some(state) = app_handle.try_state::<AppState>() {
         // S3b: a gravação do layout em segundo plano não
         // sobrevive ao processo — o que está à espera vai agora.

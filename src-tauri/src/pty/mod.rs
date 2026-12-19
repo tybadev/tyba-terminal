@@ -3948,6 +3948,25 @@ impl PtyPool {
         let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
         signal_process_group(pid, sig)
     }
+
+    /// Para (`stop`) ou retoma a sessão POSIX inteira do pane — o shell e o
+    /// job na frente dele (o `claude` digitado), cada um no próprio grupo: o
+    /// "Desfazer" do fechamento. Vale com o PTY no app ou no daemon local (o
+    /// pid é desta máquina e o líder é conferido pelo início, como na
+    /// pausa). Sessão de host não tem pid aqui: `NotFound`.
+    #[cfg(unix)]
+    pub fn hold(&self, id: PtyId, stop: bool) -> std::io::Result<()> {
+        let pid = self
+            .leader_pid(id)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        match session_kill::session_of_leader(pid) {
+            Some(sid) => {
+                session_kill::signal_session(sid, stop);
+                Ok(())
+            }
+            None => signal_process_group(pid, if stop { libc::SIGSTOP } else { libc::SIGCONT }),
+        }
+    }
 }
 
 fn kill_handle(mut handle: PtyHandle) {
@@ -6725,6 +6744,79 @@ mod daemon_pool_tests {
         exit_seen
             .recv_timeout(Duration::from_secs(5))
             .expect("o on_exit roda quando o daemon avisa a saída");
+    }
+
+    /// Desfazer fechamento: `hold` para a sessão inteira do pane (o shell e
+    /// o job em grupo próprio, como o `claude` digitado), com o PTY no app e
+    /// no daemon local; retomar solta; o kill de sempre derruba o parado.
+    fn hold_stops_the_whole_session(daemon: Option<&Daemon>) {
+        let pool = PtyPool::new();
+        if let Some(daemon) = daemon {
+            pool.set_daemon(Arc::clone(&daemon.client));
+        }
+        let id = PtyId::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("set -m; sleep 300 & printf 'pronto\\n'; sleep 300");
+        let app = tauri::test::mock_app();
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        assert_eq!(pool.ptys.lock()[&id].in_daemon, daemon.is_some());
+        wait_screen(&pool, id, "pronto");
+        let leader = pool.leader_pid(id).expect("líder vivo");
+        let stat = |pid: libc::pid_t| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let all = |stopped: bool| {
+            let pids = session_kill::pids_in_session(leader);
+            pids.len() >= 3 && pids.iter().all(|p| stat(*p).starts_with('T') == stopped)
+        };
+        let until = |what: &str, ok: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("o shell e os dois sleeps rodando", &|| all(false));
+
+        pool.hold(id, true).expect("para");
+        until("todos parados (T)", &|| all(true));
+        pool.hold(id, false).expect("retoma");
+        until("todos rodando de novo", &|| all(false));
+
+        pool.hold(id, true).expect("para de novo");
+        until("parados antes do kill", &|| all(true));
+        let group = unsafe { libc::getpgid(leader as libc::pid_t) };
+        pool.kill(id).expect("kill");
+        until("o grupo do shell parado morre no kill", &|| unsafe {
+            libc::killpg(group, 0) != 0
+        });
+    }
+
+    #[test]
+    fn hold_para_a_sessao_do_pane_no_app() {
+        hold_stops_the_whole_session(None);
+    }
+
+    #[test]
+    fn hold_para_a_sessao_do_pane_no_daemon_local() {
+        let daemon = daemon();
+        hold_stops_the_whole_session(Some(&daemon));
     }
 
     /// Um "daemon" que demora a responder o `spawn` além do teto do cliente

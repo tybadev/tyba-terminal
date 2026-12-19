@@ -26,7 +26,7 @@ pub mod tree;
 
 use uuid::Uuid;
 
-pub use layout::{Layout, Session, SessionKind, Side, Tab, Tag};
+pub use layout::{Hole, Layout, Session, SessionKind, Side, Spot, Tab, Tag};
 pub use ops::{Change, Outcome};
 pub use registry::{Redact, Registry};
 pub use shared::{ReplaceGuard, SharedRegistry};

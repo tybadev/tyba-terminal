@@ -97,7 +97,7 @@ import {
   tabRunningAgent,
   workspaceRunningAgent,
 } from "./lib/closeGuard";
-import { pushToast, toastError } from "./lib/toast";
+import { dismissToast, pushToast, toastError } from "./lib/toast";
 import { listenThenRead, newerInstall, updateToastView } from "./lib/updateToast";
 import {
   hostingIntroToastInput,
@@ -277,6 +277,9 @@ import {
   onConfigPrefs,
   onConfigWarnings,
   onLayoutNotice,
+  onParked,
+  onUnparked,
+  undoClose,
   onAgentOpenUrl,
   onWorktreeSetup,
   onAgentSandboxWarning,
@@ -4316,6 +4319,37 @@ export default function App() {
       throw e;
     }
   }, []);
+
+  // Desfazer fechamento (2.2): o core guarda o pane ou a aba por um minuto,
+  // parado, e avisa. O toast some quando o core diz que a espera acabou
+  // (desfeito, prazo vencido, processo morto).
+  useEffect(() => {
+    const toasts = new Map<string, string>();
+    const offParked = onParked((notice) => {
+      const toastId = pushToast({
+        title: t(notice.what === "tab" ? "tabClosedUndo" : "paneClosedUndo"),
+        action: {
+          label: t("undoClose"),
+          run: () => {
+            // O pane volta com o mesmo id: o ⌘W seguinte tem de valer.
+            closingPanes.current.clear();
+            void undoClose(notice.id).catch(() => toastError(t("undoCloseFailed")));
+          },
+        },
+      });
+      toasts.set(notice.id, toastId);
+    });
+    const offUnparked = onUnparked((id) => {
+      const toastId = toasts.get(id);
+      toasts.delete(id);
+      if (toastId) dismissToast(toastId);
+      void refreshSessions();
+    });
+    return () => {
+      void offParked.then((off) => off());
+      void offUnparked.then((off) => off());
+    };
+  }, [t, refreshSessions]);
 
   const startDividerDrag = useCallback(
     (divider: DividerRect) => (e: React.PointerEvent) => {
