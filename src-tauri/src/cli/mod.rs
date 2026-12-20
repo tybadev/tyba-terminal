@@ -15,6 +15,7 @@ pub mod events;
 pub mod from_daemon;
 pub mod help;
 pub mod idempotency;
+pub mod relay_policy;
 pub mod target;
 pub mod waiters;
 
@@ -1392,18 +1393,18 @@ pub(crate) fn install_skill(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Invocation {
-    request: ControlRequest,
-    json: bool,
+pub struct Invocation {
+    pub request: ControlRequest,
+    pub json: bool,
     /// `run --split`: o pane de origem vem do env, no [`run`], não daqui.
-    split: bool,
+    pub split: bool,
     /// `session ls`, `tab ls`, `pane ls`: o pedido é um `ls`, e a CLI
     /// recorta a resposta.
-    list: Option<ListView>,
+    pub list: Option<ListView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ListView {
+pub enum ListView {
     Sessions,
     Tabs,
     Panes,
@@ -1874,43 +1875,83 @@ fn usage_error(err: &mut impl Write, command: &str, message: &str) -> i32 {
     EXIT_USAGE
 }
 
-/// [`run`], com `bold` dizendo se os cabeçalhos da ajuda saem em negrito
-/// (stdout é TTY e sem `NO_COLOR`), e `daemon` o socket do daemon de PTYs
-/// que `session|tab|pane ls` leem com o app fechado (`None`: não leem).
-pub fn run_styled(
-    args: &[String],
-    socket: &Path,
-    daemon: Option<&Path>,
-    out: &mut impl Write,
-    err: &mut impl Write,
-    bold: bool,
-) -> i32 {
+/// O contexto de quem chama a CLI: o pane (`TYBA_PANE`, cru como veio do
+/// env) e se a ajuda sai em negrito (stdout é TTY e sem `NO_COLOR`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneCtx {
+    pub pane: Option<String>,
+    pub bold: bool,
+}
+
+/// O que a CLI escreve e com que código sai, sem tocar em stdout/stderr.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rendered {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub code: i32,
+}
+
+/// O resultado do [`prepare`]: o que a CLI faz com os argumentos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prepared {
+    /// A ajuda: pronta, sem falar com o TYBA.
+    Help(Rendered),
+    /// Respondido sem falar com o TYBA: erro de uso, `tyba skill`.
+    Done(Rendered),
+    /// `tyba skill install`: grava no disco desta máquina.
+    SkillInstall,
+    /// Um pedido ao TYBA: troca e depois [`render`].
+    Request(Box<Invocation>),
+}
+
+/// Monta um [`Rendered`] escrevendo nos buffers, como o código antigo
+/// escrevia em stdout/stderr.
+fn buffered(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> i32) -> Rendered {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = f(&mut stdout, &mut stderr);
+    Rendered {
+        stdout,
+        stderr,
+        code,
+    }
+}
+
+/// Os argumentos viram o pedido (ou a resposta pronta). Puro: o pane vem de
+/// `ctx`, não do env.
+pub fn prepare(args: &[String], ctx: &PaneCtx) -> Prepared {
     if let Some(topic) = help_request(args) {
         let text = match topic {
             None => help::GENERAL,
             Some(command) => match help::command(command) {
                 Some(text) => text,
                 None => {
-                    let _ = writeln!(
-                        err,
-                        "tyba: unknown command '{command}'\n{}",
-                        help::suggestion(&args[usize::from(args[0] == "help")..])
-                    );
-                    return EXIT_USAGE;
+                    return Prepared::Done(buffered(|_, err| {
+                        let _ = writeln!(
+                            err,
+                            "tyba: unknown command '{command}'\n{}",
+                            help::suggestion(&args[usize::from(args[0] == "help")..])
+                        );
+                        EXIT_USAGE
+                    }))
                 }
             },
         };
-        let _ = writeln!(out, "{}", help::styled(text, bold));
-        return EXIT_OK;
+        return Prepared::Help(buffered(|out, _| {
+            let _ = writeln!(out, "{}", help::styled(text, ctx.bold));
+            EXIT_OK
+        }));
     }
     let command = args[0].as_str();
     if !help::COMMANDS.contains(&command) {
-        let _ = writeln!(
-            err,
-            "tyba: unknown command '{command}'\n{}",
-            help::suggestion(args)
-        );
-        return EXIT_USAGE;
+        return Prepared::Done(buffered(|_, err| {
+            let _ = writeln!(
+                err,
+                "tyba: unknown command '{command}'\n{}",
+                help::suggestion(args)
+            );
+            EXIT_USAGE
+        }));
     }
     if let Some(subs) = help::subcommands(command) {
         let sub = args.get(1).map(String::as_str);
@@ -1919,71 +1960,123 @@ pub fn run_styled(
                 Some(sub) => format!("unknown command '{command} {sub}'"),
                 None => format!("missing subcommand for '{command}'"),
             };
-            let _ = writeln!(
-                err,
-                "tyba: {typed}\nDid you mean {}?",
-                subs.iter()
-                    .map(|s| format!("'tyba {command} {s}'"))
-                    .collect::<Vec<_>>()
-                    .join(" or ")
-            );
-            return EXIT_USAGE;
+            return Prepared::Done(buffered(|_, err| {
+                let _ = writeln!(
+                    err,
+                    "tyba: {typed}\nDid you mean {}?",
+                    subs.iter()
+                        .map(|s| format!("'tyba {command} {s}'"))
+                        .collect::<Vec<_>>()
+                        .join(" or ")
+                );
+                EXIT_USAGE
+            }));
         }
     }
     if command == "skill" {
         if args.get(1).map(String::as_str) == Some("install") && args.len() == 2 {
-            let homes = skill_homes(|k| std::env::var(k).ok(), crate::ssh::home_dir());
-            return install_skill(&homes, out, err);
+            return Prepared::SkillInstall;
         }
         if args.len() > 1 {
-            return usage_error(err, "skill", "usage: `tyba skill` or `tyba skill install`");
+            return Prepared::Done(buffered(|_, err| {
+                usage_error(err, "skill", "usage: `tyba skill` or `tyba skill install`")
+            }));
         }
-        return match out.write_all(SKILL.as_bytes()) {
-            Ok(()) => EXIT_OK,
-            Err(_) => EXIT_FAILURE,
-        };
+        return Prepared::Done(Rendered {
+            stdout: SKILL.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            code: EXIT_OK,
+        });
     }
     let mut invocation = match parse_args(args) {
         Ok(i) => i,
-        Err(message) => return usage_error(err, command, &message),
+        Err(message) => {
+            return Prepared::Done(buffered(|_, err| usage_error(err, command, &message)))
+        }
     };
     if invocation.split {
-        match split_origin(std::env::var("TYBA_PANE").ok()) {
+        match split_origin(ctx.pane.clone()) {
             Ok(pane) => invocation.request.split_of = Some(pane),
             Err(message) => {
-                let _ = writeln!(err, "tyba: {message}");
-                return EXIT_USAGE;
+                return Prepared::Done(buffered(|_, err| {
+                    let _ = writeln!(err, "tyba: {message}");
+                    EXIT_USAGE
+                }))
             }
         }
     }
     if invocation.request.op == "whoami" {
-        match std::env::var("TYBA_PANE")
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-        {
+        match ctx.pane.clone().filter(|p| !p.trim().is_empty()) {
             Some(pane) => invocation.request.target = Some(pane),
             None => {
-                let _ = writeln!(
-                    err,
-                    "tyba: you are not in a TYBA pane (TYBA_PANE is not set)"
-                );
-                return EXIT_USAGE;
+                return Prepared::Done(buffered(|_, err| {
+                    let _ = writeln!(
+                        err,
+                        "tyba: you are not in a TYBA pane (TYBA_PANE is not set)"
+                    );
+                    EXIT_USAGE
+                }))
             }
         }
     }
     if invocation.request.op == "split" && invocation.request.target.is_none() {
-        match split_origin(std::env::var("TYBA_PANE").ok()) {
+        match split_origin(ctx.pane.clone()) {
             Ok(pane) => invocation.request.target = Some(pane),
             Err(_) => {
-                let _ = writeln!(
-                    err,
-                    "tyba: outside a TYBA pane (TYBA_PANE is not set), name the pane: \
-                     `tyba split <pane>`"
-                );
-                return EXIT_USAGE;
+                return Prepared::Done(buffered(|_, err| {
+                    let _ = writeln!(
+                        err,
+                        "tyba: outside a TYBA pane (TYBA_PANE is not set), name the pane: \
+                         `tyba split <pane>`"
+                    );
+                    EXIT_USAGE
+                }))
             }
         }
     }
+    Prepared::Request(Box::new(invocation))
+}
+
+/// Escreve o [`Rendered`]: stderr primeiro, depois stdout (a ordem em que o
+/// código antigo escrevia). Falha ao escrever stdout é falha.
+fn emit(rendered: Rendered, out: &mut impl Write, err: &mut impl Write) -> i32 {
+    let _ = err.write_all(&rendered.stderr);
+    match out.write_all(&rendered.stdout) {
+        Ok(()) => rendered.code,
+        Err(_) => EXIT_FAILURE,
+    }
+}
+
+/// [`run`], com `bold` dizendo se os cabeçalhos da ajuda saem em negrito
+/// (stdout é TTY e sem `NO_COLOR`), e `daemon` o socket do daemon de PTYs
+/// que `session|tab|pane ls` leem com o app fechado (`None`: não leem).
+/// É [`prepare`] → troca com o app → [`render`].
+pub fn run_styled(
+    args: &[String],
+    socket: &Path,
+    daemon: Option<&Path>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    bold: bool,
+) -> i32 {
+    let ctx = PaneCtx {
+        pane: std::env::var("TYBA_PANE").ok(),
+        bold,
+    };
+    let invocation = match prepare(args, &ctx) {
+        Prepared::Help(rendered) => {
+            // A ajuda nunca falhou por stdout fechado.
+            let _ = err.write_all(&rendered.stderr);
+            let _ = out.write_all(&rendered.stdout);
+            return rendered.code;
+        }
+        Prepared::Done(rendered) => return emit(rendered, out, err),
+        Prepared::SkillInstall => {
+            let homes = skill_homes(|k| std::env::var(k).ok(), crate::ssh::home_dir());
+            return install_skill(&homes, out, err);
+        }
+        Prepared::Request(invocation) => *invocation,
+    };
     if invocation.request.op == "events" {
         return events::watch(
             socket,
@@ -2009,6 +2102,20 @@ pub fn run_styled(
             return code;
         }
     };
+    emit(render(&invocation, response), out, err)
+}
+
+/// A resposta do app vira o que a CLI imprime e o código de saída.
+pub fn render(invocation: &Invocation, response: ControlResponse) -> Rendered {
+    buffered(|out, err| render_into(invocation, response, out, err))
+}
+
+fn render_into(
+    invocation: &Invocation,
+    response: ControlResponse,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
     if !response.ok {
         let _ = writeln!(
             err,
@@ -2027,7 +2134,7 @@ pub fn run_styled(
         if invocation.request.server.is_some() {
             return match serde_json::from_value::<HostListing>(result) {
                 Ok(HostListing { host, listing }) => {
-                    print_list(view, &invocation, listing, Source::Host(host), out, err)
+                    print_list(view, invocation, listing, Source::Host(host), out, err)
                 }
                 Err(_) => {
                     let _ = writeln!(err, "tyba: {SERVER_UNSUPPORTED}");
@@ -2036,7 +2143,7 @@ pub fn run_styled(
             };
         }
         return match serde_json::from_value::<Listing>(result) {
-            Ok(listing) => print_list(view, &invocation, listing, Source::App, out, err),
+            Ok(listing) => print_list(view, invocation, listing, Source::App, out, err),
             Err(e) => {
                 let _ = writeln!(err, "tyba: unexpected response from TYBA: {e}");
                 EXIT_FAILURE
@@ -2055,7 +2162,7 @@ pub fn run_styled(
         let _ = writeln!(err, "tyba: {SERVER_UNSUPPORTED}");
         return EXIT_FAILURE;
     }
-    let exit = command_exit_code(&invocation, &result);
+    let exit = command_exit_code(invocation, &result);
     if invocation.request.op == "whoami" && exit == EXIT_TARGET {
         let pane = result.get("pane").and_then(|p| p.as_str()).unwrap_or("");
         let _ = writeln!(
