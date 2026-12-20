@@ -405,7 +405,7 @@ mod tests {
         });
         // O `$!` sai antes de o perl abrir o grupo.
         until("o job no grupo dele", || {
-            unsafe { libc::getpgid(job) } != sid as libc::pid_t
+            (unsafe { libc::getpgid(job) }) != sid as libc::pid_t
         });
 
         signal_session(sid, true);
