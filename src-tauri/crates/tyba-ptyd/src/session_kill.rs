@@ -223,8 +223,11 @@ pub fn kill_session(_sid: u32) {}
 /// dele, cada um no próprio grupo. É o "Desfazer" do fechamento: fechado, o
 /// agente não segue agindo escondido.
 ///
-/// Para: o grupo do líder (o shell) primeiro — parado, ele não vê o job
-/// parar e não toma o terminal de volta ("Stopped"). Retoma: os jobs
+/// Para: o grupo do líder (o shell) primeiro, e os jobs só quando ele já
+/// está parado — parado, ele não vê o job parar e não toma o terminal de
+/// volta ("Stopped"). Sem a espera, o `wait4` em que o shell dorme acorda
+/// pelo sinal, acha o job já parado antes de o shell parar e o relata na
+/// volta (o dash do Linux tomava o terminal assim). Retoma: os jobs
 /// primeiro, o shell por último; quando ele acorda o job já está rodando e
 /// não há parada a relatar.
 #[cfg(unix)]
@@ -239,6 +242,7 @@ pub fn signal_session(sid: u32, stop: bool) {
     let own_group = unsafe { libc::getpgid(0) };
     if stop {
         unsafe { libc::killpg(sid, sig) };
+        wait_stopped(sid);
     }
     // Duas passadas: um job pode ter aberto grupo entre a lista e o sinal.
     for _ in 0..2 {
@@ -256,6 +260,47 @@ pub fn signal_session(sid: u32, stop: bool) {
 
 #[cfg(not(unix))]
 pub fn signal_session(_sid: u32, _stop: bool) {}
+
+/// Espera `pid` parar, até um teto curto: passado dele, segue (pid morto ou
+/// sem leitura também seguem).
+#[cfg(unix)]
+fn wait_stopped(pid: libc::pid_t) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while is_stopped(pid) == Some(false) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// O processo está parado? `T`/`t` no `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn is_stopped(pid: libc::pid_t) -> Option<bool> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
+    Some(matches!(state, "T" | "t"))
+}
+
+/// O processo está parado? `SSTOP` (4, de `<sys/proc.h>`) no `pbi_status`.
+#[cfg(target_os = "macos")]
+fn is_stopped(pid: libc::pid_t) -> Option<bool> {
+    const SSTOP: u32 = 4;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    (got == size).then_some(info.pbi_status == SSTOP)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn is_stopped(_pid: libc::pid_t) -> Option<bool> {
+    None
+}
 
 /// Os grupos dos processos vivos cuja sessão é `sid`, nunca 0, 1 nem o do app.
 #[cfg(unix)]
