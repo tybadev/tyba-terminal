@@ -62,6 +62,9 @@ struct Conn {
     out: UnixStream,
     frames: Receiver<Frame<Reply>>,
     seq: u64,
+    /// A saída que veio no anel do `Attached` (o que o PTY escreveu antes
+    /// do `attach`): o [`Conn::output_until`] começa por ela.
+    backlog: String,
 }
 
 impl Conn {
@@ -80,6 +83,7 @@ impl Conn {
             out: stream,
             frames,
             seq: 0,
+            backlog: String::new(),
         };
         conn.send(Request::Hello {
             v: PROTOCOL_VERSION,
@@ -139,7 +143,11 @@ impl Conn {
     fn attach(&mut self, id: Uuid, relay: bool) {
         let seq = self.seq();
         self.send(Request::Attach { seq, id, relay });
-        assert!(matches!(self.next(), Reply::Attached { .. }));
+        let frame = self.frame();
+        assert!(matches!(frame.header, Reply::Attached { .. }));
+        // O que o filho escreveu antes do `attach` vem aqui, não num
+        // `Output`: descartar o anel perdia o `echo` rápido (flake no CI).
+        self.backlog.push_str(&String::from_utf8_lossy(&frame.body));
     }
 
     /// O próximo `RelayAsk` (ignora a saída do PTY).
@@ -159,7 +167,7 @@ impl Conn {
     /// A saída do PTY até conter `needle`.
     fn output_until(&mut self, needle: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut text = String::new();
+        let mut text = std::mem::take(&mut self.backlog);
         while !text.contains(needle) {
             let left = deadline
                 .checked_duration_since(Instant::now())
