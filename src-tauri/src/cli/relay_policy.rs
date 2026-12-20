@@ -83,23 +83,24 @@ pub fn filter_listing(listing: &Listing, on_host: impl Fn(&str) -> bool) -> List
             if ws.panes.is_empty() {
                 return None;
             }
-            let removed = |id: &str| listing_label(listing, id);
-            ws.tabs.retain_mut(|tab| {
-                let before = std::mem::take(&mut tab.panes);
-                let (kept, gone): (Vec<String>, Vec<String>) =
-                    before.into_iter().partition(|p| on_host(p));
-                tab.panes = kept;
-                tab.active = false;
-                // Aba sem título leva o nome do primeiro pane: numa aba
-                // mista, pode ser o de um pane daqui. Vira o do primeiro
-                // pane que o host enxerga.
-                if gone
+            let visible_label = |id: &str| {
+                ws.panes
                     .iter()
-                    .any(|p| removed(p).is_some_and(|l| l == tab.label))
-                {
-                    if let Some(first) = tab.panes.first().and_then(|p| removed(p)) {
-                        tab.label = first;
-                    }
+                    .find(|p| p.id == id)
+                    .map(|p| p.label.clone())
+            };
+            ws.tabs.retain_mut(|tab| {
+                tab.panes.retain(|p| on_host(p));
+                tab.active = false;
+                // Aba sem título: SEMPRE o nome do primeiro pane que o host
+                // enxerga. Nunca o rótulo que veio da lista inteira (o de um
+                // pane daqui, ou qualquer coisa que siga o foco do dono).
+                if !tab.titled {
+                    tab.label = tab
+                        .panes
+                        .first()
+                        .and_then(|p| visible_label(p))
+                        .unwrap_or_default();
                 }
                 !tab.panes.is_empty()
             });
@@ -132,16 +133,6 @@ pub fn filter_listing(listing: &Listing, on_host: impl Fn(&str) -> bool) -> List
         tab.short_id = short;
     }
     Listing { workspaces }
-}
-
-/// O nome do pane `id` na lista inteira.
-fn listing_label(listing: &Listing, id: &str) -> Option<String> {
-    listing
-        .workspaces
-        .iter()
-        .flat_map(|w| &w.panes)
-        .find(|p| p.id == id)
-        .map(|p| p.label.clone())
 }
 
 /// O `whoami` que o app calculou na lista INTEIRA, refeito sobre a que o
@@ -323,6 +314,7 @@ mod tests {
             label: id.into(),
             active: false,
             panes: panes.iter().map(|p| p.to_string()).collect(),
+            titled: true,
         }
     }
 
@@ -443,8 +435,10 @@ mod tests {
             let Decision::Respond(response) = decide_line(line, RelayMode::Scoped) else {
                 panic!("{line}: expected a response");
             };
-            let got: Listing = serde_json::from_value(response.result.unwrap()).unwrap();
-            assert_eq!(got, filter_listing(&listing(), mine), "{line}");
+            // `titled` não vai no JSON: compara o que sai pelo fio.
+            let expected = serde_json::to_value(filter_listing(&listing(), mine)).unwrap();
+            assert_eq!(response.result.unwrap(), expected, "{line}");
+            assert!(!expected.to_string().contains("titled"));
         }
     }
 
@@ -638,17 +632,26 @@ mod tests {
         );
     }
 
-    /// A aba mista sem título leva o nome do primeiro pane (o daqui): no
-    /// que o host enxerga, vira o do primeiro pane dele.
+    /// Aba sem título: sempre o nome do primeiro pane que o host enxerga,
+    /// qualquer que seja o rótulo da lista inteira (o de um pane daqui, o
+    /// de outro pane do host). Com título próprio, o título.
     #[test]
-    fn a_mixed_tab_never_shows_the_local_panes_name() {
+    fn an_untitled_tab_takes_its_first_visible_panes_name() {
         let mut full = listing();
+        for t in &mut full.workspaces[0].tabs {
+            t.titled = false;
+        }
+        // Aba mista: o rótulo inteiro era o do pane daqui.
         full.workspaces[0].tabs[0].label = "editor".into();
+        // Aba com dois panes do host, rótulo que não é o do primeiro (o que
+        // seguiria o foco do dono).
+        full.workspaces[0].tabs[1].panes = vec![MINE2.into(), MINE.into()];
+        full.workspaces[0].tabs[1].label = "server".into();
         let filtered = filter_listing(&full, mine);
-        let tab = &filtered.workspaces[0].tabs[0];
-        assert_eq!(tab.panes, [MINE.to_string()]);
-        assert_eq!(tab.label, "server");
-        // Título próprio (diferente de todo pane daqui) fica.
+        let tabs = &filtered.workspaces[0].tabs;
+        assert_eq!(tabs[0].label, "server");
+        assert_eq!(tabs[1].label, "logs");
+        // Título próprio fica, mesmo igual ao nome de um pane daqui.
         let mut titled = listing();
         titled.workspaces[0].tabs[0].label = "deploy".into();
         assert_eq!(

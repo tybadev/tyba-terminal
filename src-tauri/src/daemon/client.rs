@@ -427,17 +427,47 @@ impl RelayPending {
 /// `wait` (nunca um `lock` sem prazo) e a escrita no máximo
 /// [`RELAY_WRITE_TIMEOUT`]. O `rid` já saiu da lista: largada aqui, a
 /// resposta não sai mais.
+///
+/// A conexão é a mesma das teclas do pane: o prazo vale só para esta
+/// escrita (o anterior volta depois). Escrita que falha pode ter deixado
+/// meio quadro no fio, e o próximo `Input` chegaria corrompido: a conexão
+/// é fechada (o `attach` vê o fim e o pane reconecta) em vez de seguir
+/// escrevendo nela.
 fn write_relay_frame(
     data: &Mutex<UnixStream>,
     frame: &Frame<Request>,
     wait: Duration,
 ) -> Result<(), String> {
+    write_relay_frame_with(data, frame, wait, RELAY_WRITE_TIMEOUT)
+}
+
+fn write_relay_frame_with(
+    data: &Mutex<UnixStream>,
+    frame: &Frame<Request>,
+    wait: Duration,
+    write_timeout: Duration,
+) -> Result<(), String> {
     let mut data = data
         .try_lock_for(wait)
         .ok_or("a conexão de dados está ocupada; resposta largada")?;
-    data.set_write_timeout(Some(RELAY_WRITE_TIMEOUT))
+    let before = data.write_timeout().map_err(|e| e.to_string())?;
+    data.set_write_timeout(Some(write_timeout))
         .map_err(|e| e.to_string())?;
-    write_frame(&mut *data, frame).map_err(|e| e.to_string())
+    let written = write_frame(&mut *data, frame);
+    let restored = data.set_write_timeout(before);
+    match (written, restored) {
+        (Ok(()), Ok(())) => Ok(()),
+        (written, restored) => {
+            let _ = data.shutdown(std::net::Shutdown::Both);
+            Err(match written {
+                Err(e) => format!("a resposta não saiu inteira; conexão fechada: {e}"),
+                Ok(()) => format!(
+                    "o prazo da conexão não voltou; conexão fechada: {}",
+                    restored.err().map(|e| e.to_string()).unwrap_or_default()
+                ),
+            })
+        }
+    }
 }
 
 /// O que o `attach` precisa para responder à CLI remota.
@@ -2913,6 +2943,42 @@ mod tests {
         b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut first = [0u8; 1];
         b.read_exact(&mut first).unwrap();
+    }
+
+    /// A resposta não deixa o prazo de escrita na conexão das teclas, e a
+    /// que não sai inteira fecha a conexão em vez de deixar meio quadro no
+    /// fio para o próximo `Input` (revisão do 911daf8a).
+    #[test]
+    fn a_relay_reply_restores_the_timeout_and_closes_on_a_partial_write() {
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_write_timeout(None).unwrap();
+        let data = Mutex::new(a);
+        let frame = |body: Vec<u8>| {
+            Frame::with_body(
+                Request::RelayReply {
+                    seq: DETACH_SEQ + 1,
+                    rid: "r1".into(),
+                    code: 0,
+                    stderr: String::new(),
+                },
+                body,
+            )
+        };
+        write_relay_frame(&data, &frame(b"ok".to_vec()), Duration::from_millis(50)).unwrap();
+        assert_eq!(data.lock().write_timeout().unwrap(), None, "o prazo voltou");
+
+        // Ninguém lê do outro lado: o corpo grande para no meio e estoura o
+        // prazo. A conexão fecha: escrever de novo falha, nada corrompido.
+        let big = frame(vec![b'x'; 4 * 1024 * 1024]);
+        let partial = write_relay_frame_with(
+            &data,
+            &big,
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        assert!(partial.is_err(), "{partial:?}");
+        assert!(data.lock().write_all(b"Input").is_err(), "conexão fechada");
+        drop(b);
     }
 
     /// O par de um daemon remoto nunca entrega pid: nem o do `spawn`, nem o

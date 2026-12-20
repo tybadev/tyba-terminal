@@ -1784,6 +1784,7 @@ print("[notification:%d]" % code)
                             label: "editor-daqui".into(),
                             active: true,
                             panes: vec![self.local.to_string(), self.caller.to_string()],
+                            titled: false,
                         },
                         TabEntry {
                             id: "t2".into(),
@@ -1792,6 +1793,7 @@ print("[notification:%d]" % code)
                             label: "logs".into(),
                             active: false,
                             panes: vec![self.sibling.to_string(), self.other.to_string()],
+                            titled: false,
                         },
                     ],
                     panes: vec![

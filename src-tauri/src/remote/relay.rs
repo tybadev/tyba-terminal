@@ -485,6 +485,7 @@ mod tests {
                         label: "local".into(),
                         active: true,
                         panes: vec![OTHER.into()],
+                        titled: false,
                     }],
                     panes: vec![pane(OTHER, "t-local", "other-host", 1)],
                     ..Default::default()
@@ -502,6 +503,7 @@ mod tests {
                             label: "local-editor".into(),
                             active: true,
                             panes: vec![LOCAL.into(), CALLER.into()],
+                            titled: false,
                         },
                         TabEntry {
                             id: "t-mine".into(),
@@ -510,6 +512,7 @@ mod tests {
                             label: "logs".into(),
                             active: false,
                             panes: vec![SIBLING.into()],
+                            titled: false,
                         },
                     ],
                     panes: vec![
