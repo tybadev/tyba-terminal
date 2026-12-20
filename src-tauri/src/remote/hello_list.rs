@@ -1019,6 +1019,7 @@ while True:
                     rows: 24,
                     meta: Some(Opaque(format!("TYBA_PANE_TOKEN={token}"))),
                     sweep: Sweep::Never,
+                    relay: false,
                 }),
             )
             .unwrap();

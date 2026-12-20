@@ -35,6 +35,8 @@ const INHERITED_SESSION_MARKERS: &[&str] = &[
     "TYBA_HOOK_SOCKET",
     "TYBA_JAILED",
     "TYBA_SHIM",
+    // O token da CLI remota de uma sessão de fora (só o daemon o põe).
+    "TYBA_RELAY_TOKEN",
     // Shell de nó Terminal do Orbit: herdado, todo pane deste TYBA
     // instalaria a função `codex` (fatia 4).
     "TYBA_ORBIT_TERMINAL",
@@ -70,6 +72,7 @@ mod tests {
             "CLAUDECODE",
             "TYBA_HOSTED",
             "TYBA_ORBIT_TERMINAL",
+            "TYBA_RELAY_TOKEN",
         ] {
             assert!(is_inherited_session_marker(key), "{key}");
         }

@@ -472,6 +472,7 @@ mod tests {
                         | "TYBA_PANE"
                         | "TYBA_SESSION"
                         | "TYBA_REAL_CLAUDE"
+                        | "TYBA_RELAY_TOKEN"
                         | "TYBA_SPAWN_TESTE_VAZAMENTO"
                 ),
                 "{k} não pode ir ao servidor"

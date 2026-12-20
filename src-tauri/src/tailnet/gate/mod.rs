@@ -1077,6 +1077,8 @@ impl Gate {
             meta: None,
             sweep: Sweep::Never,
             label: s.label.clone(),
+            // CLI remota fechada no portão por ora (fatia 7 a abre).
+            relay: false,
         })
     }
 }
