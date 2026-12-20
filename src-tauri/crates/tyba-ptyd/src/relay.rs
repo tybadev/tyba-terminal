@@ -33,12 +33,12 @@ pub const RELAY_DEADLINE: Duration = Duration::from_secs(30);
 const CLI_DEADLINE: Duration = Duration::from_secs(35);
 
 /// Sem token ou sem socket no env: a sessão nasceu sem relay.
-pub const NOT_LINKED: &str = "esta sessão não está ligada a um TYBA (reabra)";
+pub const NOT_LINKED: &str = "this session is not linked to a TYBA (reopen it)";
 /// O daemon fechou sem responder: anterior à CLI remota.
 pub const UNSUPPORTED: &str =
-    "o daemon desta sessão não aceita a CLI remota (versão anterior; reabra a sessão)";
+    "this session's daemon is too old for the remote CLI (reopen the session)";
 /// O `argv` não cabe no cabeçalho do `Relay`.
-pub const TOO_BIG: &str = "comando grande demais para a CLI remota";
+pub const TOO_BIG: &str = "command too large for the remote CLI";
 /// Código de saída de toda recusa (sem ligação, sem TYBA, ocupado).
 pub const EXIT_UNLINKED: i32 = 4;
 
@@ -103,7 +103,7 @@ pub fn run_cli(
         .map(|a| a.to_str().map(str::to_string))
         .collect::<Option<Vec<String>>>()
     else {
-        let _ = writeln!(stderr, "tyba: argumento que não é UTF-8");
+        let _ = writeln!(stderr, "tyba: argument is not valid UTF-8");
         return 2;
     };
     if let Err(e) = check_relay_argv(&argv) {
@@ -164,11 +164,11 @@ enum Asked {
 fn ask(socket: &Path, token: String, argv: Vec<String>) -> Result<Frame<Reply>, Asked> {
     let failed = |e: String| Asked::Failed(e);
     if !socket.is_absolute() {
-        return Err(failed("socket sem caminho absoluto".into()));
+        return Err(failed("socket path is not absolute".into()));
     }
     let dir = socket
         .parent()
-        .ok_or_else(|| failed("socket sem pasta".into()))?;
+        .ok_or_else(|| failed("socket has no parent directory".into()))?;
     crate::private_dir::check_private_dir(dir).map_err(|e| failed(e.to_string()))?;
     let mut stream =
         std::os::unix::net::UnixStream::connect(socket).map_err(|e| failed(e.to_string()))?;
@@ -176,7 +176,7 @@ fn ask(socket: &Path, token: String, argv: Vec<String>) -> Result<Frame<Reply>, 
     if !crate::peercred::peer_cred(&stream)
         .is_some_and(|cred| crate::peercred::is_trusted_peer(&cred, own))
     {
-        return Err(failed("o socket não é do mesmo usuário".into()));
+        return Err(failed("socket is owned by another user".into()));
     }
     stream
         .set_write_timeout(Some(CLI_DEADLINE))

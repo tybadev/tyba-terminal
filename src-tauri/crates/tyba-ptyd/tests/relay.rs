@@ -258,7 +258,7 @@ fn a_wrong_token_is_refused() {
     write_frame(&mut stream, &Frame::new(relay.clone())).unwrap();
     let reply = read_frame::<Reply>(&mut stream).unwrap().unwrap().header;
     assert!(
-        matches!(&reply, Reply::Error { message, .. } if message.contains("reabra")),
+        matches!(&reply, Reply::Error { message, .. } if message.contains("reopen it")),
         "{reply:?}"
     );
     let mut app = Conn::open(&d.socket);
