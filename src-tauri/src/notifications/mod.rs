@@ -530,8 +530,11 @@ impl Notifications {
     }
 
     /// Grava respeitando o teto da sessão. Tudo menos pedido de aprovação.
+    /// O pane guardado para o "Desfazer" (fechado, parado) não avisa nada.
     fn insert_capped(&self, entry: &NotificationEntry) -> bool {
-        self.admit(entry.session_id, entry.at_ms) && self.insert(entry)
+        !crate::parked::holds(entry.session_id)
+            && self.admit(entry.session_id, entry.at_ms)
+            && self.insert(entry)
     }
 
     fn insert(&self, entry: &NotificationEntry) -> bool {

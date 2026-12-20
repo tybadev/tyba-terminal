@@ -117,6 +117,8 @@ No pane disappears: the proportion is clamped between **10% and 90%**. You can't
 
 Closing the last pane closes the tab along with it. The neighboring panes rearrange to take up the space.
 
+On macOS and Linux, closed it by mistake? The **Pane closed** (or **Tab closed**) toast offers **Undo** for 60 seconds: the pane comes back in the same place, with the same process. While it waits the process is stopped; once the time is up, it is ended. This applies to local panes; a pane on a remote host closes as always.
+
 ## The layout is remembered
 
 The pane tree, the proportions and the active pane are saved on every change. Close and reopen TYBA and the layout comes back.

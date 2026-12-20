@@ -4,7 +4,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tyba_registry::{Layout, Registry, RegistryError};
+use tyba_registry::{Hole, Layout, Registry, RegistryError};
 use uuid::Uuid;
 
 use crate::session::store::Store;
@@ -2383,6 +2383,39 @@ impl LayoutManager {
                 Ok(bound)
             },
         )
+    }
+
+    /// [`Self::close_pane`] que guarda o lugar para o "Desfazer".
+    pub fn park_pane(&self, pane: PaneId) -> Result<(Vec<SessionId>, Hole), LayoutError> {
+        self.mutate_as(
+            |_| Some(tyba_registry::Change::ClosePane { pane }),
+            |layout, _| {
+                let out = layout.take_pane(pane)?;
+                drop_stale_diff_views(layout);
+                Ok(out)
+            },
+        )
+    }
+
+    /// [`Self::close_tab`] que guarda o lugar para o "Desfazer".
+    pub fn park_tab(&self, tab: TabId) -> Result<(Vec<SessionId>, Hole), LayoutError> {
+        self.mutate_as(
+            |_| Some(tyba_registry::Change::CloseTab { tab }),
+            |layout, _| {
+                let out = layout.take_tab(tab)?;
+                drop_stale_diff_views(layout);
+                Ok(out)
+            },
+        )
+    }
+
+    /// O "Desfazer": recoloca o pane ou a aba ([`Layout::put_back`]).
+    pub fn put_back(&self, hole: Hole) -> Result<(), LayoutError> {
+        self.mutate(|layout, _| {
+            layout.put_back(hole)?;
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
     }
 
     pub fn focus_pane(&self, pane: PaneId) -> Result<(), LayoutError> {
