@@ -166,6 +166,22 @@ echo "tyba: @NAME@ nao encontrado no PATH" >&2
 exit 127
 "#;
 
+/// O `tyba` da pasta do agente (CLI remota, fatia 5): passa ao
+/// `tyba-ptyd _cli`, que pergunta ao TYBA que mostra esta sessão. FECHADO:
+/// sem o binário, falha. Cair no `PATH` é o bug que isto corrige — o `tyba`
+/// de outra pasta é o TYBA desta máquina (o servidor), não o que mostra a
+/// sessão, e um agente ali agiria nele achando que age aqui.
+const TYBA_SHIM: &str = r#"#!/bin/sh
+# `tyba` do TYBA no servidor: a CLI remota, pelo `tyba-ptyd _cli`. Nunca o
+# `tyba` de outra pasta do PATH: aquele e o TYBA desta maquina, nao o que
+# mostra esta sessao.
+if [ -n "${TYBA_BIN:-}" ] && [ -x "$TYBA_BIN" ]; then
+  exec "$TYBA_BIN" _cli -- "$@"
+fi
+echo "tyba: this session is not linked to a TYBA (reopen it)" >&2
+exit 4
+"#;
+
 /// Um conjunto de scripts numa pasta endereçada pelo conteúdo,
 /// `<kind>-<id>`: a de hooks deste build ([`HookSet::current`]), a do
 /// agente ([`HookSet::agent`]) e, nos testes, a de outro build.
@@ -188,13 +204,16 @@ impl HookSet {
     }
 
     /// A pasta do agente (o `TYBA_WRAPPER_DIR` da sessão remota): os shims
-    /// `claude` e `codex`.
+    /// `claude` e `codex` e o `tyba` da CLI remota ([`TYBA_SHIM`]). Mudar
+    /// um deles muda o id da pasta: o host instalado antes cai no
+    /// `AgentNotReady` do link e no consentimento/instalação de sempre.
     pub fn agent() -> Self {
         Self {
             kind: "agent",
             files: vec![
                 ("claude", agent_shim("claude", "_jail")),
                 ("codex", agent_shim("codex", "_codex")),
+                ("tyba", TYBA_SHIM.to_string()),
             ],
         }
     }
@@ -1181,8 +1200,8 @@ mod tests {
     fn shims_do_agente_so_passam_ao_tyba_ptyd() {
         let agent = HookSet::agent();
         let names: Vec<_> = agent.files().iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["claude", "codex"]);
-        for ((name, body), mode) in agent.files().iter().zip(["_jail", "_codex"]) {
+        assert_eq!(names, ["claude", "codex", "tyba"]);
+        for ((name, body), mode) in agent.files().iter().zip(["_jail", "_codex", "_cli"]) {
             assert!(body.starts_with("#!/bin/sh\n"), "{name}");
             assert!(
                 body.contains(&format!("  exec \"$TYBA_BIN\" {mode} -- \"$@\"\n")),
@@ -1207,6 +1226,68 @@ mod tests {
             &format!(".{}.{}.tmp", HookSet::current().dir_name(), "b".repeat(32)),
             &agent.dir_name()
         ));
+    }
+
+    /// CLI remota (fatia 5), com `sh` de verdade: o `tyba` da pasta do
+    /// agente passa ao `tyba-ptyd _cli`; sem o binário (vazio, inexistente
+    /// ou não executável) FALHA com 4 — nunca o `tyba` de outra pasta do
+    /// `PATH`, que é o TYBA do servidor.
+    #[test]
+    fn o_shim_tyba_falha_fechado() {
+        let root = tempfile::tempdir().unwrap();
+        let own = root.path().join("agent");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let exe = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            chmod(p, 0o700);
+        };
+        let shim = HookSet::agent()
+            .files()
+            .iter()
+            .find(|(n, _)| *n == "tyba")
+            .map(|(_, b)| b.clone())
+            .expect("o shim tyba");
+        exe(&own.join("tyba"), &shim);
+        exe(&other.join("tyba"), "#!/bin/sh\necho \"OUTRO-TYBA $*\"\n");
+        let bin = root.path().join("tyba-ptyd");
+        exe(&bin, "#!/bin/sh\necho \"PTYD $*\"\n");
+        let not_exec = root.path().join("nao-executavel");
+        std::fs::write(&not_exec, "#!/bin/sh\necho NUNCA\n").unwrap();
+        chmod(&not_exec, 0o600);
+        let path = format!("{}:{}:/usr/bin:/bin", own.display(), other.display());
+        let run = |tyba_bin: Option<&Path>| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(own.join("tyba"))
+                .args(["pane", "a b"])
+                .env_clear()
+                .env("PATH", &path);
+            if let Some(b) = tyba_bin {
+                cmd.env("TYBA_BIN", b);
+            }
+            let out = cmd.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (code, out, _) = run(Some(&bin));
+        assert_eq!((code, out.as_str()), (Some(0), "PTYD _cli -- pane a b\n"));
+        let missing = root.path().join("sumiu");
+        let empty = Path::new("");
+        for tyba_bin in [
+            None,
+            Some(empty),
+            Some(missing.as_path()),
+            Some(not_exec.as_path()),
+        ] {
+            let (code, out, err) = run(tyba_bin);
+            assert_eq!(code, Some(4), "{tyba_bin:?}");
+            assert!(out.is_empty(), "caiu no PATH: {out}");
+            assert!(err.contains("not linked to a TYBA"), "{err}");
+        }
     }
 
     /// Falha aberta, com `sh` de verdade: o binário presente recebe o modo e
@@ -1365,7 +1446,10 @@ mod tests {
             assert_eq!(&std::fs::read_to_string(&p).unwrap(), body);
             assert_eq!(mode(&p), SEALED, "{name}");
         }
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            agent.files().len()
+        );
         assert!(matches!(host.locate_hooks(), HooksLocated::Ready { .. }));
         assert!(matches!(locate_guard(&host), HooksLocated::Ready { .. }));
         assert!(

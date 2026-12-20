@@ -2048,6 +2048,7 @@ while True:
                 ("TYBA_REMOTO_TESTE".into(), "1".into()),
             ],
             cwd: Some("/".into()),
+            relay: false,
         }
     }
 

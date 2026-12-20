@@ -196,6 +196,9 @@ pub struct RemoteSpawn {
     pub cwd: Option<String>,
     /// O nome da aba, gravado lá para a lista de outro TYBA (decisão 13).
     pub label: Option<String>,
+    /// CLI remota (v9 + relay): o daemon de lá põe `TYBA_RELAY_TOKEN` no
+    /// env do processo, e o `tyba` dele pergunta a este app.
+    pub relay: bool,
 }
 
 /// O par que o `PtyPool` recebe, igual ao do spawn enjaulado.
@@ -336,12 +339,92 @@ pub struct DaemonClient {
     /// Quem recebe o estado do agente (`Reply::Agent`) dos PTYs deste
     /// daemon remoto (SSH fase 2, bloco 7). Lido em cada `attach`.
     agent_sink: Mutex<Option<AgentSink>>,
+    /// Quem responde à CLI remota (`Reply::RelayAsk`) dos PTYs deste daemon
+    /// (fatia 5). Com ele, o `attach` vai com `relay: true`.
+    relay_sink: Mutex<Option<RelaySink>>,
+    /// Os `rid` em aberto e a conexão de dados por onde cada um volta.
+    relay_pending: RelayPending,
 }
 
 /// Recebe o `Reply::Agent` de um PTY: o id dele, o evento e se é o estado
 /// guardado entregue no `attach` (`replay`). Roda na thread de leitura do
 /// PTY: quem recebe não pode demorar.
 pub type AgentSink = Arc<dyn Fn(Uuid, super::protocol::AgentEvent, bool) + Send + Sync>;
+
+/// Um pedido do `tyba` de dentro do PTY `id` (CLI remota). O `argv` é do
+/// remoto (qualquer descendente do PTY): fora do `Debug`, nunca em log.
+pub struct RelayAsk {
+    /// O PTY, atestado pelo daemon (o dono do token), nunca o que o remoto
+    /// escreve.
+    pub id: Uuid,
+    pub rid: String,
+    pub argv: Vec<String>,
+}
+
+impl std::fmt::Debug for RelayAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayAsk")
+            .field("id", &self.id)
+            .field("args", &self.argv.len())
+            .finish()
+    }
+}
+
+/// Recebe cada [`RelayAsk`] na thread de dados do PTY: NÃO pode bloquear
+/// (a saída da aba para atrás dele). A resposta sai por
+/// [`DaemonClient::relay_reply`].
+pub type RelaySink = Arc<dyn Fn(RelayAsk) + Send + Sync>;
+
+/// Quantos `rid` em aberto o cliente guarda. O daemon já limita (4 em voo
+/// por PTY, 32 no daemon); passou disso, o pedido é largado e vence no
+/// prazo de lá.
+const MAX_RELAY_PENDING: usize = 64;
+/// Quanto um `rid` vale aqui: o prazo do daemon (30 s) e folga.
+const RELAY_PENDING_TTL: Duration = Duration::from_secs(40);
+/// O `seq` do `Detach` na conexão de dados (o `attach` é o 1). Os
+/// `RelayReply` vão com `seq` daqui para cima: o `Ok` deles não é o fim.
+const DETACH_SEQ: u64 = 2;
+/// Escrever a resposta (até 4 MiB) pela conexão de dados.
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A conexão de dados de um PTY, vista de fora da thread dela.
+type DataConn = Weak<Mutex<UnixStream>>;
+
+/// rid → (conexão de dados do PTY que o recebeu, quando).
+#[derive(Clone, Default)]
+struct RelayPending(Arc<Mutex<HashMap<String, (DataConn, Instant)>>>);
+
+impl RelayPending {
+    /// Guarda o `rid`; `false` com a lista cheia mesmo depois de tirar os
+    /// vencidos e os de conexão que já fechou.
+    fn insert(&self, rid: String, data: DataConn, now: Instant) -> bool {
+        let mut pending = self.0.lock();
+        if pending.len() >= MAX_RELAY_PENDING {
+            pending.retain(|_, (d, at)| {
+                d.strong_count() > 0 && now.duration_since(*at) < RELAY_PENDING_TTL
+            });
+        }
+        if pending.len() >= MAX_RELAY_PENDING || pending.contains_key(&rid) {
+            return false;
+        }
+        pending.insert(rid, (data, now));
+        true
+    }
+
+    fn take(&self, rid: &str) -> Option<Arc<Mutex<UnixStream>>> {
+        let (data, at) = self.0.lock().remove(rid)?;
+        (at.elapsed() < RELAY_PENDING_TTL)
+            .then(|| data.upgrade())
+            .flatten()
+    }
+}
+
+/// O que o `attach` precisa para responder à CLI remota.
+#[derive(Clone)]
+struct RelayHook {
+    sink: RelaySink,
+    pending: RelayPending,
+}
 
 impl std::fmt::Debug for DaemonClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -370,7 +453,7 @@ fn seq_of(reply: &Reply) -> Option<u64> {
         | Reply::Exit { .. }
         | Reply::Agent { .. }
         | Reply::RegistryUpdated { .. }
-        // CLI remota: o cliente ainda não se liga com relay (fatia 5).
+        // CLI remota: vem na conexão de dados, nunca na de controle.
         | Reply::RelayAsk { .. }
         | Reply::Relayed { .. } => None,
     }
@@ -637,6 +720,7 @@ fn attach(
     connector: &Connector,
     id: Uuid,
     agent_sink: Option<AgentSink>,
+    relay: Option<RelayHook>,
 ) -> Result<Attachment, String> {
     let (mut out, mut input, _, keep) = open(connector, None)?;
     // A decodificação lê bytes do host: o erro dela também é redigido.
@@ -646,7 +730,7 @@ fn attach(
         &Frame::new(Request::Attach {
             seq: 1,
             id,
-            relay: false,
+            relay: relay.is_some(),
         }),
     )
     .map_err(failed)?;
@@ -711,6 +795,7 @@ fn attach(
     std::thread::Builder::new()
         .name(format!("tyba-daemon-pty-{id}"))
         .spawn(move || {
+            let data_out = Arc::downgrade(&out);
             let _out = out;
             let _keep = keep;
             while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
@@ -734,8 +819,29 @@ fn attach(
                         break;
                     }
                     // O `Detach` foi atendido: nada mais vem, e o processo
-                    // continua vivo — a fila fecha sem `Exit`.
-                    Reply::Ok { .. } => return,
+                    // continua vivo — a fila fecha sem `Exit`. O `Ok` de um
+                    // `RelayReply` (outro `seq`) não é o fim.
+                    Reply::Ok { seq } if seq == DETACH_SEQ => return,
+                    // CLI remota (fatia 5): o `tyba` deste PTY pediu. Só o
+                    // deste PTY, só a quem se ligou com relay; a resposta
+                    // sai por outra thread (`relay_reply`), nunca daqui.
+                    Reply::RelayAsk {
+                        id: from,
+                        rid,
+                        argv,
+                    } => {
+                        // O daemon de lá já confere os tetos do `argv`; um
+                        // daemon remoto adulterado não passa deles aqui.
+                        let fits = super::protocol::check_relay_argv(&argv).is_ok();
+                        if let (true, true, Some(relay)) = (from == id, fits, relay.as_ref()) {
+                            if relay
+                                .pending
+                                .insert(rid.clone(), data_out.clone(), Instant::now())
+                            {
+                                (relay.sink)(RelayAsk { id, rid, argv });
+                            }
+                        }
+                    }
                     // O estado do agente remoto (v8, SSH fase 2 bloco 7):
                     // só o deste PTY, a quem o ouve. Nunca entra na saída.
                     Reply::Agent {
@@ -846,6 +952,8 @@ impl DaemonClient {
             reopening: Mutex::new(()),
             me: me.clone(),
             agent_sink: Mutex::new(None),
+            relay_sink: Mutex::new(None),
+            relay_pending: RelayPending::default(),
         }))
     }
 
@@ -856,6 +964,58 @@ impl DaemonClient {
         if self.is_remote() {
             *self.agent_sink.lock() = Some(sink);
         }
+    }
+
+    /// Liga quem responde à CLI remota dos PTYs deste daemon (fatia 5): os
+    /// `attach` daqui em diante vão com `relay: true`. Só no SSH: o daemon
+    /// local não tem CLI remota, e o portão do tailnet ainda fecha o relay
+    /// (fatia 7).
+    pub fn set_relay_sink(&self, sink: RelaySink) {
+        if self.is_remote() && !self.is_tailnet() {
+            *self.relay_sink.lock() = Some(sink);
+        }
+    }
+
+    /// O que o `attach` leva para responder à CLI remota, se houver quem
+    /// responda.
+    fn relay_hook(&self) -> Option<RelayHook> {
+        let sink = self.relay_sink.lock().clone()?;
+        Some(RelayHook {
+            sink,
+            pending: self.relay_pending.clone(),
+        })
+    }
+
+    /// A resposta a um [`RelayAsk`], pela conexão de dados que o recebeu
+    /// (o daemon só aceita o `rid` nela, uma vez). O stdout vai no corpo.
+    /// Os tetos são os do protocolo: quem chama corta antes.
+    pub fn relay_reply(
+        &self,
+        rid: &str,
+        code: i32,
+        stdout: Vec<u8>,
+        stderr: String,
+    ) -> Result<(), String> {
+        super::protocol::check_relay_output(&stdout, &stderr)?;
+        let data = self
+            .relay_pending
+            .take(rid)
+            .ok_or("o pedido não está mais em aberto")?;
+        static SEQ: AtomicU64 = AtomicU64::new(DETACH_SEQ + 1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed).max(DETACH_SEQ + 1);
+        let frame = Frame::with_body(
+            Request::RelayReply {
+                seq,
+                rid: rid.to_string(),
+                code,
+                stderr,
+            },
+            stdout,
+        );
+        let mut data = data.lock();
+        data.set_write_timeout(Some(RELAY_WRITE_TIMEOUT))
+            .map_err(|e| e.to_string())?;
+        write_frame(&mut *data, &frame).map_err(|e| e.to_string())
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1229,7 +1389,7 @@ impl DaemonClient {
             .get_env(PANE_TOKEN_ENV)
             .and_then(|t| t.to_str())
             .map(|t| Opaque(t.to_string()));
-        self.spawn_request(id, argv, env, cwd, meta, size, sweep, label)
+        self.spawn_request(id, argv, env, cwd, meta, size, sweep, label, false)
     }
 
     /// Sobe um processo no daemon REMOTO. Só vai o que está em `remote`:
@@ -1260,8 +1420,9 @@ impl DaemonClient {
             env,
             cwd,
             label,
+            relay,
         } = remote;
-        self.spawn_request(id, argv, env, cwd, None, size, sweep, label)
+        self.spawn_request(id, argv, env, cwd, None, size, sweep, label, relay)
     }
 
     /// Sessão nova no aparelho do outro lado do tailnet (T6): só o id, o
@@ -1288,6 +1449,7 @@ impl DaemonClient {
             size,
             Sweep::Never,
             label,
+            false,
         )
     }
 
@@ -1303,6 +1465,7 @@ impl DaemonClient {
         size: PtySize,
         sweep: Sweep,
         label: Option<String>,
+        relay: bool,
     ) -> Result<PtyPair, Failure> {
         // Cada PTY abre uma conexão de dados: cliente aposentado não sobe nada.
         if self.state.lock().retired() {
@@ -1320,7 +1483,7 @@ impl DaemonClient {
                 meta,
                 sweep,
                 label: crate::daemon::protocol::clean_label(label),
-                relay: false,
+                relay,
             },
             Vec::new(),
             self.spawn_timeout,
@@ -1338,7 +1501,7 @@ impl DaemonClient {
 
         // Nasceu: daqui em diante, falhar é matar — e nunca subir de novo.
         let sink = self.agent_sink.lock().clone();
-        let attachment = attach(&self.connector, id, sink).map_err(|e| {
+        let attachment = attach(&self.connector, id, sink, self.relay_hook()).map_err(|e| {
             let _ = self.kill(id);
             Failure::Uncertain(format!("attach: {e}"))
         })?;
@@ -1403,7 +1566,7 @@ impl DaemonClient {
             return Err(RETIRED.into());
         }
         let sink = self.agent_sink.lock().clone();
-        let attachment = attach(&self.connector, info.id, sink)?;
+        let attachment = attach(&self.connector, info.id, sink, self.relay_hook())?;
         let (ring, seen, lost) = (attachment.ring, attachment.seen, attachment.lost);
         let size = PtySize {
             rows: info.rows,
@@ -1852,7 +2015,7 @@ impl DaemonMaster {
     /// a conexão fecha com o app, e o daemon conta como visto o que mandou.
     pub fn detach(&self, processed: Option<u64>, by: Instant) -> Result<(), String> {
         let request = Frame::new(Request::Detach {
-            seq: 2,
+            seq: DETACH_SEQ,
             id: self.id,
             processed,
         });
@@ -2664,6 +2827,49 @@ mod tests {
         pair_dial_with(answers, Duration::ZERO)
     }
 
+    /// Fatia 5: só o conector SSH (ponte ou forward) liga a CLI remota; o
+    /// daemon local não tem, e o portão do tailnet ainda fecha o relay.
+    #[test]
+    fn only_an_ssh_connector_takes_a_relay_sink() {
+        let sink: RelaySink = Arc::new(|_| {});
+        let (dial, _spawns, _dropped) = pair_dial(true);
+        let ssh = DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT).unwrap();
+        assert!(ssh.relay_hook().is_none(), "sem sink, attach sem relay");
+        ssh.set_relay_sink(Arc::clone(&sink));
+        assert!(ssh.relay_hook().is_some());
+        let (dial, _spawns, _dropped) = pair_dial(true);
+        let tailnet = DaemonClient::connect_via(Connector::Tailnet(dial), SPAWN_TIMEOUT).unwrap();
+        tailnet.set_relay_sink(Arc::clone(&sink));
+        assert!(tailnet.relay_hook().is_none());
+        // Um `rid` que não está em aberto não sai.
+        assert!(ssh.relay_reply("00", 0, Vec::new(), String::new()).is_err());
+    }
+
+    /// O `rid` em aberto: uso único, com teto, e o de conexão que fechou
+    /// não responde.
+    #[test]
+    fn relay_pending_is_single_use_and_capped() {
+        let pending = RelayPending::default();
+        let (a, _b) = UnixStream::pair().unwrap();
+        let data = Arc::new(Mutex::new(a));
+        let now = Instant::now();
+        assert!(pending.insert("r1".into(), Arc::downgrade(&data), now));
+        assert!(
+            !pending.insert("r1".into(), Arc::downgrade(&data), now),
+            "repetido"
+        );
+        assert!(pending.take("r1").is_some());
+        assert!(pending.take("r1").is_none(), "uso único");
+        for i in 0..MAX_RELAY_PENDING {
+            assert!(pending.insert(format!("k{i}"), Arc::downgrade(&data), now));
+        }
+        assert!(!pending.insert("cheio".into(), Arc::downgrade(&data), now));
+        // A conexão fechou: os dela saem da lista e não respondem.
+        drop(data);
+        assert!(pending.insert("depois".into(), Weak::new(), now));
+        assert!(pending.take("k0").is_none());
+    }
+
     /// O par de um daemon remoto nunca entrega pid: nem o do `spawn`, nem o
     /// grupo em primeiro plano (que nem é perguntado). Do lado de lá chega
     /// só o que o `RemoteSpawn` disse: nem o env, nem a pasta, nem o token
@@ -2690,6 +2896,7 @@ mod tests {
             argv: vec!["/bin/sh".into(), "-l".into()],
             env: vec![("HOME".into(), "/home/remoto".into())],
             cwd: None,
+            relay: false,
         };
         let (master, child) = client
             .spawn_remote(Uuid::new_v4(), remote, PtySize::default(), Sweep::Never)

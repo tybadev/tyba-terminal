@@ -81,8 +81,23 @@ pub fn filter_listing(listing: &Listing, on_host: impl Fn(&str) -> bool) -> List
             if ws.panes.is_empty() {
                 return None;
             }
+            let removed = |id: &str| listing_label(listing, id);
             ws.tabs.retain_mut(|tab| {
-                tab.panes.retain(|p| on_host(p));
+                let before = std::mem::take(&mut tab.panes);
+                let (kept, gone): (Vec<String>, Vec<String>) =
+                    before.into_iter().partition(|p| on_host(p));
+                tab.panes = kept;
+                // Aba sem título leva o nome do primeiro pane: numa aba
+                // mista, pode ser o de um pane daqui. Vira o do primeiro
+                // pane que o host enxerga.
+                if gone
+                    .iter()
+                    .any(|p| removed(p).is_some_and(|l| l == tab.label))
+                {
+                    if let Some(first) = tab.panes.first().and_then(|p| removed(p)) {
+                        tab.label = first;
+                    }
+                }
                 !tab.panes.is_empty()
             });
             for (i, tab) in ws.tabs.iter_mut().enumerate() {
@@ -114,6 +129,39 @@ pub fn filter_listing(listing: &Listing, on_host: impl Fn(&str) -> bool) -> List
         tab.short_id = short;
     }
     Listing { workspaces }
+}
+
+/// O nome do pane `id` na lista inteira.
+fn listing_label(listing: &Listing, id: &str) -> Option<String> {
+    listing
+        .workspaces
+        .iter()
+        .flat_map(|w| &w.panes)
+        .find(|p| p.id == id)
+        .map(|p| p.label.clone())
+}
+
+/// O `whoami` que o app calculou na lista INTEIRA, refeito sobre a que o
+/// host enxerga (`visible`, do [`filter_listing`]): a posição da aba e os
+/// ids curtos contariam quantas abas e sessões daqui existem. Pane fora da
+/// lista visível sai sem lugar nenhum na tela.
+pub fn scope_whoami(mut result: WhoamiResult, visible: &Listing) -> WhoamiResult {
+    let placed = visible
+        .workspaces
+        .iter()
+        .find_map(|w| w.panes.iter().find(|p| p.id == result.pane).map(|p| (w, p)));
+    let tab = placed.and_then(|(w, p)| w.tabs.iter().find(|t| t.id == p.tab));
+    result.workspace = placed.map(|(w, _)| w.label.clone());
+    result.session_id = placed.map(|(w, _)| w.id.clone());
+    result.session_short_id = placed.map(|(w, _)| w.short_id.clone());
+    result.session_label = placed.map(|(w, _)| w.label.clone());
+    result.tab_id = tab.map(|t| t.id.clone());
+    result.tab_position = tab.map(|t| t.position);
+    result.tab_label = tab.map(|t| t.label.clone());
+    if placed.is_none() {
+        result.label = None;
+    }
+    result
 }
 
 /// Os comandos que nunca atravessam (fora `-S` e `skill install`, que o
@@ -580,6 +628,73 @@ mod tests {
                 .target
                 .as_deref(),
             Some(MINE)
+        );
+    }
+
+    /// A aba mista sem título leva o nome do primeiro pane (o daqui): no
+    /// que o host enxerga, vira o do primeiro pane dele.
+    #[test]
+    fn a_mixed_tab_never_shows_the_local_panes_name() {
+        let mut full = listing();
+        full.workspaces[0].tabs[0].label = "editor".into();
+        let filtered = filter_listing(&full, mine);
+        let tab = &filtered.workspaces[0].tabs[0];
+        assert_eq!(tab.panes, [MINE.to_string()]);
+        assert_eq!(tab.label, "server");
+        // Título próprio (diferente de todo pane daqui) fica.
+        let mut titled = listing();
+        titled.workspaces[0].tabs[0].label = "deploy".into();
+        assert_eq!(
+            filter_listing(&titled, mine).workspaces[0].tabs[0].label,
+            "deploy"
+        );
+    }
+
+    /// Pendente do #709: o `whoami` do app vem da lista inteira; refeito
+    /// sobre a visível, não conta abas nem sessões daqui.
+    #[test]
+    fn scoped_whoami_does_not_leak_the_full_listing() {
+        let full = listing();
+        // A sessão "local" (só daqui) vem antes: na lista inteira a sessão
+        // "work" seria a 2ª, e a aba t-mine a 2ª.
+        let mut full_first = full.clone();
+        full_first.workspaces.rotate_right(1);
+        let from_app = WhoamiResult {
+            pane: MINE2.into(),
+            session: MINE2.into(),
+            exists: true,
+            workspace: Some("work".into()),
+            session_id: Some(full.workspaces[0].id.clone()),
+            session_short_id: Some("LEAK-SHORT".into()),
+            session_label: Some("work".into()),
+            tab_id: Some("t-mine".into()),
+            tab_position: Some(7),
+            tab_label: Some("LEAK-LABEL".into()),
+            label: Some("logs".into()),
+            cwd: Some("/srv".into()),
+        };
+        let visible = filter_listing(&full_first, mine);
+        let scoped = scope_whoami(from_app.clone(), &visible);
+        let ws = &visible.workspaces[0];
+        assert_eq!(
+            scoped.session_short_id.as_deref(),
+            Some(ws.short_id.as_str())
+        );
+        assert_eq!(scoped.tab_position, Some(2));
+        assert_eq!(scoped.tab_label.as_deref(), Some("t-mine"));
+        assert_eq!(scoped.label.as_deref(), Some("logs"));
+        assert_eq!(scoped.cwd.as_deref(), Some("/srv"));
+        // Pane que o host não enxerga: sem lugar nenhum.
+        let gone = scope_whoami(
+            WhoamiResult {
+                pane: LOCAL.into(),
+                ..from_app
+            },
+            &visible,
+        );
+        assert_eq!(
+            (gone.session_id, gone.tab_position, gone.label),
+            (None, None, None)
         );
     }
 
