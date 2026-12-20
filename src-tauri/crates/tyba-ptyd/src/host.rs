@@ -62,6 +62,11 @@ pub const RELAY_OLD_VIEWER: &str =
 pub const RELAY_UNKNOWN: &str = "esta sessão não está ligada a um TYBA (reabra)";
 pub const RELAY_TIMEOUT: &str = "o TYBA não respondeu a tempo";
 pub const RELAY_GONE: &str = "o TYBA que mostrava esta sessão se desligou";
+pub const RELAY_ENDED: &str = "a sessão terminou";
+/// De quanto em quanto o `Relay` em espera confere se o `_cli` ainda está
+/// lá e se o PTY ainda vive: um `_cli` morto (Ctrl-C, `timeout`) ou um PTY
+/// que saiu soltam a vaga em voo em vez de segurá-la até o prazo.
+const RELAY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Quem recebe a saída: a fila de saída de uma conexão, com teto em quadros
 /// (cheia, `send` espera e `try_send` devolve `Full`) e em bytes à espera
@@ -543,6 +548,7 @@ impl Host {
     pub fn kill(&self, id: Uuid) -> Result<(), String> {
         let pty = self.ptys.lock().remove(&id).ok_or_else(|| not_found(id))?;
         kill_tree(&pty);
+        self.fail_relays_with(RELAY_ENDED, |p| p.pty == id);
         Ok(())
     }
 
@@ -552,6 +558,7 @@ impl Host {
         for pty in all {
             kill_tree(&pty);
         }
+        self.fail_relays_with(RELAY_ENDED, |_| true);
     }
 
     pub fn list(&self) -> Vec<PtyInfo> {
@@ -727,6 +734,10 @@ impl Host {
     /// Falha na hora os `RelayAsk` em voo que `which` escolhe (o app que
     /// os recebeu se desligou).
     fn fail_relays(&self, which: impl Fn(&PendingRelay) -> bool) {
+        self.fail_relays_with(RELAY_GONE, which);
+    }
+
+    fn fail_relays_with(&self, message: &str, which: impl Fn(&PendingRelay) -> bool) {
         let mut relays = self.relays.lock();
         let gone: Vec<String> = relays
             .iter()
@@ -735,7 +746,7 @@ impl Host {
             .collect();
         for rid in gone {
             if let Some(p) = relays.remove(&rid) {
-                let _ = p.done.try_send(Err(RELAY_GONE.into()));
+                let _ = p.done.try_send(Err(message.into()));
             }
         }
     }
@@ -757,14 +768,23 @@ impl Host {
     /// Um `Relay` do `tyba` dentro de um PTY (`peer`: o pid do kernel).
     /// Pergunta ao app que se ligou por último com `relay` e espera a
     /// resposta até [`crate::relay::RELAY_DEADLINE`]. `Err` é a mensagem
-    /// para o `_cli` (nunca com o token nem o `argv`).
+    /// para o `_cli` (nunca com o token nem o `argv`). `caller_alive`: o
+    /// `_cli` ainda espera (o socket dele não fechou); conferido a cada
+    /// [`RELAY_POLL`], com o PTY vivo, para soltar a vaga em voo cedo.
     pub fn relay(
         &self,
         peer: Option<u32>,
         token: &str,
         argv: Vec<String>,
+        caller_alive: &dyn Fn() -> bool,
     ) -> Result<RelayAnswer, String> {
-        self.relay_within(peer, token, argv, crate::relay::RELAY_DEADLINE)
+        self.relay_within(
+            peer,
+            token,
+            argv,
+            crate::relay::RELAY_DEADLINE,
+            caller_alive,
+        )
     }
 
     fn relay_within(
@@ -773,6 +793,7 @@ impl Host {
         token: &str,
         argv: Vec<String>,
         deadline: std::time::Duration,
+        caller_alive: &dyn Fn() -> bool,
     ) -> Result<RelayAnswer, String> {
         crate::protocol::check_relay_argv(&argv)?;
         let (id, pty) = self.relay_owner(token).ok_or(RELAY_UNKNOWN)?;
@@ -852,13 +873,33 @@ impl Host {
                 .into());
             }
         }
-        match wait.recv_timeout(deadline) {
-            Ok(result) => result,
-            Err(_) => {
-                self.relays.lock().remove(&rid);
-                Err(RELAY_TIMEOUT.into())
-            }
+        let until = std::time::Instant::now() + deadline;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let ended = match wait.recv_timeout(left.min(RELAY_POLL)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => RELAY_GONE,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if left.is_zero() => RELAY_TIMEOUT,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if pty.output.lock().exited.is_some() {
+                        RELAY_ENDED
+                    } else if !caller_alive() {
+                        // Ninguém lê a resposta: só solta a vaga.
+                        RELAY_GONE
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            self.relays.lock().remove(&rid);
+            // Uma resposta que chegou junto com a decisão vale.
+            return wait.try_recv().unwrap_or_else(|_| Err(ended.into()));
         }
+    }
+
+    /// `Relay` em voo agora (para os testes e o diagnóstico).
+    pub fn relays_in_flight(&self) -> usize {
+        self.relays.lock().len()
     }
 
     /// A resposta do app (`RelayReply`) na conexão `conn`: só o `rid` que
@@ -1771,6 +1812,102 @@ mod tests {
             agents_in(&queue, id, std::time::Duration::from_millis(200)),
             vec![("n1".to_string(), true), ("n2".to_string(), false)]
         );
+        host.kill(id).unwrap();
+    }
+
+    /// Um PTY com relay rodando `script`, um app ligado com relay e um
+    /// `Relay` em voo (numa thread, com `alive` dizendo se o `_cli` vive):
+    /// devolve o host, o id e o fim do pedido.
+    fn pending_relay(
+        script: &str,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        Arc<Host>,
+        Uuid,
+        Queue,
+        std::thread::JoinHandle<Result<RelayAnswer, String>>,
+    ) {
+        let host = Arc::new(Host::new());
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+            relay: true,
+        })
+        .unwrap();
+        let pty = host.get(id).unwrap();
+        let token = crate::relay::hex(&pty.relay.as_ref().unwrap().token);
+        // O próprio líder: no Linux, a árvore dele é a do PTY.
+        let peer = pty.pid;
+        let (outbox, queue) = channel(64);
+        host.attach_relay(id, 1, 1, &outbox).unwrap();
+        let asking = Arc::clone(&host);
+        let waiting = std::thread::spawn(move || {
+            let alive = move || alive.load(Ordering::SeqCst);
+            asking.relay_within(
+                peer,
+                &token,
+                vec!["pane".into()],
+                std::time::Duration::from_secs(30),
+                &alive,
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match queue.recv_timeout(left).expect("RelayAsk").header {
+                Reply::RelayAsk { .. } => break,
+                _ => continue,
+            }
+        }
+        assert_eq!(host.relays_in_flight(), 1);
+        std::mem::forget(outbox);
+        (host, id, queue, waiting)
+    }
+
+    /// Termina em bem menos que o prazo de 30 s, sem vaga presa.
+    fn ends_fast(
+        host: &Host,
+        waiting: std::thread::JoinHandle<Result<RelayAnswer, String>>,
+    ) -> String {
+        let started = std::time::Instant::now();
+        let result = waiting.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(host.relays_in_flight(), 0, "a vaga foi solta");
+        result.unwrap_err()
+    }
+
+    /// L2: o PTY morto com um `Relay` em voo solta a vaga na hora.
+    #[test]
+    fn killing_the_pty_frees_its_relay_slot() {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (host, id, _queue, waiting) = pending_relay("sleep 30", alive);
+        host.kill(id).unwrap();
+        assert_eq!(ends_fast(&host, waiting), RELAY_ENDED);
+    }
+
+    /// L2: o PTY que sai sozinho também.
+    #[test]
+    fn a_pty_that_exits_frees_its_relay_slot() {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (host, _id, _queue, waiting) = pending_relay("sleep 1", alive);
+        assert_eq!(ends_fast(&host, waiting), RELAY_ENDED);
+    }
+
+    /// L2: o `_cli` que morre (Ctrl-C, `timeout`) solta a vaga.
+    #[test]
+    fn a_caller_that_hangs_up_frees_its_relay_slot() {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (host, id, _queue, waiting) = pending_relay("sleep 30", Arc::clone(&alive));
+        alive.store(false, Ordering::SeqCst);
+        assert_eq!(ends_fast(&host, waiting), RELAY_GONE);
         host.kill(id).unwrap();
     }
 

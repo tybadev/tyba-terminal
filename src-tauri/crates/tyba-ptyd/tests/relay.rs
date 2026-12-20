@@ -450,3 +450,45 @@ fn first_frame_caps_hold_per_request() {
         "Relay de 10 KiB"
     );
 }
+
+/// L2: `_cli` mortos (Ctrl-C, `timeout`) não seguram as 4 vagas em voo do
+/// PTY por 30 s: o daemon vê o socket deles fechar e solta; o próximo
+/// `tyba` chega ao app.
+#[test]
+fn dead_clis_free_their_in_flight_slots() {
+    let d = Daemon::start();
+    let mut owner = Conn::open(&d.socket);
+    let id = Uuid::new_v4();
+    let script = r#"
+        "$TYBA_BIN" _cli a 2>/dev/null & p1=$!
+        "$TYBA_BIN" _cli b 2>/dev/null & p2=$!
+        "$TYBA_BIN" _cli c 2>/dev/null & p3=$!
+        "$TYBA_BIN" _cli d 2>/dev/null & p4=$!
+        while [ ! -e "$OUT/go" ]; do sleep 0.05; done
+        kill $p1 $p2 $p3 $p4
+        wait
+        sleep 0.5
+        "$TYBA_BIN" _cli e 2>"$OUT/err5"; echo $? >"$OUT/rc5"
+        sleep 30
+    "#;
+    let mut viewer = Conn::open(&d.socket);
+    owner.spawn(&d, id, script, true, &[]);
+    viewer.attach(id, true);
+    for _ in 0..4 {
+        viewer.ask(Duration::from_secs(10)).expect("um dos 4");
+    }
+    std::fs::write(d.file("go"), "").unwrap();
+    let (_, rid, argv) = viewer
+        .ask(Duration::from_secs(10))
+        .expect("o 5º chega: as vagas foram soltas");
+    assert_eq!(argv, ["e"]);
+    let seq = viewer.seq();
+    viewer.send(Request::RelayReply {
+        seq,
+        rid,
+        code: 0,
+        stderr: String::new(),
+    });
+    assert_eq!(wait_file(&d, "rc5", Duration::from_secs(10)), "0");
+    owner.send(Request::Kill { seq: 99, id });
+}

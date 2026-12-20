@@ -11,8 +11,18 @@ use std::time::Duration;
 
 use crate::protocol::{
     check_relay_argv, read_frame_within, write_frame, Frame, RelayToken, Reply, Request,
-    MAX_RELAY_STDERR_BYTES, MAX_RELAY_STDOUT_BYTES, PROTOCOL_VERSION,
+    MAX_RELAY_HEADER_BYTES, MAX_RELAY_STDERR_BYTES, MAX_RELAY_STDOUT_BYTES, PROTOCOL_VERSION,
 };
+
+/// O tamanho do cabeçalho do `Relay` com este `argv` e um token válido.
+fn relay_header_len(argv: &[String]) -> usize {
+    let request = Request::Relay {
+        v: PROTOCOL_VERSION,
+        token: RelayToken("0".repeat(TOKEN_BYTES * 2)),
+        argv: argv.to_vec(),
+    };
+    serde_json::to_vec(&request).map_or(usize::MAX, |h| h.len())
+}
 
 /// A variável com o token, no env do filho de um `Spawn { relay: true }`.
 pub const TOKEN_ENV: &str = "TYBA_RELAY_TOKEN";
@@ -27,6 +37,8 @@ pub const NOT_LINKED: &str = "esta sessão não está ligada a um TYBA (reabra)"
 /// O daemon fechou sem responder: anterior à CLI remota.
 pub const UNSUPPORTED: &str =
     "o daemon desta sessão não aceita a CLI remota (versão anterior; reabra a sessão)";
+/// O `argv` não cabe no cabeçalho do `Relay`.
+pub const TOO_BIG: &str = "comando grande demais para a CLI remota";
 /// Código de saída de toda recusa (sem ligação, sem TYBA, ocupado).
 pub const EXIT_UNLINKED: i32 = 4;
 
@@ -96,6 +108,13 @@ pub fn run_cli(
     };
     if let Err(e) = check_relay_argv(&argv) {
         let _ = writeln!(stderr, "tyba: {e}");
+        return 2;
+    }
+    // O daemon lê o `Relay` com teto de cabeçalho e fecha sem responder
+    // acima dele: conferir antes, com um token do tamanho certo, para não
+    // confundir com um daemon antigo.
+    if relay_header_len(&argv) > MAX_RELAY_HEADER_BYTES as usize {
+        let _ = writeln!(stderr, "tyba: {TOO_BIG}");
         return 2;
     }
     let present = |k: &str| env(k).filter(|v| !v.is_empty());
@@ -240,6 +259,20 @@ mod tests {
             assert_eq!(code, EXIT_UNLINKED, "{env:?}");
             assert!(err.contains(NOT_LINKED), "{err}");
         }
+    }
+
+    /// Dentro dos tetos por argumento, mas acima do cabeçalho de 16 KiB:
+    /// sai 2 com a mensagem própria, sem conectar (sem env: não é o 4).
+    #[test]
+    fn an_argv_above_the_header_cap_is_refused_with_its_own_message() {
+        let arg = "x".repeat(crate::protocol::MAX_RELAY_ARG_BYTES);
+        let (code, err) = run(&["--", "send", &arg, &arg], &[]);
+        assert_eq!(code, 2);
+        assert!(err.contains(TOO_BIG), "{err}");
+        assert!(!err.contains(UNSUPPORTED));
+        let fits = "x".repeat(7 * 1024);
+        let (code, _) = run(&["--", "send", &fits, &fits], &[]);
+        assert_eq!(code, EXIT_UNLINKED, "cabe: segue até faltar o env");
     }
 
     #[test]

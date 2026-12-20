@@ -266,7 +266,9 @@ impl Server {
             })) if v == PROTOCOL_VERSION => {
                 // O pid é o do kernel no `connect`; o PTY sai do token.
                 let peer = crate::peercred::peer_cred(input.get_ref()).map(|cred| cred.pid);
-                let frame = match self.host.relay(peer, &token.0, argv) {
+                let caller = input.get_ref();
+                let alive = || !hung_up(caller);
+                let frame = match self.host.relay(peer, &token.0, argv, &alive) {
                     Ok(RelayAnswer {
                         code,
                         stderr,
@@ -496,6 +498,36 @@ fn readable(listener: &UnixListener, wait: Duration) -> bool {
     let ms = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
     // SAFETY: um `pollfd` válido, do listener vivo durante a chamada.
     unsafe { libc::poll(&mut fd, 1, ms) > 0 }
+}
+
+/// O outro lado fechou (ou o socket deu erro): `poll` sem esperar e, se há
+/// o que ler, uma espiada de um byte — 0 é o fim do fluxo. Byte de verdade
+/// (quem manda mais que o `Relay`) não conta como queda.
+fn hung_up(stream: &UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: um `pollfd` válido, do socket vivo durante a chamada.
+    if unsafe { libc::poll(&mut fd, 1, 0) } <= 0 {
+        return false;
+    }
+    if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    let mut byte = 0u8;
+    // SAFETY: um byte de buffer válido; `MSG_PEEK` não consome.
+    let n = unsafe {
+        libc::recv(
+            fd.fd,
+            &mut byte as *mut u8 as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n == 0
 }
 
 fn trusted(stream: &UnixStream) -> bool {
