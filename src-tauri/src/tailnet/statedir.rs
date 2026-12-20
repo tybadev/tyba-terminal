@@ -194,7 +194,14 @@ fn walk_in(
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut fd = rfs::open(base, flags, Mode::empty()).map_err(|_| "state_base".to_string())?;
     let st = rfs::fstat(&fd).map_err(|_| "state_base".to_string())?;
-    check_base(st.st_uid, st.st_mode as u32, me)?;
+    // O grupo privado só é lido se a base tem escrita de grupo (a pasta de
+    // dados com umask `0002`, padrão do Debian/Ubuntu/Pop!_OS).
+    let private_gid = if st.st_mode as u32 & 0o020 != 0 {
+        super::helper::private_group(me)
+    } else {
+        None
+    };
+    check_base(st.st_uid, st.st_gid, st.st_mode as u32, me, private_gid)?;
     let mut id = (0, 0);
     for &c in components {
         if create {
@@ -214,8 +221,18 @@ fn walk_in(
     Ok((fd, id))
 }
 
-fn check_base(uid: u32, mode: u32, me: u32) -> Result<(), String> {
-    if uid != me || mode & 0o022 != 0 {
+/// A base (a pasta de dados do app): minha, sem escrita de outros, e
+/// escrita de grupo só no meu grupo privado — a mesma regra do auxiliar
+/// ([`super::helper`]). Com umask `0002` ela nasce 775 e o grupo é só meu.
+fn check_base(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    me: u32,
+    private_gid: Option<u32>,
+) -> Result<(), String> {
+    let group_ok = mode & 0o020 == 0 || private_gid == Some(gid);
+    if uid != me || mode & 0o002 != 0 || !group_ok {
         return Err("state_base".into());
     }
     Ok(())
@@ -357,15 +374,40 @@ mod tests {
         assert_eq!(prepare(b.path()).unwrap_err(), "state_base");
     }
 
+    /// A pasta de dados com umask `0002` (Ubuntu, Pop!_OS): 775 no grupo
+    /// privado do usuário sobe o nó. Sem grupo privado (macOS, `staff`), a
+    /// mesma base é recusada.
+    #[test]
+    fn a_group_writable_base_in_my_private_group_is_accepted() {
+        let b = base();
+        std::fs::set_permissions(b.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let me = unsafe { libc::geteuid() };
+        let gid = std::fs::metadata(b.path()).map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.gid()
+        });
+        match super::super::helper::private_group(me) {
+            Some(private) if gid.as_ref().ok() == Some(&private) => {
+                assert!(prepare(b.path()).is_ok());
+            }
+            _ => assert_eq!(prepare(b.path()).unwrap_err(), "state_base"),
+        }
+    }
+
     #[test]
     fn owner_must_be_me() {
         assert!(check_component(1000, 0o40700, 1000).is_ok());
         assert!(check_component(1001, 0o40700, 1000).is_err());
         assert!(check_component(1000, 0o40750, 1000).is_err());
         assert!(check_component(1000, 0o41700, 1000).is_err());
-        assert!(check_base(1000, 0o40755, 1000).is_ok());
-        assert!(check_base(0, 0o40755, 1000).is_err());
-        assert!(check_base(1000, 0o40775, 1000).is_err());
+        assert!(check_base(1000, 1000, 0o40755, 1000, None).is_ok());
+        assert!(check_base(0, 0, 0o40755, 1000, None).is_err());
+        // Escrita de grupo: só no grupo privado (umask 0002 do Ubuntu).
+        assert!(check_base(1000, 1000, 0o40775, 1000, None).is_err());
+        assert!(check_base(1000, 1000, 0o40775, 1000, Some(1000)).is_ok());
+        assert!(check_base(1000, 27, 0o40775, 1000, Some(1000)).is_err());
+        // Escrita de outros, nunca.
+        assert!(check_base(1000, 1000, 0o40777, 1000, Some(1000)).is_err());
     }
 
     #[test]

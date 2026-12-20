@@ -177,7 +177,7 @@ impl Me {
 /// O gid primário de `uid` se for o grupo privado dele: mesmo nome do
 /// usuário e nenhum membro listado. Qualquer falha de leitura é `None` (o
 /// lado seguro: escrita de grupo recusa).
-fn private_group(uid: u32) -> Option<u32> {
+pub(super) fn private_group(uid: u32) -> Option<u32> {
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut pbuf = vec![0 as libc::c_char; 16 * 1024];
     let mut found: *mut libc::passwd = std::ptr::null_mut();
