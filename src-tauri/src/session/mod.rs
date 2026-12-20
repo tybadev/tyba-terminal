@@ -5627,6 +5627,71 @@ sh -c 'claude via-script'
         }
     }
 
+    /// Com GLOB_SUBST no rc do dono, a pasta do wrapper segue literal ao
+    /// voltar para a frente: uma pasta com `*` no nome não leva junto as
+    /// outras pastas do PATH que o padrão casaria (revisão do ede81d94).
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_dir_is_literal_even_with_glob_subst() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::process::Command::new("zsh")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let exe = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let wrapper = tmp.path().join("w*");
+        std::fs::create_dir(&wrapper).unwrap();
+        for name in ["claude", "tyba"] {
+            exe(&wrapper.join(name), "#!/bin/sh\necho WRAPPER\n");
+        }
+        let other = tmp.path().join("wother");
+        std::fs::create_dir(&other).unwrap();
+        exe(&other.join("other-tool"), "#!/bin/sh\necho OTHER\n");
+        // Fixture sintética: o rc do "dono" liga GLOB_SUBST.
+        std::fs::write(home.join(".zshrc"), "setopt GLOB_SUBST\n").unwrap();
+        let zdot = tmp.path().join("zdot");
+        create_private_dir(&zdot).unwrap();
+        write_zsh_integration_in(&zdot).unwrap();
+        let mut child = std::process::Command::new("zsh")
+            .args(["-l", "-i"])
+            .env_clear()
+            .env("PATH", format!("/usr/bin:/bin:{}", other.display()))
+            .env("HOME", &home)
+            .env("TERM", "dumb")
+            .env("TYBA_BIN", "/bin/sh")
+            .env("TYBA_WRAPPER_DIR", &wrapper)
+            .env("ZDOTDIR", &zdot)
+            .env("TYBA_USER_ZDOTDIR", &home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                // O gancho chamado à mão (o primeiro precmd, sem fingir um TTY).
+                .write_all(b"echo \"[[$+functions[__tyba_wrapper_first]]]\"\n__tyba_wrapper_first\necho \"<<$(tyba)|$(other-tool)>>\"\nexit\n")
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("[[1]]"), "o gancho existe: {text:?}");
+        assert!(text.contains("<<WRAPPER|OTHER>>"), "{text:?}");
+    }
+
     /// Roda o wrapper direto, com `PATH`/env controlados.
     #[cfg(unix)]
     fn run_wrapper(

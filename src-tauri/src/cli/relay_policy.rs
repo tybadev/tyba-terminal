@@ -77,6 +77,8 @@ pub fn filter_listing(listing: &Listing, on_host: impl Fn(&str) -> bool) -> List
         .iter()
         .filter_map(|ws| {
             let mut ws = ws.clone();
+            // O foco é o que o dono olha daqui: nunca atravessa.
+            ws.active = false;
             ws.panes.retain(|p| on_host(&p.id));
             if ws.panes.is_empty() {
                 return None;
@@ -87,6 +89,7 @@ pub fn filter_listing(listing: &Listing, on_host: impl Fn(&str) -> bool) -> List
                 let (kept, gone): (Vec<String>, Vec<String>) =
                     before.into_iter().partition(|p| on_host(p));
                 tab.panes = kept;
+                tab.active = false;
                 // Aba sem título leva o nome do primeiro pane: numa aba
                 // mista, pode ser o de um pane daqui. Vira o do primeiro
                 // pane que o host enxerga.
@@ -170,6 +173,15 @@ fn never(op: &str) -> bool {
     matches!(op, "hosts" | "events")
 }
 
+/// O que um pedido remoto nunca faz aqui, em modo nenhum, conferido de novo
+/// no despacho (defesa em profundidade): `-S`, `hosts`, `events` e `rename`
+/// (revisão do ede81d94: conferir o nome sobre a lista inteira vira oráculo
+/// de ids daqui, e um rótulo tomado pelo remoto desviaria um `tyba send
+/// <rótulo>` local para o pane dele).
+pub fn never_dispatched(request: &ControlRequest) -> bool {
+    request.server.is_some() || matches!(request.op.as_str(), "hosts" | "events" | "rename")
+}
+
 /// Decide o pedido remoto já preparado ([`super::prepare`]). `listing` é a
 /// lista INTEIRA daqui; `on_host` diz se um pane é do host de quem chama.
 pub fn decide(
@@ -246,46 +258,6 @@ fn scoped(invocation: &Invocation, listing: &Listing, on_host: impl Fn(&str) -> 
                     Decision::Dispatch(Box::new(allowed))
                 }
                 Err(response) => Decision::from_error(response),
-            }
-        }
-        "rename" => {
-            if let Some(target) = request.target.as_deref() {
-                return match resolve_pane(&visible, request, target) {
-                    Ok(id) => {
-                        pin_target(&mut allowed.request, id);
-                        Decision::Dispatch(Box::new(allowed))
-                    }
-                    Err(response) => Decision::from_error(response),
-                };
-            }
-            match pin_scope(&visible, &mut allowed.request) {
-                Ok(()) => {}
-                Err(response) => return Decision::from_error(response),
-            }
-            // A aba (ou a sessão) só se TODOS os panes dela, na lista
-            // inteira, forem do host: o nome também é dos panes daqui.
-            let panes: Vec<&str> = match (&allowed.request.tab, &allowed.request.session) {
-                (Some(tab), _) => listing
-                    .workspaces
-                    .iter()
-                    .flat_map(|w| &w.tabs)
-                    .filter(|t| &t.id == tab)
-                    .flat_map(|t| t.panes.iter().map(String::as_str))
-                    .collect(),
-                (None, Some(session)) => listing
-                    .workspaces
-                    .iter()
-                    .filter(|w| &w.id == session)
-                    .flat_map(|w| w.panes.iter().map(|p| p.id.as_str()))
-                    .collect(),
-                (None, None) => Vec::new(),
-            };
-            if !panes.is_empty() && panes.iter().all(|p| on_host(p)) {
-                Decision::Dispatch(Box::new(allowed))
-            } else {
-                Decision::refuse(
-                    "this tab or session also holds panes from other machines; rename it in TYBA",
-                )
             }
         }
         "new-tab" => match pin_scope(&visible, &mut allowed.request) {
@@ -446,6 +418,19 @@ mod tests {
         assert!(ws.tabs.iter().all(|t| !t.short_id.is_empty()));
     }
 
+    /// O foco daqui (sessão e aba ativas) nunca aparece na lista remota.
+    #[test]
+    fn filter_listing_never_shows_the_focus() {
+        let mut full = listing();
+        full.workspaces[0].active = true;
+        full.workspaces[0].tabs[0].active = true;
+        full.workspaces[0].tabs[1].active = true;
+        let filtered = filter_listing(&full, mine);
+        let ws = &filtered.workspaces[0];
+        assert!(!ws.active);
+        assert!(ws.tabs.iter().all(|t| !t.active));
+    }
+
     #[test]
     fn filter_listing_with_nothing_of_the_host_is_empty() {
         let filtered = filter_listing(&listing(), |_| false);
@@ -479,7 +464,9 @@ mod tests {
             ("whoami", true, true),
             ("split 1", true, true),
             ("new-tab", true, true),
-            ("rename 1 x", true, true),
+            ("rename 1 x", true, false),
+            ("rename -t t-mine x", true, false),
+            ("rename -s work x", true, false),
             ("send 1 hello", true, true),
             ("run -- make", true, false),
             ("focus 1", true, false),
@@ -518,6 +505,26 @@ mod tests {
                 let decision = decide_line(line, mode);
                 assert!(is_refused(&decision), "{line} {mode:?}: {decision:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_dispatch_backstop_refuses_what_never_crosses() {
+        let request = |line: &str| match prepare(&args(line), &PaneCtx::default()) {
+            Prepared::Request(invocation) => invocation.request,
+            other => panic!("{line}: {other:?}"),
+        };
+        for line in [
+            "rename 1 x",
+            "rename -t t x",
+            "hosts",
+            "events",
+            "pane ls -S box",
+        ] {
+            assert!(never_dispatched(&request(line)), "{line}");
+        }
+        for line in ["ls", "split 1", "new-tab", "send 1 hi", "capture 1"] {
+            assert!(!never_dispatched(&request(line)), "{line}");
         }
     }
 
@@ -698,29 +705,29 @@ mod tests {
         );
     }
 
+    /// `rename` não atravessa (revisão do ede81d94): conferir o nome sobre a
+    /// lista inteira vira oráculo de ids daqui, e um rótulo tomado pelo
+    /// remoto desviaria um `tyba send <rótulo>` local para o pane dele.
     #[test]
-    fn rename_of_a_tab_or_session_needs_every_pane_on_the_host() {
-        let request = dispatched(decide_line("rename -t t-mine x", RelayMode::Scoped));
-        assert_eq!(request.tab.as_deref(), Some("t-mine"));
-        assert!(is_refused(&decide_line(
-            "rename -t t-mixed x",
-            RelayMode::Scoped
-        )));
-        assert!(is_refused(&decide_line(
+    fn rename_never_crosses_in_scoped_mode() {
+        for line in [
+            "rename server x",
+            "rename 1 x",
+            "rename -t t-mine x",
+            "rename -t t-other x",
             "rename -s work x",
-            RelayMode::Scoped
-        )));
-        // Aba e sessão alheias: o mesmo erro de alvo de uma que não existe.
-        let foreign = decide_line("rename -t t-other x", RelayMode::Scoped);
-        assert!(matches!(
-            foreign,
-            Decision::Refuse {
-                code: EXIT_TARGET,
-                ..
-            }
-        ));
-        let request = dispatched(decide_line("rename server x", RelayMode::Scoped));
-        assert_eq!(request.target.as_deref(), Some(MINE));
+            "rename -s nowhere x",
+        ] {
+            let decision = decide_line(line, RelayMode::Scoped);
+            assert_eq!(
+                decision,
+                Decision::Refuse {
+                    code: EXIT_FAILURE,
+                    message: "`tyba rename` is not available from a remote session".into(),
+                },
+                "{line}"
+            );
+        }
     }
 
     #[test]

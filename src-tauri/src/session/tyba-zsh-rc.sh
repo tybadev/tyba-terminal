@@ -294,11 +294,11 @@ if [ -n "${TYBA_BIN:-}" ] && [ "${TYBA_AGENT_SHIM:-1}" = "1" ]; then
         # No shell de login o .zlogin do dono roda DEPOIS deste rc: um PATH
         # que ele ponha na frente (`~/.local/bin`, com outro `tyba` ou
         # `claude`) esconderia o wrapper. No primeiro prompt a pasta volta
-        # para a frente, uma vez (`path` e o PATH como array; sem GLOB_SUBST
-        # o padrao e literal). Shell aninhado que ja herdou a pasta no PATH
-        # fica como esta.
+        # para a frente, uma vez (`path` e o PATH como array; o `(b)` escapa
+        # a pasta, que segue literal mesmo com GLOB_SUBST). Shell aninhado
+        # que ja herdou a pasta no PATH fica como esta.
         __tyba_wrapper_first() {
-          path=("$TYBA_WRAPPER_DIR" "${(@)path:#$TYBA_WRAPPER_DIR}")
+          path=("$TYBA_WRAPPER_DIR" "${(@)path:#${(b)TYBA_WRAPPER_DIR}}")
           add-zsh-hook -d precmd __tyba_wrapper_first
           unfunction __tyba_wrapper_first 2>/dev/null
           return 0

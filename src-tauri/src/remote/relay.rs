@@ -7,7 +7,8 @@
 //! texto injetado num prompt). Então, nesta ordem e sem exceção:
 //!
 //! 1. O pedido sai da thread de dados na hora: um worker por pedido, no
-//!    máximo [`MAX_WORKERS_PER_HOST`] por host; acima disso, "ocupado".
+//!    máximo [`MAX_WORKERS_PER_HOST`] por host; acima disso, "ocupado" (com
+//!    teto próprio, [`MAX_BUSY_REPLIES_PER_HOST`]; acima dele, largado).
 //! 2. Só vale se a sessão `id` (a do token, atestada pelo daemon) é
 //!    `Remote` DESTE host. Senão é largado sem resposta ([`accepts`]).
 //! 3. O pane de quem chama é esse `id`, nunca algo do `argv`.
@@ -49,6 +50,28 @@ const DISPATCH_DEADLINE: Duration = Duration::from_secs(27);
 /// pela rede, e um laço no remoto não enche a tela daqui.
 pub const MAX_OPENS: usize = 5;
 pub const OPENS_WINDOW: Duration = Duration::from_secs(30);
+
+/// Sessões vivas de um host acima das quais o `split`/`new-tab` remoto é
+/// recusado (revisão do ede81d94, B2): a janela de [`MAX_OPENS`] limita o
+/// ritmo, isto limita o total.
+pub const MAX_LIVE_SESSIONS_PER_HOST: usize = 16;
+
+/// Cabe mais uma sessão do host `host_id`? Conta as vivas (nem saídas, nem
+/// falhas) dele em `sessions`.
+pub fn room_for_another(sessions: &[Session], host_id: &str) -> bool {
+    sessions
+        .iter()
+        .filter(|s| accepts(Some(&s.kind), host_id))
+        .filter(|s| {
+            !matches!(
+                s.status,
+                crate::session::SessionStatus::Exited { .. }
+                    | crate::session::SessionStatus::Failed { .. }
+            )
+        })
+        .count()
+        < MAX_LIVE_SESSIONS_PER_HOST
+}
 
 /// O que o relay precisa do app. O de produção é o `AppState` com o
 /// `control_dispatch` (`lib.rs`); o teste põe um falso.
@@ -141,13 +164,27 @@ pub fn answer(
             }
             // `new-tab` sem `-s`: a sessão da tela de quem chama, nunca a
             // que estiver em foco aqui.
+            // Sem quem chama na tela, recusa: cair na sessão ativa poria o
+            // pane numa sessão daqui (revisão do ede81d94, B4).
             if request.op == "new-tab" && request.session.is_none() {
                 let caller = caller.to_string();
-                request.session = listing
+                let Some(ws) = listing
                     .workspaces
                     .iter()
                     .find(|w| w.panes.iter().any(|p| p.id == caller))
-                    .map(|w| w.id.clone());
+                else {
+                    return (
+                        op,
+                        cli::render(
+                            &invocation,
+                            ControlResponse::error(
+                                EXIT_FAILURE,
+                                "this pane is not on screen in TYBA; use -s to pick a session",
+                            ),
+                        ),
+                    );
+                };
+                request.session = Some(ws.id.clone());
             }
             let response = dispatch(&invocation.request, Origin::Relay { host_id });
             let response = if invocation.request.op == "whoami" {
@@ -233,32 +270,49 @@ fn short_host(host_id: &str) -> String {
         .collect()
 }
 
-/// Os workers em curso por host.
-static WORKERS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+/// Vagas em curso por host: os workers ([`WORKERS`]) e as respostas de
+/// "ocupado" ([`BUSY_REPLIES`]). Nenhuma thread nasce sem vaga.
+type Gate = LazyLock<Mutex<HashMap<String, usize>>>;
 
-/// Uma vaga de worker do host; solta ao sair.
-struct Slot(String);
+/// Os workers em curso por host.
+static WORKERS: Gate = LazyLock::new(Mutex::default);
+/// As threads que respondem "ocupado", por host. Acima de
+/// [`MAX_BUSY_REPLIES_PER_HOST`], o pedido é largado sem resposta: o daemon
+/// o encerra no prazo dele (30 s).
+static BUSY_REPLIES: Gate = LazyLock::new(Mutex::default);
+pub const MAX_BUSY_REPLIES_PER_HOST: usize = 4;
+
+/// Uma vaga do host num [`Gate`]; solta ao sair.
+struct Slot(&'static Gate, String);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut workers = WORKERS.lock();
-        if let Some(n) = workers.get_mut(&self.0) {
+        let mut taken = self.0.lock();
+        if let Some(n) = taken.get_mut(&self.1) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                workers.remove(&self.0);
+                taken.remove(&self.1);
             }
         }
     }
 }
 
-fn admit(host_id: &str) -> Option<Slot> {
-    let mut workers = WORKERS.lock();
-    let n = workers.entry(host_id.to_string()).or_default();
-    if *n >= MAX_WORKERS_PER_HOST {
+fn take_slot(gate: &'static Gate, limit: usize, host_id: &str) -> Option<Slot> {
+    let mut taken = gate.lock();
+    let n = taken.entry(host_id.to_string()).or_default();
+    if *n >= limit {
         return None;
     }
     *n += 1;
-    Some(Slot(host_id.to_string()))
+    Some(Slot(gate, host_id.to_string()))
+}
+
+fn admit(host_id: &str) -> Option<Slot> {
+    take_slot(&WORKERS, MAX_WORKERS_PER_HOST, host_id)
+}
+
+fn admit_busy_reply(host_id: &str) -> Option<Slot> {
+    take_slot(&BUSY_REPLIES, MAX_BUSY_REPLIES_PER_HOST, host_id)
 }
 
 /// Janela de panes novos por host ([`MAX_OPENS`] em [`OPENS_WINDOW`]).
@@ -316,10 +370,17 @@ pub fn sink(backend: Arc<dyn Backend>, host_id: String, client: Weak<DaemonClien
     Arc::new(move |ask: RelayAsk| {
         let host = short_host(&host_id);
         let Some(slot) = admit(&host_id) else {
+            // Até o "ocupado" tem teto: um laço no remoto não cria threads
+            // sem fim aqui. Sem vaga, largado (o daemon encerra no prazo).
+            let Some(busy_slot) = admit_busy_reply(&host_id) else {
+                eprintln!("[tyba] cli remota: ocupado ({host}), pedido largado");
+                return;
+            };
             let (client, busy_host) = (client.clone(), host.clone());
             let spawned = std::thread::Builder::new()
                 .name("tyba-relay-busy".into())
                 .spawn(move || {
+                    let _slot = busy_slot;
                     reply(
                         &client,
                         &ask.rid,
@@ -605,6 +666,38 @@ mod tests {
         assert_eq!(dispatched[0].0.tab, None);
     }
 
+    /// Revisão do ede81d94 (B4): quem chama fora da tela (pane guardado,
+    /// fora do layout) não cai na sessão ativa daqui: recusa sem despachar.
+    #[test]
+    fn new_tab_with_the_caller_off_screen_is_refused() {
+        let mut full = listing();
+        for ws in &mut full.workspaces {
+            ws.panes.retain(|p| p.id != CALLER);
+            for t in &mut ws.tabs {
+                t.panes.retain(|p| p != CALLER);
+            }
+        }
+        let mut dispatched = false;
+        let (_, out) = answer(
+            &args("new-tab"),
+            CALLER.parse().unwrap(),
+            HOST,
+            &sessions(),
+            &full,
+            |_, _| {
+                dispatched = true;
+                ControlResponse::ok(serde_json::json!({}))
+            },
+        );
+        assert!(!dispatched);
+        assert_eq!(out.code, EXIT_FAILURE);
+        assert!(
+            text(&out.stderr).contains("not on screen"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+
     #[test]
     fn whoami_does_not_leak_the_full_listing() {
         let fake = Fake::default();
@@ -671,6 +764,92 @@ mod tests {
         );
         drop(slots);
         assert!(admit(host).is_some(), "as vagas voltam");
+    }
+
+    /// Revisão do ede81d94 (M2): a resposta de "ocupado" também tem teto
+    /// por host, separado dos workers.
+    #[test]
+    fn busy_replies_are_capped_per_host() {
+        let host = "relay-teste-busy";
+        let slots: Vec<_> = (0..MAX_BUSY_REPLIES_PER_HOST)
+            .map(|_| admit_busy_reply(host).expect("vaga"))
+            .collect();
+        assert!(admit_busy_reply(host).is_none(), "acima do teto: largado");
+        assert!(admit(host).is_some(), "os workers têm as vagas deles");
+        assert!(admit_busy_reply("relay-teste-busy-outro").is_some());
+        drop(slots);
+        assert!(admit_busy_reply(host).is_some(), "as vagas voltam");
+    }
+
+    /// O sink com os workers e as respostas de "ocupado" cheios larga o
+    /// pedido na hora, sem thread nova.
+    #[test]
+    fn a_full_host_drops_the_ask_without_spawning() {
+        struct Never;
+        impl Backend for Never {
+            fn snapshot(&self) -> (Vec<Session>, Listing) {
+                panic!("não chega ao app")
+            }
+            fn dispatch(
+                &self,
+                _: &ControlRequest,
+                _: Origin<'_>,
+                _: &dyn Fn() -> bool,
+            ) -> ControlResponse {
+                panic!("não chega ao app")
+            }
+        }
+        let host = "relay-teste-cheio";
+        let _workers: Vec<_> = (0..MAX_WORKERS_PER_HOST)
+            .map(|_| admit(host).unwrap())
+            .collect();
+        let _busy: Vec<_> = (0..MAX_BUSY_REPLIES_PER_HOST)
+            .map(|_| admit_busy_reply(host).unwrap())
+            .collect();
+        let sink = sink(Arc::new(Never), host.into(), Weak::new());
+        sink(RelayAsk {
+            id: Uuid::new_v4(),
+            rid: "r1".into(),
+            argv: vec!["ls".into()],
+        });
+        assert_eq!(
+            BUSY_REPLIES.lock().get(host),
+            Some(&MAX_BUSY_REPLIES_PER_HOST)
+        );
+        assert_eq!(WORKERS.lock().get(host), Some(&MAX_WORKERS_PER_HOST));
+    }
+
+    #[test]
+    fn live_sessions_are_capped_per_host() {
+        let live = |n: usize, host: &str, status: SessionStatus| -> Vec<Session> {
+            (0..n)
+                .map(|_| crate::session::tests::make(remote(host), status.clone()))
+                .collect()
+        };
+        let mut sessions = live(MAX_LIVE_SESSIONS_PER_HOST - 1, HOST, SessionStatus::Running);
+        assert!(room_for_another(&sessions, HOST));
+        sessions.extend(live(1, HOST, SessionStatus::Running));
+        assert!(!room_for_another(&sessions, HOST), "no teto");
+        assert!(
+            room_for_another(&sessions, "h2"),
+            "outro host conta à parte"
+        );
+        // As que saíram não contam; as locais e de outro host também não.
+        let mut others = live(
+            MAX_LIVE_SESSIONS_PER_HOST,
+            HOST,
+            SessionStatus::Exited { code: 0 },
+        );
+        others.extend(live(
+            MAX_LIVE_SESSIONS_PER_HOST,
+            "h2",
+            SessionStatus::Running,
+        ));
+        others.push(crate::session::tests::make(
+            SessionKind::Shell,
+            SessionStatus::Running,
+        ));
+        assert!(room_for_another(&others, HOST));
     }
 
     #[test]

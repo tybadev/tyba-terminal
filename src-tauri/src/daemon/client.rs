@@ -386,6 +386,10 @@ const RELAY_PENDING_TTL: Duration = Duration::from_secs(40);
 const DETACH_SEQ: u64 = 2;
 /// Escrever a resposta (até 4 MiB) pela conexão de dados.
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Quanto a resposta espera a vez na conexão de dados (outro escritor nela,
+/// travado num SSH lento). Passou disso, a resposta é largada: o daemon
+/// encerra o pedido no prazo dele (30 s) e o worker não fica preso.
+const RELAY_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// A conexão de dados de um PTY, vista de fora da thread dela.
 type DataConn = Weak<Mutex<UnixStream>>;
@@ -417,6 +421,23 @@ impl RelayPending {
             .then(|| data.upgrade())
             .flatten()
     }
+}
+
+/// Escreve a resposta na conexão de dados, esperando a vez no máximo
+/// `wait` (nunca um `lock` sem prazo) e a escrita no máximo
+/// [`RELAY_WRITE_TIMEOUT`]. O `rid` já saiu da lista: largada aqui, a
+/// resposta não sai mais.
+fn write_relay_frame(
+    data: &Mutex<UnixStream>,
+    frame: &Frame<Request>,
+    wait: Duration,
+) -> Result<(), String> {
+    let mut data = data
+        .try_lock_for(wait)
+        .ok_or("a conexão de dados está ocupada; resposta largada")?;
+    data.set_write_timeout(Some(RELAY_WRITE_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    write_frame(&mut *data, frame).map_err(|e| e.to_string())
 }
 
 /// O que o `attach` precisa para responder à CLI remota.
@@ -1012,10 +1033,7 @@ impl DaemonClient {
             },
             stdout,
         );
-        let mut data = data.lock();
-        data.set_write_timeout(Some(RELAY_WRITE_TIMEOUT))
-            .map_err(|e| e.to_string())?;
-        write_frame(&mut *data, &frame).map_err(|e| e.to_string())
+        write_relay_frame(&data, &frame, RELAY_LOCK_WAIT)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -2868,6 +2886,33 @@ mod tests {
         drop(data);
         assert!(pending.insert("depois".into(), Weak::new(), now));
         assert!(pending.take("k0").is_none());
+    }
+
+    /// A resposta nunca espera a conexão de dados sem prazo (revisão do
+    /// ede81d94, M2): com outro escritor preso nela, é largada no prazo.
+    #[test]
+    fn a_relay_reply_gives_up_on_a_busy_data_connection() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let data = Mutex::new(a);
+        let frame = Frame::with_body(
+            Request::RelayReply {
+                seq: DETACH_SEQ + 1,
+                rid: "r1".into(),
+                code: 0,
+                stderr: String::new(),
+            },
+            b"ok".to_vec(),
+        );
+        let held = data.lock();
+        let started = Instant::now();
+        let busy = write_relay_frame(&data, &frame, Duration::from_millis(50));
+        assert!(busy.is_err(), "{busy:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(held);
+        write_relay_frame(&data, &frame, Duration::from_millis(50)).unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut first = [0u8; 1];
+        b.read_exact(&mut first).unwrap();
     }
 
     /// O par de um daemon remoto nunca entrega pid: nem o do `spawn`, nem o

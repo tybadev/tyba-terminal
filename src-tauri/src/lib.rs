@@ -1057,12 +1057,54 @@ const CLI_RUN_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const CLI_SEND_CONFIRM_WAIT: Duration = Duration::from_secs(10);
 
-/// Um `send` por vez no app inteiro: dois em paralelo passariam ambos pelo
-/// `Idle` e o segundo Enter poderia cair num prompt de permissão aberto pelo
-/// turno do primeiro. Quem chega com outro em curso é recusado, sem fila
-/// (fila prenderia as vagas do socket).
+/// Os `send` em curso. Um por origem (o `tyba` daqui; cada host remoto) e
+/// um por pane: dois no mesmo pane passariam ambos pelo `Idle` e o segundo
+/// Enter poderia cair num prompt de permissão aberto pelo turno do
+/// primeiro. Por origem, e não um só no app, para um laço de `send` de um
+/// host remoto não travar o `tyba send` daqui (revisão do ede81d94, B6).
+/// Quem chega com a vaga tomada é recusado, sem fila (fila prenderia as
+/// vagas do socket).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-static CLI_SEND_BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CLI_SEND_BUSY: std::sync::LazyLock<SendSlots> = std::sync::LazyLock::new(SendSlots::default);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct SendSlots(parking_lot::Mutex<std::collections::HashSet<String>>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// As vagas de um `send` (a da origem e a do pane); soltas ao sair.
+struct SendSlot<'a> {
+    slots: &'a SendSlots,
+    keys: [String; 2],
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl SendSlots {
+    /// Toma as duas vagas juntas, ou nenhuma.
+    fn claim(&self, origin: cli::idempotency::Origin<'_>, pane: &str) -> Option<SendSlot<'_>> {
+        let origin = match origin {
+            cli::idempotency::Origin::Local => "origin:local".to_string(),
+            cli::idempotency::Origin::Relay { host_id } => format!("origin:relay:{host_id}"),
+        };
+        let keys = [origin, format!("pane:{pane}")];
+        let mut busy = self.0.lock();
+        if keys.iter().any(|k| busy.contains(k)) {
+            return None;
+        }
+        busy.extend(keys.iter().cloned());
+        Some(SendSlot { slots: self, keys })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for SendSlot<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.slots.0.lock();
+        for key in &self.keys {
+            busy.remove(key);
+        }
+    }
+}
 
 /// O agente tem de estar NA FRENTE do terminal: suspenso (Ctrl-Z), em
 /// segundo plano (`&`) ou atrás de outro programa, o que se escreve iria para
@@ -1181,10 +1223,8 @@ fn control_dispatch(
 ) -> cli::ControlResponse {
     use cli::idempotency::Origin;
     // Defesa em profundidade: a política já recusa, mas um pedido remoto
-    // nunca encadeia outro aparelho nem lista os daqui.
-    if matches!(origin, Origin::Relay { .. })
-        && (request.server.is_some() || matches!(request.op.as_str(), "hosts" | "events"))
-    {
+    // nunca encadeia outro aparelho, não lista os daqui nem renomeia.
+    if matches!(origin, Origin::Relay { .. }) && cli::relay_policy::never_dispatched(request) {
         return cli::ControlResponse::error(
             cli::EXIT_FAILURE,
             format!(
@@ -1218,8 +1258,9 @@ fn control_dispatch(
         return cli_rename(app, request);
     }
     if request.op == "send" {
-        return cli::idempotency::cache()
-            .run_for(origin, request, || cli_send(app, request, connected));
+        return cli::idempotency::cache().run_for(origin, request, || {
+            cli_send(app, request, connected, origin)
+        });
     }
     if request.op == "wait" {
         return cli_wait(app, request, connected);
@@ -1246,23 +1287,13 @@ fn cli_send(
     app: &AppHandle,
     request: &cli::ControlRequest,
     _connected: &dyn Fn() -> bool,
+    origin: cli::idempotency::Origin<'_>,
 ) -> cli::ControlResponse {
     use cli::{ControlResponse, EXIT_FAILURE};
 
     let text = match cli::checked_send_text(request) {
         Ok(text) => text,
         Err(response) => return response,
-    };
-    // Envenenado (um `send` anterior entrou em pânico) não é ocupado: segue.
-    let _busy = match CLI_SEND_BUSY.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return ControlResponse::error(
-                EXIT_FAILURE,
-                "another `tyba send` is in progress; try again",
-            )
-        }
     };
     let state = app.state::<AppState>();
     let pane = match cli::resolve_target(
@@ -1273,6 +1304,12 @@ fn cli_send(
     ) {
         Ok(pane) => pane,
         Err(response) => return response,
+    };
+    let Some(_busy) = CLI_SEND_BUSY.claim(origin, &pane) else {
+        return ControlResponse::error(
+            EXIT_FAILURE,
+            "another `tyba send` is in progress; try again",
+        );
     };
     let Ok(id) = pane.parse::<SessionId>() else {
         return ControlResponse::error(EXIT_FAILURE, "invalid pane");
@@ -1910,10 +1947,6 @@ fn cli_relay_open(
 ) -> cli::ControlResponse {
     use cli::{ControlResponse, EXIT_FAILURE};
 
-    enum Place {
-        Split(layout::PaneId, layout::SplitKind),
-        Tab(Option<layout::WorkspaceId>),
-    }
     let split = match request.op.as_str() {
         "split" => true,
         "new-tab" => false,
@@ -1967,7 +2000,7 @@ fn cli_relay_open(
             return missing();
         }
         match state.layout.pane_of_session(source) {
-            Some(pane) => Place::Split(pane, kind),
+            Some(pane) => layout::Placement::Split(pane, kind),
             None => {
                 return ControlResponse::error(
                     cli::EXIT_TARGET,
@@ -1981,18 +2014,31 @@ fn cli_relay_open(
             .as_deref()
             .map(str::parse::<layout::WorkspaceId>)
         {
-            None => Place::Tab(None),
-            Some(Ok(ws)) => Place::Tab(Some(ws)),
+            // A política sempre fixa a sessão de quem chama (ou a do
+            // `-s`): sem ela, a aba cairia na sessão ativa daqui.
+            None => {
+                return ControlResponse::error(
+                    EXIT_FAILURE,
+                    "this pane is not on screen in TYBA; use -s to pick a session",
+                )
+            }
+            Some(Ok(ws)) => layout::Placement::Tab(Some(ws)),
             Some(Err(_)) => return ControlResponse::error(EXIT_FAILURE, "invalid session id"),
         }
     };
+    // O total de sessões vivas do host tem teto; o ritmo, a janela abaixo.
+    if !remote::relay::room_for_another(&cli_sessions(&state), host_id) {
+        return ControlResponse::error(
+            EXIT_FAILURE,
+            "too many open panes from this machine; close some and try again",
+        );
+    }
     if !remote::relay::take_open(host_id) {
         return ControlResponse::error(
             EXIT_FAILURE,
             "too many new panes from this machine; wait a moment and try again",
         );
     }
-    let before = state.layout.focused_pane();
     // Só o código do erro volta ao remoto: o detalhe pode trazer texto
     // daqui (caminho, mensagem do ssh).
     let session = match create_host_session(app, host_id, 120, 32) {
@@ -2005,22 +2051,13 @@ fn cli_relay_open(
         }
     };
     let id = session.id;
-    let placed = match place {
-        Place::Split(origin, kind) => state.layout.split_pane(origin, kind, id).map(|_| ()),
-        Place::Tab(ws) => state.layout.create_tab(id, ws).map(|_| ()),
-    };
-    if placed.is_err() {
+    // Sem mudar a tela daqui: sessão, aba e pane em foco ficam como estavam,
+    // mesmo com o dono numa aba sem pane (diff, git, CI).
+    if state.layout.place_unfocused(id, place).is_err() {
         // O lugar sumiu entre achar e abrir: a sessão de lá não fica viva
         // fora da tela.
         dispose_shells(&state, &[id]);
         return ControlResponse::error(EXIT_FAILURE, "the place for the new pane is gone");
-    }
-    // O foco volta a quem tinha: o dono segue digitando onde estava.
-    // Melhor esforço: o pane novo já existe.
-    if let Some(back) = before {
-        if let Err(e) = state.layout.focus_pane(back) {
-            eprintln!("[tyba] cli remota: o foco não voltou ({e})");
-        }
     }
     emit_layout(app, &state);
     let pane = id.to_string();
@@ -18320,6 +18357,38 @@ mod terminal_path_external_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// Revisão do ede81d94 (B6): o `send` de um host remoto não trava o
+    /// daqui nem o de outro host; no mesmo pane, um por vez, venha de onde
+    /// vier.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn send_slots_are_per_origin_and_per_pane() {
+        use cli::idempotency::Origin;
+        let slots = SendSlots::default();
+        let h1 = Origin::Relay { host_id: "h1" };
+        let remote = slots.claim(h1, "pane-a").expect("vaga do h1");
+        assert!(slots.claim(h1, "pane-b").is_none(), "um por host");
+        let local = slots.claim(Origin::Local, "pane-b").expect("o daqui segue");
+        assert!(
+            slots
+                .claim(Origin::Relay { host_id: "h2" }, "pane-c")
+                .is_some(),
+            "outro host segue"
+        );
+        assert!(
+            slots
+                .claim(Origin::Relay { host_id: "h2" }, "pane-a")
+                .is_none(),
+            "o mesmo pane, de outra origem"
+        );
+        drop(local);
+        drop(remote);
+        assert!(
+            slots.claim(Origin::Local, "pane-a").is_some(),
+            "as vagas voltam"
+        );
+    }
     use super::*;
 
     /// O boot depois de uma queda: encerra o que a instância morta guardou,
