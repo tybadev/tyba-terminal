@@ -329,13 +329,18 @@ mod tests {
     }
 
     /// Um shell líder de sessão (como o do pane) com um job em grupo próprio
-    /// (`set -m`, como o `claude` digitado): parar pega os dois grupos,
-    /// retomar solta os dois, e o `killpg` de sempre derruba tudo depois.
+    /// (como o `claude` digitado): parar pega os dois grupos, retomar solta
+    /// os dois, e o `killpg` de sempre derruba tudo depois. O job abre o
+    /// grupo dele com `setpgrp`: o `set -m` do dash (o `/bin/sh` do Linux)
+    /// sem tty desliga o controle de jobs e deixa o job no grupo do líder.
     #[test]
     fn signal_session_stops_and_resumes_every_group_of_the_session() {
         let mut leader = unsafe {
             Command::new("/bin/sh")
-                .args(["-c", "set -m; sleep 300 & echo $!; sleep 300"])
+                .args([
+                    "-c",
+                    "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 300 & echo $!; sleep 300",
+                ])
                 .stdout(Stdio::piped())
                 .pre_exec(|| {
                     libc::setsid();
