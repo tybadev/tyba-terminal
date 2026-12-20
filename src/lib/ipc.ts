@@ -2826,6 +2826,8 @@ export const closePane = (paneId: PaneId) =>
 export interface ParkedNotice {
   id: string;
   what: "pane" | "tab";
+  /** O pane fechado, que volta com o mesmo id (fechamento de pane). */
+  pane: string | null;
   hold_ms: number;
 }
 

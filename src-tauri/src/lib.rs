@@ -9060,18 +9060,49 @@ fn tab_sessions(state: &AppState, tab: layout::TabId) -> Vec<SessionId> {
     out
 }
 
-/// O fechamento destes PTYs pode ser desfeito: todos são shell local (o
-/// agente digitado mora num). Host, SSH, contêiner e agente aberto pelo TYBA
-/// fecham como sempre.
+/// O fechamento destes PTYs pode ser desfeito: todos são shell (o agente
+/// digitado mora num) com o PTY no daemon local, que segura o processo e cuja
+/// limpeza do boot o encerra se o app cair. PTY no app (sem daemon, jaula,
+/// login, tmux), host, SSH, contêiner e agente aberto pelo TYBA fecham como
+/// sempre: no app, um processo parado sobreviveria à queda dele para sempre.
 fn parkable(state: &AppState, sessions: &[SessionId]) -> bool {
-    cfg!(unix)
-        && !sessions.is_empty()
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return !sessions.is_empty()
         && sessions.iter().all(|id| {
             state
                 .sessions
                 .get(*id)
                 .is_some_and(|s| matches!(s.kind, SessionKind::Shell))
-        })
+                && state.pty_pool.in_local_daemon(*id)
+        });
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (state, sessions);
+        false
+    }
+}
+
+/// Esta instância do app, na anotação dos guardados ([`parked::Owner`]).
+fn own_parked_owner() -> &'static parked::Owner {
+    static OWN: std::sync::LazyLock<parked::Owner> = std::sync::LazyLock::new(|| {
+        let pid = std::process::id();
+        parked::Owner {
+            pid,
+            start: crate::repo::process_start_time(pid),
+        }
+    });
+    &OWN
+}
+
+/// O dono de uma anotação ainda roda? Só o mesmo pid com o mesmo início.
+fn parked_owner_alive(owner: &parked::Owner) -> parked::Alive {
+    match owner.start {
+        None => parked::Alive::Unknown,
+        Some(start) if crate::repo::process_start_time(owner.pid) == Some(start) => {
+            parked::Alive::Yes
+        }
+        Some(_) => parked::Alive::No,
+    }
 }
 
 /// O que a máquina do desfazer ([`parked`]) pede ao app.
@@ -9097,6 +9128,15 @@ impl parked::Hands for ParkHands<'_> {
         dispose_shells(&self.0.state::<AppState>(), sessions);
     }
 
+    fn kill_now(&self, sessions: &[SessionId]) {
+        #[cfg(unix)]
+        for id in sessions {
+            self.0.state::<AppState>().pty_pool.kill_session_now(*id);
+        }
+        #[cfg(not(unix))]
+        let _ = sessions;
+    }
+
     fn put_back(&self, hole: tyba_registry::Hole) -> Result<(), String> {
         let state = self.0.state::<AppState>();
         state.layout.put_back(hole).map_err(|e| e.to_string())?;
@@ -9106,7 +9146,17 @@ impl parked::Hands for ParkHands<'_> {
 
     fn remember(&self, parked: &[SessionId]) {
         let state = self.0.state::<AppState>();
-        if let Ok(json) = serde_json::to_string(parked) {
+        // Uma linha por instância: a do TYBA Dev ao lado do build de teste
+        // (mesmo banco) fica como está.
+        let entries = state
+            .store
+            .get_setting(parked::KEY_PARKED)
+            .ok()
+            .flatten()
+            .map(|json| parked::parse_entries(&json))
+            .unwrap_or_default();
+        let entries = parked::with_own(entries, own_parked_owner(), parked);
+        if let Ok(json) = serde_json::to_string(&entries) {
             if let Err(e) = state.store.set_setting(parked::KEY_PARKED, &json) {
                 eprintln!("[tyba] desfazer: as sessões guardadas não foram anotadas ({e})");
             }
@@ -9133,32 +9183,56 @@ fn undo_close(app: AppHandle, window: tauri::Window, id: uuid::Uuid) -> Result<(
 fn spawn_parked_expiry(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        parked::expire(&parked::BOOK, &ParkHands(&app), std::time::Instant::now());
+        // Cada item já se protege (`finish`); isto mantém o relógio vivo.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parked::expire(&parked::BOOK, &ParkHands(&app), std::time::Instant::now())
+        }));
     });
 }
 
-/// O app caiu com panes guardados: o processo parado (no daemon local ele
-/// sobrevive ao app) fecha agora, como fecharia no fim do prazo.
+/// Uma instância caiu com panes guardados: o processo parado (no daemon
+/// local ele sobrevive ao app) fecha agora, como fecharia no fim do prazo.
+/// Só o que a instância morta guardou ([`parked::left_behind`]): o da outra
+/// instância aberta (TYBA Dev de uso e build de teste dividem daemon e
+/// banco) fica.
 fn end_parked_left_behind(
     store: &Store,
     sessions: &SharedSessionManager,
     pty_pool: &SharedPtyPool,
 ) {
-    let left: Vec<SessionId> = store
-        .get_setting(parked::KEY_PARKED)
-        .ok()
-        .flatten()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
-    if left.is_empty() {
-        return;
-    }
-    for id in left {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let another = daemon::previous::another_instance;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let another = || false;
+    end_parked_left_behind_with(store, parked_owner_alive, another, |id| {
         sessions.dispose(pty_pool, id);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let _ = pty_pool.kill_unclaimed(id);
+    });
+}
+
+fn end_parked_left_behind_with(
+    store: &Store,
+    alive: impl Fn(&parked::Owner) -> parked::Alive,
+    another_instance: impl FnOnce() -> bool,
+    mut end: impl FnMut(SessionId),
+) {
+    let entries = store
+        .get_setting(parked::KEY_PARKED)
+        .ok()
+        .flatten()
+        .map(|json| parked::parse_entries(&json))
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return;
     }
-    let _ = store.set_setting(parked::KEY_PARKED, "[]");
+    let (doomed, keep) = parked::left_behind(entries, alive, another_instance);
+    for id in doomed {
+        end(id);
+    }
+    if let Ok(json) = serde_json::to_string(&keep) {
+        let _ = store.set_setting(parked::KEY_PARKED, &json);
+    }
 }
 
 #[tauri::command]
@@ -16019,6 +16093,7 @@ fn ask_kill_all(app: &tauri::AppHandle) {
                         session::SessionStatus::Exited { .. }
                             | session::SessionStatus::Failed { .. }
                     ) && state.pty_pool.is_alive(s.id)
+                        && !parked::holds(s.id)
                 })
                 .collect();
             let ssh = open
@@ -16101,7 +16176,8 @@ impl KillAllCount {
             .pty_pool
             .ids()
             .into_iter()
-            .filter(|id| !ssh.contains(id))
+            // O guardado para o "Desfazer" fecha no fim do prazo dele.
+            .filter(|id| !ssh.contains(id) && !parked::holds(*id))
             .collect();
         let runs = app
             .try_state::<orbit::run::SharedRuns>()
@@ -16615,7 +16691,8 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
     let mut on_host = 0;
     for session in state.sessions.list() {
         let id = session.id;
-        if !state.pty_pool.is_alive(id) {
+        // O guardado para o "Desfazer" está parado e fecha no ⌘Q.
+        if !state.pty_pool.is_alive(id) || parked::holds(id) {
             continue;
         }
         let command_in_front = match (
@@ -17999,6 +18076,51 @@ mod terminal_path_external_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O boot depois de uma queda: encerra o que a instância morta guardou,
+    /// deixa o da viva (e a linha dela no banco), e sem saber de quem é, com
+    /// outra instância aberta, não mata nada.
+    #[test]
+    fn end_parked_left_behind_ends_only_a_dead_instance() {
+        let store = session::store::Store::open_in_memory().unwrap();
+        let owner = |pid: u32| parked::Owner {
+            pid,
+            start: Some(7),
+        };
+        let (dead, alive) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let entries = parked::with_own(Vec::new(), &owner(1), &[dead]);
+        let entries = parked::with_own(entries, &owner(2), &[alive]);
+        let unknown = uuid::Uuid::new_v4();
+        let mut all = entries.clone();
+        all.push(parked::Entry {
+            owner: None,
+            sessions: vec![unknown],
+        });
+        store
+            .set_setting(parked::KEY_PARKED, &serde_json::to_string(&all).unwrap())
+            .unwrap();
+        let liveness = |o: &parked::Owner| {
+            if o.pid == 2 {
+                parked::Alive::Yes
+            } else {
+                parked::Alive::No
+            }
+        };
+
+        let mut ended = Vec::new();
+        end_parked_left_behind_with(&store, liveness, || true, |id| ended.push(id));
+        assert_eq!(ended, [dead], "nem a viva nem a de dono desconhecido");
+        let left = parked::parse_entries(&store.get_setting(parked::KEY_PARKED).unwrap().unwrap());
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().any(|e| e.sessions == [alive]));
+
+        // Sem outra instância aberta: o de dono desconhecido também vai.
+        let mut ended = Vec::new();
+        end_parked_left_behind_with(&store, liveness, || false, |id| ended.push(id));
+        assert_eq!(ended, [unknown]);
+        let left = parked::parse_entries(&store.get_setting(parked::KEY_PARKED).unwrap().unwrap());
+        assert_eq!(left, [entries[1].clone()]);
+    }
 
     /// A tela trata o "último pane da sessão" pelo código, nunca pelo texto.
     #[test]

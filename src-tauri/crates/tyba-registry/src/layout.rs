@@ -708,8 +708,9 @@ impl Layout {
     }
 
     /// Recoloca o que [`Self::take_pane`]/[`Self::take_tab`] tirou. No mesmo
-    /// lugar quando ele ainda existe: a aba com a árvore exatamente como o
-    /// fechamento a deixou (o pane volta com os ratios de antes), ou a
+    /// lugar quando ele ainda existe: a aba com a árvore na forma que o
+    /// fechamento deixou (ratios mexidos depois não contam; o pane volta com
+    /// os ratios de antes), ou a
     /// sessão (a aba volta na posição dela). Senão, aba nova na sessão; sem
     /// a sessão, na ativa; sem sessão nenhuma, numa sessão nova com o rótulo
     /// da antiga. O recolocado fica com o foco.
@@ -735,7 +736,9 @@ impl Layout {
                     self.sessions[si]
                         .tabs
                         .iter()
-                        .position(|t| t.id == tab && t.root.as_ref() == Some(&after))
+                        .position(|t| {
+                            t.id == tab && t.root.as_ref().is_some_and(|r| r.same_shape(&after))
+                        })
                         .map(|ti| (si, ti))
                 });
                 if let Some((si, ti)) = in_place {
@@ -1774,6 +1777,25 @@ pub(crate) mod tests {
         assert_eq!(tab.active_pane, Some(b));
         assert_eq!(l.focused_pane(), Some(b));
         assert!(tab.root.as_ref().unwrap().contains(c));
+    }
+
+    /// Arrastar o divisor depois de fechar não tira o lugar do pane.
+    #[test]
+    fn put_back_ignores_a_divider_dragged_after_the_close() {
+        let mut l = Layout::default();
+        let (s, p0) = one(&mut l);
+        let a = l.locate_pty(p0).unwrap().2;
+        let b = l.split_pane(a, SplitKind::V, pty()).unwrap();
+        let c = l.split_pane(b, SplitKind::V, pty()).unwrap();
+        let before = l.session(s).unwrap().tabs[0].root.clone();
+        let (_, hole) = l.take_pane(b).unwrap();
+        let split = l.session(s).unwrap().tabs[0].root.as_ref().unwrap().id();
+        l.set_split_ratio(split, 0.3).unwrap();
+        l.put_back(hole).unwrap();
+        let session = l.session(s).unwrap();
+        assert_eq!(session.tabs.len(), 1);
+        assert_eq!(session.tabs[0].root, before);
+        assert!(session.tabs[0].root.as_ref().unwrap().contains(c));
     }
 
     /// O split mudou depois do fechamento: o pane volta como aba nova.

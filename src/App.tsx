@@ -4322,18 +4322,33 @@ export default function App() {
 
   // Desfazer fechamento (2.2): o core guarda o pane ou a aba por um minuto,
   // parado, e avisa. O toast some quando o core diz que a espera acabou
-  // (desfeito, prazo vencido, processo morto).
+  // (desfeito, prazo vencido, processo morto). O mapa vive num ref: trocar o
+  // idioma recria os listeners, não esquece os toasts abertos.
+  const parkedToasts = useRef(new Map<string, string>());
+  const tRef = useRef(t);
+  tRef.current = t;
+  const refreshSessionsRef = useRef(refreshSessions);
+  refreshSessionsRef.current = refreshSessions;
   useEffect(() => {
-    const toasts = new Map<string, string>();
+    const toasts = parkedToasts.current;
     const offParked = onParked((notice) => {
+      const tr = tRef.current;
       const toastId = pushToast({
-        title: t(notice.what === "tab" ? "tabClosedUndo" : "paneClosedUndo"),
+        title: tr(notice.what === "tab" ? "tabClosedUndo" : "paneClosedUndo"),
         action: {
-          label: t("undoClose"),
+          label: tr("undoClose"),
           run: () => {
-            // O pane volta com o mesmo id: o ⌘W seguinte tem de valer.
-            closingPanes.current.clear();
-            void undoClose(notice.id).catch(() => toastError(t("undoCloseFailed")));
+            void undoClose(notice.id)
+              .then(() => {
+                // O pane volta com o mesmo id: o ⌘W seguinte nele tem de
+                // valer. Só a marca dele sai.
+                if (notice.pane) closingPanes.current.delete(notice.pane);
+              })
+              .catch((e) => {
+                // O segundo clique (já desfeito, prazo vencido): nada a dizer.
+                if (String(e).includes("parked.gone")) return;
+                toastError(tRef.current("undoCloseFailed"));
+              });
           },
         },
       });
@@ -4343,13 +4358,13 @@ export default function App() {
       const toastId = toasts.get(id);
       toasts.delete(id);
       if (toastId) dismissToast(toastId);
-      void refreshSessions();
+      void refreshSessionsRef.current();
     });
     return () => {
       void offParked.then((off) => off());
       void offUnparked.then((off) => off());
     };
-  }, [t, refreshSessions]);
+  }, []);
 
   const startDividerDrag = useCallback(
     (divider: DividerRect) => (e: React.PointerEvent) => {

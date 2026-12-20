@@ -3951,21 +3951,73 @@ impl PtyPool {
 
     /// Para (`stop`) ou retoma a sessão POSIX inteira do pane — o shell e o
     /// job na frente dele (o `claude` digitado), cada um no próprio grupo: o
-    /// "Desfazer" do fechamento. Vale com o PTY no app ou no daemon local (o
-    /// pid é desta máquina e o líder é conferido pelo início, como na
-    /// pausa). Sessão de host não tem pid aqui: `NotFound`.
+    /// "Desfazer" do fechamento. Só o líder confirmado: não colhido (o lock
+    /// de `reaped`, como no [`kill_handle`]) e com o mesmo início do spawn.
+    /// Sem dar para confirmar (sem pid ou início, sessão de host), recusa e
+    /// quem fecha fecha como sempre.
     #[cfg(unix)]
     pub fn hold(&self, id: PtyId, stop: bool) -> std::io::Result<()> {
-        let pid = self
-            .leader_pid(id)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        match session_kill::session_of_leader(pid) {
+        self.with_confirmed_leader(id, |pid| match session_kill::session_of_leader(pid) {
             Some(sid) => {
                 session_kill::signal_session(sid, stop);
                 Ok(())
             }
             None => signal_process_group(pid, if stop { libc::SIGSTOP } else { libc::SIGCONT }),
+        })
+    }
+
+    /// `SIGKILL` direto na sessão POSIX do pane, sem tirar o handle do pool:
+    /// o descarte do guardado falhou no meio e ele não pode ficar retomado e
+    /// vivo. Sem líder confirmado, nada.
+    #[cfg(unix)]
+    pub fn kill_session_now(&self, id: PtyId) {
+        let _ = self.with_confirmed_leader(id, |pid| {
+            match session_kill::session_of_leader(pid) {
+                Some(sid) => session_kill::kill_session(sid),
+                None => {
+                    let _ = kill_process_group(pid);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Roda `f` com o pid do líder segurando o lock de `reaped`: enquanto
+    /// ele está preso e falso, ninguém colhe o líder aqui. O início do
+    /// processo tem de bater com o do spawn (no daemon local, quem colhe é
+    /// ele: o início é o que garante que o pid não voltou para outro).
+    #[cfg(unix)]
+    fn with_confirmed_leader(
+        &self,
+        id: PtyId,
+        f: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let (reaped, pid, start) = {
+            let ptys = self.ptys.lock();
+            let handle = ptys.get(&id).ok_or_else(gone)?;
+            if handle.on_host.is_some() {
+                return Err(gone());
+            }
+            (
+                Arc::clone(&handle.reaped),
+                handle.leader_pid.ok_or_else(gone)?,
+                handle.leader_start.ok_or_else(gone)?,
+            )
+        };
+        let reaped = reaped.lock();
+        if *reaped || crate::repo::process_start_time(pid) != Some(start) {
+            return Err(gone());
         }
+        f(pid)
+    }
+
+    /// O PTY mora no daemon local (não no app nem num host): o processo
+    /// guardado sobrevive a uma queda do app e o boot o encerra.
+    pub fn in_local_daemon(&self, id: PtyId) -> bool {
+        self.ptys.lock().get(&id).is_some_and(|h| {
+            h.in_daemon && h.on_host.is_none() && matches!(h.transport, Transport::Raw)
+        })
     }
 }
 
@@ -6772,6 +6824,8 @@ mod daemon_pool_tests {
         )
         .expect("spawn");
         assert_eq!(pool.ptys.lock()[&id].in_daemon, daemon.is_some());
+        // Só o do daemon local é guardado; o do app fecha como sempre.
+        assert_eq!(pool.in_local_daemon(id), daemon.is_some());
         wait_screen(&pool, id, "pronto");
         let leader = pool.leader_pid(id).expect("líder vivo");
         let stat = |pid: libc::pid_t| {
@@ -6806,6 +6860,87 @@ mod daemon_pool_tests {
         until("o grupo do shell parado morre no kill", &|| unsafe {
             libc::killpg(group, 0) != 0
         });
+    }
+
+    /// Shell interativo de verdade com um job em primeiro plano (`sleep`,
+    /// como o `claude` digitado): parar e retomar na ordem do `hold` deixa o
+    /// job na frente do terminal, e o shell não anuncia "Stopped" nem
+    /// "suspended" (ele nunca viu o job parar).
+    #[test]
+    fn hold_deixa_o_job_na_frente_sem_o_shell_anunciar_parada() {
+        let shells: Vec<Vec<&str>> = [
+            vec!["/bin/sh", "-i"],
+            vec!["/bin/bash", "--norc", "--noprofile", "-i"],
+            vec!["/bin/zsh", "-f", "-i"],
+        ]
+        .into_iter()
+        .filter(|argv| std::path::Path::new(argv[0]).exists())
+        .collect();
+        assert!(!shells.is_empty());
+        for argv in shells {
+            let pool = PtyPool::new();
+            let id = PtyId::new_v4();
+            let mut cmd = CommandBuilder::new(argv[0]);
+            cmd.args(&argv[1..]);
+            let app = tauri::test::mock_app();
+            pool.spawn(
+                app.handle().clone(),
+                id,
+                cmd,
+                None,
+                None,
+                80,
+                24,
+                &SessionKind::Shell,
+                Box::new(|| {}),
+            )
+            .expect("spawn");
+            pool.write(id, b"printf 'pron''to\\n'\n").unwrap();
+            wait_screen(&pool, id, "pronto");
+            let leader = pool.leader_pid(id).expect("líder vivo");
+            pool.write(id, b"sleep 300\n").unwrap();
+            let until = |what: &str, ok: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !ok() {
+                    assert!(Instant::now() < deadline, "{}: {what}", argv[0]);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            until("o sleep na frente", &|| {
+                pool.foreground_group(id).is_some_and(|g| g != leader)
+            });
+            let job = pool.foreground_group(id).unwrap();
+            let stopped = |want: bool| {
+                session_kill::pids_in_session(leader).iter().all(|p| {
+                    let out = std::process::Command::new("ps")
+                        .args(["-o", "stat=", "-p", &p.to_string()])
+                        .output()
+                        .unwrap();
+                    String::from_utf8_lossy(&out.stdout).trim().starts_with('T') == want
+                })
+            };
+
+            pool.hold(id, true).expect("para");
+            until("parados", &|| stopped(true));
+            pool.hold(id, false).expect("retoma");
+            until("rodando", &|| stopped(false));
+            std::thread::sleep(Duration::from_millis(500));
+
+            assert_eq!(
+                pool.foreground_group(id),
+                Some(job),
+                "{}: o job segue na frente",
+                argv[0]
+            );
+            let screen = pool.screen_lines(id, 24).unwrap_or_default().join("\n");
+            let lower = screen.to_lowercase();
+            assert!(
+                !lower.contains("stopped") && !lower.contains("suspended"),
+                "{}: o shell anunciou a parada: {screen:?}",
+                argv[0]
+            );
+            pool.kill(id).expect("kill");
+        }
     }
 
     #[test]

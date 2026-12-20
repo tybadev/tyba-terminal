@@ -21,8 +21,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use serde::Serialize;
-use tyba_registry::Hole;
+use serde::{Deserialize, Serialize};
+use tyba_registry::{Hole, Spot};
 use uuid::Uuid;
 
 use crate::session::SessionId;
@@ -49,7 +49,19 @@ pub enum What {
 pub struct Notice {
     pub id: Uuid,
     pub what: What,
+    /// O pane fechado (no fechamento de pane), que volta com o mesmo id no
+    /// lugar: a tela solta a marca de "fechando" dele.
+    pub pane: Option<Uuid>,
     pub hold_ms: u64,
+}
+
+/// O pane que o fechamento de pane tirou, pelo buraco.
+fn closed_pane(what: What, hole: &Hole) -> Option<Uuid> {
+    match (&hole.spot, what) {
+        (Spot::Pane { pane, .. }, _) => Some(*pane),
+        (Spot::Tab { tab, .. }, What::Pane) => tab.root.as_ref().map(|r| r.first_leaf()),
+        (Spot::Tab { .. }, What::Tab) => None,
+    }
 }
 
 pub struct Parked {
@@ -61,49 +73,83 @@ pub struct Parked {
 }
 
 /// Os guardados à espera. Toda saída é por `take*`: quem tira é o único a
-/// cuidar do item, então desfazer e prazo nunca agem duas vezes.
+/// cuidar do item, então desfazer e prazo nunca agem duas vezes. Toda
+/// mudança anota a lista no banco (`remember`) ainda sob o lock: a lista
+/// gravada é sempre a do estado daquele momento.
 #[derive(Default)]
 pub struct Book {
     items: Mutex<Vec<Parked>>,
 }
 
+type Remember<'a> = &'a dyn Fn(&[SessionId]);
+
+fn sessions_of(items: &[Parked]) -> Vec<SessionId> {
+    items
+        .iter()
+        .flat_map(|p| p.sessions.iter().copied())
+        .collect()
+}
+
 impl Book {
-    pub fn park(&self, what: What, sessions: Vec<SessionId>, hole: Hole, now: Instant) -> Uuid {
+    fn edit<R>(&self, remember: Remember, f: impl FnOnce(&mut Vec<Parked>) -> R) -> R {
+        let mut items = self.items.lock();
+        let before = sessions_of(&items);
+        let out = f(&mut items);
+        let after = sessions_of(&items);
+        if after != before {
+            remember(&after);
+        }
+        out
+    }
+
+    fn park(
+        &self,
+        remember: Remember,
+        what: What,
+        sessions: Vec<SessionId>,
+        hole: Hole,
+        now: Instant,
+    ) -> Uuid {
         let id = Uuid::new_v4();
-        self.items.lock().push(Parked {
-            id,
-            what,
-            sessions,
-            hole,
-            deadline: now + HOLD,
+        self.edit(remember, |items| {
+            items.push(Parked {
+                id,
+                what,
+                sessions,
+                hole,
+                deadline: now + HOLD,
+            })
         });
         id
     }
 
-    pub fn take(&self, id: Uuid) -> Option<Parked> {
-        let mut items = self.items.lock();
-        let at = items.iter().position(|p| p.id == id)?;
-        Some(items.remove(at))
+    fn take(&self, remember: Remember, id: Uuid) -> Option<Parked> {
+        self.edit(remember, |items| {
+            let at = items.iter().position(|p| p.id == id)?;
+            Some(items.remove(at))
+        })
     }
 
-    pub fn take_due(&self, now: Instant) -> Vec<Parked> {
-        let mut items = self.items.lock();
-        let (due, keep) = std::mem::take(&mut *items)
-            .into_iter()
-            .partition(|p| p.deadline <= now);
-        *items = keep;
-        due
+    fn take_due(&self, remember: Remember, now: Instant) -> Vec<Parked> {
+        self.edit(remember, |items| {
+            let (due, keep) = std::mem::take(items)
+                .into_iter()
+                .partition(|p| p.deadline <= now);
+            *items = keep;
+            due
+        })
     }
 
     /// O guardado que segura `session` (o processo dela morreu na espera).
-    pub fn take_holding(&self, session: SessionId) -> Option<Parked> {
-        let mut items = self.items.lock();
-        let at = items.iter().position(|p| p.sessions.contains(&session))?;
-        Some(items.remove(at))
+    fn take_holding(&self, remember: Remember, session: SessionId) -> Option<Parked> {
+        self.edit(remember, |items| {
+            let at = items.iter().position(|p| p.sessions.contains(&session))?;
+            Some(items.remove(at))
+        })
     }
 
-    pub fn take_all(&self) -> Vec<Parked> {
-        std::mem::take(&mut *self.items.lock())
+    fn take_all(&self, remember: Remember) -> Vec<Parked> {
+        self.edit(remember, std::mem::take)
     }
 
     pub fn holds(&self, session: SessionId) -> bool {
@@ -114,18 +160,15 @@ impl Book {
     }
 
     pub fn sessions(&self) -> Vec<SessionId> {
-        self.items
-            .lock()
-            .iter()
-            .flat_map(|p| p.sessions.iter().copied())
-            .collect()
+        sessions_of(&self.items.lock())
     }
 }
 
 /// Os guardados do app.
 pub static BOOK: LazyLock<Book> = LazyLock::new(Book::default);
 
-/// A sessão está guardada: sem aviso de "agente parou" e fora do `tyba ls`.
+/// A sessão está guardada: sem aviso de "agente parou", fora do `tyba ls`,
+/// do "Encerrar todas" e da pergunta do ⌘Q.
 pub fn holds(session: SessionId) -> bool {
     BOOK.holds(session)
 }
@@ -143,15 +186,19 @@ pub trait Hands {
     fn hold(&self, session: SessionId, stop: bool) -> Result<(), String>;
     /// O fechamento de sempre: `killpg` e limpeza.
     fn dispose(&self, sessions: &[SessionId]);
+    /// O descarte falhou no meio: `SIGKILL` direto na sessão POSIX, sem
+    /// limpeza. Nunca fica processo retomado e vivo.
+    fn kill_now(&self, sessions: &[SessionId]);
     fn put_back(&self, hole: Hole) -> Result<(), String>;
-    /// As sessões guardadas agora ([`KEY_PARKED`]).
+    /// As sessões guardadas agora por esta instância ([`KEY_PARKED`]).
+    /// Chamado sob o lock do [`Book`].
     fn remember(&self, parked: &[SessionId]);
     fn notify(&self, event: Event);
 }
 
 /// Guarda o que o layout acabou de tirar. Se alguma sessão não para (o
-/// processo saiu, sessão sem pid aqui, Windows), retoma as que pararam e
-/// fecha como sempre: sem oferta de desfazer (`None`).
+/// processo saiu, líder que não dá para confirmar, Windows), retoma as que
+/// pararam e fecha como sempre: sem oferta de desfazer (`None`).
 pub fn park(
     book: &Book,
     hands: &impl Hands,
@@ -169,21 +216,21 @@ pub fn park(
             return None;
         }
     }
-    let id = book.park(what, sessions, hole, now);
-    hands.remember(&book.sessions());
+    let pane = closed_pane(what, &hole);
+    let id = book.park(&|s| hands.remember(s), what, sessions, hole, now);
     hands.notify(Event::Parked(Notice {
         id,
         what,
+        pane,
         hold_ms: HOLD.as_millis() as u64,
     }));
     Some(id)
 }
 
-/// "Desfazer": retoma e recoloca. Sem o item (o prazo venceu, o processo
-/// morreu), recusa.
+/// "Desfazer": retoma e recoloca. Sem o item (já desfeito, o prazo venceu,
+/// o processo morreu), recusa.
 pub fn undo(book: &Book, hands: &impl Hands, id: Uuid) -> Result<(), String> {
-    let item = book.take(id).ok_or("o prazo para desfazer acabou")?;
-    hands.remember(&book.sessions());
+    let item = book.take(&|s| hands.remember(s), id).ok_or(GONE)?;
     for s in &item.sessions {
         let _ = hands.hold(*s, false);
     }
@@ -195,22 +242,29 @@ pub fn undo(book: &Book, hands: &impl Hands, id: Uuid) -> Result<(), String> {
     placed
 }
 
-/// O fim da espera sem desfazer: retoma e fecha pelo caminho de sempre.
+/// A recusa do [`undo`] sem item: a tela a ignora (o segundo clique).
+pub const GONE: &str = "parked.gone";
+
+/// O fim da espera sem desfazer: retoma e fecha pelo caminho de sempre. Se
+/// isso falhar no meio (pânico), `SIGKILL` direto: o item retomado nunca
+/// fica vivo.
 fn finish(hands: &impl Hands, item: Parked) {
-    for s in &item.sessions {
-        let _ = hands.hold(*s, false);
+    let Parked { id, sessions, .. } = item;
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for s in &sessions {
+            let _ = hands.hold(*s, false);
+        }
+        hands.dispose(&sessions);
+    }));
+    if done.is_err() {
+        hands.kill_now(&sessions);
     }
-    hands.dispose(&item.sessions);
-    hands.notify(Event::Gone(item.id));
+    hands.notify(Event::Gone(id));
 }
 
 /// Fecha de vez os guardados cujo prazo venceu. Devolve quantos.
 pub fn expire(book: &Book, hands: &impl Hands, now: Instant) -> usize {
-    let due = book.take_due(now);
-    if due.is_empty() {
-        return 0;
-    }
-    hands.remember(&book.sessions());
+    let due = book.take_due(&|s| hands.remember(s), now);
     let n = due.len();
     for item in due {
         finish(hands, item);
@@ -221,24 +275,104 @@ pub fn expire(book: &Book, hands: &impl Hands, now: Instant) -> usize {
 /// O processo de `session` saiu durante a espera: o guardado dela fecha de
 /// vez (as outras sessões dele junto). `false` se ela não estava guardada.
 pub fn exited(book: &Book, hands: &impl Hands, session: SessionId) -> bool {
-    let Some(item) = book.take_holding(session) else {
+    let Some(item) = book.take_holding(&|s| hands.remember(s), session) else {
         return false;
     };
-    hands.remember(&book.sessions());
     finish(hands, item);
     true
 }
 
 /// ⌘Q: tudo o que espera fecha de vez.
 pub fn end_all(book: &Book, hands: &impl Hands) {
-    let all = book.take_all();
-    if all.is_empty() {
-        return;
-    }
-    hands.remember(&[]);
-    for item in all {
+    for item in book.take_all(&|s| hands.remember(s)) {
         finish(hands, item);
     }
+}
+
+// ---- a anotação no banco, por instância ----
+
+/// Quem guardou: o pid e o início do processo do app (o pid sozinho pode
+/// ter voltado para outro processo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    pub pid: u32,
+    pub start: Option<u64>,
+}
+
+/// Uma linha de [`KEY_PARKED`]: o que uma instância guardou. Sem `owner`: a
+/// anotação de antes (só a lista), de dono desconhecido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub owner: Option<Owner>,
+    pub sessions: Vec<SessionId>,
+}
+
+/// Lê [`KEY_PARKED`]. A forma antiga (uma lista solta) vira uma linha sem
+/// dono; lixo vira nada.
+pub fn parse_entries(json: &str) -> Vec<Entry> {
+    if let Ok(entries) = serde_json::from_str::<Vec<Entry>>(json) {
+        return entries;
+    }
+    match serde_json::from_str::<Vec<SessionId>>(json) {
+        Ok(sessions) if !sessions.is_empty() => vec![Entry {
+            owner: None,
+            sessions,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// Troca a linha de `me` pelas `sessions` dele (sem nenhuma, a linha sai);
+/// as das outras instâncias ficam como estão.
+pub fn with_own(mut entries: Vec<Entry>, me: &Owner, sessions: &[SessionId]) -> Vec<Entry> {
+    entries.retain(|e| e.owner.as_ref() != Some(me));
+    if !sessions.is_empty() {
+        entries.push(Entry {
+            owner: Some(me.clone()),
+            sessions: sessions.to_vec(),
+        });
+    }
+    entries
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alive {
+    Yes,
+    No,
+    /// Não dá para saber (sem o início do processo, ou sem dono).
+    Unknown,
+}
+
+/// O boot depois de uma queda: o que encerrar e o que deixar anotado. Dono
+/// vivo (outra instância aberta, como o TYBA Dev de uso ao lado do build de
+/// teste) fica intocado. Dono morto: encerra. Dono que não dá para saber:
+/// encerra só se não há outra instância aberta — o critério do
+/// `orphans_to_kill`; havendo, nada morre e a linha fica para o próximo boot.
+pub fn left_behind(
+    entries: Vec<Entry>,
+    alive: impl Fn(&Owner) -> Alive,
+    another_instance: impl FnOnce() -> bool,
+) -> (Vec<SessionId>, Vec<Entry>) {
+    let mut another = Some(another_instance);
+    let mut other_open = None;
+    let mut end = Vec::new();
+    let mut keep = Vec::new();
+    for entry in entries {
+        let state = entry.owner.as_ref().map_or(Alive::Unknown, &alive);
+        let dead = match state {
+            Alive::Yes => false,
+            Alive::No => true,
+            Alive::Unknown => {
+                !*other_open.get_or_insert_with(|| another.take().is_none_or(|f| f()))
+            }
+        };
+        if dead {
+            end.extend(entry.sessions);
+        } else {
+            keep.push(entry);
+        }
+    }
+    (end, keep)
 }
 
 #[cfg(test)]
@@ -253,6 +387,7 @@ mod tests {
         log: RefCell<Vec<String>>,
         layout: RefCell<Layout>,
         refuse_stop: Option<SessionId>,
+        panic_dispose: bool,
         remembered: RefCell<Vec<SessionId>>,
         events: RefCell<Vec<Event>>,
     }
@@ -267,8 +402,16 @@ mod tests {
             Ok(())
         }
         fn dispose(&self, sessions: &[SessionId]) {
+            if self.panic_dispose {
+                panic!("descarte quebrado");
+            }
             for s in sessions {
                 self.log.borrow_mut().push(format!("KILL {s}"));
+            }
+        }
+        fn kill_now(&self, sessions: &[SessionId]) {
+            for s in sessions {
+                self.log.borrow_mut().push(format!("SIGKILL {s}"));
             }
         }
         fn put_back(&self, hole: Hole) -> Result<(), String> {
@@ -327,6 +470,7 @@ mod tests {
             Event::Parked(Notice {
                 id,
                 what: What::Pane,
+                pane: Some(pane),
                 hold_ms: 60_000
             })
         );
@@ -464,5 +608,140 @@ mod tests {
         );
         assert!(fake.events.borrow().is_empty(), "sem toast");
         assert!(book.sessions().is_empty());
+    }
+
+    /// O descarte que entra em pânico no fim do prazo: o item já retomado
+    /// leva SIGKILL direto, e a espera dos outros segue.
+    #[test]
+    fn a_broken_dispose_still_kills_the_resumed_item() {
+        let (book, mut fake) = (Book::default(), Fake::default());
+        let (pane, pty) = two_panes(&fake);
+        let (sessions, hole) = take(&fake, pane);
+        let now = Instant::now();
+        park(&book, &fake, What::Pane, sessions, hole, now).unwrap();
+        fake.log();
+        fake.panic_dispose = true;
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let n = expire(&book, &fake, now + HOLD);
+        std::panic::set_hook(hook);
+        assert_eq!(n, 1);
+        assert_eq!(
+            fake.log(),
+            [format!("CONT {pty}"), format!("SIGKILL {pty}")]
+        );
+        assert!(!book.holds(pty));
+    }
+
+    #[test]
+    fn a_second_undo_is_gone() {
+        let (book, fake) = (Book::default(), Fake::default());
+        let (pane, _) = two_panes(&fake);
+        let (sessions, hole) = take(&fake, pane);
+        let id = park(&book, &fake, What::Pane, sessions, hole, Instant::now()).unwrap();
+        undo(&book, &fake, id).unwrap();
+        assert_eq!(undo(&book, &fake, id), Err(GONE.to_string()));
+    }
+
+    fn owner(pid: u32) -> Owner {
+        Owner {
+            pid,
+            start: Some(u64::from(pid) * 10),
+        }
+    }
+
+    #[test]
+    fn entries_keep_each_instance_apart() {
+        let (a, b) = (owner(100), owner(200));
+        let (s1, s2, s3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let entries = with_own(Vec::new(), &a, &[s1]);
+        let entries = with_own(entries, &b, &[s2, s3]);
+        let entries = with_own(entries, &a, &[]);
+        assert_eq!(
+            entries,
+            [Entry {
+                owner: Some(b.clone()),
+                sessions: vec![s2, s3]
+            }]
+        );
+        let json = serde_json::to_string(&entries).unwrap();
+        assert_eq!(parse_entries(&json), entries);
+        // A forma de antes: lista solta, sem dono.
+        let old = serde_json::to_string(&[s1]).unwrap();
+        assert_eq!(
+            parse_entries(&old),
+            [Entry {
+                owner: None,
+                sessions: vec![s1]
+            }]
+        );
+        assert!(parse_entries("[]").is_empty());
+        assert!(parse_entries("lixo").is_empty());
+    }
+
+    /// O boot (`end_parked_left_behind`): dono morto encerra; vivo fica
+    /// intocado; sem saber o dono, com outra instância aberta, nada morre.
+    #[test]
+    fn left_behind_ends_only_what_a_dead_instance_parked() {
+        let (dead, alive, unknown) = (
+            owner(1),
+            owner(2),
+            Owner {
+                pid: 3,
+                start: None,
+            },
+        );
+        let (d, a, u, o) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let entries = vec![
+            Entry {
+                owner: Some(dead.clone()),
+                sessions: vec![d],
+            },
+            Entry {
+                owner: Some(alive.clone()),
+                sessions: vec![a],
+            },
+            Entry {
+                owner: Some(unknown.clone()),
+                sessions: vec![u],
+            },
+            Entry {
+                owner: None,
+                sessions: vec![o],
+            },
+        ];
+        let liveness = |o: &Owner| match o.pid {
+            1 => Alive::No,
+            2 => Alive::Yes,
+            _ => Alive::Unknown,
+        };
+
+        // Outra instância aberta: só o da morta encerra.
+        let asked = std::cell::Cell::new(0);
+        let (end, keep) = left_behind(entries.clone(), liveness, || {
+            asked.set(asked.get() + 1);
+            true
+        });
+        assert_eq!(end, [d]);
+        assert_eq!(keep.len(), 3);
+        assert_eq!(asked.get(), 1, "pergunta uma vez só");
+        assert!(keep.iter().any(|e| e.sessions == [a]));
+
+        // Ninguém mais aberto: o de dono desconhecido também encerra; o vivo
+        // nunca.
+        let (end, keep) = left_behind(entries, liveness, || false);
+        assert_eq!(end, [d, u, o]);
+        assert_eq!(
+            keep,
+            [Entry {
+                owner: Some(alive),
+                sessions: vec![a]
+            }]
+        );
     }
 }
