@@ -3512,3 +3512,51 @@ fn split_and_new_tab_print_the_new_pane_and_rename_prints_nothing() {
     assert_eq!(seen[1].command.as_deref(), Some("make"));
     assert_eq!(seen[2].text.as_deref(), Some("build"));
 }
+
+/// O caminho local é `prepare` → troca → `render`: pela troca de verdade
+/// (socket) ou direto no `handle`, a CLI imprime os mesmos bytes e sai com o
+/// mesmo código — o que a CLI remota vai reaproveitar.
+#[test]
+fn prepare_and_render_print_what_run_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let (layout, sessions) = fixture();
+    let (served_layout, served_sessions) = (layout.clone(), sessions.clone());
+    let handler: ControlHandler =
+        Arc::new(move |req, _| handle(&req, &served_layout, &served_sessions, fake_scrollback));
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    let ctx = PaneCtx {
+        pane: std::env::var("TYBA_PANE").ok(),
+        bold: false,
+    };
+    for line in [
+        &["ls"][..],
+        &["ls", "--json"],
+        &["session", "ls"],
+        &["tab", "ls", "--json"],
+        &["pane", "ls"],
+        &["capture", "1"],
+        &["capture", "1", "--json"],
+        &["capture", "zz-nenhum"],
+        &["--help"],
+        &["help", "capture"],
+        &["capture", "--help"],
+        &["nope"],
+        &["capture"],
+        &["session"],
+        &["skill", "extra"],
+    ] {
+        let (code, out, err) = run_capture(line, &socket);
+        let rendered = match prepare(&args(line), &ctx) {
+            Prepared::Help(r) | Prepared::Done(r) => r,
+            Prepared::Request(invocation) => {
+                let response = handle(&invocation.request, &layout, &sessions, fake_scrollback);
+                render(&invocation, response)
+            }
+            Prepared::SkillInstall => unreachable!(),
+        };
+        assert_eq!(rendered.code, code, "{line:?}");
+        assert_eq!(String::from_utf8(rendered.stdout).unwrap(), out, "{line:?}");
+        assert_eq!(String::from_utf8(rendered.stderr).unwrap(), err, "{line:?}");
+    }
+}

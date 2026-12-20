@@ -1120,6 +1120,62 @@ fn set_notification_deny_label(label: String) {
     let _ = label;
 }
 
+/// O despacho de um pedido da CLI (`control.sock`): o que o `tyba` local
+/// pede e, mais tarde, o que chega pela CLI remota, pelo mesmo caminho.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn control_dispatch(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    // S6: um aparelho pareado (`-S`) e os aparelhos
+    // (`tyba hosts`), pelo tailnet. Antes de tudo: um
+    // pedido com `-S` nunca age aqui (só `ls`, `capture`
+    // e `wait`, e só leem o outro lado).
+    if let Some(server) = request.server.as_deref() {
+        return tailnet::cli::serve(app, request, server, connected);
+    }
+    if request.op == "hosts" {
+        return tailnet::cli::hosts(app);
+    }
+    // Com `idempotency_key`, repetir devolve a resposta
+    // anterior em vez de digitar de novo.
+    // `split` e `new-tab` abrem o shell pelo mesmo caminho do
+    // `run`, com o mesmo guarda-corpo para o comando.
+    if matches!(request.op.as_str(), "run" | "split" | "new-tab") {
+        return cli::idempotency::cache().run(request, || cli_run(app, request, connected));
+    }
+    if request.op == "rename" {
+        return cli_rename(app, request);
+    }
+    if request.op == "send" {
+        return cli::idempotency::cache().run(request, || cli_send(app, request, connected));
+    }
+    if request.op == "wait" {
+        return cli_wait(app, request, connected);
+    }
+    if matches!(
+        request.op.as_str(),
+        "focus" | "close" | "resize" | "zoom" | "swap" | "move"
+    ) {
+        return cli_layout(app, request);
+    }
+    let state = app.state::<AppState>();
+    // A pasta de cada pane é a que ele mostra agora (`OSC 7`
+    // ou o processo do agente), não a do spawn.
+    let mut sessions = state.sessions.list();
+    // O pane guardado para o "Desfazer" não está na tela.
+    sessions.retain(|s| !parked::holds(s.id));
+    for s in &mut sessions {
+        if let Some(shown) = state.pty_pool.shown_cwd(s.id) {
+            s.cwd = Some(std::path::PathBuf::from(shown.cwd));
+        }
+    }
+    cli::handle(request, &state.layout.state(), &sessions, |id| {
+        state.pty_pool.scrollback_rows(id)
+    })
+}
+
 /// `tyba send <pane> <texto>`: entrega o texto ao agente do pane, como a fila
 /// de prompts (colagem, pausa, Enter). Ver [`cli::checked_send_text`] e
 /// [`cli::send_refusal`] para o que é recusado; a recusa é conferida de novo
@@ -17226,54 +17282,7 @@ pub fn run() {
                 let control_app = app.handle().clone();
                 let control_handler: cli::server::ControlHandler =
                     Arc::new(move |request, connected| {
-                        // S6: um aparelho pareado (`-S`) e os aparelhos
-                        // (`tyba hosts`), pelo tailnet. Antes de tudo: um
-                        // pedido com `-S` nunca age aqui (só `ls`, `capture`
-                        // e `wait`, e só leem o outro lado).
-                        if let Some(server) = request.server.as_deref() {
-                            return tailnet::cli::serve(&control_app, &request, server, connected);
-                        }
-                        if request.op == "hosts" {
-                            return tailnet::cli::hosts(&control_app);
-                        }
-                        // Com `idempotency_key`, repetir devolve a resposta
-                        // anterior em vez de digitar de novo.
-                        // `split` e `new-tab` abrem o shell pelo mesmo caminho do
-                        // `run`, com o mesmo guarda-corpo para o comando.
-                        if matches!(request.op.as_str(), "run" | "split" | "new-tab") {
-                            return cli::idempotency::cache()
-                                .run(&request, || cli_run(&control_app, &request, connected));
-                        }
-                        if request.op == "rename" {
-                            return cli_rename(&control_app, &request);
-                        }
-                        if request.op == "send" {
-                            return cli::idempotency::cache()
-                                .run(&request, || cli_send(&control_app, &request, connected));
-                        }
-                        if request.op == "wait" {
-                            return cli_wait(&control_app, &request, connected);
-                        }
-                        if matches!(
-                            request.op.as_str(),
-                            "focus" | "close" | "resize" | "zoom" | "swap" | "move"
-                        ) {
-                            return cli_layout(&control_app, &request);
-                        }
-                        let state = control_app.state::<AppState>();
-                        // A pasta de cada pane é a que ele mostra agora (`OSC 7`
-                        // ou o processo do agente), não a do spawn.
-                        let mut sessions = state.sessions.list();
-                        // O pane guardado para o "Desfazer" não está na tela.
-                        sessions.retain(|s| !parked::holds(s.id));
-                        for s in &mut sessions {
-                            if let Some(shown) = state.pty_pool.shown_cwd(s.id) {
-                                s.cwd = Some(std::path::PathBuf::from(shown.cwd));
-                            }
-                        }
-                        cli::handle(&request, &state.layout.state(), &sessions, |id| {
-                            state.pty_pool.scrollback_rows(id)
-                        })
+                        control_dispatch(&control_app, &request, connected)
                     });
                 let events_app = app.handle().clone();
                 let remote_app = app.handle().clone();
