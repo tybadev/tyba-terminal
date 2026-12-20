@@ -178,6 +178,7 @@ import {
 } from "./lib/remoteTab";
 import {
   clockTime,
+  isTailnetHost,
   liveTailnetSessions,
   presentDevices,
   presentIn,
@@ -4773,7 +4774,25 @@ export default function App() {
         // e um encerrado que o evento já trouxe não é desfeito pela cópia.
         setSessions((prev) => applySessionFromCommand(prev, session));
         try {
-          await createTab(session.id, activeWorkspace?.id);
+          // Aberta de uma tela cheia (Conexões, Configurações…): workspace
+          // próprio com o nome do host. A aba no workspace da tela o tiraria
+          // da lista de telas e a sessão remota cairia em "Este computador".
+          const screen =
+            activeWorkspace &&
+            (isConfigWorkspace(activeWorkspace) ||
+              isConnectionsWorkspace(activeWorkspace) ||
+              isWorktreesWorkspace(activeWorkspace) ||
+              isStatsWorkspace(activeWorkspace) ||
+              isAgentBoardWorkspace(activeWorkspace));
+          if (screen) {
+            const host = sshHosts.find((h) => h.id === hostId);
+            const name = isTailnetHost(hostId)
+              ? tailnetDeviceLabel(hostId, tailnetDeviceList, t("tailnetDeviceFallback"))
+              : (host?.alias ?? host?.hostname ?? hostId);
+            await createWorkspace(name, null, session.id);
+          } else {
+            await createTab(session.id, activeWorkspace?.id);
+          }
         } catch (e) {
           // A nova nasceu agora: sem aba, encerra lá. A aberta segue viva
           // lá, desanexada (sem aba, ninguém a fecharia).
@@ -4795,7 +4814,7 @@ export default function App() {
         toastError(t("remoteOpenFailed"), translateError(e, t));
       }
     },
-    [activeId, activeWorkspace, t, refreshRemoteElsewhere],
+    [activeId, activeWorkspace, t, refreshRemoteElsewhere, sshHosts, tailnetDeviceList],
   );
   // "+" do grupo de um aparelho do tailnet: outra sessão lá, num workspace
   // novo (como o "+" do grupo SSH), e não uma aba no workspace ativo — que
