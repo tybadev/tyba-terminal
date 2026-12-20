@@ -369,7 +369,10 @@ fn seq_of(reply: &Reply) -> Option<u64> {
         | Reply::Output { .. }
         | Reply::Exit { .. }
         | Reply::Agent { .. }
-        | Reply::RegistryUpdated { .. } => None,
+        | Reply::RegistryUpdated { .. }
+        // CLI remota: o cliente ainda não se liga com relay (fatia 5).
+        | Reply::RelayAsk { .. }
+        | Reply::Relayed { .. } => None,
     }
 }
 
@@ -638,7 +641,15 @@ fn attach(
     let (mut out, mut input, _, keep) = open(connector, None)?;
     // A decodificação lê bytes do host: o erro dela também é redigido.
     let failed = |e: std::io::Error| connector.told(e.to_string());
-    write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id })).map_err(failed)?;
+    write_frame(
+        &mut out,
+        &Frame::new(Request::Attach {
+            seq: 1,
+            id,
+            relay: false,
+        }),
+    )
+    .map_err(failed)?;
     input
         .get_ref()
         .set_read_timeout(Some(connector.deadlines().reply))
@@ -1309,6 +1320,7 @@ impl DaemonClient {
                 meta,
                 sweep,
                 label: crate::daemon::protocol::clean_label(label),
+                relay: false,
             },
             Vec::new(),
             self.spawn_timeout,
@@ -2588,7 +2600,7 @@ mod tests {
                     let _ = out.write_all(&raw);
                     continue;
                 }
-                Request::Attach { seq, id } => Reply::Attached {
+                Request::Attach { seq, id, .. } => Reply::Attached {
                     seq,
                     id,
                     exited: None,
@@ -2741,7 +2753,7 @@ mod tests {
                             pid: FAKE_PID,
                         },
                         Request::Spawn { seq, .. } => Reply::Spawned { seq, pid: None },
-                        Request::Attach { seq, id } => {
+                        Request::Attach { seq, id, .. } => {
                             let _ = write_frame(
                                 &mut out,
                                 &Frame::new(Reply::Attached {
@@ -2828,7 +2840,7 @@ mod tests {
                         Request::Spawn { seq, .. } => {
                             vec![Frame::new(Reply::Spawned { seq, pid: None })]
                         }
-                        Request::Attach { seq, id } => vec![
+                        Request::Attach { seq, id, .. } => vec![
                             Frame::new(Reply::Attached {
                                 seq,
                                 id,

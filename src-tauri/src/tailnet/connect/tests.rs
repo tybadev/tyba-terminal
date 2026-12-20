@@ -1077,7 +1077,15 @@ fn observing_through_the_tailnet_never_moves_what_the_daemon_counts_as_seen() {
         let mut input = std::io::BufReader::new(conn);
         let v = tyba_ptyd::protocol::PROTOCOL_VERSION;
         write_frame(&mut out, &Frame::new(Request::Hello { v })).unwrap();
-        write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id: grid })).unwrap();
+        write_frame(
+            &mut out,
+            &Frame::new(Request::Attach {
+                seq: 1,
+                id: grid,
+                relay: false,
+            }),
+        )
+        .unwrap();
         let mut seen = None;
         while seen.is_none() {
             if let Reply::Attached { seen: s, .. } =

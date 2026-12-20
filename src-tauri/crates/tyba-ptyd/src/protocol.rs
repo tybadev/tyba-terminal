@@ -37,6 +37,15 @@ use uuid::Uuid;
 /// daemon v9 anterior a eles não decodifica o `RegistryWatch` e fecha a
 /// conexão — por isso o app o manda numa conexão própria, nunca na de
 /// controle: o pior caso é ficar sem avisos.
+/// v9 + relay (CLI remota, 2.2): o `relay` do `Spawn` e do `Attach`, o
+/// pedido `Relay` (primeiro quadro, conexão própria, como o `AgentEvent`),
+/// o `RelayReply` e as respostas `RelayAsk` e `Relayed` — SEM subir a
+/// versão, porque a v9 já saiu na 2.1.2 e o `hello` do tailnet exige a
+/// mesma. Os campos novos são `#[serde(default)]` e só vão no fio quando
+/// `true`; as variantes novas só vão a quem pediu: o `RelayAsk` só a um
+/// `Attach { relay: true }`, o `Relayed` só ao `Relay`. Um app ou portão
+/// v9 de antes nunca as recebe, e um daemon v9 de antes fecha sem
+/// responder o `Relay` que não decodifica (o `_cli` diz que não suporta).
 /// A versão está no nome do socket, junto com a do app
 /// (`daemon-v6-2.0.0.sock`; D6, e a do app no D7 (c)): versões diferentes
 /// têm daemons diferentes, e o app fala com o de outra versão só
@@ -64,6 +73,59 @@ pub const MAX_AGENT_SUMMARY_BYTES: usize = 256;
 /// `hook_event_name`, `notification_type` e `tool_name`: nomes curtos do
 /// `claude` (`Notification`, `permission_prompt`, `mcp__srv__tool`).
 pub const MAX_AGENT_NAME_BYTES: usize = 256;
+/// Teto do cabeçalho do `Relay` (CLI remota; o corpo vem vazio). É o maior
+/// primeiro quadro: o primeiro quadro de toda conexão é lido com ele, e o
+/// `AgentEvent` segue com o teto dele ([`MAX_AGENT_EVENT_BYTES`]).
+pub const MAX_RELAY_HEADER_BYTES: u32 = 16 * 1024;
+/// Argumentos do `tyba` num `Relay`/`RelayAsk`.
+pub const MAX_RELAY_ARGS: usize = 64;
+/// Bytes de cada argumento.
+pub const MAX_RELAY_ARG_BYTES: usize = 8 * 1024;
+/// O stdout de um `RelayReply`/`Relayed`, no corpo.
+pub const MAX_RELAY_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// O stderr de um `RelayReply`/`Relayed`, no cabeçalho.
+pub const MAX_RELAY_STDERR_BYTES: usize = 4 * 1024;
+
+/// Os tetos do `argv` de um `Relay`: até [`MAX_RELAY_ARGS`] argumentos de
+/// até [`MAX_RELAY_ARG_BYTES`] cada, sem NUL. `Err` diz qual passou (nunca
+/// o argumento: pode ter segredo).
+pub fn check_relay_argv(argv: &[String]) -> Result<(), String> {
+    if argv.len() > MAX_RELAY_ARGS {
+        return Err(format!("mais de {MAX_RELAY_ARGS} argumentos"));
+    }
+    if argv.iter().any(|a| a.len() > MAX_RELAY_ARG_BYTES) {
+        return Err(format!("argumento acima de {MAX_RELAY_ARG_BYTES} bytes"));
+    }
+    if argv.iter().any(|a| a.contains('\0')) {
+        return Err("argumento com NUL".into());
+    }
+    Ok(())
+}
+
+/// A resposta do TYBA a um `RelayAsk`: os tetos do stdout (corpo) e do
+/// stderr.
+pub fn check_relay_output(stdout: &[u8], stderr: &str) -> Result<(), String> {
+    if stdout.len() > MAX_RELAY_STDOUT_BYTES {
+        return Err("stdout grande demais".into());
+    }
+    if stderr.len() > MAX_RELAY_STDERR_BYTES {
+        return Err("stderr grande demais".into());
+    }
+    Ok(())
+}
+
+/// O token da CLI remota (`TYBA_RELAY_TOKEN`), em hex: vai do `_cli` ao
+/// daemon no `Relay`. O `Debug` não o mostra, para nunca cair num log
+/// (princípio 10).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RelayToken(pub String);
+
+impl std::fmt::Debug for RelayToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayToken(..)")
+    }
+}
 
 /// O estado do agente que o hook do `claude` no servidor manda (SSH fase 2).
 /// Lista FECHADA da decisão 8: campo desconhecido DENTRO do `event`
@@ -165,6 +227,10 @@ pub enum Request {
         /// troca depois. Fora do formato, o daemon descarta.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// CLI remota (v9 + relay): o daemon gera um token só em memória e
+        /// o põe em `TYBA_RELAY_TOKEN` no env do filho. Ausente é `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relay: bool,
     },
     /// O nome da aba mudou (v7): troca o `label` guardado. `None` (ou fora
     /// do formato) apaga.
@@ -194,9 +260,13 @@ pub enum Request {
         seq: u64,
     },
     /// Responde com o anel no corpo e passa a mandar `Output` deste PTY.
+    /// `relay` (v9 + relay): este app responde à CLI remota deste PTY — o
+    /// daemon pode lhe mandar `RelayAsk`. Ausente é `false`.
     Attach {
         seq: u64,
         id: Uuid,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relay: bool,
     },
     /// O `Attach` só de leitura (T8; `tyba capture|wait -S`): o mesmo anel e
     /// a mesma saída, mas nada do que vai para a fila dele conta como visto
@@ -270,6 +340,27 @@ pub enum Request {
     /// recusa com `Error`.
     RegistryWatch {
         seq: u64,
+    },
+    /// O `tyba` rodando dentro de um PTY (`tyba-ptyd _cli`, v9 + relay): só
+    /// como PRIMEIRO quadro de uma conexão própria, no lugar do `Hello` (por
+    /// isso leva `v`), com o corpo vazio e até [`MAX_RELAY_HEADER_BYTES`]. O
+    /// PTY é o do `token`, nunca outro campo; o daemon pergunta ao app que
+    /// se ligou por último com `relay` e responde `Relayed` (ou `Error`) com
+    /// `seq` 0 e fecha.
+    Relay {
+        v: u32,
+        token: RelayToken,
+        argv: Vec<String>,
+    },
+    /// A resposta do app a um `RelayAsk` (v9 + relay), na conexão que o
+    /// recebeu: o stdout no corpo (até [`MAX_RELAY_STDOUT_BYTES`]), o stderr
+    /// até [`MAX_RELAY_STDERR_BYTES`]. Responde `Ok`, ou `Error` se o `rid`
+    /// não é desta conexão ou já foi usado.
+    RelayReply {
+        seq: u64,
+        rid: String,
+        code: i32,
+        stderr: String,
     },
 }
 
@@ -473,6 +564,19 @@ pub enum Reply {
     RegistryUpdated {
         version: RegistryVersion,
     },
+    /// Evento (v9 + relay), na conexão de dados de quem se ligou com
+    /// `Attach { relay: true }`: o `tyba` dentro do PTY `id` pediu `argv`.
+    /// O app responde com `RelayReply` e o mesmo `rid` (uso único).
+    RelayAsk {
+        id: Uuid,
+        rid: String,
+        argv: Vec<String>,
+    },
+    /// A resposta a um `Relay` (v9 + relay): o stdout no corpo; sai o `code`.
+    Relayed {
+        code: i32,
+        stderr: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -531,6 +635,16 @@ pub fn read_frame_within<T: for<'de> Deserialize<'de>>(
     max_header: u32,
     max_body: u32,
 ) -> std::io::Result<Option<Frame<T>>> {
+    Ok(read_frame_sized(input, max_header, max_body)?.map(|(frame, _)| frame))
+}
+
+/// [`read_frame_within`] que diz também o tamanho do cabeçalho: o primeiro
+/// quadro é lido com o teto do maior (`Relay`) e cada pedido confere o seu.
+pub fn read_frame_sized<T: for<'de> Deserialize<'de>>(
+    input: &mut impl Read,
+    max_header: u32,
+    max_body: u32,
+) -> std::io::Result<Option<(Frame<T>, u32)>> {
     let mut lens = [0u8; 8];
     match input.read_exact(&mut lens[..1]) {
         Ok(()) => {}
@@ -551,7 +665,7 @@ pub fn read_frame_within<T: for<'de> Deserialize<'de>>(
     let mut body = vec![0u8; body_len as usize];
     input.read_exact(&mut body)?;
     let header = serde_json::from_slice(&header).map_err(|e| invalid(e.to_string()))?;
-    Ok(Some(Frame { header, body }))
+    Ok(Some((Frame { header, body }, header_len)))
 }
 
 #[cfg(test)]
@@ -716,5 +830,121 @@ mod tests {
             let OldReply::Attached { exited: read, .. } = serde_json::from_str(&json).unwrap();
             assert_eq!(read, old, "{json}");
         }
+    }
+
+    /// v9 + relay: os pedidos e respostas novos vão e voltam iguais.
+    #[test]
+    fn relay_frames_round_trip() {
+        let id = Uuid::from_u128(7);
+        for r in [
+            Request::Spawn {
+                seq: 1,
+                id,
+                argv: vec!["/bin/sh".into()],
+                env: vec![],
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                meta: None,
+                sweep: Sweep::Never,
+                label: None,
+                relay: true,
+            },
+            Request::Attach {
+                seq: 2,
+                id,
+                relay: true,
+            },
+            Request::Relay {
+                v: PROTOCOL_VERSION,
+                token: RelayToken("ab".repeat(32)),
+                argv: vec!["pane".into(), "ls".into()],
+            },
+            Request::RelayReply {
+                seq: 3,
+                rid: "00".repeat(16),
+                code: 2,
+                stderr: "x".into(),
+            },
+        ] {
+            let json = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), r, "{json}");
+        }
+        for r in [
+            Reply::RelayAsk {
+                id,
+                rid: "00".repeat(16),
+                argv: vec!["pane".into()],
+            },
+            Reply::Relayed {
+                code: 0,
+                stderr: String::new(),
+            },
+        ] {
+            let json = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), r, "{json}");
+        }
+    }
+
+    /// O JSON de antes (sem `relay`) decodifica com `relay: false`, e o
+    /// `relay: false` sai no fio igual ao de antes: um daemon ou portão v9
+    /// anterior vê o mesmo quadro de sempre.
+    #[test]
+    fn old_spawn_and_attach_json_decode_without_relay() {
+        let attach = r#"{"op":"attach","seq":1,"id":"00000000-0000-0000-0000-000000000001"}"#;
+        assert_eq!(
+            serde_json::from_str::<Request>(attach).unwrap(),
+            Request::Attach {
+                seq: 1,
+                id: Uuid::from_u128(1),
+                relay: false
+            }
+        );
+        let spawn = r#"{"op":"spawn","seq":1,"id":"00000000-0000-0000-0000-000000000001","argv":["sh"],"env":[],"cwd":null,"cols":80,"rows":24}"#;
+        match serde_json::from_str::<Request>(spawn).unwrap() {
+            Request::Spawn { relay, .. } => assert!(!relay),
+            other => panic!("{other:?}"),
+        }
+        let out = serde_json::to_string(&Request::Attach {
+            seq: 1,
+            id: Uuid::from_u128(1),
+            relay: false,
+        })
+        .unwrap();
+        assert_eq!(out, attach);
+    }
+
+    /// O token nunca aparece no `Debug` (log).
+    #[test]
+    fn the_relay_token_is_hidden_from_debug() {
+        let r = Request::Relay {
+            v: PROTOCOL_VERSION,
+            token: RelayToken("segredo-sintetico".into()),
+            argv: vec![],
+        };
+        assert!(!format!("{r:?}").contains("segredo-sintetico"));
+    }
+
+    #[test]
+    fn relay_caps_are_enforced() {
+        assert!(check_relay_argv(&["pane".into(), "ls".into()]).is_ok());
+        assert!(check_relay_argv(&vec!["a".into(); MAX_RELAY_ARGS]).is_ok());
+        assert!(check_relay_argv(&vec!["a".into(); MAX_RELAY_ARGS + 1]).is_err());
+        assert!(check_relay_argv(&["a".repeat(MAX_RELAY_ARG_BYTES)]).is_ok());
+        assert!(check_relay_argv(&["a".repeat(MAX_RELAY_ARG_BYTES + 1)]).is_err());
+        assert!(check_relay_argv(&["a\0b".into()]).is_err());
+        assert!(check_relay_output(&vec![0; MAX_RELAY_STDOUT_BYTES], "").is_ok());
+        assert!(check_relay_output(&vec![0; MAX_RELAY_STDOUT_BYTES + 1], "").is_err());
+        assert!(check_relay_output(b"", &"e".repeat(MAX_RELAY_STDERR_BYTES + 1)).is_err());
+        // O cabeçalho acima do teto é recusado antes de ler.
+        let big = Request::Relay {
+            v: PROTOCOL_VERSION,
+            token: RelayToken("ab".repeat(32)),
+            argv: vec!["a".repeat(MAX_RELAY_HEADER_BYTES as usize)],
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &Frame::new(big)).unwrap();
+        let read = read_frame_within::<Request>(&mut wire.as_slice(), MAX_RELAY_HEADER_BYTES, 0);
+        assert!(read.is_err());
     }
 }
