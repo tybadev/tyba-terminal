@@ -403,7 +403,10 @@ mod tests {
         until("o shell e os dois sleeps na sessão", || {
             pids_in_session(sid).len() >= 3
         });
-        assert_ne!(unsafe { libc::getpgid(job) }, sid as libc::pid_t);
+        // O `$!` sai antes de o perl abrir o grupo.
+        until("o job no grupo dele", || {
+            unsafe { libc::getpgid(job) } != sid as libc::pid_t
+        });
 
         signal_session(sid, true);
         until("todos parados (T)", || {
