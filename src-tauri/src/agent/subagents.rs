@@ -41,6 +41,19 @@ const MAX_RECENT_ACTIVITY: usize = 2;
 /// antes de o core recolhê-la para a pílula.
 pub const PANEL_AUTO_CLOSE_MS: u64 = 3_000;
 
+/// Onde a rodada de subagentes aparece (Configurações › Agentes): `dock`
+/// (padrão, a doca no pé do pane do agente) ou `window` (só a janela
+/// Agentes, como antes da 2.2).
+pub const SUBAGENTS_VIEW_PREF: &str = "pref.subagents_view";
+
+/// A rodada que começa abre sozinha a gaveta e o detalhe lateral? Só no
+/// modo `window`: com a doca, a rodada já aparece dentro do pane do agente
+/// e abrir os dois repetiria a mesma coisa por cima do split. Valor
+/// desconhecido cai no padrão (doca).
+pub fn round_opens_panels(view_pref: Option<&str>) -> bool {
+    view_pref == Some("window")
+}
+
 /// Um `agent_id` real de subagente do Claude Code é hexadecimal (17 chars nesta
 /// máquina). Item de fila / prompt enfileirado não carrega um id assim — o gate
 /// evita transformar stop espúrio em entrada fantasma no painel.
@@ -1725,6 +1738,17 @@ mod tests {
             .iter()
             .find(|run| run.agent_id.as_deref() == Some(agent_id))
             .map(|run| run.status)
+    }
+
+    #[test]
+    fn only_the_window_mode_opens_panels_on_a_new_round() {
+        assert!(!round_opens_panels(None), "padrão é a doca");
+        assert!(!round_opens_panels(Some("dock")));
+        assert!(
+            !round_opens_panels(Some("lixo")),
+            "desconhecido cai no padrão"
+        );
+        assert!(round_opens_panels(Some("window")));
     }
 
     #[test]

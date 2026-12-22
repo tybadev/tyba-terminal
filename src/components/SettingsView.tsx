@@ -151,6 +151,7 @@ import {
 } from "./TerminalView";
 import { ShellSettings } from "./ShellSettings";
 import { ToolbarChipsEditor } from "./ToolbarChipsEditor";
+import type { SubagentsView } from "./PaneDock";
 import {
   agentCommandsFromRegex,
   agentRegexFromCommands,
@@ -505,6 +506,8 @@ interface Props {
   onWorktreeDefaultChange: (value: boolean) => void;
   focusHud: boolean;
   onFocusHudChange: (value: boolean) => void;
+  subagentsView: SubagentsView;
+  onSubagentsViewChange: (value: SubagentsView) => void;
   onShowGitStatusChange: (value: boolean) => void;
   shellIntegration: boolean;
   onShellIntegrationChange: (value: boolean) => void;
@@ -963,6 +966,8 @@ export function SettingsView({
   onWorktreeDefaultChange,
   focusHud,
   onFocusHudChange,
+  subagentsView,
+  onSubagentsViewChange,
   onShowGitStatusChange,
   shellIntegration,
   onShellIntegrationChange,
@@ -1495,6 +1500,17 @@ export function SettingsView({
                     checked={focusHud}
                     onCheckedChange={onFocusHudChange}
                     aria-label={t("cfgFocusHud")}
+                  />
+                </SettingLine>
+                <SettingLine label={t("cfgSubagentsView")} hint={t("cfgSubagentsViewHint")}>
+                  <SettingSegment<SubagentsView>
+                    label={t("cfgSubagentsView")}
+                    options={[
+                      { value: "dock", label: t("cfgSubagentsViewDock") },
+                      { value: "window", label: t("cfgSubagentsViewWindow") },
+                    ]}
+                    value={subagentsView}
+                    onChange={onSubagentsViewChange}
                   />
                 </SettingLine>
               </SettingGroup>

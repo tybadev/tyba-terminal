@@ -921,6 +921,17 @@ pub(crate) fn coordinate_subagent_viewer(
     if coordination.panel_disarmed {
         return;
     }
+    // Com a doca (padrão), a rodada já está no pé do pane do agente: abrir
+    // a gaveta e o detalhe lateral repetiria a mesma coisa por cima do
+    // split. Só o modo "só a janela Agentes" mantém a abertura sozinha.
+    let view = state
+        .store
+        .get_setting(agent::subagents::SUBAGENTS_VIEW_PREF)
+        .ok()
+        .flatten();
+    if !agent::subagents::round_opens_panels(view.as_deref()) {
+        return;
+    }
     if state.subagents.auto_open_drawer(session) {
         let _ = app.emit(
             agent::subagents::EVENT_DRAWER_CHANGED,

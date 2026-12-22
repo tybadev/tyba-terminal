@@ -33,6 +33,9 @@ import { SubagentTranscript } from "./SubagentViewer";
 
 export type DockMode = "strip" | "cards" | "focus";
 
+/** Configurações › Agentes: a doca no pane (padrão) ou só a janela Agentes. */
+export type SubagentsView = "dock" | "window";
+
 /** Enquanto a rodada roda, a ficha é pedida de novo neste ritmo: o "parado"
  *  muda com o relógio, não só com evento. */
 const BRIEF_REFRESH_MS = 5_000;

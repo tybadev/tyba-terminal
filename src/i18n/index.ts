@@ -1336,6 +1336,10 @@ const resources = {
       worktreeDefaultPref: "Novas sessões isoladas por padrão",
       cfgFocusHud: "Mostrar o cronômetro do turno no painel",
       cfgFocusHudHint: "Tempo do turno, pausar e encerrar o agente, no canto do painel.",
+      cfgSubagentsView: "Subagentes no pane",
+      cfgSubagentsViewHint: "A doca mostra a rodada no pé do pane do agente. Só a janela deixa como antes: a rodada abre a gaveta e o detalhe ao lado.",
+      cfgSubagentsViewDock: "Doca",
+      cfgSubagentsViewWindow: "Só a janela Agentes",
       worktreeDefaultHint:
         "O toggle de worktree do diálogo de Nova Sessão já abre ligado.",
       worktreeAgentMode: "Subir um agente neste worktree",
@@ -5374,6 +5378,10 @@ const resources = {
       worktreeDefaultPref: "Isolate new sessions by default",
       cfgFocusHud: "Show the turn timer in the pane",
       cfgFocusHudHint: "Turn time, pause and stop the agent, in the corner of the pane.",
+      cfgSubagentsView: "Subagents in the pane",
+      cfgSubagentsViewHint: "The dock shows the round at the foot of the agent pane. Window only keeps it as before: the round opens the drawer and the detail beside it.",
+      cfgSubagentsViewDock: "Dock",
+      cfgSubagentsViewWindow: "Agents window only",
       worktreeDefaultHint:
         "The worktree toggle in the New Session dialog starts on.",
       worktreeAgentMode: "Start an agent in this worktree",

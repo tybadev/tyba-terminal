@@ -28,7 +28,7 @@ if (screen.startsWith("focus-hud")) PREFS["pref.focus_hud"] = "on";
 // A doca do subagente (quadro SubagenteNoPane22): a rodada nos dois claudes
 // do api, a altura e o foco por tela (no `dock-wide`, o claude de tela
 // cheia). As outras telas ficam no modo "só a janela Agentes", como os quadros
-// delas foram fotografados.
+// delas foram fotografados; as Configurações mostram o padrão.
 if (screen.startsWith("dock-")) {
   const sid = screen === "dock-wide" ? ID.claudeApi : ID.claudeSplit;
   SUBAGENTS[ID.claudeApi] = DOCK_ROUND;
@@ -46,7 +46,7 @@ if (screen.startsWith("dock-")) {
   (window as unknown as { __TYBA_PREVIEW_DOCK__?: Record<string, DockSeed> }).__TYBA_PREVIEW_DOCK__ = {
     [sid]: mode,
   };
-} else {
+} else if (!screen.startsWith("settings-")) {
   PREFS["pref.subagents_view"] = "window";
 }
 localStorage.setItem("tyba.theme", state.mode ?? state.theme);
