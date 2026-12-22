@@ -19,6 +19,7 @@ use std::time::Duration;
 use tauri::AppHandle;
 
 use super::gate::registry::{peer_layout, visible_ptys};
+use super::pairing::Direction;
 use super::service::{DeviceView, Service};
 use crate::cli::events::{self, Pending, Snapshot};
 use crate::cli::from_daemon::listing_from_registry;
@@ -124,6 +125,11 @@ pub fn resolve_device(devices: &[DeviceView], wanted: &str) -> Result<String, Co
         [d] if d.needs_repair => Err(ControlResponse::error(
             EXIT_FAILURE,
             format!("{wanted} must be paired again before it can be reached"),
+        )),
+        // Mão única: este só deixou o outro acessar (o cliente nem disca).
+        [d] if !d.access.allows(Direction::Out) => Err(ControlResponse::error(
+            EXIT_FAILURE,
+            format!("{wanted} can reach this TYBA, but this TYBA cannot reach it (pair from here to reach it)"),
         )),
         [d] => Ok(d.id.clone()),
         [] => Err(ControlResponse::error(
@@ -800,6 +806,7 @@ pub fn stream_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tailnet::pairing::Access;
 
     fn device(id: &str, name: Option<&str>, needs_repair: bool) -> DeviceView {
         DeviceView {
@@ -812,6 +819,7 @@ mod tests {
             last_used_at: None,
             needs_repair,
             connected_here: 0,
+            access: Access::Both,
         }
     }
 
@@ -868,6 +876,18 @@ mod tests {
         // E o nome mostrado de um aparelho só ainda acha.
         let one = [device(A, Some("box AKIAZZZZEXAMPLE00000"), false)];
         assert_eq!(resolve_device(&one, &a_shown).unwrap(), A);
+    }
+
+    /// Mão única: o aparelho que só acessa este não é alvo do `-S`.
+    #[test]
+    fn a_device_this_one_cannot_reach_is_refused() {
+        let mut d = device(A, Some("tyba-a1b2c3"), false);
+        d.access = Access::Incoming;
+        let r = resolve_device(&[d.clone()], "tyba-a1b2c3").unwrap_err();
+        assert_eq!(r.code, Some(EXIT_FAILURE));
+        assert!(r.error.unwrap().contains("cannot reach it"));
+        d.access = Access::Outgoing;
+        assert_eq!(resolve_device(&[d], "tyba-a1b2c3").unwrap(), A);
     }
 
     #[test]

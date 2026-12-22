@@ -1731,7 +1731,16 @@ export interface TailnetDevice {
   needsRepair: boolean;
   /** Conexões que ele tem abertas neste aparelho agora. */
   connectedHere: number;
+  /**
+   * Para que lado o pareamento vale, daqui: `outgoing` ("este acessa": este
+   * pediu e abre sessões nele), `incoming` ("acessa este": este deixou e ele
+   * abre sessões aqui) ou `both` ("os dois"). `tailnetRevoke` tira o
+   * pareamento em qualquer direção ("Revogar"/"Remover").
+   */
+  access: TailnetAccess;
 }
+/** Espelho de `tailnet::pairing::Access`. */
+export type TailnetAccess = "outgoing" | "incoming" | "both";
 /**
  * Espelho de `tailnet::service::HereView`: uma sessão deste aparelho e um
  * aparelho de fora nela — aberta por ele (`opened`, morre na revogação), com
