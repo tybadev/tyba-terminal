@@ -987,11 +987,11 @@ mod tests {
         assert_eq!(app_data_from_probe(Ok(())), PermissionState::Granted);
         // O TCC devolve EPERM; EACCES cai no mesmo `PermissionDenied`.
         assert_eq!(
-            app_data_from_probe(Err(Error::from_raw_os_error(libc::EPERM))),
+            app_data_from_probe(Err(Error::from_raw_os_error(libc_eperm()))),
             PermissionState::Denied
         );
         assert_eq!(
-            app_data_from_probe(Err(Error::from_raw_os_error(libc::EACCES))),
+            app_data_from_probe(Err(Error::from(ErrorKind::PermissionDenied))),
             PermissionState::Denied
         );
         // Sem o arquivo (1Password sem conta, versão outra): sem leitura.
