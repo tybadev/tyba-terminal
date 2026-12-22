@@ -52,7 +52,11 @@ import {
   PR_DETAIL,
   PR_PAGE,
   RUN_LOG,
+  DOCK_ROUND,
+  DOCK_ROUND_BRIEF,
   SUBAGENTS,
+  SUBAGENT_FOCUS,
+  SUBAGENT_TRANSCRIPTS,
   TURN_PANEL_GUTTER,
   TURN_PANEL_SRC,
   WORKFLOW_JOBS,
@@ -543,7 +547,22 @@ const handlers: Record<string, Handler> = {
     const branch = id === ID.claudeApi || id === ID.tyba ? BRANCH : "main";
     return { root: s.repo_root, branch, dirty: id !== ID.site };
   },
-  list_subagents: ({ sessionId }) => ({ focused: null, following: false, subagents: SUBAGENTS[String(sessionId)] ?? [] }),
+  subagent_transcript: ({ agentId }) => {
+    const entries = SUBAGENT_TRANSCRIPTS[String(agentId)] ?? [];
+    return { entries, cursor: entries.length, complete: true };
+  },
+  subagent_context: () => ({ model: "opus 5.5", cwd: "~/tyba-service", folder: "tyba-service", is_worktree: false, branch: "fix/discount-order", changed_files: null }),
+  focus_subagent: ({ sessionId, agentId }) => {
+    SUBAGENT_FOCUS[String(sessionId)] = String(agentId);
+    return { focused: String(agentId), following: false, subagents: SUBAGENTS[String(sessionId)] ?? [] };
+  },
+  subagent_round_brief: ({ sessionId }) =>
+    SUBAGENTS[String(sessionId)] === DOCK_ROUND ? DOCK_ROUND_BRIEF : null,
+  list_subagents: ({ sessionId }) => ({
+    focused: SUBAGENT_FOCUS[String(sessionId)] ?? null,
+    following: false,
+    subagents: SUBAGENTS[String(sessionId)] ?? [],
+  }),
   handoff_targets: () => HANDOFF_TARGETS,
   session_handoff_preview: ({ note }) => {
     const body = [
