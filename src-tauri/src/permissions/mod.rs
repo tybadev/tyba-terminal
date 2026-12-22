@@ -64,6 +64,9 @@ pub struct PermissionsReport {
     pub items: Vec<PermissionStatus>,
     /// Assinatura ad-hoc ou nenhuma: a liberação do TCC some no próximo build.
     pub local_signature: bool,
+    /// O 1Password está instalado (o contêiner de grupo dele existe): a linha
+    /// de Dados de outros apps explica o `op` e as duas linhas a ligar.
+    pub onepassword: bool,
     /// Panes vivos abertos antes da última passagem de FullDiskAccess a
     /// `Granted` (o acesso não vale para eles), vista nesta execução ou na
     /// virada de uma execução para a outra ([`Grant`]). Vazio se nunca passou.
@@ -145,6 +148,39 @@ pub fn from_screen_preflight(granted: bool) -> PermissionState {
     } else {
         PermissionState::Denied
     }
+}
+
+/// O contêiner de grupo do 1Password (app, `op` e agente SSH), relativo à
+/// home. Ver se a pasta existe é um `stat` na pasta-mãe, que o macOS não
+/// protege; abrir algo dentro dela é o que passa pelo TCC.
+pub const ONEPASSWORD_CONTAINER: &str = "Library/Group Containers/2BUA8C4S2C.com.1password";
+
+/// O arquivo que o `op` lê para falar com o app (`op account list --debug`
+/// mostra o `operation not permitted` nele quando falta a liberação).
+pub const ONEPASSWORD_SETTINGS: &str =
+    "Library/Application Support/1Password/Data/settings/settings.json";
+
+/// Resultado de abrir (sem ler) o arquivo do 1Password: aberto é liberado,
+/// EPERM/EACCES é negado; qualquer outra coisa (arquivo que não existe, por
+/// exemplo) não diz nada.
+pub fn app_data_from_probe(probe: std::io::Result<()>) -> PermissionState {
+    match probe {
+        Ok(()) => PermissionState::Granted,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => PermissionState::Denied,
+        Err(_) => PermissionState::Unknown,
+    }
+}
+
+/// A última sonda de Dados de outros apps, feita só por clique em "Ligar"
+/// ([`open`]). A leitura de cada segundo devolve isto e nunca abre o arquivo:
+/// a abertura é o que faz o macOS mostrar o pedido de "acessar dados de
+/// outros apps", e esse pedido só pode aparecer quando o dono clica. Vale até
+/// o app fechar; revogado nos Ajustes, só o próximo clique vê.
+static APP_DATA: Mutex<PermissionState> = Mutex::new(PermissionState::Unknown);
+
+/// O estado de Dados de outros apps visto no último clique.
+pub fn app_data_last() -> PermissionState {
+    *APP_DATA.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `kSecCodeSignatureAdhoc`.
@@ -357,6 +393,7 @@ pub fn split_reopen(panes: impl IntoIterator<Item = (SessionId, bool)>) -> (Vec<
 fn report_from(
     states: Vec<(PermissionId, PermissionState)>,
     local_signature: bool,
+    onepassword: bool,
     slot: &mut Option<FullDiskWatch>,
     dir: Option<&Path>,
     now: Instant,
@@ -376,6 +413,7 @@ fn report_from(
             .map(|(id, state)| PermissionStatus { id, state })
             .collect(),
         local_signature,
+        onepassword,
         stale_panes: stale_panes(grant, spawns),
     }
 }
@@ -391,14 +429,15 @@ pub fn status(
     // velha por cima da mais nova (ver [`FullDiskWatch::observe`]).
     let now = Instant::now();
     #[cfg(target_os = "macos")]
-    let (states, local) = (
+    let (states, local, onepassword) = (
         ORDER.iter().map(|&id| (id, macos::read(id))).collect(),
         macos::local_signature(),
+        macos::onepassword_installed(),
     );
     #[cfg(not(target_os = "macos"))]
-    let (states, local) = (Vec::new(), false);
+    let (states, local, onepassword) = (Vec::new(), false, false);
     let mut slot = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
-    report_from(states, local, &mut slot, data_dir, now, spawns)
+    report_from(states, local, onepassword, &mut slot, data_dir, now, spawns)
 }
 
 /// Só esta permissão, para a releitura a cada segundo da janelinha
@@ -417,13 +456,22 @@ pub fn status_of(
         Vec::new()
     };
     let mut slot = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
-    report_from(states, false, &mut slot, data_dir, now, spawns)
+    report_from(states, false, false, &mut slot, data_dir, now, spawns)
 }
 
-/// Abre o painel dos Ajustes desta permissão.
+/// Abre o painel dos Ajustes desta permissão. Em Dados de outros apps, antes
+/// sonda o arquivo do 1Password (ver [`APP_DATA`]): só aqui, no clique, e
+/// nunca na releitura. Com o pedido do macOS na tela a sonda espera a
+/// resposta; os Ajustes abrem depois, para a linha do "1Password for Safari".
 pub fn open(id: PermissionId) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    return macos::open_url(settings_url(id));
+    {
+        if id == PermissionId::AppData {
+            let state = macos::probe_app_data();
+            *APP_DATA.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        }
+        macos::open_url(settings_url(id))
+    }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = id;
@@ -893,6 +941,7 @@ mod tests {
         let r = report_from(
             states(PermissionState::Denied),
             true,
+            false,
             &mut w,
             None,
             t0,
@@ -907,6 +956,7 @@ mod tests {
         let r = report_from(
             states(PermissionState::Granted),
             true,
+            false,
             &mut w,
             None,
             t0 + Duration::from_secs(1),
@@ -918,17 +968,41 @@ mod tests {
     #[test]
     fn empty_report_outside_macos() {
         let mut w = None;
-        let r = report_from(Vec::new(), false, &mut w, None, Instant::now(), &[]);
+        let r = report_from(Vec::new(), false, false, &mut w, None, Instant::now(), &[]);
         assert_eq!(
             r,
             PermissionsReport {
                 items: Vec::new(),
                 local_signature: false,
+                onepassword: false,
                 stale_panes: Vec::new(),
             }
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(status(&[], None), r);
+    }
+
+    #[test]
+    fn app_data_probe_maps_open_result_to_state() {
+        assert_eq!(app_data_from_probe(Ok(())), PermissionState::Granted);
+        // O TCC devolve EPERM; EACCES cai no mesmo `PermissionDenied`.
+        assert_eq!(
+            app_data_from_probe(Err(Error::from_raw_os_error(libc::EPERM))),
+            PermissionState::Denied
+        );
+        assert_eq!(
+            app_data_from_probe(Err(Error::from_raw_os_error(libc::EACCES))),
+            PermissionState::Denied
+        );
+        // Sem o arquivo (1Password sem conta, versão outra): sem leitura.
+        assert_eq!(
+            app_data_from_probe(Err(Error::from(ErrorKind::NotFound))),
+            PermissionState::Unknown
+        );
+        assert_eq!(
+            app_data_from_probe(Err(Error::from(ErrorKind::Other))),
+            PermissionState::Unknown
+        );
     }
 
     #[test]
