@@ -223,6 +223,7 @@ import { activeFile, allScreenEditors, closeTarget, screenOf, sideSlotView, sshT
 import { openGitScreen } from "./lib/gitScreen";
 import { PrDetailView } from "./components/PrDetailView";
 import { SubagentDetail } from "./components/SubagentViewer";
+import { PaneDock, type DockMode } from "./components/PaneDock";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
 import { PermissionsInvite } from "./components/PermissionsInvite";
@@ -1088,6 +1089,14 @@ export default function App() {
   const [subagentsBySession, setSubagentsBySession] = useState<
     Map<SessionId, SubagentSnapshot>
   >(() => new Map());
+  // Altura da doca do subagente por sessão (faixa, cartões, foco): só como
+  // ela se desenha. Quem está em foco é do core (`focused` do snapshot). O
+  // preview semeia por `window.__TYBA_PREVIEW_DOCK__`.
+  const [dockMode, setDockMode] = useState<Record<string, DockMode>>(
+    () =>
+      (window as unknown as { __TYBA_PREVIEW_DOCK__?: Record<string, DockMode> })
+        .__TYBA_PREVIEW_DOCK__ ?? {},
+  );
   // Gaveta Fila/Agentes de cada sessão (aberta, aba do dono): o core decide.
   const [drawers, setDrawers] = useState<Map<SessionId, DrawerState>>(
     () => new Map(),
@@ -8139,6 +8148,23 @@ export default function App() {
             />
           )}
         </div>
+        {/* A doca do subagente (quadro SubagenteNoPane22): a rodada no pé do
+            pane do agente, entre a conversa e a linha do TYBA. Mora no fluxo
+            do pane, então acompanha o pane quando um vizinho fecha. */}
+        {!bare && paneRect && (subagentsBySession.get(s.id)?.subagents.length ?? 0) > 0 && (
+          <PaneDock
+            sessionId={s.id}
+            snapshot={subagentsBySession.get(s.id) ?? null}
+            approvals={approvals}
+            mode={dockMode[s.id] ?? "cards"}
+            focusId={subagentsBySession.get(s.id)?.focused ?? null}
+            onMode={(m) => setDockMode((d) => ({ ...d, [s.id]: m }))}
+            onFocus={(id) => {
+              void focusSubagent(s.id, id).catch(() => {});
+              setDockMode((d) => ({ ...d, [s.id]: "focus" }));
+            }}
+          />
+        )}
         {(paneRect || bare) && line?.visible && (
           // Clicar (ou focar) a linha de outro painel passa o
           // foco do CORE para ele antes de qualquer tecla: é o
