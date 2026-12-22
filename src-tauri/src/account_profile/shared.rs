@@ -275,8 +275,17 @@ fn link_one(
         let path = aside_path(profile, name);
         match std::fs::rename(&entry, &path) {
             // Outro spawn pode ter trocado a pasta por link entre a leitura e
-            // aqui: o que foi movido é esse link, que sai.
-            Ok(()) if is_symlink(&path) => remove_link(&path)?,
+            // aqui: o que foi movido é esse link, que sai. Dois spawns podem
+            // ter movido para o mesmo nome e o outro já apagou (`NotFound`);
+            // qualquer outro erro leva o temporário junto.
+            Ok(()) if is_symlink(&path) => match remove_link(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let _ = remove_link(&tmp);
+                    return Err(e);
+                }
+            },
             Ok(()) => aside = Some(path),
             // Outro spawn já moveu: segue para o link.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
