@@ -2772,7 +2772,86 @@ export interface RepoStatus {
   deletions: number;
 }
 
-export const newWindow = () => invoke<void>("new_window");
+/** ⌘⇧N. Devolve o id (label) da janela nova. */
+export const newWindow = () => invoke<string>("new_window");
+
+/** Janela separada (item 21 da 2.2). Uma janela na lista. */
+export interface WindowSummary {
+  id: string;
+  name: string;
+  /** Quantas sessões ela tem. */
+  sessions: number;
+}
+
+/** As janelas como esta janela as vê (evento `windows://changed`). */
+export interface WindowsView {
+  /** O id (label) desta janela. */
+  id: string;
+  /** `null`: janela fora da conta (o splash). */
+  name: string | null;
+  /** O nome vai no cabeçalho: só com 2+ janelas. */
+  show_name: boolean;
+  /** As sessões que a lateral desta janela lista, na ordem da lateral.
+   * Com a janela separada desligada, todas. */
+  sessions: WorkspaceId[];
+  windows: WindowSummary[];
+  /** O id da janela dona de cada sessão (a seção Agentes mostra o nome). */
+  owners: Record<WorkspaceId, string>;
+  /** A janela separada está ligada no core. */
+  separate: boolean;
+}
+
+/** O que fechar a janela pede (evento `windows://close-asked`). */
+export interface WindowClosePlan {
+  id: string;
+  sessions: WorkspaceId[];
+  /** É a última janela: fecha sem perguntar. */
+  last: boolean;
+  /** Para onde as sessões podem ir; a primeira é a sugerida. */
+  targets: { id: string; name: string; number: number }[];
+}
+
+export type WindowCloseResolution =
+  | { kind: "move"; to: string }
+  | { kind: "kill" };
+
+export const windowsState = () => invoke<WindowsView>("windows_state");
+
+export const windowOfWorkspace = (id: WorkspaceId) =>
+  invoke<string | null>("window_of_workspace", { id });
+
+/** Nome em branco volta ao "Janela N". */
+export const renameWindow = (id: string, name: string) =>
+  invoke<void>("rename_window", { id, name });
+
+/** "Mover para janela"; `to` nulo = "Nova janela" (abre sem tirar o foco).
+ * Devolve o id da janela de destino (o "Ir" do toast). */
+export const moveWorkspaceToWindow = (id: WorkspaceId, to: string | null) =>
+  invoke<string>("move_workspace_to_window", { id, to });
+
+export const closeWindowPlan = (id: string) =>
+  invoke<WindowClosePlan>("close_window_plan", { id });
+
+/** A resposta do diálogo de fechar janela ("Cancelar" não chama nada). */
+export const closeWindow = (id: string, resolution: WindowCloseResolution) =>
+  invoke<void>("close_window", { id, resolution });
+
+/** Só a vista desta janela: o core manda a cada janela a dela. */
+export const onWindowsChanged = (
+  handler: (view: WindowsView) => void,
+): Promise<UnlistenFn> =>
+  getCurrentWebviewWindow().listen<WindowsView>("windows://changed", (e) =>
+    handler(e.payload),
+  );
+
+/** Fechar esta janela pede a resposta do dono (só com a janela separada). */
+export const onWindowCloseAsked = (
+  handler: (plan: WindowClosePlan) => void,
+): Promise<UnlistenFn> =>
+  getCurrentWebviewWindow().listen<WindowClosePlan>(
+    "windows://close-asked",
+    (e) => handler(e.payload),
+  );
 
 export const createTab = (sessionId: SessionId, workspaceId?: WorkspaceId) =>
   invoke<TabId>("create_tab", {
