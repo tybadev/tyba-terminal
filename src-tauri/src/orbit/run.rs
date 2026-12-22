@@ -17598,7 +17598,15 @@ mod tests {
             std::fs::read_to_string(out.join("url.txt")).unwrap(),
             "http://localhost:5998"
         );
-        let stored = runs.store.get_orbit_run(&run.id).unwrap().unwrap();
+        // O banco é gravado depois da memória (`publish_current`): espera.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let stored = loop {
+            let stored = runs.store.get_orbit_run(&run.id).unwrap().unwrap();
+            if stored.nodes["p"].url.is_some() || Instant::now() >= deadline {
+                break stored;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert_eq!(
             stored.nodes["p"].url.as_deref(),
             Some("http://localhost:5998")
