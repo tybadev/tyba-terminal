@@ -1434,15 +1434,14 @@ mod tests {
         // O `pre-push` do usuário: anota o que recebeu.
         let marker = home.join("hook-do-usuario");
         let user_hook = work.join(".git/hooks/pre-push");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &user_hook,
+            0o755,
             format!(
                 "#!/bin/sh\n{{ echo \"$1\"; cat; }} > '{}'\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        chmod(&user_hook, 0o755);
+        );
 
         let (pool, id, _, _, _daemon, _host, _hooks) = open_on_daemon(&home, None);
         let cd = format!("cd '{}'\n", work.display());
@@ -1518,8 +1517,7 @@ mod tests {
             bin
         });
         let copy = dir.join("tyba-ptyd");
-        std::fs::copy(built, &copy).unwrap();
-        chmod(&copy, 0o755);
+        crate::test_exec::copy_exec(built, &copy, 0o755);
         copy
     }
 

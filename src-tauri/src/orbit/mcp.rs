@@ -1608,12 +1608,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn open_cmd_shim_sends_only_a_lone_http_url_to_the_node() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = |name: &str| {
             let p = dir.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\necho {name} \"$@\"\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::test_exec::write_exec(&p, 0o700, format!("#!/bin/sh\necho {name} \"$@\"\n"));
             p
         };
         let exe = fake("tyba");
