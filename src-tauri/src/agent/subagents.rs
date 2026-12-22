@@ -1395,6 +1395,42 @@ impl SubagentTracker {
         run.transcript_path.clone()
     }
 
+    /// Os nós da rodada mais nova da sessão, com o transcript resolvido, para
+    /// a ficha do subagente. Nó sem `agent_id` (spawn ainda sem id) fica de
+    /// fora: não há transcript para somar.
+    pub fn latest_round_members(
+        &self,
+        session: SessionId,
+    ) -> Option<(u32, Vec<crate::agent::subagent_brief::RoundMember>)> {
+        let mut sessions = self.sessions.lock().expect("subagents lock");
+        let entry = sessions.get_mut(&session)?;
+        let round = entry.runs.iter().map(|run| run.round).max()?;
+        let mut members = Vec::new();
+        for run in entry.runs.iter_mut().filter(|run| run.round == round) {
+            let Some(agent_id) = run.agent_id.clone() else {
+                continue;
+            };
+            if run.transcript_path.is_none() {
+                let hint = (!run.description.is_empty()).then_some(run.description.as_str());
+                run.transcript_path = resolve_transcript(
+                    run.parent_transcript_path.as_deref(),
+                    &agent_id,
+                    &run.agent_type,
+                    hint,
+                );
+            }
+            members.push(crate::agent::subagent_brief::RoundMember {
+                agent_id,
+                description: redact(&run.description).into_owned(),
+                running: run.status != SubagentStatus::Done,
+                started_at_ms: run.started_at_ms,
+                activity_at_ms: run.activity_at_ms,
+                transcript_path: run.transcript_path.clone(),
+            });
+        }
+        Some((round, members))
+    }
+
     /// O detalhe lateral da sessão tem o que mostrar: o subagente em foco
     /// existe, ou há rodada correndo. Sem isso ele seria só "Nenhum subagente
     /// em foco." (tracker reiniciado, sessão sem subagentes).
