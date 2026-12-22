@@ -210,9 +210,7 @@ where
         }),
         agent: Arc::new(move || {
             let bin = agent_base.join("tyba-ptyd");
-            std::fs::write(&bin, "#!/bin/sh\necho \"PTYD $*\"\n").map_err(|e| e.to_string())?;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| e.to_string())?;
+            crate::test_exec::write_exec(&bin, 0o700, "#!/bin/sh\necho \"PTYD $*\"\n");
             Ok(super::super::gate::LocalAgent {
                 wrapper_dir: super::super::gate::ensure_agent_dir(&agent_base)?,
                 socket: agent_base.join("ptyd.sock"),

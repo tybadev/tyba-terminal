@@ -278,17 +278,15 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_login_shell(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let shell = dir.join("fake-shell");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &shell,
+            0o755,
             format!(
                 "#!/bin/sh\necho call >> \"{}/calls\"\n{body}\n",
                 dir.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         shell
     }
 

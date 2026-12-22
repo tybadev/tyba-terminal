@@ -2812,6 +2812,11 @@ export const activateTab = (id: TabId) => invoke<void>("activate_tab", { id });
 export const moveTab = (id: TabId, to: number) =>
   invoke<void>("move_tab", { id, to });
 
+/** A ordem da lista lateral: `id` vai para antes de `anchor` (depois, com
+ * `after`), só no mesmo grupo. */
+export const moveWorkspace = (id: WorkspaceId, anchor: WorkspaceId, after: boolean) =>
+  invoke<void>("move_workspace", { id, anchor, after });
+
 export const openSessionInTab = (sessionId: SessionId) =>
   invoke<void>("open_session_in_tab", { sessionId });
 
@@ -3110,6 +3115,49 @@ export const subagentTranscript = (
     agentId,
     cursor,
   });
+
+/** Espelho de `agent::subagent_brief::StepKind`: o traço de cada passo. */
+export type BriefStep = "read" | "search" | "edit" | "run" | "fail" | "now";
+
+export interface BriefFile {
+  path: string;
+  /** Relativo à pasta da sessão quando está dentro dela. */
+  display: string;
+  added: number;
+  removed: number;
+}
+
+export interface BriefOverlap {
+  path: string;
+  display: string;
+  with_agent_id: string;
+  with_description: string;
+}
+
+/** A ficha de um subagente, montada pelo core (quadro SubagenteNoPane22). */
+export interface SubagentBrief {
+  agent_id: string;
+  files: BriefFile[];
+  added: number;
+  removed: number;
+  tests: TestReport | null;
+  errors: number;
+  steps: BriefStep[];
+  last_text: string | null;
+  last_activity_ms: number;
+  /** Rodando sem ação nova há mais de 90 s: há quanto (ms). */
+  stuck_ms: number | null;
+  overlaps: BriefOverlap[];
+}
+
+export interface RoundBrief {
+  round: number;
+  at_ms: number;
+  briefs: SubagentBrief[];
+}
+
+export const subagentRoundBrief = (sessionId: SessionId) =>
+  invoke<RoundBrief | null>("subagent_round_brief", { sessionId });
 
 export const onSubagentsChanged = (
   handler: (p: SubagentsChanged) => void,
