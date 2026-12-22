@@ -46,6 +46,8 @@ pub mod ssh;
 pub mod stats;
 pub mod status;
 pub mod tailnet;
+#[cfg(all(test, unix))]
+pub(crate) mod test_exec;
 pub mod theme;
 pub mod update;
 pub mod user_config;

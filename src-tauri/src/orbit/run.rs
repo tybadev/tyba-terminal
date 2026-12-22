@@ -11276,13 +11276,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_runs_with_the_owner_login_path_not_the_app_path() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin do dono");
         std::fs::create_dir(&bin).unwrap();
         let tool = bin.join("tyba-fixture-tool");
-        std::fs::write(&tool, "#!/bin/sh\necho achei\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&tool, 0o755, "#!/bin/sh\necho achei\n");
         let login_path = format!("{}:/usr/bin:/bin", bin.display());
 
         let (in_dir, out_dir) = (dir.path().join("in"), dir.path().join("out"));
