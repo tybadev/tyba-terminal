@@ -498,6 +498,23 @@ mod tests {
         use super::*;
         use std::process::{Command, Stdio};
 
+        /// Grava um executável por um `sh` filho, como o `write_script` de
+        /// `remote::hello_list`: com `std::fs::write` aqui, o fork de outro
+        /// teste herdava o fd de escrita e o exec falhava com `ETXTBSY`.
+        pub(super) fn write_exec(path: &std::path::Path, body: impl AsRef<str>) {
+            let status = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(path)
+                .arg(body.as_ref())
+                .status()
+                .unwrap();
+            assert!(status.success(), "executável {}", path.display());
+        }
+
         /// PATH mínimo, com os utilitários que o script usa e **sem tmux**: o
         /// host sem tmux é justamente o ramo que abre integrado e sem
         /// persistência (regra 13).
@@ -530,7 +547,7 @@ mod tests {
         /// `existe = true` é o reatar; `false` é a sessão nascendo.
         fn fake_tmux(bin: &std::path::Path, existe: bool, log: &std::path::Path) {
             let tmux = bin.join("tmux");
-            std::fs::write(
+            write_exec(
                 &tmux,
                 format!(
                     "#!/bin/sh\n\
@@ -550,10 +567,7 @@ mod tests {
                     log = log.display(),
                     has = if existe { 0 } else { 1 },
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&tmux, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
+            );
         }
 
         /// Regra 9 no reatar: a sessão do tmux já existe, então nenhum shell
@@ -791,9 +805,7 @@ mod tests {
                 return;
             };
             let login = tools.path().join("login-shell");
-            std::fs::write(&login, "#!/bin/sh\nprintf 'LOGIN=%s\\n' \"$*\"\n").unwrap();
-            std::fs::set_permissions(&login, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
+            write_exec(&login, "#!/bin/sh\nprintf 'LOGIN=%s\\n' \"$*\"\n");
 
             let fish = RemoteShell::Unsupported("fish".into());
             assert_eq!(daemon_command(&fish, true), "exec \"${SHELL:-/bin/sh}\" -l");
@@ -835,16 +847,13 @@ mod tests {
             } else {
                 String::new()
             };
-            std::fs::write(
+            write_exec(
                 &alvo,
                 format!(
                     "#!/bin/sh\n{cria}: > \"{dentro}\"\nsleep 30\n",
                     dentro = dentro.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&alvo, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
+            );
             true
         }
 
@@ -1175,13 +1184,10 @@ mod tests {
             // Um tmux que responde "a sessão existe" e depois só consome a
             // entrada: o que está sob teste é o terminal, não o tmux.
             let tmux = bin.join("tmux");
-            std::fs::write(
+            no_servidor_de_mentira::write_exec(
                 &tmux,
                 "#!/bin/sh\ncase \" $* \" in *has-session*) exit 0 ;; esac\nexec cat >/dev/null\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&tmux, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
+            );
 
             let cmd = integrated(RemoteShell::Bash);
             let script = &cmd["sh -c '".len()..cmd.len() - 1];

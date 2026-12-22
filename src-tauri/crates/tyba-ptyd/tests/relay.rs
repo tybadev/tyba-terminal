@@ -198,11 +198,12 @@ fn the_cli_inside_the_pty_asks_the_relay_subscriber_and_prints_its_answer() {
     app.spawn(
         &d,
         id,
-        r#"sleep 0.3; "$TYBA_BIN" _cli pane ls --json; echo "rc=$?"; sleep 30"#,
+        r#"while [ ! -e "$OUT/go" ]; do sleep 0.05; done; "$TYBA_BIN" _cli pane ls --json; echo "rc=$?"; sleep 30"#,
         true,
         &[],
     );
     app.attach(id, true);
+    std::fs::write(d.file("go"), "").unwrap();
     let (got, rid, argv) = app.ask(Duration::from_secs(10)).expect("RelayAsk");
     assert_eq!(got, id);
     assert_eq!(argv, ["pane", "ls", "--json"]);
@@ -350,9 +351,11 @@ fn the_token_lives_only_in_the_child_env() {
     let d = Daemon::start();
     let mut app = Conn::open(&d.socket);
     let (with, without) = (Uuid::new_v4(), Uuid::new_v4());
-    let script = r#"echo "tok=[$TYBA_RELAY_TOKEN]"; sleep 30"#;
-    app.spawn(&d, with, script, true, &[]);
+    // Portão: o `echo` sai depois do `attach`, senão a saída escapa do teste.
+    let script = r#"while [ ! -e "$OUT/go-$TYBA_GATE" ]; do sleep 0.05; done; echo "tok=[$TYBA_RELAY_TOKEN]"; sleep 30"#;
+    app.spawn(&d, with, script, true, &[("TYBA_GATE", "1")]);
     app.attach(with, false);
+    std::fs::write(d.file("go-1"), "").unwrap();
     let text = app.output_until("]");
     let token = text
         .split("tok=[")
@@ -379,9 +382,13 @@ fn the_token_lives_only_in_the_child_env() {
         without,
         script,
         false,
-        &[("TYBA_RELAY_TOKEN", "herdado-sintetico")],
+        &[
+            ("TYBA_RELAY_TOKEN", "herdado-sintetico"),
+            ("TYBA_GATE", "2"),
+        ],
     );
     app.attach(without, false);
+    std::fs::write(d.file("go-2"), "").unwrap();
     let text = app.output_until("]");
     assert!(text.contains("tok=[]"), "{text:?}");
     app.send(Request::Kill { seq: 98, id: with });
@@ -459,7 +466,10 @@ fn dead_clis_free_their_in_flight_slots() {
     let d = Daemon::start();
     let mut owner = Conn::open(&d.socket);
     let id = Uuid::new_v4();
+    // `start`: os 4 só saem depois do `attach` com relay; antes, cairiam em
+    // "sem app" e nunca chegariam ao viewer.
     let script = r#"
+        while [ ! -e "$OUT/start" ]; do sleep 0.05; done
         "$TYBA_BIN" _cli a 2>/dev/null & p1=$!
         "$TYBA_BIN" _cli b 2>/dev/null & p2=$!
         "$TYBA_BIN" _cli c 2>/dev/null & p3=$!
@@ -474,6 +484,7 @@ fn dead_clis_free_their_in_flight_slots() {
     let mut viewer = Conn::open(&d.socket);
     owner.spawn(&d, id, script, true, &[]);
     viewer.attach(id, true);
+    std::fs::write(d.file("start"), "").unwrap();
     for _ in 0..4 {
         viewer.ask(Duration::from_secs(10)).expect("um dos 4");
     }
