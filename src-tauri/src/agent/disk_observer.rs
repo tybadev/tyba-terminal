@@ -2175,7 +2175,12 @@ mod tests {
                 .count()
         };
         assert!(wait_until(|| running() == IDS.len()));
-        assert!(tracker.drawer_state(session).open, "a gaveta abriu sozinha");
+        // O poll registra os cinco e só depois chama o coordenador, que abre a
+        // gaveta: entre um e outro o teste já vê os cinco rodando.
+        assert!(
+            wait_until(|| tracker.drawer_state(session).open),
+            "a gaveta abriu sozinha"
+        );
         // Rodada rodando: o relógio não corre.
         assert!(tracker.due_round_closes(now_ms() + 60_000).is_empty());
 
