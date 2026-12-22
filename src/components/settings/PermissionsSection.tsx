@@ -169,11 +169,15 @@ export function PermissionsSection() {
     </div>
   ) : undefined;
 
+  // Com o 1Password instalado, a dica diz o que ligar (as duas linhas dele).
+  const hintKey = (id: PermissionId) =>
+    id === "app_data" && report.onepassword ? "perm_app_dataHint1Password" : `perm_${id}Hint`;
+
   const line = (item: PermissionItem) => (
     <SettingLine
       key={item.id}
       label={t(`perm_${item.id}`)}
-      hint={<Trans i18nKey={`perm_${item.id}Hint`} components={{ m: MONO }} />}
+      hint={<Trans i18nKey={hintKey(item.id)} components={{ m: MONO }} />}
       below={item.id === "app_data" ? appDataNote : undefined}
     >
       {status(item, item.id === fresh)}

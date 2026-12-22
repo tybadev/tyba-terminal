@@ -207,6 +207,7 @@ export const PERMISSIONS = {
     { id: "developer_tools", state: "unknown" },
   ],
   local_signature: true,
+  onepassword: true,
   stale_panes: [] as string[],
 };
 /** Quadro "Configurações › CLI · 2.2": S1 de partida; os cenários S2 e S3 trocam. */

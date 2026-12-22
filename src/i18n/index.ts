@@ -3714,6 +3714,8 @@ const resources = {
       perm_notificationsHint: "Avisa quando o agente termina ou precisa de você.",
       perm_app_data: "Dados de outros apps",
       perm_app_dataHint: "Para o <m>op</m> (1Password) e comandos parecidos. Sem isso, o macOS nega calado.",
+      perm_app_dataHint1Password:
+        "O <m>op</m> e o agente SSH do 1Password precisam disto. Nos Ajustes, ligue as duas linhas do TYBA: “1Password” e “1Password for Safari”.",
       perm_screen_capture: "Gravação de tela",
       perm_screen_captureHint: "Para agentes que tiram print ou gravam a tela.",
       perm_microphone: "Microfone",
@@ -7745,6 +7747,8 @@ const resources = {
       perm_notificationsHint: "Tells you when the agent finishes or needs you.",
       perm_app_data: "Other apps' data",
       perm_app_dataHint: "For <m>op</m> (1Password) and similar commands. Without it, macOS silently denies.",
+      perm_app_dataHint1Password:
+        "<m>op</m> and the 1Password SSH agent need this. In Settings, turn on both rows under TYBA: “1Password” and “1Password for Safari”.",
       perm_screen_capture: "Screen recording",
       perm_screen_captureHint: "For agents that take screenshots or record the screen.",
       perm_microphone: "Microphone",

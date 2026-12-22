@@ -1311,6 +1311,8 @@ export interface PermissionsReport {
   items: { id: PermissionId; state: PermissionState }[];
   /** Build com assinatura local: a liberação de Dados de outros apps some no próximo. */
   local_signature: boolean;
+  /** O 1Password está instalado: a linha de Dados de outros apps explica o `op`. */
+  onepassword: boolean;
   /** Panes abertos antes do acesso total ao disco, que ainda rodam sem. */
   stale_panes: SessionId[];
 }
