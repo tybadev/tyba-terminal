@@ -929,27 +929,11 @@ while True:
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// Grava um script executável sem abrir o arquivo para escrita NESTE
-    /// processo: quem escreve é um `sh` filho. Com `std::fs::write`, um
-    /// fork de outro teste em paralelo herdava o fd de escrita até o exec
-    /// dele, e o exec do script falhava com `ETXTBSY` ("Text file busy").
-    ///
-    /// O corpo vai como argumento, não por pipe: no macOS a `std` cria o pipe
-    /// e só depois marca `CLOEXEC`, e um fork de outro teste nesse meio
-    /// levava a ponta de escrita para um processo de fundo (o `relay.py` do
-    /// [`FakeHost`]) — o `cat` nunca via EOF e o `wait` travava.
+    /// Grava um script executável (0755) por um `sh` filho — ver
+    /// [`crate::test_exec`] (o pipe que travava o `wait` era o do `relay.py`
+    /// do [`FakeHost`]).
     pub(in crate::remote) fn write_script(path: &Path, body: impl AsRef<str>) {
-        let status = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
-                "sh",
-            ])
-            .arg(path)
-            .arg(body.as_ref())
-            .status()
-            .unwrap();
-        assert!(status.success(), "script {}", path.display());
+        crate::test_exec::write_exec(path, 0o755, body);
     }
 
     /// Pasta privada curta: o `sun_path` não cabe no `TMPDIR` do macOS.
@@ -1133,8 +1117,7 @@ while True:
 
         fn with_binary(self, body: &str) -> Self {
             let path = self.candidate();
-            std::fs::write(&path, body).unwrap();
-            chmod(&path, 0o755);
+            write_script(&path, body);
             self
         }
 
