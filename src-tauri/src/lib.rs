@@ -9023,6 +9023,24 @@ fn move_tab(
     Ok(())
 }
 
+/// Arrastar na lista lateral: o workspace `id` vai para antes de `anchor`
+/// (depois, com `after`). A ordem nova chega à tela pelo `layout-changed`.
+#[tauri::command]
+fn move_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: layout::WorkspaceId,
+    anchor: layout::WorkspaceId,
+    after: bool,
+) -> Result<(), String> {
+    state
+        .layout
+        .move_workspace(id, anchor, after)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
 #[tauri::command]
 fn open_session_in_tab(
     app: AppHandle,
@@ -17884,6 +17902,7 @@ pub fn run() {
             close_tab,
             activate_tab,
             move_tab,
+            move_workspace,
             open_session_in_tab,
             split_pane,
             close_pane,

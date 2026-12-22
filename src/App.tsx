@@ -232,6 +232,7 @@ import { SnippetSecretDialog } from "./components/SnippetSecretDialog";
 import type { SnippetInviteAction } from "./components/BlockList";
 import { DiffStat } from "./components/DiffStat";
 import { SessionHoverCard } from "./components/SessionHoverCard";
+import { SortableSessions } from "./components/SortableSessions";
 import { PromptDialog } from "./components/PromptDialog";
 import { TerminalSearch } from "./components/TerminalSearch";
 import {
@@ -266,6 +267,7 @@ import {
   createTab,
   createWorkspace,
   moveTab,
+  moveWorkspace,
   userConfigPath,
   disposeSession,
   dockerAvailable,
@@ -9054,7 +9056,15 @@ export default function App() {
                           className="mx-0.5 mb-1.5 mt-1 flex flex-col gap-[3px] rounded-[12px] bg-tyba-raised/35 px-2 pb-2 pt-1 shadow-[inset_0_0_0_1px_var(--tyba-line)]"
                         >
                           {header}
-                          {g.list.map(renderWorkspace)}
+                          {/* Arrastar reordena dentro do grupo; a ordem é do core. */}
+                          <SortableSessions
+                            ids={g.list.map((w) => w.id)}
+                            onMove={(m) => moveWorkspace(m.id, m.anchor, m.after)}
+                            render={(id) => {
+                              const w = g.list.find((x) => x.id === id);
+                              return w ? renderWorkspace(w) : null;
+                            }}
+                          />
                         </div>
                       );
                     })}

@@ -2810,6 +2810,11 @@ export const activateTab = (id: TabId) => invoke<void>("activate_tab", { id });
 export const moveTab = (id: TabId, to: number) =>
   invoke<void>("move_tab", { id, to });
 
+/** A ordem da lista lateral: `id` vai para antes de `anchor` (depois, com
+ * `after`), só no mesmo grupo. */
+export const moveWorkspace = (id: WorkspaceId, anchor: WorkspaceId, after: boolean) =>
+  invoke<void>("move_workspace", { id, anchor, after });
+
 export const openSessionInTab = (sessionId: SessionId) =>
   invoke<void>("open_session_in_tab", { sessionId });
 
