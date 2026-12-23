@@ -68,6 +68,7 @@ changelog já prometeu.
 5. **O que a versão liga foi usado em tela?** Ver a trava acima. Se o handoff da
    leva ainda diz "sem verificação em tela" sobre qualquer item visual, **não
    corte** — some a lacuna aqui e ela sai no release.
+6. **A assinatura de pacotes já está na main?** A tag tem de sair de um commit que já traz as chaves `linux-x86_64-deb`/`-rpm` no `scripts/update-manifest.mjs`. Tag anterior a isso não fecha: o `sign-release.sh` recusa assinar, e não há reassinatura que resolva — é outra tag.
 
 ## Ensaiar antes (não pule)
 
@@ -145,7 +146,7 @@ A partir da v2.2.0 (a primeira com auto-update), a ordem é fixa:
 1. **CI cria o rascunho** (passo 5 de "Cortar").
 2. **O dono assina, no Mac dele, no Terminal.app (fora do TYBA), a partir de uma cópia limpa da main:** `scripts/sign-release.sh vX.Y.Z`. O script recusa rodar em pane do TYBA ou dentro de agente, exige que a tag aponte para um commit da `origin/main`, confere `SHA256SUMS.txt` e a procedência presa a esse commit, e assina com o `tauri` de um checkout limpo da tag. A chave vem do 1Password (`op read`, a digital é pedida) e a senha é digitada; nada fica em disco. Monta o `latest.json`, confere contra `src-tauri/update-key.pub` (e a continuidade da chave) e sobe tudo para o rascunho. **Nunca** assinar em agente ou no CI: a chave e a senha são só do dono. Trocar de chave: commitar `src-tauri/update-key.rotated-from` com a chave antiga e rodar com `--rotate-key` (docs/SECURITY.md, "Canal de atualização").
 3. **Publicar o rascunho** (o dono decide o momento) — o script imprime o comando: `gh release edit vX.Y.Z -R tybadev/tyba-terminal --draft=false --latest`.
-4. **A trava confere** (`update-gate.yml`, dispara sozinha na publicação, em toda edição do release e uma vez por dia): sem `latest.json` válido, o release **volta a rascunho** e o run fica vermelho. Aí é rodar o passo 2 de novo e republicar — não há o que afrouxar.
+4. **A trava confere** (`update-gate.yml`, dispara sozinha na publicação, em toda edição do release e uma vez por dia): sem `latest.json` válido, o release **volta a rascunho** e o run fica vermelho. Aí é rodar o passo 2 de novo e republicar — não há o que afrouxar. **Exceção:** tag cortada antes de a assinatura de pacotes estar na main não se recupera assim (o passo 2 recusa); corte outra tag a partir da main atual.
 
 Antes da v2.2.0 a trava não se aplica (não há updater) e o passo 2 não existe. O ensaio `dry-v*` não publica, então não dispara a trava; o verificador roda nele pelo `bun test` dos gates, com chave descartável.
 
