@@ -24,6 +24,9 @@
 //   update-manifest.mjs applies --tag vX   (imprime "sim" ou "não"; tag fora do
 //                                          formato sai com erro, nunca "não")
 //   update-manifest.mjs previous --tag vX --tags lista.txt   (release anterior)
+//   update-manifest.mjs package-name --tag vX --platform linux-x86_64-deb
+//                                          (nome exato do pacote; chave que o
+//                                          verificador não conhece sai com erro)
 //   update-manifest.mjs keycheck --pubkey P [--conf tauri.conf.json] [--prev P0]
 //                                [--rotated-from M] --allow-rotation 0|1
 
@@ -56,6 +59,11 @@ export const MISSING_KEY_MSG =
   "chave pública de update ausente: o dono gera o par fora do TYBA " +
   "(docs/SECURITY.md, \"Canal de atualização\"), guarda a privada só no 1Password " +
   "e versiona só o .pub em src-tauri/update-key.pub";
+
+/** Nome exato do pacote de uma chave de pacote nesta versão, ou undefined. */
+export function packageName(platform, version) {
+  return Object.hasOwn(PACKAGE_NAMES, platform) ? PACKAGE_NAMES[platform](version) : undefined;
+}
 
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 
@@ -281,9 +289,7 @@ export function checkManifest(manifest, { tag, pubB64, assetNames, readAsset, re
     // só entra por chave de pacote. A assinatura é conferida contra esse
     // mesmo nome logo abaixo.
     if (/-(deb|rpm)$/.test(platform)) {
-      const expected = Object.hasOwn(PACKAGE_NAMES, platform)
-        ? PACKAGE_NAMES[platform](expectedVersion)
-        : undefined;
+      const expected = packageName(platform, expectedVersion);
       if (expected === undefined) {
         errors.push(`${where}: plataforma de pacote desconhecida`);
         continue;
@@ -366,6 +372,12 @@ function main(argv) {
     if (prev) console.log(prev);
     return 0;
   }
+  if (cmd === "package-name") {
+    const name = packageName(o.platform, versionOfTag(o.tag));
+    if (name === undefined) throw new Error(`chave de pacote desconhecida: ${o.platform}`);
+    console.log(name);
+    return 0;
+  }
   if (cmd === "keycheck") {
     if (!o.pubkey) throw new Error("falta --pubkey");
     if (o["allow-rotation"] !== "0" && o["allow-rotation"] !== "1") {
@@ -389,7 +401,7 @@ function main(argv) {
     return 0;
   }
   if (cmd !== "build" && cmd !== "verify") {
-    console.error("uso: update-manifest.mjs build|verify|applies|previous|keycheck …");
+    console.error("uso: update-manifest.mjs build|verify|applies|previous|package-name|keycheck …");
     return 2;
   }
   for (const k of ["tag", "dir", "pubkey"]) {

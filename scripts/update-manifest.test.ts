@@ -15,6 +15,7 @@ import {
   decodeBase64Strict,
   gateApplies,
   keyContinuityErrors,
+  packageName,
   previousTag,
 } from "./update-manifest.mjs";
 
@@ -308,6 +309,29 @@ describe("chaves de pacote (.deb e .rpm)", () => {
   });
 });
 
+test("package-name: o nome exato do pacote, perguntado ao verificador", () => {
+  expect(packageName("linux-x86_64-deb", "2.2.0")).toBe(DEB);
+  expect(packageName("linux-x86_64-rpm", "2.2.0")).toBe(RPM);
+  expect(packageName("linux-x86_64", "2.2.0")).toBeUndefined();
+  expect(packageName("constructor", "2.2.0")).toBeUndefined();
+  const deb = cli("package-name", "--tag", TAG, "--platform", "linux-x86_64-deb");
+  expect([deb.status, deb.stdout]).toEqual([0, `${DEB}\n`]);
+  expect(cli("package-name", "--tag", TAG, "--platform", "linux-x86_64-rpm").stdout).toBe(`${RPM}\n`);
+  // Chave desconhecida, tag fora do formato e (num verificador anterior aos
+  // pacotes) comando desconhecido: erro e nada no stdout. É por aí que o
+  // sign-release.sh recusa tag anterior à assinatura de pacotes.
+  for (const args of [
+    ["package-name", "--tag", TAG, "--platform", "linux-aarch64-deb"],
+    ["package-name", "--tag", TAG],
+    ["package-name", "--tag", "dry-v2.2.0", "--platform", "linux-x86_64-deb"],
+    ["comando-que-nao-existe", "--tag", TAG, "--platform", "linux-x86_64-deb"],
+  ]) {
+    const r = cli(...args);
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toBe("");
+  }
+});
+
 test("a trava vale só a partir da 2.2.0", () => {
   expect(gateApplies("v2.2.0")).toBe(true);
   expect(gateApplies("v2.2.0-beta.1")).toBe(true);
@@ -418,5 +442,85 @@ describe("sign-release.sh recusa antes de tocar rede, chave ou senha", () => {
       expect(r.status).toBe(1);
       expect(r.stderr).toContain("uso:");
     }
+  });
+});
+
+// Guarda sobre o TEXTO do script (o caminho de assinatura não roda em teste):
+// todo programa da assinatura roda com a pasta corrente no checkout limpo da
+// tag, só os assets esperados são baixados, e o nome dos pacotes é conferido
+// antes de a senha ser pedida.
+describe("sign-release.sh: onde os programas rodam e o que é baixado", () => {
+  // Instruções inteiras: sem comentário, com as continuações de linha juntas.
+  const statements = (text: string) =>
+    text
+      .replace(/\\\n/g, " ")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#"));
+  const script = () => statements(readFileSync(SIGN_RELEASE, "utf8"));
+
+  // Problemas de pasta corrente numa lista de instruções (vazia = certo).
+  function cwdProblems(lines: string[]) {
+    const problems: string[] = [];
+    const RUN = /(?<![\w./$-])(?:bun|bunx|node|npx|tauri)(?=\s)|"\$TAURI"(?=\s+[a-z])|(?<!bun )"\$MANIFEST"(?=\s+[a-z])/g;
+    const IN_SRC = /\(cd "\$src" && (?:[A-Z_]+="\$\w+" )*\s*(?:bun|"\$TAURI")\s/g;
+    for (const line of lines) {
+      if (/^for bin in /.test(line)) continue; // a lista de comandos exigidos
+      const code = line.replace(/\b(?:die|echo) ".*$/, ""); // texto de mensagem não executa
+      const runs = code.match(RUN)?.length ?? 0;
+      const inSrc = code.match(IN_SRC)?.length ?? 0;
+      if (runs !== inSrc) problems.push(`fora do checkout limpo: ${line}`);
+      // Nenhuma troca de pasta que valha para o resto do script.
+      if (/(?:^|[;&|{]\s*)(?:cd|pushd)\s/.test(code)) problems.push(`troca de pasta: ${line}`);
+    }
+    return problems;
+  }
+
+  test("bun e tauri só rodam com a pasta corrente no checkout limpo da tag", () => {
+    const lines = script();
+    expect(cwdProblems(lines)).toEqual([]);
+    // A guarda enxerga as chamadas: install, package-name, previous, keycheck, assinatura e build.
+    expect(lines.filter((l) => /\(cd "\$src" && /.test(l)).length).toBe(6);
+    // E pega as regressões.
+    expect(cwdProblems(['bun "$MANIFEST" build --tag "$tag" --dir "$rel"'])).toHaveLength(1);
+    expect(cwdProblems(['prev=$(bun "$MANIFEST" previous --tag "$tag")'])).toHaveLength(1);
+    expect(cwdProblems(['(cd "$rel" && bun "$MANIFEST" build --tag "$tag")'])).toHaveLength(1);
+    expect(cwdProblems(['KEY="$key" "$TAURI" signer sign "$rel/$f" >/dev/null || die "x"'])).toHaveLength(1);
+    expect(cwdProblems(['cd "$rel"'])).toHaveLength(1);
+  });
+
+  test("do rascunho só entram os quatro instaladores e o SHA256SUMS", () => {
+    const lines = script();
+    // Um só ponto preenche a lista, e só com os padrões esperados.
+    expect(lines.filter((l) => l.includes("names+=("))).toEqual([
+      '*.AppImage|*-setup.exe|*.deb|*.rpm|SHA256SUMS.txt) names+=("$n") ;;',
+    ]);
+    // O download leva exatamente essa lista, nome a nome.
+    expect(lines.filter((l) => l.includes("patterns+=("))).toEqual([
+      'for n in "${names[@]}"; do patterns+=(-p "$n"); done',
+    ]);
+    expect(lines.filter((l) => l.includes("gh release download"))).toEqual([
+      'gh release download "$tag" -R "$REPO" -D "$rel" "${patterns[@]}"',
+    ]);
+  });
+
+  test("o nome dos pacotes e a tag anterior aos pacotes são conferidos antes da senha e da chave", () => {
+    const lines = script();
+    const at = (needle: string) => {
+      const hits = lines.flatMap((l, i) => (l.includes(needle) ? [i] : []));
+      expect(hits).toHaveLength(1);
+      return hits[0];
+    };
+    const secret = Math.min(at("read -rsp"), at("op read"));
+    for (const needle of [
+      "want_deb=$(package_name linux-x86_64-deb)",
+      "want_rpm=$(package_name linux-x86_64-rpm)",
+      '[ "$deb" = "$want_deb" ] || die',
+      '[ "$rpm" = "$want_rpm" ] || die',
+    ]) {
+      expect(at(needle)).toBeLessThan(secret);
+    }
+    // O nome vem do verificador da tag, e não saber responder é recusa.
+    expect(lines[at("package-name --tag")]).toContain('|| die "o commit $sha da tag $tag é anterior à assinatura de pacotes');
   });
 });
