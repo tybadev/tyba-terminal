@@ -888,12 +888,16 @@ pub fn install_and_restart(app: &AppHandle) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_package(kind: package::Kind, bytes: &[u8]) -> Result<(), package::Failure> {
-    package::install(kind, bytes, package::run)
+fn install_package(kind: package::Kind, bytes: &[u8], file: &Path) -> Result<(), package::Failure> {
+    package::install(kind, bytes, file, package::run_check, package::run)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn install_package(_kind: package::Kind, _bytes: &[u8]) -> Result<(), package::Failure> {
+fn install_package(
+    _kind: package::Kind,
+    _bytes: &[u8],
+    _file: &Path,
+) -> Result<(), package::Failure> {
     Err("pacote .deb/.rpm só se instala no Linux".into())
 }
 
@@ -919,7 +923,7 @@ fn install(
             }
         }
         None => match enabled.package {
-            Some(kind) => install_package(kind, &bytes)?,
+            Some(kind) => install_package(kind, &bytes, &file)?,
             None => {
                 let target = enabled.appimage.ok_or("AppImage não conferida")?;
                 replace_appimage(&target, &bytes)?;
@@ -1523,6 +1527,15 @@ mod tests {
         assert_eq!(picked.signature, "sig-r");
     }
 
+    /// O `package::install` com a checagem do .deb passando.
+    fn package_install(
+        kind: package::Kind,
+        run: impl FnOnce(&package::Command, &[u8]) -> Result<Option<i32>, String>,
+    ) -> Result<(), package::Failure> {
+        let cache = Path::new("/cache/update/2.2.0.bin");
+        package::install(kind, BYTES, cache, |_| Ok(Some(0)), run)
+    }
+
     fn ready_slot(version: &str) -> Slot {
         let mut slot = Slot::default();
         let generation = claim(&mut slot, version).unwrap();
@@ -1548,7 +1561,7 @@ mod tests {
             Err("pkexec: sumiu".to_string()),
         ] {
             let mut slot = ready_slot("2.2.0");
-            let result = package::install(package::Kind::Rpm, BYTES, |_, _| failing);
+            let result = package_install(package::Kind::Rpm, |_, _| failing);
             assert!(!settle(&mut slot, "2.2.0", &result));
             assert!(matches!(
                 &slot.snapshot.state,
@@ -1556,6 +1569,21 @@ mod tests {
             ));
             assert!(slot.pending.is_none());
         }
+        // A checagem do .deb negou antes do pedido de senha: erro também.
+        let mut slot = ready_slot("2.2.0");
+        let cache = Path::new("/cache/update/2.2.0.bin");
+        let refused = package::install(
+            package::Kind::Deb,
+            BYTES,
+            cache,
+            |_| Ok(Some(68)),
+            |_, _| Ok(Some(0)),
+        );
+        assert!(!settle(&mut slot, "2.2.0", &refused));
+        assert!(matches!(
+            &slot.snapshot.state,
+            InstallState::Error { message, .. } if message.contains("gerenciador de pacotes")
+        ));
         // O erro deixa o próximo check tentar de novo (o aviso volta antes).
         assert!(should_download(&slot_error_state(), "2.2.0"));
     }
@@ -1571,7 +1599,7 @@ mod tests {
         let mut slot = ready_slot("2.2.0");
         let before = slot.snapshot.clone();
         // O pkexec cancelado: o executor devolve 126.
-        let result = package::install(package::Kind::Deb, BYTES, |_, _| Ok(Some(126)));
+        let result = package_install(package::Kind::Deb, |_, _| Ok(Some(126)));
         assert!(result.is_err());
         // Não reinicia, e o estado nem muda: "Reiniciar" segue valendo.
         assert!(!settle(&mut slot, "2.2.0", &result));
@@ -1639,7 +1667,7 @@ mod tests {
     fn only_a_successful_install_asks_for_the_restart() {
         let mut slot = ready_slot("2.2.0");
         let before = slot.snapshot.clone();
-        let result = package::install(package::Kind::Deb, BYTES, |_, _| Ok(Some(0)));
+        let result = package_install(package::Kind::Deb, |_, _| Ok(Some(0)));
         assert!(settle(&mut slot, "2.2.0", &result));
         assert_eq!(slot.snapshot, before);
     }
