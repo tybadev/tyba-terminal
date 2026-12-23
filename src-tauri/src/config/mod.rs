@@ -156,6 +156,7 @@ fn diff(old: &Values, new: &Values) -> (bool, bool, bool, bool) {
             } else if *key == schema::KEY_ORBIT_NOTES_DIR
                 || *key == schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER
                 || *key == schema::KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON
+                || *key == schema::KEY_EXPERIMENTAL_UPDATE_PACKAGES
                 || *key == schema::KEY_SECURITY_GIT_JAIL
             {
                 // Lidas a cada uso (notas do Orbit, sessão do Codex): sem evento.
