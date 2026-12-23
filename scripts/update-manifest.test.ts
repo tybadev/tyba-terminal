@@ -25,6 +25,9 @@ const SIGN_RELEASE = join(import.meta.dir, "sign-release.sh");
 const TAG = "v2.2.0";
 const APP = "Tyba_2.2.0_amd64.AppImage";
 const EXE = "Tyba_2.2.0_x64-setup.exe";
+const DEB = "Tyba_2.2.0_amd64.deb";
+const RPM = "Tyba-2.2.0-1.x86_64.rpm";
+const ALL = [APP, EXE, DEB, RPM];
 
 let tmp: string;
 
@@ -59,13 +62,13 @@ const pub = () => readFileSync(join(tmp, "key", "k.key.pub"), "utf8");
 const sig = (name: string) => readFileSync(join(tmp, "rel", `${name}.sig`), "utf8");
 const manifest = () => JSON.parse(readFileSync(join(tmp, "rel", "latest.json"), "utf8"));
 const check = (m: unknown, extra: Partial<Parameters<typeof checkManifest>[1]> = {}) =>
-  checkManifest(m, { tag: TAG, pubB64: pub(), assetNames: [APP, EXE], readAsset: read, ...extra });
+  checkManifest(m, { tag: TAG, pubB64: pub(), assetNames: ALL, readAsset: read, ...extra });
 
 beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), "tyba-update-test-"));
   const key = genKey(join(tmp, "key"));
   mkdirSync(join(tmp, "rel"));
-  for (const name of [APP, EXE]) {
+  for (const name of ALL) {
     writeFileSync(join(tmp, "rel", name), `conteúdo falso de ${name}\n`);
     sign(key, join(tmp, "rel", name));
   }
@@ -73,6 +76,7 @@ beforeAll(() => {
   const r = cli(
     "build", "--tag", TAG, "--dir", join(tmp, "rel"), "--pubkey", join(tmp, "key", "k.key.pub"),
     "--asset", `linux-x86_64=${APP}`, "--asset", `windows-x86_64=${EXE}`,
+    "--asset", `linux-x86_64-deb=${DEB}`, "--asset", `linux-x86_64-rpm=${RPM}`,
   );
   if (r.status !== 0) throw new Error(r.stderr);
 }, 60_000);
@@ -110,7 +114,7 @@ describe("latest.json", () => {
     expect(check(m).join("\n")).toContain("outra chave");
     // E a chave pública trocada recusa o manifesto inteiro.
     const errs = check(manifest(), { pubB64: readFileSync(join(tmp, "other", "k.key.pub"), "utf8") });
-    expect(errs.length).toBe(2);
+    expect(errs.length).toBe(4);
   });
 
   test("assinatura de um asset usada em outro falha", () => {
@@ -135,7 +139,7 @@ describe("latest.json", () => {
       expect(check(m).length).toBeGreaterThan(0);
     }
     // Asset que não está no release.
-    expect(check(manifest(), { assetNames: [EXE] }).join("\n")).toContain("não é asset");
+    expect(check(manifest(), { assetNames: [EXE, DEB, RPM] }).join("\n")).toContain("não é asset");
   });
 
   test("plataforma obrigatória ausente falha", () => {
@@ -169,6 +173,138 @@ describe("latest.json", () => {
     expect(() =>
       buildManifest({ tag: TAG, pubDate: "x", assets: [{ platform: "p", name: "../x", signature: "s" }] }),
     ).toThrow();
+  });
+});
+
+// O que entra por chave de pacote instala como root (item 23): só o .deb e o
+// .rpm desta versão, pelo nome exato, e a assinatura tem de ser desse nome.
+describe("chaves de pacote (.deb e .rpm)", () => {
+  const DEB_KEY = "linux-x86_64-deb";
+  const RPM_KEY = "linux-x86_64-rpm";
+  const url = (name: string) => `https://github.com/tybadev/tyba-terminal/releases/download/${TAG}/${name}`;
+  let key: string;
+
+  // Asset a mais no release, com assinatura VÁLIDA da mesma chave: o que
+  // recusa tem de ser a regra do nome, não a criptografia.
+  function extra(name: string, bytes: string | Buffer = `conteúdo falso de ${name}\n`) {
+    writeFileSync(join(tmp, "rel", name), bytes);
+    sign(key, join(tmp, "rel", name));
+    return { url: url(name), signature: sig(name) };
+  }
+  const withExtra = (m: unknown, ...names: string[]) => check(m, { assetNames: [...ALL, ...names] });
+
+  beforeAll(() => {
+    key = join(tmp, "key", "k.key");
+  });
+
+  test("as quatro plataformas validam, com o nome exato do pacote", () => {
+    const m = manifest();
+    expect(Object.keys(m.platforms).sort()).toEqual(["linux-x86_64", DEB_KEY, RPM_KEY, "windows-x86_64"]);
+    expect(m.platforms[DEB_KEY]).toEqual({ url: url(DEB), signature: sig(DEB) });
+    expect(m.platforms[RPM_KEY]).toEqual({ url: url(RPM), signature: sig(RPM) });
+    expect(check(m)).toEqual([]);
+  });
+
+  test("chave de pacote ausente falha, mesmo com o resto válido", () => {
+    for (const k of [DEB_KEY, RPM_KEY]) {
+      const m = manifest();
+      delete m.platforms[k];
+      expect(check(m)).toEqual([`plataforma ${k} ausente`]);
+    }
+    // E o `build` do sign-release.sh não passa sem elas.
+    const dir = join(tmp, "sem-pacote");
+    mkdirSync(dir);
+    for (const name of [APP, EXE]) {
+      copyFileSync(join(tmp, "rel", name), join(dir, name));
+      copyFileSync(join(tmp, "rel", `${name}.sig`), join(dir, `${name}.sig`));
+    }
+    const r = cli(
+      "build", "--tag", TAG, "--dir", dir, "--pubkey", join(tmp, "key", "k.key.pub"),
+      "--asset", `linux-x86_64=${APP}`, "--asset", `windows-x86_64=${EXE}`,
+    );
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`${DEB_KEY} ausente`);
+    expect(r.stderr).toContain(`${RPM_KEY} ausente`);
+  });
+
+  test("AppImage no lugar do .deb recusa: pela URL e pela assinatura", () => {
+    const m = manifest();
+    m.platforms[DEB_KEY] = { ...m.platforms["linux-x86_64"] };
+    expect(check(m).join("\n")).toContain(`${APP} não é o pacote desta versão`);
+    // URL do .deb com a assinatura da AppImage.
+    const n = manifest();
+    n.platforms[DEB_KEY].signature = sig(APP);
+    expect(check(n).join("\n")).toContain(`platforms.${DEB_KEY}: ${DEB}: assinatura não confere`);
+  });
+
+  test("assinatura válida sobre os bytes do .deb, mas com outro nome assinado, recusa", () => {
+    // Mesmos bytes do .deb assinados como AppImage: o hash confere, o
+    // comentário confiável diz outro arquivo.
+    const twin = extra("Tyba_2.2.0_amd64-twin.AppImage", read(DEB));
+    const m = manifest();
+    m.platforms[DEB_KEY].signature = twin.signature;
+    expect(withExtra(m, "Tyba_2.2.0_amd64-twin.AppImage")).toEqual([
+      `platforms.${DEB_KEY}: ${DEB}: assinatura é do arquivo "Tyba_2.2.0_amd64-twin.AppImage", não de "${DEB}"`,
+    ]);
+  });
+
+  test("pacote de outra versão recusa (downgrade)", () => {
+    for (const [k, old] of [[DEB_KEY, "Tyba_2.1.2_amd64.deb"], [RPM_KEY, "Tyba-2.1.2-1.x86_64.rpm"]]) {
+      const m = manifest();
+      m.platforms[k] = extra(old);
+      expect(withExtra(m, old)).toEqual([expect.stringContaining(`${old} não é o pacote desta versão`)]);
+    }
+  });
+
+  test(".deb assinado não vale como .rpm, nem o contrário", () => {
+    const m = manifest();
+    [m.platforms[DEB_KEY], m.platforms[RPM_KEY]] = [m.platforms[RPM_KEY], m.platforms[DEB_KEY]];
+    const errs = check(m);
+    expect(errs.length).toBe(2);
+    expect(errs.join("\n")).toContain(`platforms.${RPM_KEY}: ${DEB} não é o pacote desta versão`);
+    expect(errs.join("\n")).toContain(`platforms.${DEB_KEY}: ${RPM} não é o pacote desta versão`);
+    // URL certa, assinatura do outro pacote.
+    const n = manifest();
+    n.platforms[RPM_KEY].signature = sig(DEB);
+    expect(check(n).join("\n")).toContain(`platforms.${RPM_KEY}: ${RPM}: assinatura não confere`);
+  });
+
+  test("nome com prefixo, sufixo ou arquitetura a mais recusa", () => {
+    for (const [k, bad] of [
+      [DEB_KEY, "x-Tyba_2.2.0_amd64.deb"],
+      [DEB_KEY, "Tyba_2.2.0_amd64.deb.bak"],
+      [DEB_KEY, "Tyba_2.2.0_amd64.deb.AppImage"],
+      [DEB_KEY, "Tyba_2.2.0_arm64.deb"],
+      [RPM_KEY, "Tyba-2.2.0-2.x86_64.rpm"],
+      [RPM_KEY, "Tyba-2.2.0-1.x86_64.rpm.old"],
+      [RPM_KEY, "Tyba-2.2.0-1.aarch64.rpm"],
+    ]) {
+      const m = manifest();
+      m.platforms[k] = extra(bad);
+      expect(withExtra(m, bad)).toEqual([expect.stringContaining(`${bad} não é o pacote desta versão`)]);
+    }
+    // Só a caixa muda (sem gravar arquivo: no macOS seria o mesmo do .deb).
+    const m = manifest();
+    m.platforms[DEB_KEY].url = url(DEB.toLowerCase());
+    expect(withExtra(m, DEB.toLowerCase())).toEqual([
+      expect.stringContaining(`${DEB.toLowerCase()} não é o pacote desta versão`),
+    ]);
+  });
+
+  test("pacote não entra por chave que não é de pacote", () => {
+    for (const k of ["linux-x86_64", "windows-x86_64", "linux-x86_64-appimage"]) {
+      const m = manifest();
+      m.platforms[k] = { ...m.platforms[DEB_KEY] };
+      expect(check(m).join("\n")).toContain(`platforms.${k}: ${DEB} é pacote`);
+    }
+  });
+
+  test("chave de pacote de arquitetura que o release não builda recusa", () => {
+    for (const k of ["linux-aarch64-deb", "linux-aarch64-rpm", "linux-constructor-deb", "windows-x86_64-deb"]) {
+      const m = manifest();
+      m.platforms[k] = { ...m.platforms[DEB_KEY] };
+      expect(check(m)).toEqual([`platforms.${k}: plataforma de pacote desconhecida`]);
+    }
   });
 });
 

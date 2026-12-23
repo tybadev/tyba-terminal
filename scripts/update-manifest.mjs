@@ -14,7 +14,9 @@
 //   do arquivo, "trusted comment: timestamp:…\tfile:<nome>" e a assinatura
 //   global (64) sobre assinatura ‖ comentário confiável.
 // - `latest.json`: { version, notes, pub_date, platforms: { "<os>-<arch>":
-//   { signature: <conteúdo do .sig>, url } } }.
+//   { signature: <conteúdo do .sig>, url } } }. O .deb e o .rpm têm chave
+//   própria, `linux-<arch>-deb` e `linux-<arch>-rpm` (`linux-<arch>` é a
+//   AppImage).
 //
 // Uso:
 //   update-manifest.mjs build  --tag vX --dir D --pubkey P --asset plat=nome …
@@ -33,7 +35,20 @@ export const REPO = "tybadev/tyba-terminal";
 export const NOTES = "O que mudou: https://tyba.dev/pt-br/changelog";
 // Plataformas que todo release com updater tem de trazer. O macOS entra aqui
 // quando o certificado da Apple chegar.
-export const REQUIRED_PLATFORMS = ["linux-x86_64", "windows-x86_64"];
+export const REQUIRED_PLATFORMS = [
+  "linux-x86_64",
+  "linux-x86_64-deb",
+  "linux-x86_64-rpm",
+  "windows-x86_64",
+];
+// O pacote de cada chave de pacote, pelo nome exato que o bundler dá e que o
+// app exige no comentário confiável (`signed_name_fits` em
+// src-tauri/src/update/package.rs): o que entra por estas chaves instala
+// como root. Só as arquiteturas que o release builda.
+const PACKAGE_NAMES = {
+  "linux-x86_64-deb": (version) => `Tyba_${version}_amd64.deb`,
+  "linux-x86_64-rpm": (version) => `Tyba-${version}-1.x86_64.rpm`,
+};
 // A trava vale a partir da primeira versão com updater.
 export const FIRST_GATED = [2, 2, 0];
 
@@ -260,6 +275,25 @@ export function checkManifest(manifest, { tag, pubB64, assetNames, readAsset, re
     const name = entry.url.slice(prefix.length);
     if (!SAFE_NAME.test(name)) {
       errors.push(`${where}: nome de asset inesperado (${name})`);
+      continue;
+    }
+    // Chave de pacote só aceita o pacote desta versão, por igualdade; pacote
+    // só entra por chave de pacote. A assinatura é conferida contra esse
+    // mesmo nome logo abaixo.
+    if (/-(deb|rpm)$/.test(platform)) {
+      const expected = Object.hasOwn(PACKAGE_NAMES, platform)
+        ? PACKAGE_NAMES[platform](expectedVersion)
+        : undefined;
+      if (expected === undefined) {
+        errors.push(`${where}: plataforma de pacote desconhecida`);
+        continue;
+      }
+      if (name !== expected) {
+        errors.push(`${where}: ${name} não é o pacote desta versão (esperado ${expected})`);
+        continue;
+      }
+    } else if (/\.(deb|rpm)$/i.test(name)) {
+      errors.push(`${where}: ${name} é pacote e só vale em chave de pacote`);
       continue;
     }
     if (assetNames && !assetNames.includes(name)) {

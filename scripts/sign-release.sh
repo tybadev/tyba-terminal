@@ -11,9 +11,11 @@
 # disco: mora só no 1Password e é lida com `op read` na hora de assinar. O CI
 # builda e cria o rascunho; este script confere que a tag aponta para um
 # commit da main, baixa o rascunho, confere SHA256SUMS e a procedência de
-# cada instalador presa a esse commit, e assina o AppImage e o setup NSIS (os
-# instaladores que se atualizam sozinhos) com o `tauri` e o verificador de um
-# checkout LIMPO desse commit — nada do worktree local roda na assinatura.
+# cada instalador presa a esse commit, e assina o AppImage, o setup NSIS, o
+# .deb e o .rpm (os instaladores que se atualizam sozinhos; os dois pacotes só
+# com a flag experimental, e neles a assinatura vale root) com o `tauri` e o
+# verificador de um checkout LIMPO desse commit — nada do worktree local roda
+# na assinatura.
 # Monta o latest.json, confere tudo contra a chave pública da tag e sobe para
 # o rascunho. NÃO publica: imprime o comando para o dono publicar. Depois de
 # publicado, o workflow update-gate.yml confere de novo.
@@ -161,10 +163,12 @@ only_one() {
 }
 app=$(only_one '*.AppImage')
 exe=$(only_one '*-setup.exe')
+deb=$(only_one '*.deb')
+rpm=$(only_one '*.rpm')
 
 # Procedência: saiu do release.yml deste repo, rodado na tag, a partir
 # EXATAMENTE do commit conferido acima, em runner do GitHub.
-for f in "$app" "$exe"; do
+for f in "$app" "$exe" "$deb" "$rpm"; do
   gh attestation verify "$f" -R "$REPO" \
     --cert-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$tag" \
     --source-ref "refs/tags/$tag" \
@@ -180,7 +184,7 @@ echo
 # O 1Password pede a digital aqui. A chave só existe nesta variável e no env
 # do `tauri signer` filho; nunca em arquivo.
 key=$(op read "$KEY_REF") || die "não consegui ler a chave do 1Password ($KEY_REF)"
-for f in "$app" "$exe"; do
+for f in "$app" "$exe" "$deb" "$rpm"; do
   TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$pw" \
     "$TAURI" signer sign "$rel/$f" >/dev/null \
     || { unset key pw; die "falha ao assinar $f"; }
@@ -189,14 +193,18 @@ done
 unset key pw
 
 # Monta o latest.json e confere cada assinatura contra a chave pública da
-# tag — o mesmo código que a trava roda depois de publicar.
+# tag — o mesmo código que a trava roda depois de publicar. Nas chaves de
+# pacote ele exige o nome exato do .deb e do .rpm desta versão.
 bun "$MANIFEST" build --tag "$tag" --dir "$rel" --pubkey "$PUB" \
-  --asset "linux-x86_64=$app" --asset "windows-x86_64=$exe"
+  --asset "linux-x86_64=$app" --asset "windows-x86_64=$exe" \
+  --asset "linux-x86_64-deb=$deb" --asset "linux-x86_64-rpm=$rpm"
 
-gh release upload "$tag" -R "$REPO" --clobber latest.json "$app.sig" "$exe.sig"
+gh release upload "$tag" -R "$REPO" --clobber latest.json \
+  "$app.sig" "$exe.sig" "$deb.sig" "$rpm.sig"
 
 echo
-echo "Assinado e enviado ao rascunho $tag: latest.json, $app.sig, $exe.sig."
+echo "Assinado e enviado ao rascunho $tag: latest.json, $app.sig, $exe.sig,"
+echo "$deb.sig, $rpm.sig."
 echo "Para publicar:"
 echo "  gh release edit $tag -R $REPO --draft=false --latest"
 echo "Depois de publicar, o workflow update-gate.yml confere o latest.json e"
