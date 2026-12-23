@@ -87,3 +87,36 @@ export function drawerBox(input: {
     compact: width < DRAWER_MAX,
   };
 }
+
+/** O que [`remeasureAfterMotion`] precisa do elemento: só as animações. */
+type Animated = { getAnimations?: () => Pick<Animation, "finished">[] };
+
+/**
+ * Mede de novo quando o movimento do pane acabar.
+ *
+ * O pane muda de lugar por FLIP (`App.tsx`, "Movimento dos painéis"): o
+ * layout vai direto ao tamanho final e só a imagem desliza por `transform`.
+ * O `ResizeObserver` dispara no começo, quando o `getBoundingClientRect`
+ * ainda inclui o `transform` do primeiro quadro — a gaveta media o pane no
+ * lugar ANTIGO e ficava lá, porque o fim da animação não muda tamanho nenhum
+ * e nada mais avisava. Fechar o zsh ao lado do claude deixava a gaveta na
+ * metade da janela onde o pane estava antes.
+ *
+ * Cada animação é olhada uma vez (`seen`); o `alive` impede medir depois de
+ * desmontar.
+ */
+export function remeasureAfterMotion(
+  host: Animated,
+  measure: () => void,
+  seen: WeakSet<object>,
+  alive: () => boolean,
+): void {
+  for (const anim of host.getAnimations?.() ?? []) {
+    if (seen.has(anim)) continue;
+    seen.add(anim);
+    const again = () => {
+      if (alive()) measure();
+    };
+    void anim.finished.then(again, again);
+  }
+}

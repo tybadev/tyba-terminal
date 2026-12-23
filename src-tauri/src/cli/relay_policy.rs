@@ -5,7 +5,9 @@
 //! - [`RelayMode::Scoped`] (SSH e todo o resto): só enxerga e mexe nos panes
 //!   do próprio host. O alvo se resolve na lista filtrada, então um pane
 //!   alheio sai com o mesmo código e o mesmo texto de um pane que não existe.
-//! - [`RelayMode::Full`] (aparelho pareado nos dois lados): tudo, menos o
+//! - [`RelayMode::Full`] (aparelho que pode abrir sessão aqui: `Incoming`
+//!   ou `Both` no registro DESTE aparelho, reavaliado a cada pedido; quem só
+//!   tem `Outgoing` fica no modo restrito): tudo, menos o
 //!   que nunca atravessa.
 //!
 //! Nunca atravessa, em modo nenhum: `-S` (encadearia um terceiro aparelho),

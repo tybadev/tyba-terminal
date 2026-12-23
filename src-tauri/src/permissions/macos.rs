@@ -54,10 +54,11 @@ pub fn read(id: PermissionId) -> PermissionState {
             super::from_screen_preflight(unsafe { CGPreflightScreenCaptureAccess() })
         }
         PermissionId::Microphone => super::from_av_status(microphone_status()),
+        // Só o que o último clique em "Ligar" viu; ler aqui faria o macOS
+        // pedir sozinho (ver `APP_DATA`).
+        PermissionId::AppData => super::app_data_last(),
         // Sem API de leitura: não chutar.
-        PermissionId::AppData | PermissionId::LocalNetwork | PermissionId::DeveloperTools => {
-            PermissionState::Unknown
-        }
+        PermissionId::LocalNetwork | PermissionId::DeveloperTools => PermissionState::Unknown,
     }
 }
 
@@ -71,6 +72,30 @@ fn full_disk() -> PermissionState {
         home.join("Library/Safari"),
     ];
     super::full_disk_from_probes(probes.iter().map(|p| std::fs::File::open(p).map(|_| ())))
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Só ver se a pasta do 1Password existe: sem abrir nada dentro dela.
+pub fn onepassword_installed() -> bool {
+    home().is_some_and(|h| h.join(super::ONEPASSWORD_CONTAINER).is_dir())
+}
+
+/// Abre e fecha (sem ler) o arquivo que o `op` lê no contêiner do 1Password.
+/// Pode mostrar o pedido do macOS e esperar a resposta: só no clique.
+pub fn probe_app_data() -> PermissionState {
+    if !onepassword_installed() {
+        return PermissionState::Unknown;
+    }
+    let Some(home) = home() else {
+        return PermissionState::Unknown;
+    };
+    let path = home
+        .join(super::ONEPASSWORD_CONTAINER)
+        .join(super::ONEPASSWORD_SETTINGS);
+    super::app_data_from_probe(std::fs::File::open(path).map(|_| ()))
 }
 
 fn av_capture_device() -> Option<&'static AnyClass> {

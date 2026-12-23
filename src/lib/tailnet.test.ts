@@ -52,6 +52,7 @@ const device = (over: Partial<TailnetDevice> = {}): TailnetDevice => ({
   lastUsedAt: null,
   needsRepair: false,
   connectedHere: 0,
+  access: "both",
   ...over,
 });
 
@@ -226,6 +227,9 @@ describe("gate do T7a", () => {
     expect(routePairEvent(false, null, e, "respond")).toBe("buffer");
     expect(routePairEvent(false, 9, e, "respond")).toBe("apply");
     expect(routePairEvent(false, 9, e, "initiate")).toBe("drop");
+    // Diálogo único (2.2, Q2): sem a direção escolhida, nada é deste diálogo.
+    expect(routePairEvent(true, null, e, null)).toBe("drop");
+    expect(routePairEvent(false, 9, e, null)).toBe("drop");
     // E o `waiting` guardado, aplicado depois do `begin`, liga a contagem.
     let s = pairReducer(PAIR_START, { type: "begin", attempt: 9 });
     s = pairReducer(s, { type: "event", event: e, now: 0 });

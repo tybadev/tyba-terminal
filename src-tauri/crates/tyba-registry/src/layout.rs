@@ -440,6 +440,30 @@ impl Layout {
         Ok(())
     }
 
+    /// Leva a sessão para antes (ou, com `after`, para depois) de `anchor`:
+    /// a ordem da lista lateral. Âncora por id, não índice, para valer mesmo
+    /// se a lista mudou entre o arrasto e a chegada aqui. Só dentro do mesmo
+    /// grupo manual; `anchor == id` não muda nada.
+    pub fn move_session(
+        &mut self,
+        id: SessionId,
+        anchor: SessionId,
+        after: bool,
+    ) -> Result<(), RegistryError> {
+        let from = self.session_index(id)?;
+        let to = self.session_index(anchor)?;
+        if from == to {
+            return Ok(());
+        }
+        if self.sessions[from].group != self.sessions[to].group {
+            return Err(RegistryError::OtherGroup(anchor));
+        }
+        let moved = self.sessions.remove(from);
+        let at = self.session_index(anchor)? + usize::from(after);
+        self.sessions.insert(at, moved);
+        Ok(())
+    }
+
     pub fn activate_session(&mut self, id: SessionId) -> Result<(), RegistryError> {
         self.session_index(id)?;
         self.active_session = Some(id);
@@ -1382,6 +1406,58 @@ pub(crate) mod tests {
         l.close_tab(t2).unwrap();
         assert_eq!(l.session(s).unwrap().active_tab, Some(t0));
         let _ = t1;
+    }
+
+    fn order(l: &Layout) -> Vec<SessionId> {
+        l.sessions.iter().map(|s| s.id).collect()
+    }
+
+    #[test]
+    fn move_session_goes_before_or_after_anchor() {
+        let mut l = Layout::default();
+        let (a, _) = one(&mut l);
+        let (b, _) = one(&mut l);
+        let (c, _) = one(&mut l);
+        l.move_session(c, a, false).unwrap();
+        assert_eq!(order(&l), vec![c, a, b]);
+        l.move_session(c, b, true).unwrap();
+        assert_eq!(order(&l), vec![a, b, c]);
+        l.move_session(a, b, true).unwrap();
+        assert_eq!(order(&l), vec![b, a, c]);
+        // Sobre ela mesma: nada muda.
+        l.move_session(a, a, true).unwrap();
+        assert_eq!(order(&l), vec![b, a, c]);
+    }
+
+    #[test]
+    fn move_session_refuses_other_group_and_unknown_ids() {
+        let mut l = Layout::default();
+        let (a, _) = one(&mut l);
+        let (b, _) = one(&mut l);
+        l.set_session_group(b, Some("work".into())).unwrap();
+        assert!(matches!(
+            l.move_session(a, b, false),
+            Err(RegistryError::OtherGroup(id)) if id == b
+        ));
+        let ghost = SessionId::new_v4();
+        assert!(matches!(
+            l.move_session(a, ghost, false),
+            Err(RegistryError::SessionNotFound(_))
+        ));
+        assert_eq!(order(&l), vec![a, b]);
+    }
+
+    #[test]
+    fn move_session_applies_as_change() {
+        let mut l = Layout::default();
+        let (a, _) = one(&mut l);
+        let (b, _) = one(&mut l);
+        let change: crate::ops::Change = serde_json::from_value(serde_json::json!({
+            "change": "move_session", "session": b, "anchor": a
+        }))
+        .unwrap();
+        assert_eq!(l.apply(change).unwrap(), crate::ops::Outcome::Done);
+        assert_eq!(order(&l), vec![b, a]);
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub mod ssh;
 pub mod stats;
 pub mod status;
 pub mod tailnet;
+#[cfg(all(test, unix))]
+pub(crate) mod test_exec;
 pub mod theme;
 pub mod update;
 pub mod user_config;
@@ -972,6 +974,17 @@ pub(crate) fn coordinate_subagent_viewer(
     let state = app.state::<AppState>();
     state.subagents.mark_coordinated(session);
     if coordination.panel_disarmed {
+        return;
+    }
+    // Com a doca (padrão), a rodada já está no pé do pane do agente: abrir
+    // a gaveta e o detalhe lateral repetiria a mesma coisa por cima do
+    // split. Só o modo "só a janela Agentes" mantém a abertura sozinha.
+    let view = state
+        .store
+        .get_setting(agent::subagents::SUBAGENTS_VIEW_PREF)
+        .ok()
+        .flatten();
+    if !agent::subagents::round_opens_panels(view.as_deref()) {
         return;
     }
     if state.subagents.auto_open_drawer(session) {
@@ -9251,6 +9264,24 @@ fn move_tab(
     Ok(())
 }
 
+/// Arrastar na lista lateral: o workspace `id` vai para antes de `anchor`
+/// (depois, com `after`). A ordem nova chega à tela pelo `layout-changed`.
+#[tauri::command]
+fn move_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: layout::WorkspaceId,
+    anchor: layout::WorkspaceId,
+    after: bool,
+) -> Result<(), String> {
+    state
+        .layout
+        .move_workspace(id, anchor, after)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
 #[tauri::command]
 fn open_session_in_tab(
     app: AppHandle,
@@ -11953,6 +11984,41 @@ async fn subagent_transcript(
         })
     })
     .await?
+}
+
+/// As fichas da rodada mais nova da sessão (quadro `SubagenteNoPane22`):
+/// arquivos com +/−, testes, erros, passos, parado e cruzamento da rodada,
+/// montados aqui para o webview só desenhar. `None` sem subagente.
+#[tauri::command]
+async fn subagent_round_brief(
+    app: AppHandle,
+    session_id: SessionId,
+) -> Result<Option<agent::subagent_brief::RoundBrief>, String> {
+    off_main(app, move |_app, state| {
+        let (round, members) = state.subagents.latest_round_members(session_id)?;
+        let base = state.sessions.get(session_id).and_then(|s| {
+            s.worktree
+                .as_ref()
+                .map(|w| w.path.clone())
+                .or(s.cwd.clone())
+        });
+        let facts: Vec<_> = members
+            .iter()
+            .map(|m| {
+                m.transcript_path
+                    .as_deref()
+                    .and_then(agent::subagent_brief::facts_for)
+            })
+            .collect();
+        Some(agent::subagent_brief::build_round(
+            round,
+            &members,
+            &facts,
+            base.as_deref(),
+            approvals::now_ms(),
+        ))
+    })
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -17926,6 +17992,7 @@ pub fn run() {
             list_subagents,
             focus_subagent,
             subagent_transcript,
+            subagent_round_brief,
             subagent_context,
             open_agents_panel,
             toggle_agent_queue,
@@ -18146,6 +18213,7 @@ pub fn run() {
             close_tab,
             activate_tab,
             move_tab,
+            move_workspace,
             open_session_in_tab,
             split_pane,
             close_pane,

@@ -55,6 +55,13 @@ pub enum Change {
     ActivateSession {
         session: SessionId,
     },
+    /// Leva a sessão para antes de `anchor` (depois, com `after`).
+    MoveSession {
+        session: SessionId,
+        anchor: SessionId,
+        #[serde(default)]
+        after: bool,
+    },
     CreateTab {
         pty: PtyId,
         #[serde(default)]
@@ -212,6 +219,14 @@ impl Layout {
             }
             Change::ActivateSession { session } => {
                 self.activate_session(session)?;
+                Outcome::Done
+            }
+            Change::MoveSession {
+                session,
+                anchor,
+                after,
+            } => {
+                self.move_session(session, anchor, after)?;
                 Outcome::Done
             }
             Change::CreateTab { pty, session } => Outcome::Tab {

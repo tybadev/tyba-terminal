@@ -887,7 +887,6 @@ mod shell_tests {
     }
 
     fn bed() -> Bed {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let mk = |p: PathBuf| {
@@ -960,17 +959,16 @@ mod shell_tests {
 
         let log = root.join("calls.log");
         let fake = root.join("fake-tyba");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &fake,
+            0o755,
             "#!/bin/sh\n\
              printf 'call %s\\n' \"$1\" >> \"$FAKE_LOG\"\n\
              [ -f \"$FAKE_PAYLOADS/STOP\" ] && exec cat \"$FAKE_PAYLOADS/stop-reply\"\n\
              f=\"$FAKE_PAYLOADS/$(basename \"$(pwd -P)\")\"\n\
              [ -f \"$f\" ] || exit 1\n\
              cat \"$f\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let gen = root.join("profiles.gen");
         std::fs::write(&gen, "0\n").unwrap();
         Bed {

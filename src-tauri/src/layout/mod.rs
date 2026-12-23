@@ -122,6 +122,7 @@ impl From<RegistryError> for LayoutError {
             // Só do `replace`/`update_at`/`apply` e do registro no arquivo;
             // pelo daemon (S2b) chegam como texto, em `Storage`.
             e @ (RegistryError::Stale { .. }
+            | RegistryError::OtherGroup(_)
             | RegistryError::TreeTooDeep(_)
             | RegistryError::FieldTooLong { .. }
             | RegistryError::DuplicateId(_)
@@ -2664,6 +2665,26 @@ impl LayoutManager {
         )
     }
 
+    /// A ordem da lista lateral: `id` vai para antes de `anchor` (depois,
+    /// com `after`), só no mesmo grupo.
+    pub fn move_workspace(
+        &self,
+        id: WorkspaceId,
+        anchor: WorkspaceId,
+        after: bool,
+    ) -> Result<(), LayoutError> {
+        self.mutate_as(
+            |_| {
+                Some(tyba_registry::Change::MoveSession {
+                    session: id,
+                    anchor,
+                    after,
+                })
+            },
+            |layout, _| Ok(layout.move_session(id, anchor, after)?),
+        )
+    }
+
     pub fn workspace_of_session(&self, session: SessionId) -> Option<WorkspaceId> {
         self.read(|layout| layout.locate_pty(session).map(|(ws, _, _)| ws))
     }
@@ -4066,6 +4087,24 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(ids, vec![t3, t1, t2]);
+    }
+
+    #[test]
+    fn move_workspace_reorders_and_survives_reload() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (s1, s2, s3) = (sid(), sid(), sid());
+        let (a, b, c) = {
+            let mgr = LayoutManager::new(Arc::clone(&store));
+            let a = mgr.create_workspace("a", None, s1).unwrap();
+            let b = mgr.create_workspace("b", None, s2).unwrap();
+            let c = mgr.create_workspace("c", None, s3).unwrap();
+            mgr.move_workspace(c, a, false).unwrap();
+            (a, b, c)
+        };
+        let mgr = LayoutManager::new(Arc::clone(&store));
+        mgr.load(&HashSet::from([s1, s2, s3]));
+        let ids: Vec<WorkspaceId> = mgr.state().workspaces.iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![c, a, b]);
     }
 
     #[test]
