@@ -195,6 +195,13 @@ describe("inertSvg", () => {
   test("SVG da lib passa igual, só sem o href dos links", () => {
     const plain = wrap('<g class="n"><rect x="0" y="0" width="1" height="1" fill="var(--_mb)"/><text>a &lt;b&gt;</text></g>');
     expect(inertSvg(plain)).toBe(plain);
+    // Entidade que esconderia `url(` de quem lê o texto cru recusa; as de
+    // escape comum (aspas num nome de fonte) passam.
+    for (const hidden of ["&#117;rl(https://example.com/x)", "url&lpar;https://example.com/x)", "&#x75;rl(//example.com)"]) {
+      expect(inertSvg(wrap(`<rect style="fill:${hidden}"/>`))).toBeNull();
+    }
+    const quoted = wrap('<text font-family="&quot;Space Grotesk&quot;, sans-serif">a &amp; b</text>');
+    expect(inertSvg(quoted)).toBe(quoted);
     expect(inertSvg(wrap('<a href="https://example.com/" target="_blank" rel="noopener noreferrer"><text>x</text></a>'))).toBe(
       wrap('<a target="_blank" rel="noopener noreferrer"><text>x</text></a>'),
     );

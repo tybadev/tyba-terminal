@@ -50,6 +50,7 @@ const SVG_TAGS = new Set(
 );
 const TAG_RE = /<(\/?)([^\s/>]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
 const ATTR_RE = /\s+([^\s"'=<>/]+)="([^"]*)"/y;
+const ENTITY_OK_RE = /&(?:amp|lt|gt|quot|apos|#39|#x27);/gi;
 // Função de CSS que busca recurso, ou escape que esconderia o nome de uma.
 const CSS_FETCH_RE = /\\|(?:url|image|image-set|src|cross-fade|element)\s*\(/i;
 
@@ -90,12 +91,11 @@ export function inertSvg(svg: string): string | null {
       }
       if (name === "attributename" && value.toLowerCase().includes("href")) return null;
       // Rótulo do autor (aria-*, data-*) é texto, não CSS.
-      if (
-        !name.startsWith("aria-") &&
-        !name.startsWith("data-") &&
-        CSS_FETCH_RE.test(value.replace(/url\(#/gi, ""))
-      ) {
-        return null;
+      if (!name.startsWith("aria-") && !name.startsWith("data-")) {
+        // Entidade é decodificada antes de o valor virar CSS ou URL: `&#117;rl(`
+        // e `url&lpar;` passariam pelo teste abaixo. Só as de escape comum ficam.
+        if (value.replace(ENTITY_OK_RE, "").includes("&")) return null;
+        if (CSS_FETCH_RE.test(value.replace(ENTITY_OK_RE, " ").replace(/url\(#/gi, ""))) return null;
       }
       attrs += a[0];
     }
