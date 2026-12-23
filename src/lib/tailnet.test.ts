@@ -52,6 +52,7 @@ const device = (over: Partial<TailnetDevice> = {}): TailnetDevice => ({
   lastUsedAt: null,
   needsRepair: false,
   connectedHere: 0,
+  access: "both",
   ...over,
 });
 

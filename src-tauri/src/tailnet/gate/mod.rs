@@ -766,7 +766,7 @@ impl Gate {
                 deadline: Instant::now() + lim.handshake_timeout,
             };
             noise::accept(&self.cfg.key, &b, &mut io, |k| {
-                self.cfg.pairings.authorize(k, peer)
+                self.cfg.pairings.authorize(k, peer, Direction::In)
             })
         };
         drop(handshaking);

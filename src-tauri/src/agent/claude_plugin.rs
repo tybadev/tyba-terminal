@@ -623,24 +623,38 @@ mod tests {
         );
     }
 
+    /// Grava o `claude` falso por um `sh` filho, como o `write_script` de
+    /// `remote::hello_list`: com `std::fs::write` aqui, o fork de outro teste
+    /// herdava o fd de escrita e o exec falhava com `ETXTBSY`.
+    fn write_fake(path: &std::path::Path, body: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fake {}", path.display());
+    }
+
     /// O instalador roda os comandos como argv, em ordem, e para no primeiro
     /// que falha — com um `claude` falso num HOME temporário, nunca o de
     /// verdade desta máquina.
     #[test]
     fn run_commands_runs_in_order_and_stops_at_the_first_failure() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv.log");
         let fake = dir.path().join("claude");
-        std::fs::write(
+        write_fake(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s|' \"$@\" >> '{log}'\necho >> '{log}'\n[ \"$2\" = install ] && {{ echo 'falhou token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789' >&2; exit 3; }}\nexit 0\n",
                 log = log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mkt = dir.path().join("mkt dir");
 
         let err = run_commands(&install_commands(&fake, &mkt), None).unwrap_err();
@@ -671,19 +685,16 @@ mod tests {
     /// claude do pane.
     #[test]
     fn run_commands_passes_the_pane_config_dir() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("env.log");
         let fake = dir.path().join("claude");
-        std::fs::write(
+        write_fake(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"${{CLAUDE_CONFIG_DIR:-}}\" >> '{log}'\n",
                 log = log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         run_commands(&uninstall_commands(&fake), Some("/tmp/cfg-do-pane")).unwrap();
         let seen = std::fs::read_to_string(&log).unwrap();
         assert!(seen.lines().all(|l| l == "/tmp/cfg-do-pane"), "{seen}");

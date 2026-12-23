@@ -111,11 +111,9 @@ impl Dial for TailnetDial {
     fn dial(&self) -> Result<(UnixStream, Keep), String> {
         let me = self.node.me().ok_or("not_running")?;
         let my_id = me.stable_node_id.clone().ok_or("not_running")?;
-        let paired = self
-            .pairings
-            .list()
-            .into_iter()
-            .any(|d| d.device_pubkey == self.device && !d.needs_repair);
+        let paired = self.pairings.list().into_iter().any(|d| {
+            d.device_pubkey == self.device && !d.needs_repair && d.access.allows(Direction::Out)
+        });
         if !paired {
             return Err("not_paired".into());
         }
@@ -123,7 +121,10 @@ impl Dial for TailnetDial {
         let verified = check_peer(&me, &peer).map_err(|r| r.code().to_string())?;
         // O nó e o login fixados no pareamento: outro nó (o coordenador
         // desviou, ou o nome agora é de outro aparelho) não chega ao Noise.
-        if !self.pairings.authorize(&self.device, &verified) {
+        if !self
+            .pairings
+            .authorize(&self.device, &verified, Direction::Out)
+        {
             return Err("other_device".into());
         }
         let mut stream = UnixStream::from(fd);

@@ -6,6 +6,10 @@ import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
 import { PREFS, handle, setup, state } from "./core";
 import { SCENARIO_SETUP, runScenario } from "./scenarios";
+import { ID } from "./fixtures";
+import { DOCK_ROUND, SUBAGENTS, SUBAGENT_FOCUS } from "./fixtures-screens";
+
+type DockSeed = "strip" | "cards" | "focus";
 
 const params = new URLSearchParams(location.search);
 const screen = params.get("screen") ?? "main";
@@ -21,6 +25,30 @@ localStorage.clear();
 if (screen === "settings-appearance") state.mode = "system";
 // O FocusHUD sai desligado por padrão: os quadros dele ligam a chave.
 if (screen.startsWith("focus-hud")) PREFS["pref.focus_hud"] = "on";
+// A doca do subagente (quadro SubagenteNoPane22): a rodada nos dois claudes
+// do api, a altura e o foco por tela (no `dock-wide`, o claude de tela
+// cheia). As outras telas ficam no modo "só a janela Agentes", como os quadros
+// delas foram fotografados; as Configurações mostram o padrão.
+if (screen.startsWith("dock-")) {
+  const sid = screen === "dock-wide" ? ID.claudeApi : ID.claudeSplit;
+  SUBAGENTS[ID.claudeApi] = DOCK_ROUND;
+  SUBAGENTS[ID.claudeSplit] = DOCK_ROUND;
+  const seed: Record<string, [DockSeed, string | null]> = {
+    "dock-strip": ["strip", null],
+    "dock-cards": ["cards", null],
+    "dock-focus": ["focus", "sa-fix"],
+    "dock-stuck": ["focus", "sa-find"],
+    "dock-done": ["focus", "sa-sec"],
+    "dock-wide": ["focus", "sa-tests"],
+  };
+  const [mode, focus] = seed[screen] ?? ["cards", null];
+  if (focus) SUBAGENT_FOCUS[sid] = focus;
+  (window as unknown as { __TYBA_PREVIEW_DOCK__?: Record<string, DockSeed> }).__TYBA_PREVIEW_DOCK__ = {
+    [sid]: mode,
+  };
+} else if (!screen.startsWith("settings-")) {
+  PREFS["pref.subagents_view"] = "window";
+}
 localStorage.setItem("tyba.theme", state.mode ?? state.theme);
 localStorage.setItem("tyba.theme.migrated", "1");
 if (state.font) localStorage.setItem("tyba.font", state.font);
