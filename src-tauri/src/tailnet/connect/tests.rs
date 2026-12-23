@@ -647,6 +647,52 @@ fn an_unpaired_device_does_not_connect() {
     assert_eq!(r.node.dials.load(Ordering::SeqCst), dials);
 }
 
+/// Mão única: com o cliente `Outgoing` (pediu) e o portão `Incoming`
+/// (deixou), a ponte sobe. Com o cliente só `Incoming` (este deixou o outro
+/// acessar), o cliente daqui nem disca o outro.
+#[test]
+fn a_one_way_pairing_only_dials_from_the_side_that_asked() {
+    use super::super::pairing::Access;
+    let r = Rig::new();
+    let as_seen = |me: &str, peer: &str| check_peer(&self_info(me), &whois(peer)).unwrap();
+    let (ck, sk) = (r.client_key.public(), r.server_key.public());
+    r.server_pairings.revoke(&ck).unwrap();
+    r.server_pairings
+        .pair_labeled(
+            &ck,
+            &as_seen(SERVER_NODE, CLIENT_NODE),
+            None,
+            Access::Incoming,
+        )
+        .unwrap();
+    r.client_pairings.revoke(&sk).unwrap();
+    r.client_pairings
+        .pair_labeled(
+            &sk,
+            &as_seen(CLIENT_NODE, SERVER_NODE),
+            None,
+            Access::Outgoing,
+        )
+        .unwrap();
+    let _link = r.connect().unwrap();
+    _link.client().list().unwrap();
+
+    r.client_pairings.revoke(&sk).unwrap();
+    r.wait_state(LinkState::Down);
+    r.client_pairings
+        .pair_labeled(
+            &sk,
+            &as_seen(CLIENT_NODE, SERVER_NODE),
+            None,
+            Access::Incoming,
+        )
+        .unwrap();
+    let dials = r.node.dials.load(Ordering::SeqCst);
+    let err = r.connect().unwrap_err();
+    assert!(err.contains("not_paired"), "{err}");
+    assert_eq!(r.node.dials.load(Ordering::SeqCst), dials, "nem disca");
+}
+
 /// O "último uso" do aparelho, dos dois lados.
 fn last_used(p: &Pairings, key: &PublicKey) -> Option<i64> {
     p.list()

@@ -49,7 +49,7 @@ use super::connect::{Dialer, Limits, TailnetDial};
 use super::gate::{self, Gate, PAIR_PREFACE};
 use super::identity::{DeviceKey, PublicKey};
 use super::pairing::flow::{self, Control, Ctx, Failure, Window};
-use super::pairing::{Device, Pairings};
+use super::pairing::{Access, Device, Pairings};
 use super::state::{NodeState, PeerInfo, Serving};
 use super::{Node, Options, GATE_PORT};
 use crate::remote::link::TAILNET_PREFIX;
@@ -183,6 +183,9 @@ pub struct DeviceView {
     pub needs_repair: bool,
     /// Conexões que ele tem abertas neste portão agora.
     pub connected_here: usize,
+    /// Para que lado o pareamento vale, daqui: `outgoing` ("este acessa"),
+    /// `incoming` ("acessa este") ou `both` ("os dois").
+    pub access: Access,
 }
 
 /// Uma sessão deste aparelho e um aparelho de fora nela: aberta por ele
@@ -248,6 +251,7 @@ fn view(d: &Device, pairings: &Pairings) -> DeviceView {
         last_used_at: d.last_used_at,
         needs_repair: d.needs_repair,
         connected_here: pairings.live_count(&d.device_pubkey),
+        access: d.access,
     }
 }
 
