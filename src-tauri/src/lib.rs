@@ -9123,6 +9123,11 @@ fn update_dismiss(
     state: State<'_, AppState>,
     version: String,
 ) -> Result<(), String> {
+    // Com o pedido de senha aberto, dispensar não vale: quem autenticasse
+    // depois reiniciaria na versão que acabou de dispensar.
+    if update::install::installing() {
+        return Err("a instalação da atualização está em andamento".to_string());
+    }
     update::install::dismiss(&app, &version);
     update::dismiss(&state.store, &version)
 }

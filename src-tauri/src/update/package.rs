@@ -11,8 +11,12 @@
 //! confere o SHA-256 e só então instala.
 //!
 //! Só `pkexec`, pelo caminho fixo: nada de busca no `PATH`, de `sudo` nem de
-//! janela própria pedindo senha. Sem ele (ou sem agente gráfico do polkit na
-//! sessão) fica o aviso de sempre.
+//! janela própria pedindo senha. Sem ele fica o aviso de sempre; sem agente
+//! gráfico do polkit na sessão o app só descobre no primeiro clique (o
+//! `pkexec` sai com 127) e daí em diante fica o aviso ([`usable`]).
+
+use std::ffi::OsStr;
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -32,10 +36,11 @@ impl Kind {
         }
     }
 
-    fn installer(self) -> &'static str {
+    /// O que o [`SCRIPT`] roda só para este tipo de pacote.
+    fn tools(self) -> &'static [&'static str] {
         match self {
-            Kind::Deb => DPKG,
-            Kind::Rpm => RPM,
+            Kind::Deb => &[DPKG, DPKG_DEB, DPKG_QUERY],
+            Kind::Rpm => &[RPM],
         }
     }
 }
@@ -43,8 +48,10 @@ impl Kind {
 pub const PKEXEC: &str = "/usr/bin/pkexec";
 const SHELL: &str = "/bin/sh";
 const DPKG: &str = "/usr/bin/dpkg";
+const DPKG_DEB: &str = "/usr/bin/dpkg-deb";
+const DPKG_QUERY: &str = "/usr/bin/dpkg-query";
 const RPM: &str = "/usr/bin/rpm";
-/// O que o [`SCRIPT`] roda além do instalador.
+/// O que o [`SCRIPT`] roda para os dois tipos de pacote.
 const HELPERS: &[&str] = &[
     "/usr/bin/mktemp",
     "/usr/bin/cat",
@@ -53,15 +60,29 @@ const HELPERS: &[&str] = &[
 ];
 /// O nome do produto nos pacotes (`productName` do `tauri.conf.json`).
 const PRODUCT: &str = "Tyba";
+/// O executável que o .deb e o .rpm instalam: `/usr/bin/<binário>`, o layout
+/// do bundler (conferido nos pacotes da v2.1.2). O binário é o `[[bin]]` do
+/// `Cargo.toml`; o `tauri.conf.json` não define `mainBinaryName`.
+const INSTALLED_EXE: &str = "/usr/bin/tyba";
 
 /// O passo com privilégio, inteiro: `pkexec /bin/sh -c SCRIPT tyba-update
 /// <deb|rpm> <sha256>`, com o pacote no stdin. É uma constante — nada vindo
 /// da rede entra no texto; o tipo e o hash chegam como `$1` e `$2` e são
 /// conferidos de novo aqui. Só caminhos absolutos.
 ///
+/// Antes de instalar, uma checagem que não altera o sistema: no .rpm o
+/// `rpm -U --test`; no .deb, as dependências do pacote (`Pre-Depends` e
+/// `Depends`) contra o banco do dpkg — o `dpkg --dry-run -i` não as confere, e
+/// o `dpkg -i` só acusa a falta depois de desempacotar por cima da versão
+/// instalada. Vale pacote instalado (`ii`), da arquitetura do pacote novo,
+/// `all` ou `Multi-Arch: foreign`, com o nome ou que o forneça (`Provides`),
+/// na versão pedida. Na dúvida recusa: dependência com arquitetura no nome
+/// (`nome:any`) nunca passa. Não confere `Conflicts` nem `Breaks`.
+///
 /// Saídas: 64 argumento recusado, 65 hash diferente, 66 o instalador falhou,
-/// 67 não gravou o pacote, 70 interrompido. Ver [`outcome`].
-pub const SCRIPT: &str = r#"set -eu
+/// 67 não gravou o pacote, 68 a checagem antes de instalar recusou, 70
+/// interrompido. Ver [`outcome`].
+pub const SCRIPT: &str = r#"set -euf
 umask 077
 LC_ALL=C
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -83,9 +104,82 @@ pkg=$dir/package.$kind
 /usr/bin/cat >"$pkg" || exit 67
 got=$(/usr/bin/sha256sum "$pkg") || exit 67
 [ "${got%% *}" = "$want" ] || exit 65
+nl='
+'
+met() {
+while IFS='|' read -r state arch multi name version provides; do
+case "$state" in
+ii*) ;;
+*) continue ;;
+esac
+case "$arch" in
+"$own"|all) ;;
+*) [ "$multi" = foreign ] || continue ;;
+esac
+if [ "$name" = "$dep" ]; then
+if [ -z "$op" ]; then return 0; fi
+if /usr/bin/dpkg --compare-versions "$version" "$op" "$ver"; then return 0; fi
+fi
+if [ -z "$op" ]; then
+case ", $provides," in
+*", $dep,"*|*", $dep (= "*) return 0 ;;
+esac
+continue
+fi
+case ", $provides" in
+*", $dep (= "*)
+provided=", $provides"
+provided=${provided#*", $dep (= "}
+if /usr/bin/dpkg --compare-versions "${provided%%")"*}" "$op" "$ver"; then return 0; fi
+;;
+esac
+done <<EOF
+$installed
+EOF
+return 1
+}
 case "$kind" in
-deb) /usr/bin/dpkg -i "$pkg" || exit 66 ;;
-rpm) /usr/bin/rpm -U "$pkg" || exit 66 ;;
+deb)
+installed=$(/usr/bin/dpkg-query -W -f '${db:Status-Abbrev}|${Architecture}|${Multi-Arch}|${Package}|${Version}|${Provides}\n') || exit 66
+own=$(/usr/bin/dpkg-deb -f "$pkg" Architecture) || exit 66
+if [ "$own" = all ]; then
+own=$(/usr/bin/dpkg --print-architecture) || exit 66
+fi
+for field in Pre-Depends Depends; do
+needs=$(/usr/bin/dpkg-deb -f "$pkg" "$field") || exit 66
+IFS=,
+for group in $needs; do
+found=0
+IFS='|'
+for option in $group; do
+IFS=" ()$nl"
+dep=
+op=
+ver=
+for word in $option; do
+if [ -z "$dep" ]; then
+dep=$word
+elif [ -z "$op" ]; then
+op=$word
+elif [ -z "$ver" ]; then
+ver=$word
+fi
+done
+if [ -n "$dep" ] && met; then
+found=1
+break
+fi
+done
+[ "$found" -eq 1 ] || exit 68
+done
+done
+unset IFS
+/usr/bin/dpkg -i "$pkg" || exit 66
+;;
+rpm)
+/usr/bin/rpm -U --test "$pkg" || exit 68
+/usr/bin/rpm -U "$pkg" || exit 66
+;;
 esac
 "#;
 
@@ -130,8 +224,9 @@ pub fn signed_name_fits(name: &str, version: &str, kind: Kind, arch: &str) -> bo
 /// O `pkexec` e tudo que o [`SCRIPT`] roda para este tipo de pacote existem.
 /// `is_file`: o caminho é um arquivo comum ([`on_disk`]).
 pub fn available(kind: Kind, is_file: impl Fn(&str) -> bool) -> bool {
-    [PKEXEC, SHELL, kind.installer()]
+    [PKEXEC, SHELL]
         .iter()
+        .chain(kind.tools())
         .chain(HELPERS)
         .all(|path| is_file(path))
 }
@@ -139,9 +234,43 @@ pub fn available(kind: Kind, is_file: impl Fn(&str) -> bool) -> bool {
 /// Arquivo comum no caminho fixo. O `pkexec` nem link pode ser; os outros
 /// podem (`/bin/sh` é link para o shell da distro).
 pub fn on_disk(path: &str) -> bool {
+    regular_file(path, path != PKEXEC)
+}
+
+fn regular_file(path: &str, link_allowed: bool) -> bool {
     let regular = std::fs::metadata(path).is_ok_and(|m| m.is_file());
     let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    regular && !(path == PKEXEC && link)
+    regular && (link_allowed || !link)
+}
+
+/// O app em execução é o que o pacote instala: `exe` é o caminho
+/// canonicalizado do executável atual. Um binário extraído do pacote para
+/// outra pasta, ou reempacotado, não oferece instalar como root uma segunda
+/// cópia.
+fn is_installed_exe(exe: &Path) -> bool {
+    exe == Path::new(INSTALLED_EXE)
+}
+
+/// A atualização por pacote funciona neste sistema e nesta execução do app:
+/// as ferramentas existem ([`available`]), o executável é o do pacote
+/// ([`is_installed_exe`]), o reinício volta para ele e o passo com privilégio
+/// ainda não saiu sem autorização ([`Reason::Unauthorized`]).
+///
+/// `appimage`: a variável `APPIMAGE` do ambiente. O reinício do Tauri
+/// (`tauri::process::current_binary`, 2.11.5) executa o caminho dela sempre
+/// que ela existe, mesmo o app não sendo AppImage: um TYBA de pacote aberto
+/// de dentro de um app AppImage reiniciaria aquele app.
+pub fn usable(
+    kind: Kind,
+    is_file: impl Fn(&str) -> bool,
+    exe: Option<&Path>,
+    appimage: Option<&OsStr>,
+    unauthorized: bool,
+) -> bool {
+    !unauthorized
+        && appimage.is_none()
+        && exe.is_some_and(is_installed_exe)
+        && available(kind, is_file)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -184,24 +313,69 @@ pub fn command(kind: Kind, sha256: &str) -> Result<Command, String> {
     })
 }
 
-/// O código de saída do passo com privilégio (`None`: morto por sinal). Só 0
-/// é sucesso. 126 e 127 são do `pkexec`: recusado e sem como autorizar.
-pub fn outcome(code: Option<i32>) -> Result<(), String> {
-    let message = match code {
-        Some(0) => return Ok(()),
-        Some(126) => "a autorização de administrador foi cancelada ou negada".to_string(),
-        Some(127) => {
-            "o sistema não conseguiu pedir a autorização de administrador (sem agente do polkit nesta sessão?)"
-                .to_string()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// 126 do `pkexec`: o pedido de senha foi dispensado. É "agora não".
+    Cancelled,
+    /// 127 do `pkexec`: não autorizado, sem agente do polkit na sessão ou
+    /// erro dele — o código é o mesmo para os três.
+    Unauthorized,
+    Other,
+}
+
+/// Por que a instalação não aconteceu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub reason: Reason,
+    pub message: String,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure {
+            reason: Reason::Other,
+            message,
         }
-        Some(64) => "o passo de instalação recusou os argumentos".to_string(),
-        Some(65) => "o pacote que chegou ao passo de instalação não é o conferido".to_string(),
-        Some(66) => "o instalador de pacotes do sistema recusou a atualização".to_string(),
-        Some(67) => "o passo de instalação não conseguiu gravar o pacote".to_string(),
-        Some(code) => format!("o passo de instalação saiu com o código {code}"),
-        None => "o passo de instalação foi interrompido".to_string(),
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+/// O código de saída do passo com privilégio (`None`: morto por sinal). Só 0
+/// é sucesso. 126 e 127 são do `pkexec`.
+pub fn outcome(code: Option<i32>) -> Result<(), Failure> {
+    let (reason, message) = match code {
+        Some(0) => return Ok(()),
+        Some(126) => (
+            Reason::Cancelled,
+            "a autorização de administrador foi cancelada".to_string(),
+        ),
+        Some(127) => (
+            Reason::Unauthorized,
+            "o sistema não autorizou ou não conseguiu pedir a autorização de administrador"
+                .to_string(),
+        ),
+        Some(code) => (
+            Reason::Other,
+            match code {
+                64 => "o passo de instalação recusou os argumentos".to_string(),
+                65 => "o pacote que chegou ao passo de instalação não é o conferido".to_string(),
+                66 => "o instalador de pacotes do sistema recusou a atualização".to_string(),
+                67 => "o passo de instalação não conseguiu gravar o pacote".to_string(),
+                68 => "o sistema não tem o que a versão nova exige ou não a aceita; atualize pelo gerenciador de pacotes do sistema".to_string(),
+                code => format!("o passo de instalação saiu com o código {code}"),
+            },
+        ),
+        None => (
+            Reason::Other,
+            "o passo de instalação foi interrompido".to_string(),
+        ),
     };
-    Err(message)
+    Err(Failure { reason, message })
 }
 
 /// Instala os bytes já conferidos. `run` executa o comando com os bytes no
@@ -210,19 +384,33 @@ pub fn install(
     kind: Kind,
     bytes: &[u8],
     run: impl FnOnce(&Command, &[u8]) -> Result<Option<i32>, String>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let command = command(kind, &sha256_hex(bytes))?;
     outcome(run(&command, bytes)?)
 }
 
 /// Roda o passo com privilégio e espera. A saída do instalador não é lida
 /// nem gravada: o resultado é o código de saída.
+///
+/// Ambiente vazio: o `pkexec` (`pkexec.c` do polkit) só lê do ambiente
+/// `SHELL`, `LANG`, `LINGUAS`, `LANGUAGE`, `LC_*`, `TERM`, `COLORTERM`,
+/// `DISPLAY`, `XAUTHORITY` e `HOME`, para repassar ao filho — e recusa com
+/// 127 se uma delas não passar na validação dele (`SHELL` fora de
+/// `/etc/shells`: fish do linuxbrew, nix). O script não usa nenhuma, e o
+/// agente gráfico não depende delas: o `pkexec` identifica quem pede pelo
+/// PID do processo pai, e o polkit acha a sessão a partir dele.
+///
+/// Grupo de processos próprio: o Ctrl-C no terminal que abriu o TYBA não
+/// chega ao `dpkg`/`rpm` no meio da instalação.
 #[cfg(target_os = "linux")]
 pub fn run(command: &Command, bytes: &[u8]) -> Result<Option<i32>, String> {
     use std::io::Write;
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let mut child = std::process::Command::new(command.program)
         .args(&command.args)
+        .env_clear()
+        .process_group(0)
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -318,12 +506,21 @@ mod tests {
         assert!(available(Kind::Deb, |_| true));
         assert!(available(Kind::Rpm, |_| true));
         assert!(!available(Kind::Deb, |_| false));
-        for missing in [PKEXEC, SHELL, DPKG, "/usr/bin/sha256sum", "/usr/bin/mktemp"] {
+        for missing in [
+            PKEXEC,
+            SHELL,
+            DPKG,
+            DPKG_DEB,
+            DPKG_QUERY,
+            "/usr/bin/sha256sum",
+            "/usr/bin/mktemp",
+        ] {
             assert!(!available(Kind::Deb, |path| path != missing), "{missing}");
         }
-        // Cada tipo só exige o instalador dele.
+        // Cada tipo só exige as ferramentas dele.
         assert!(available(Kind::Deb, |path| path != RPM));
-        assert!(available(Kind::Rpm, |path| path != DPKG));
+        assert!(available(Kind::Rpm, |path| ![DPKG, DPKG_DEB, DPKG_QUERY]
+            .contains(&path)));
         assert!(!available(Kind::Rpm, |path| path != RPM));
     }
 
@@ -341,6 +538,75 @@ mod tests {
         assert!(on_disk(link.to_str().unwrap()));
         assert!(!on_disk(tmp.path().to_str().unwrap()));
         assert!(!on_disk(tmp.path().join("nada").to_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pkexec_as_a_symlink_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("pkexec");
+        std::fs::write(&file, b"x").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        // O que o `on_disk` aplica ao caminho do `pkexec`: link não vale,
+        // nem apontando para arquivo comum.
+        assert!(regular_file(file.to_str().unwrap(), false));
+        assert!(!regular_file(link.to_str().unwrap(), false));
+        assert!(regular_file(link.to_str().unwrap(), true));
+        assert!(!regular_file(tmp.path().to_str().unwrap(), false));
+    }
+
+    #[test]
+    fn installed_exe_is_the_binary_the_bundler_ships() {
+        // O bundler instala `/usr/bin/<binário>`; o binário é o `[[bin]]` do
+        // `Cargo.toml`, porque o `tauri.conf.json` não define outro nome.
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+        assert!(conf.get("mainBinaryName").is_none());
+        let cargo = include_str!("../../Cargo.toml");
+        let bin = cargo.split("[[bin]]").nth(1).unwrap();
+        let name = bin
+            .lines()
+            .find_map(|line| line.strip_prefix("name = "))
+            .unwrap()
+            .trim_matches('"');
+        assert_eq!(INSTALLED_EXE, format!("/usr/bin/{name}"));
+    }
+
+    #[test]
+    fn only_the_installed_binary_updates_by_package() {
+        let exe = Path::new("/usr/bin/tyba");
+        let ok =
+            |exe, appimage, unauthorized| usable(Kind::Deb, |_| true, exe, appimage, unauthorized);
+        assert!(ok(Some(exe), None, false));
+        assert!(usable(Kind::Rpm, |_| true, Some(exe), None, false));
+        // Extraído do pacote para a home, reempacotado em outro prefixo, ou
+        // sem caminho conhecido.
+        for other in [
+            "/home/fixture/tyba/usr/bin/tyba",
+            "/usr/local/bin/tyba",
+            "/opt/tyba/tyba",
+            "/usr/bin/tyba (deleted)",
+            "/usr/bin/outro",
+            "usr/bin/tyba",
+        ] {
+            assert!(!ok(Some(Path::new(other)), None, false), "{other}");
+        }
+        assert!(!ok(None, None, false));
+        // `APPIMAGE` herdado: o reinício do Tauri abriria esse arquivo.
+        let inherited = OsStr::new("/home/fixture/Outro.AppImage");
+        assert!(!ok(Some(exe), Some(inherited), false));
+        assert!(!ok(Some(exe), Some(OsStr::new("")), false));
+        // O passo com privilégio já saiu sem autorização nesta execução.
+        assert!(!ok(Some(exe), None, true));
+        // Sem uma ferramenta, como antes.
+        assert!(!usable(
+            Kind::Deb,
+            |path| path != PKEXEC,
+            Some(exe),
+            None,
+            false
+        ));
     }
 
     #[test]
@@ -398,7 +664,11 @@ mod tests {
     fn script_runs_only_the_checked_tools_by_absolute_path() {
         // Todo caminho absoluto de programa no texto é um dos conferidos por
         // `available`.
-        let checked: Vec<&str> = HELPERS.iter().copied().chain([DPKG, RPM]).collect();
+        let checked: Vec<&str> = HELPERS
+            .iter()
+            .copied()
+            .chain([DPKG, DPKG_DEB, DPKG_QUERY, RPM])
+            .collect();
         let programs: Vec<&str> = SCRIPT
             .split(|c: char| c.is_whitespace() || "'\"()$>".contains(c))
             .filter(|word| word.starts_with("/usr/bin/"))
@@ -430,7 +700,8 @@ mod tests {
             assert!(!bare.contains(&word), "{word}");
         }
         // `rpm` solto só como nome do tipo, nunca seguido de opção.
-        assert_eq!(SCRIPT.matches("rpm -").count(), 1);
+        assert_eq!(SCRIPT.matches("rpm -").count(), 2);
+        assert_eq!(SCRIPT.matches("/usr/bin/rpm -").count(), 2);
         assert!(SCRIPT.contains("/usr/bin/rpm -U \"$pkg\""));
         assert!(SCRIPT.contains("/usr/bin/dpkg -i \"$pkg\""));
         // O temporário nasce em pasta do root, não em /tmp nem na home.
@@ -444,14 +715,62 @@ mod tests {
     }
 
     #[test]
+    fn script_checks_before_it_installs() {
+        // A checagem que não altera o sistema vem depois do hash e antes do
+        // instalador, e sai com 68.
+        let hash = SCRIPT.find("= \"$want\" ] || exit 65").unwrap();
+        let refused = SCRIPT.find("[ \"$found\" -eq 1 ] || exit 68").unwrap();
+        let dpkg = SCRIPT.find("/usr/bin/dpkg -i \"$pkg\" || exit 66").unwrap();
+        assert!(hash < refused && refused < dpkg);
+        let test = SCRIPT
+            .find("/usr/bin/rpm -U --test \"$pkg\" || exit 68")
+            .unwrap();
+        let rpm = SCRIPT.find("/usr/bin/rpm -U \"$pkg\" || exit 66").unwrap();
+        assert!(hash < test && test < rpm);
+        // As dependências saem do pacote já conferido e do banco do dpkg.
+        for field in ["Pre-Depends", "Depends"] {
+            assert!(SCRIPT.contains(field), "{field}");
+        }
+        assert!(SCRIPT.contains("/usr/bin/dpkg-deb -f \"$pkg\" \"$field\""));
+        assert!(SCRIPT.contains("/usr/bin/dpkg-query -W -f "));
+        // Nada de expansão de nomes de arquivo sobre o que vem do pacote.
+        assert!(SCRIPT.starts_with("set -euf\n"));
+    }
+
+    #[test]
     fn only_exit_zero_is_success() {
         assert_eq!(outcome(Some(0)), Ok(()));
-        assert!(outcome(Some(126)).unwrap_err().contains("cancelada"));
-        assert!(outcome(Some(127)).unwrap_err().contains("polkit"));
-        assert!(outcome(Some(65)).unwrap_err().contains("não é o conferido"));
-        assert!(outcome(Some(66)).unwrap_err().contains("instalador"));
-        assert!(outcome(Some(1)).unwrap_err().contains("código 1"));
+        let message = |code| outcome(code).unwrap_err().message;
+        assert!(message(Some(126)).contains("cancelada"));
+        assert!(message(Some(65)).contains("não é o conferido"));
+        assert!(message(Some(66)).contains("instalador"));
+        assert!(message(Some(68)).contains("gerenciador de pacotes"));
+        assert!(message(Some(1)).contains("código 1"));
         assert!(outcome(None).is_err());
+    }
+
+    #[test]
+    fn pkexec_exit_codes_have_their_own_reasons() {
+        let reason = |code| outcome(code).unwrap_err().reason;
+        assert_eq!(reason(Some(126)), Reason::Cancelled);
+        assert_eq!(reason(Some(127)), Reason::Unauthorized);
+        for other in [
+            Some(1),
+            Some(64),
+            Some(65),
+            Some(66),
+            Some(67),
+            Some(68),
+            Some(70),
+            None,
+        ] {
+            assert_eq!(reason(other), Reason::Other, "{other:?}");
+        }
+        // O 127 é "não autorizado", "sem agente" e erro do `pkexec`: a
+        // mensagem não afirma a causa.
+        let message = outcome(Some(127)).unwrap_err().message;
+        assert!(message.contains("não autorizou ou não conseguiu pedir"));
+        assert!(!message.contains("agente"));
     }
 
     #[test]
@@ -473,8 +792,8 @@ mod tests {
     #[test]
     fn a_failing_runner_is_an_error() {
         let cancelled = install(Kind::Rpm, b"test", |_, _| Ok(Some(126)));
-        assert!(cancelled.unwrap_err().contains("cancelada"));
+        assert_eq!(cancelled.unwrap_err().reason, Reason::Cancelled);
         let missing = install(Kind::Deb, b"test", |_, _| Err("pkexec: sumiu".into()));
-        assert_eq!(missing, Err("pkexec: sumiu".to_string()));
+        assert_eq!(missing, Err(Failure::from("pkexec: sumiu")));
     }
 }
