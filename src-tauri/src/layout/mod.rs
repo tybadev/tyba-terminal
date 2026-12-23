@@ -25,10 +25,10 @@ pub use windows::{in_window, InWindow};
 
 /// Janela separada (item 21 da 2.2): cada janela mostra só as suas sessões,
 /// a ⌘⇧N nasce vazia, as janelas voltam com as suas e a ação de fora foca a
-/// janela dona. **Desligada até a fatia 2 (a lateral e o diálogo de fechar)
-/// entrar**: com ela desligada vale a decisão 5 (todas as sessões em todas
-/// as janelas) e o core só conta o dono de cada sessão.
-pub const SEPARATE_WINDOWS: bool = false;
+/// janela dona. Ligada com a fatia 2 (a UI). Desligada, vale a decisão 5
+/// (todas as sessões em todas as janelas) e o core só conta o dono de cada
+/// sessão — os testes da decisão 5 a desligam à mão.
+pub const SEPARATE_WINDOWS: bool = true;
 
 /// O evento com a [`WindowsView`] de cada janela (`emit_to` a janela).
 pub const EVENT_WINDOWS_CHANGED: &str = "windows://changed";
@@ -2300,6 +2300,22 @@ impl LayoutManager {
         self.windows.lock().separate
     }
 
+    /// A janela `label` está na conta (item 21).
+    pub fn window_is_open(&self, label: &str) -> bool {
+        self.windows.lock().owners.is_open(label)
+    }
+
+    /// As janelas na conta, na ordem em que abriram.
+    pub fn open_windows(&self) -> Vec<String> {
+        self.windows
+            .lock()
+            .owners
+            .windows()
+            .iter()
+            .map(|w| w.id.clone())
+            .collect()
+    }
+
     /// O boot (item 21): as janelas salvas e o dono de cada sessão, com as
     /// sessões que o layout acabou de ler. Sem nada salvo (o upgrade), tudo
     /// na Janela 1. Devolve os labels das janelas a reabrir além da `main`
@@ -2334,6 +2350,9 @@ impl LayoutManager {
     pub fn window_opened(&self, label: &str) -> WindowEntry {
         let entry = {
             let mut windows = self.windows.lock();
+            // A `main` do macOS volta com o mesmo label depois de fechada:
+            // o foco dela deixa de ser ignorado.
+            windows.reopened(label);
             let entry = windows.owners.open(label).clone();
             let ids = self.read(session_ids);
             windows.sync(&ids);
@@ -2400,6 +2419,29 @@ impl LayoutManager {
         windows.owners.owner_of(id).map(str::to_string)
     }
 
+    /// A janela dona do pane (sessão de PTY) `session`: a do workspace
+    /// onde ele está.
+    pub fn window_of_session(&self, session: SessionId) -> Option<String> {
+        self.window_of(self.workspace_of_session(session)?)
+    }
+
+    /// A janela da vez (S3): a última que ganhou foco ou agiu.
+    pub fn current_window(&self) -> Option<String> {
+        self.windows.lock().current().map(str::to_string)
+    }
+
+    /// A sessão que a janela `label` mostra agora.
+    pub fn active_workspace_in(&self, label: &str) -> Option<WorkspaceId> {
+        self.state_for_window(label).active_workspace
+    }
+
+    /// O pane em foco da sessão que a janela `label` mostra: o que o dono
+    /// vê nela (o aviso do sistema se cala para ele).
+    pub fn focused_session_in(&self, label: &str) -> Option<SessionId> {
+        let ws = self.active_workspace_in(label)?;
+        self.read(|layout| layout.session(ws).and_then(focused_session))
+    }
+
     /// A janela que tem de ganhar foco (Q7), uma vez.
     pub fn take_focus_request(&self) -> Option<String> {
         self.windows.lock().take_focus_request()
@@ -2446,15 +2488,18 @@ impl LayoutManager {
         Ok(())
     }
 
-    /// O que fechar a janela `label` pede (Q5).
+    /// O que fechar a janela `label` pede (Q5). O destino sugerido (o
+    /// primeiro) é a última janela usada.
     pub fn close_window_plan(&self, label: &str) -> Result<ClosePlan, LayoutError> {
         let ids = self.read(session_ids);
         let mut windows = self.windows.lock();
         windows.sync(&ids);
-        windows
+        let mut plan = windows
             .owners
             .close_plan(label, &ids)
-            .map_err(LayoutError::Window)
+            .map_err(LayoutError::Window)?;
+        windows.by_recent(&mut plan.targets, |t| t.id.as_str());
+        Ok(plan)
     }
 
     /// A janela `label` fecha de propósito: sai da conta, e as sessões que
@@ -3619,6 +3664,8 @@ mod tests {
     #[test]
     fn closing_the_active_session_of_another_window_moves_it_to_the_neighbor() {
         let mgr = manager();
+        // Decisão 5 (janela separada desligada).
+        mgr.windows.lock().separate = false;
         let a = mgr.create_workspace("a", None, sid()).unwrap();
         let b = mgr.create_workspace("b", None, sid()).unwrap();
         let c = mgr.create_workspace("c", None, sid()).unwrap();
@@ -3668,6 +3715,8 @@ mod tests {
     #[test]
     fn a_command_from_outside_never_takes_the_current_window() {
         let mgr = manager();
+        // Decisão 5 (janela separada desligada).
+        mgr.windows.lock().separate = false;
         let (sa, sb, _, pb) = two_windows(&mgr);
         let pane = mgr.pane_of_session(pb).unwrap();
         mgr.split_pane(pane, SplitKind::V, sid()).unwrap();

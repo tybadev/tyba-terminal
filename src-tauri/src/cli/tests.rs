@@ -3560,3 +3560,36 @@ fn prepare_and_render_print_what_run_prints() {
         assert_eq!(String::from_utf8(rendered.stderr).unwrap(), err, "{line:?}");
     }
 }
+
+/// Item 21 (Q7): todo pedido feito de dentro de um pane leva o pane de quem
+/// chamou, para o core agir na janela dele; de fora, nada.
+#[test]
+fn every_request_from_a_pane_carries_the_caller() {
+    let inside = PaneCtx {
+        pane: Some("p-1".into()),
+        bold: false,
+    };
+    let outside = PaneCtx::default();
+    let blank = PaneCtx {
+        pane: Some("  ".into()),
+        bold: false,
+    };
+    let args = |line: &[&str]| line.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for line in [
+        &["new-tab"][..],
+        &["run", "--", "ls"],
+        &["ls"],
+        &["focus", "2"],
+    ] {
+        let caller = |ctx: &PaneCtx| match prepare(&args(line), ctx) {
+            Prepared::Request(invocation) => invocation.request.caller,
+            other => panic!("{line:?}: {other:?}"),
+        };
+        assert_eq!(caller(&inside).as_deref(), Some("p-1"), "{line:?}");
+        assert_eq!(caller(&outside), None, "{line:?}");
+        assert_eq!(caller(&blank), None, "{line:?}");
+    }
+    // Sem pane, o campo nem vai no JSON (o app de antes lê igual).
+    let plain = serde_json::to_value(ControlRequest::default()).unwrap();
+    assert!(plain.get("caller").is_none());
+}

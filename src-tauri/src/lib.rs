@@ -1188,8 +1188,53 @@ fn set_notification_deny_label(label: String) {
 
 /// O despacho de um pedido da CLI (`control.sock`): o que o `tyba` local
 /// pede e, mais tarde, o que chega pela CLI remota, pelo mesmo caminho.
+///
+/// Janela separada (item 21, Q7): o `tyba` de dentro de um pane age na
+/// janela daquele pane — o que ele abre ou foca muda a tela dela, como um
+/// comando vindo do webview dela, sem trazê-la para a frente e sem tirar a
+/// vez da janela que o dono está usando. De fora de um pane, a janela da vez,
+/// como antes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn control_dispatch(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    let state = app.state::<AppState>();
+    let Some(window) = caller_window(&state, request) else {
+        return control_dispatch_here(app, request, connected);
+    };
+    let before = state.layout.current_window();
+    let response = {
+        let _in_window = layout::in_window(&window);
+        control_dispatch_here(app, request, connected)
+    };
+    // A janela da vez volta a ser a que era: a do pane só mudou a tela dela.
+    if let Some(before) = before.filter(|b| *b != window) {
+        if state.layout.current_window().as_deref() == Some(window.as_str()) {
+            match state.layout.window_focused(&before) {
+                Ok(true) => emit_layout(app, &state),
+                Ok(false) => {}
+                Err(e) => eprintln!("[tyba] janela da vez: {e}"),
+            }
+        }
+    }
+    response
+}
+
+/// A janela do pane de quem chamou a CLI (`caller`, o `TYBA_PANE`), com a
+/// janela separada ligada.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn caller_window(state: &AppState, request: &cli::ControlRequest) -> Option<String> {
+    if !state.layout.separate_windows() {
+        return None;
+    }
+    let pane = SessionId::parse_str(request.caller.as_deref()?).ok()?;
+    state.layout.window_of_session(pane)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn control_dispatch_here(
     app: &AppHandle,
     request: &cli::ControlRequest,
     connected: &dyn Fn() -> bool,
@@ -1685,6 +1730,13 @@ fn cli_run(
             Ok(place) => Some(place),
             Err(response) => return response,
         }
+    } else if request.op != "split" && split_of.is_none() {
+        // Item 21 (Q7): sem `-s`/`-t`, de dentro de um pane, a aba nova
+        // abre na sessão que a janela daquele pane mostra — não na da janela
+        // da vez. Janela do pane vazia: como antes.
+        caller_window(&state, request)
+            .and_then(|window| state.layout.active_workspace_in(&window))
+            .map(|ws| (ws, None))
     } else {
         None
     };
@@ -8850,15 +8902,65 @@ fn close_window(
     if let Some(window) = app.get_webview_window(&id) {
         #[cfg(target_os = "macos")]
         if id == layout::FIRST_WINDOW {
-            // A `main` do macOS só se esconde (o Dock a traz de volta): volta
-            // à conta vazia, para reaparecer como janela dela.
-            state.layout.window_opened(&id);
+            // A `main` do macOS só se esconde (o Dock a traz de volta). Ela
+            // saiu da conta: volta a ela quando reaparece
+            // ([`reopen_main_window`]).
             let _ = window.hide();
             return Ok(());
         }
         let _ = window.destroy();
     }
     Ok(())
+}
+
+/// Fechar a janela `label` pergunta antes (Q5): janela separada ligada,
+/// sessões nela e outra janela para onde ir.
+#[cfg(target_os = "macos")]
+fn window_close_asks(app: &AppHandle, label: &str) -> bool {
+    app.try_state::<AppState>().is_some_and(|state| {
+        state.layout.separate_windows()
+            && state
+                .layout
+                .close_window_plan(label)
+                .is_ok_and(|plan| plan.asks())
+    })
+}
+
+/// O Dock trouxe o app de volta (macOS): a `main` escondida reaparece. Com a
+/// janela separada (item 21), a `main` que saiu da conta (fechada com outra
+/// janela aberta) só volta se nenhuma outra está à vista — e volta como
+/// janela vazia, adotando as sessões de janela que não existe mais (a
+/// última fechada enquanto ela estava escondida), para nada sumir.
+#[cfg(target_os = "macos")]
+fn reopen_main_window(app: &AppHandle, has_visible_windows: bool) {
+    let Some(window) = app.get_webview_window(layout::FIRST_WINDOW) else {
+        return;
+    };
+    if let Some(state) = app.try_state::<AppState>() {
+        if state.layout.separate_windows() {
+            let counted = state.layout.window_is_open(layout::FIRST_WINDOW);
+            if !counted && has_visible_windows {
+                return;
+            }
+            if !counted {
+                state.layout.window_opened(layout::FIRST_WINDOW);
+            }
+            let alive: Vec<String> = app.webview_windows().into_keys().collect();
+            for label in state.layout.open_windows() {
+                if !alive.contains(&label) {
+                    if let Err(e) = state
+                        .layout
+                        .close_window(&label, Some(layout::FIRST_WINDOW))
+                    {
+                        eprintln!("[tyba] janela {label} sem tela: {e}");
+                    }
+                }
+            }
+            emit_layout(app, &state);
+        }
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 /// O dono fechou a janela `window` (o X, ⌘W da janela): com a janela
@@ -8871,11 +8973,9 @@ fn on_close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
     if !is_layout_window(label) {
         return;
     }
-    // A `main` do macOS só se esconde (o ouvinte dela no setup).
-    #[cfg(target_os = "macos")]
-    if label == layout::FIRST_WINDOW {
-        return;
-    }
+    // A `main` do macOS nunca é destruída: o ouvinte dela no setup a
+    // esconde quando não há pergunta. A conta (perguntar, ou as sessões
+    // irem para outra janela) é a mesma das outras janelas (item 21).
     let Some(state) = window.try_state::<AppState>() else {
         return;
     };
@@ -17757,7 +17857,11 @@ pub fn run() {
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = hidden.hide();
+                        // Item 21 (Q5): com sessões e outra janela aberta,
+                        // ela fica à vista com a pergunta; o diálogo decide.
+                        if !window_close_asks(hidden.app_handle(), hidden.label()) {
+                            let _ = hidden.hide();
+                        }
                     }
                 });
             }
@@ -18289,11 +18393,12 @@ pub fn run() {
         .expect("error while building tyba")
         .run(|app_handle, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+            {
+                reopen_main_window(app_handle, has_visible_windows);
             }
             if matches!(event, tauri::RunEvent::Ready) {
                 if let Some(state) = app_handle.try_state::<AppState>() {

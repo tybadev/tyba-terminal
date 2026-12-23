@@ -3678,7 +3678,9 @@ export default function App() {
       void win
         .setTitle(
           windowTitle({
-            base: titleBase,
+            // Item 21 (Q2): com 2+ janelas o título nativo (Mission Control,
+            // ⌘`, menu Janela) também leva o nome da janela.
+            base: headerName ? `${titleBase} — ${headerName}` : titleBase,
             running: activeAgentRunning,
             attention: unseenAttention,
             frame,
@@ -3695,7 +3697,7 @@ export default function App() {
       apply(frame);
     }, SPINNER_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [titleBase, activeAgentRunning, unseenAttention]);
+  }, [titleBase, headerName, activeAgentRunning, unseenAttention]);
 
   const workspaceGitDir = useCallback(
     (w: Workspace): string | null => workspaceMatchDir(w, sessionCwds),

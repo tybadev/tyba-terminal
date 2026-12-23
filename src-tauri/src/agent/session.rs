@@ -158,16 +158,21 @@ struct HandlerCtx {
     orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
 }
 
-fn main_window_focused(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .and_then(|w| w.is_focused().ok())
-        .unwrap_or(false)
+/// A janela de layout em foco, se alguma. Item 21 (janela separada): toda
+/// janela conta, não só a `main` — o aviso de uma sessão vista na Janela 2
+/// em foco também se cala.
+fn focused_layout_window(app: &AppHandle) -> Option<String> {
+    app.webview_windows()
+        .into_iter()
+        .find(|(label, w)| crate::is_layout_window(label) && w.is_focused().unwrap_or(false))
+        .map(|(label, _)| label)
 }
 
-/// A sessão que o dono está olhando agora: o painel em foco do workspace ativo.
-fn viewed_session(app: &AppHandle) -> Option<SessionId> {
+/// A sessão que o dono está olhando agora na janela `window`: o painel em
+/// foco da sessão que ela mostra.
+fn viewed_session(app: &AppHandle, window: &str) -> Option<SessionId> {
     app.try_state::<crate::AppState>()
-        .and_then(|state| state.layout.active_session())
+        .and_then(|state| state.layout.focused_session_in(window))
 }
 
 /// O aviso só se cala quando o dono já está vendo a sessão. Com o TYBA em
@@ -405,8 +410,9 @@ pub(crate) fn notify_native_shown(
     headline: Option<&str>,
     body: &str,
 ) -> bool {
-    let focused = main_window_focused(app);
-    let viewed = viewed_session(app);
+    let window = focused_layout_window(app);
+    let focused = window.is_some();
+    let viewed = window.as_deref().and_then(|w| viewed_session(app, w));
     // Fechado e guardado para o "Desfazer": parado, não precisa de ninguém.
     if crate::parked::holds(id) {
         return false;
