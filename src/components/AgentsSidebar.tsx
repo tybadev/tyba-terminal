@@ -20,6 +20,9 @@ interface Props {
   onSelect: (sessionId: SessionId, place: SessionPlace) => void;
   /** Subagentes de cada sessão, para a linha "↳ tipo: o que faz". */
   subagents?: Map<SessionId, SubagentSnapshot>;
+  /** Janela separada (item 21): o nome da janela dona do workspace quando
+   * ela não é esta. A seção segue global. */
+  windowOf?: (workspaceId: string) => string | null;
 }
 
 /**
@@ -109,7 +112,7 @@ const capitalize = (text: string) =>
  * responde "o que está acontecendo agora". A seção inteira desaparece quando
  * não há agente nenhum.
  */
-export function AgentsSidebar({ rows, open, onSelect, subagents }: Props) {
+export function AgentsSidebar({ rows, open, onSelect, subagents, windowOf }: Props) {
   const { t } = useTranslation();
   // Calculado sobre a lista inteira, e não por linha: saber se uma linha é
   // ambígua exige olhar as outras.
@@ -143,6 +146,7 @@ export function AgentsSidebar({ rows, open, onSelect, subagents }: Props) {
       {rows.map((row) => {
         const values = tokenValues(row, t, marcas.get(row.session.id) ?? null);
         const marca = needsYou(row);
+        const elsewhere = windowOf?.(row.place.workspaceId) ?? null;
         if (!open) {
           /* No trilho fechado sobra o ponto: nome truncado em duas letras
              não identifica ninguém, e a cor já diz o que importa. */
@@ -223,6 +227,11 @@ export function AgentsSidebar({ rows, open, onSelect, subagents }: Props) {
                 {marca ? t("agentNeedsYou") : capitalize(stateText)}
                 {time && ` · ${time}`}
               </span>
+              {elsewhere && (
+                <span className="ml-auto shrink-0 text-[11px] font-medium text-tyba-text-faint">
+                  {elsewhere}
+                </span>
+              )}
             </span>
             <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-tyba-text">
               <RobotIcon />

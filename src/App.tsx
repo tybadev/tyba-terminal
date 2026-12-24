@@ -2,6 +2,7 @@ import type { ElementType } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  AppWindow,
   ArrowBendUpLeft,
   CaretDown,
   CaretRight,
@@ -171,6 +172,20 @@ import {
 import { RemotePasswordNote } from "./components/RemotePasswordNote";
 import { RemoteCloseDialog, type RemoteCloseAnswer } from "./components/RemoteCloseDialog";
 import {
+  WindowCloseDialog,
+  type WindowCloseAnswer,
+  type WindowCloseRow,
+} from "./components/WindowCloseDialog";
+import {
+  headerWindowName,
+  isSeparate,
+  moveTargets,
+  otherWindowName,
+  sessionCountForPrompt,
+  windowName,
+  windowWorkspaces,
+} from "./lib/windowsView";
+import {
   hostDaemonId,
   remoteAgentWaitOnDrop,
   remoteGuardBar,
@@ -313,6 +328,14 @@ import {
   listApprovals,
   listSessions,
   newWindow,
+  windowsState,
+  onWindowsChanged,
+  onWindowCloseAsked,
+  renameWindow,
+  moveWorkspaceToWindow,
+  closeWindow,
+  type WindowsView,
+  type WindowClosePlan,
   applyLaunchConfig,
   deleteLaunchConfig,
   launchConfigSeed,
@@ -1492,6 +1515,8 @@ export default function App() {
     ws: Workspace;
   } | null>(null);
   const [pendingGroup, setPendingGroup] = useState<string | null>(null);
+  /** "Renomear janela…" (item 21, Q3): duplo clique no nome, menu e paleta. */
+  const [renamingWindow, setRenamingWindow] = useState(false);
   const [showContainers, setShowContainers] = useState(false);
   const [dockerUp, setDockerUp] = useState(true);
   const [dockerRunning, setDockerRunning] = useState(0);
@@ -1534,13 +1559,51 @@ export default function App() {
   // A decisão nasce em dois pontos — no snapshot, quando ele já vem pronto, e
   // no `app://ready`, quando não vinha — e vale uma vez só. O ref é o que
   // garante a unicidade; `shouldPromptNewSession` é quem decide.
+  //
+  // Janela separada (item 21, Q2): o que conta são as sessões DESTA janela —
+  // a ⌘⇧N nasce vazia com sessões nas outras, e abre o seletor como o app
+  // já faz com zero sessões. Quem diz quais são é o core (`windows_state`).
   const promptNewSessionIfEmpty = useCallback(
     (ready: boolean, workspaces: number) => {
-      const prompted = booted.current;
-      if (!shouldPromptNewSession({ ready, workspaces, prompted })) return;
-      booted.current = true;
-      setNewSessionOpen(true);
+      if (booted.current) return;
+      void (async () => {
+        const view = ready && workspaces > 0 ? await windowsState().catch(() => null) : null;
+        const count = sessionCountForPrompt(workspaces, view);
+        const prompted = booted.current;
+        if (!shouldPromptNewSession({ ready, workspaces: count, prompted })) return;
+        booted.current = true;
+        setNewSessionOpen(true);
+      })();
     },
+    [],
+  );
+
+  // Janela separada (item 21): a vista que o core manda a ESTA janela — as
+  // sessões da lateral, as janelas abertas e o dono de cada sessão. O evento
+  // primeiro, a leitura depois: uma mudança entre os dois não se perde.
+  const [windowView, setWindowView] = useState<WindowsView | null>(null);
+  useEffect(
+    () =>
+      listenThenRead(
+        () => onWindowsChanged(setWindowView),
+        () =>
+          void windowsState()
+            .then(setWindowView)
+            .catch(() => {}),
+      ),
+    [],
+  );
+  const headerName = headerWindowName(windowView);
+
+  // Fechar esta janela com sessões vivas (item 21, Q5): o core segura o
+  // fechamento e pergunta por aqui. "Cancelar" não chama nada.
+  const [windowCloseAsk, setWindowCloseAsk] = useState<WindowClosePlan | null>(null);
+  useEffect(
+    () =>
+      listenThenRead(
+        () => onWindowCloseAsked(setWindowCloseAsk),
+        () => {},
+      ),
     [],
   );
 
@@ -3803,10 +3866,17 @@ export default function App() {
     return [...names].sort((a, b) => a.localeCompare(b));
   }, [layout.workspaces]);
 
-  const groupedWorkspaces = useMemo(() => {
+  // Janela separada (item 21, Q1): a lateral lista só as sessões desta
+  // janela; a lista de todas fica para a busca, que acha as das outras.
+  const ownWorkspaces = useMemo(
+    () => windowWorkspaces(layout.workspaces, windowView),
+    [layout.workspaces, windowView],
+  );
+
+  const groupWorkspaces = useCallback((workspaces: Workspace[]) => {
     const groups = new Map<string, Workspace[]>();
     const loose: Workspace[] = [];
-    for (const w of layout.workspaces) {
+    for (const w of workspaces) {
       if (w.group) {
         groups.set(w.group, [...(groups.get(w.group) ?? []), w]);
       } else {
@@ -3817,12 +3887,13 @@ export default function App() {
       groups: [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)),
       loose,
     };
-  }, [layout.workspaces]);
+  }, []);
 
   // Grupos da barra lateral no quadro Sidebar: por tipo (este computador,
   // cada host SSH) e depois os grupos manuais. As telas cheias (Configurações,
   // Conexões…) ficam fora da lista, como sempre.
-  const sidebarGroups = useMemo(() => {
+  const buildSidebarGroups = useCallback((workspaces: Workspace[]) => {
+    const groupedWorkspaces = groupWorkspaces(workspaces);
     const local: Workspace[] = [];
     const byHost = new Map<string, Workspace[]>();
     const byDevice = new Map<string, Workspace[]>();
@@ -3897,7 +3968,7 @@ export default function App() {
     }
     return out;
   }, [
-    groupedWorkspaces,
+    groupWorkspaces,
     workspaceSshHostId,
     workspaceTailnetHostId,
     tailnetDeviceList,
@@ -3906,15 +3977,30 @@ export default function App() {
     t,
   ]);
 
+  const sidebarGroups = useMemo(
+    () => buildSidebarGroups(ownWorkspaces),
+    [buildSidebarGroups, ownWorkspaces],
+  );
+  // A busca da lateral acha as sessões de todas as janelas (Q1, escolha 3):
+  // a de outra janela leva o nome dela e, escolhida, leva até lá.
+  const allSidebarGroups = useMemo(
+    () =>
+      ownWorkspaces === layout.workspaces
+        ? sidebarGroups
+        : buildSidebarGroups(layout.workspaces),
+    [buildSidebarGroups, ownWorkspaces, layout.workspaces, sidebarGroups],
+  );
+
   const cycleWorkspace = useCallback(
     (dir: 1 | -1) => {
-      const list = layout.workspaces;
+      // Só as desta janela: o atalho não pula para a sessão de outra.
+      const list = ownWorkspaces;
       if (list.length === 0) return;
       const idx = list.findIndex((w) => w.id === layout.active_workspace);
       const next = list[(idx + dir + list.length) % list.length];
       if (next) void activateWorkspace(next.id);
     },
-    [layout],
+    [layout, ownWorkspaces],
   );
 
   const connectGroup = useCallback(
@@ -6739,6 +6825,9 @@ export default function App() {
         void openExternalUrl(`${REPO_URL}/issues/new`).catch(() => {});
       } else if (id === "menu:services") {
         if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
+      } else if (id === "menu:renameWindow") {
+        // O core manda o clique do menu à janela em foco: é esta.
+        setRenamingWindow(true);
       }
     },
     [i18n.language, openViewTab, fileSessionId, applyUpdate],
@@ -6747,8 +6836,10 @@ export default function App() {
   // O menu nativo espelha os atalhos e o idioma correntes: rebind e troca de
   // idioma remontam a barra.
   useEffect(() => {
-    void setAppMenu(buildMenuSpec(t, bindings)).catch(() => {});
-  }, [t, bindings, i18n.language]);
+    void setAppMenu(
+      buildMenuSpec(t, bindings, { renameWindow: isSeparate(windowView) }),
+    ).catch(() => {});
+  }, [t, bindings, i18n.language, windowView?.separate, windowView?.name]);
 
   // O botão "Negar" do aviso do sistema segue o idioma do app.
   useEffect(() => {
@@ -7003,6 +7094,33 @@ export default function App() {
     layout.workspaces.find((w) => w.group === name && w.color)?.color ??
     null;
 
+  // "Mover para janela" (item 21, Q4): a sessão segue rodando, só troca de
+  // dono; a janela de destino não rouba o foco. O toast diz para onde foi e
+  // o "Ir" leva até lá — o core roteia a ativação para a janela dona e a traz
+  // para a frente. `to` nulo: "Nova janela".
+  const moveToWindow = async (w: Workspace, to: string | null) => {
+    try {
+      const dest = await moveWorkspaceToWindow(w.id, to);
+      const dir = workspaceCwd(w) ?? w.repo_root;
+      const session = w.name_locked ? w.name : dir ? basename(dir) : w.name;
+      // A janela nova ainda não estava na vista: o nome vem da que o core
+      // manda depois da mudança.
+      const view = await windowsState().catch(() => null);
+      pushToast({
+        title: t("windowMoved", {
+          session,
+          window: windowName(view, dest) ?? windowName(windowView, dest) ?? "",
+        }),
+        action: {
+          label: t("windowMovedGo"),
+          run: () => void activateWorkspace(w.id).catch(() => {}),
+        },
+      });
+    } catch (error) {
+      toastError(t("windowMoveFailed"), error);
+    }
+  };
+
   // Menu ⋯ da sessão no quadro SessionMenu: seção "Sessão"; Cor e grupo em
   // submenu (cores em grade, grupos com o quadradinho de cor, Novo grupo…).
   const renderWorkspaceMenuItems = (
@@ -7093,6 +7211,41 @@ export default function App() {
           </M.Item>
         </M.SubContent>
       </M.Sub>
+      {isSeparate(windowView) && (
+        // Item 21 (Q4): mesmo desenho do submenu de grupo — as janelas
+        // abertas menos a dona, com quantas sessões cada uma tem, e "Nova
+        // janela", que abre uma janela só com esta sessão.
+        <M.Sub>
+          <M.SubTrigger>
+            <AppWindow size={18} className="shrink-0" />
+            {t("menuMoveToWindow")}
+          </M.SubTrigger>
+          <M.SubContent className="flex w-[220px] flex-col gap-0.5 p-2">
+            <div className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-tyba-text-faint">
+              {t("menuOpenWindows")}
+            </div>
+            {moveTargets(windowView, w.id).map((o) => (
+              <M.Item
+                key={o.id}
+                className="h-[34px] gap-2.5 px-2.5 text-[13.5px]"
+                onSelect={() => void moveToWindow(w, o.id)}
+              >
+                <AppWindow size={15} className="shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{o.name}</span>
+                <span className="text-[12px] text-tyba-text-faint">{o.sessions}</span>
+              </M.Item>
+            ))}
+            <M.Separator />
+            <M.Item
+              className="h-[34px] gap-2.5 px-2.5 text-[13.5px]"
+              onSelect={() => void moveToWindow(w, null)}
+            >
+              <Plus size={15} className="shrink-0" />
+              {t("newWindow")}
+            </M.Item>
+          </M.SubContent>
+        </M.Sub>
+      )}
       {w.group && (
         <M.Item
           
@@ -7219,7 +7372,10 @@ export default function App() {
   // A busca por texto vale só para a lista aberta: o trilho (fechada) lista
   // todas, como com os filtros do funil — filtrado, ele esconderia sessões
   // sem sinal nenhum.
-  const searchedGroups = searchSidebarGroups(sidebarGroups, sessionQuery);
+  const searchedGroups = searchSidebarGroups(
+    sessionQuery.trim() ? allSidebarGroups : sidebarGroups,
+    sessionQuery,
+  );
   const searchedRows = searchedGroups.flatMap((g) => g.list);
   const facetsById = new Map(searchedRows.map((w) => [w.id, workspaceFacetsOf(w)]));
   const activeFilters = activeSessionFilterCount(sessionFilters);
@@ -7357,6 +7513,8 @@ export default function App() {
 
   const renderWorkspace = (w: Workspace) => {
     const isActive = w.id === layout.active_workspace;
+    // Achada pela busca numa outra janela (item 21): leva o nome dela.
+    const elsewhere = otherWindowName(windowView, w.id);
     const isConfig = isConfigWorkspace(w);
     const isWtView = isWorktreesWorkspace(w);
     const showDetails = open && detailsFor(w.id) && !isConfig && !isWtView;
@@ -7504,12 +7662,19 @@ export default function App() {
         {open && (
           <>
             <span className="flex min-w-0 flex-1 flex-col items-start">
-              <span className="w-full truncate text-left leading-[var(--tyba-mk-ses-lh,22px)]">
-                {isConfig
-                  ? t("settings")
-                  : isWtView
-                    ? t("workspaceView")
-                    : displayName}
+              <span className="flex w-full min-w-0 items-center gap-2 leading-[var(--tyba-mk-ses-lh,22px)]">
+                <span className="min-w-0 flex-1 truncate text-left">
+                  {isConfig
+                    ? t("settings")
+                    : isWtView
+                      ? t("workspaceView")
+                      : displayName}
+                </span>
+                {elsewhere && (
+                  <span className="shrink-0 text-[11px] font-medium text-tyba-text-faint">
+                    {elsewhere}
+                  </span>
+                )}
               </span>
               {showDetails && (
                 <span className="w-full truncate text-left font-mono text-[10.5px] font-medium leading-[15px] text-tyba-text-faint">
@@ -8477,11 +8642,56 @@ export default function App() {
     focusInput: focusOrbitInput,
   };
 
+  // As linhas da pergunta ao fechar a janela (Q5): o que cada sessão faz.
+  const windowCloseRows: WindowCloseRow[] = (windowCloseAsk?.sessions ?? []).flatMap((id) => {
+    const w = layout.workspaces.find((x) => x.id === id);
+    if (!w) return [];
+    const dir = workspaceCwd(w) ?? w.repo_root;
+    const name = w.name_locked ? w.name : dir ? basename(dir) : w.name;
+    const agent = workspaceAgentNameOf(w);
+    const status = workspaceAgentStatus(w);
+    const dot = workspaceDotOf(w);
+    const sshHost = workspaceSshHost(w);
+    const note = agent
+      ? status
+        ? `${agent} · ${t(status.visual.labelKey).toLowerCase()}`
+        : agent
+      : sshHost
+        ? `SSH · ${sshHost}`
+        : `shell · ${dir ? compactPath(dir) : "~"}`;
+    const state: WindowCloseRow["state"] =
+      dot === "attention"
+        ? "waiting"
+        : dot === "running" || status?.session.status.state === "running"
+          ? "working"
+          : "idle";
+    return [{ id, name, state, note }];
+  });
+  const answerWindowClose = (answer: WindowCloseAnswer) => {
+    const plan = windowCloseAsk;
+    setWindowCloseAsk(null);
+    if (!plan || answer === "cancel") return;
+    const target = plan.targets[0];
+    if (answer === "move" && !target) return;
+    void closeWindow(
+      plan.id,
+      answer === "move" ? { kind: "move", to: target.id } : { kind: "kill" },
+    ).catch((error) => toastError(t("windowCloseFailed"), error));
+  };
+
   return (
     <TooltipProvider delayDuration={400}>
       <ErrorBoundary region="notificações">
         <ToastHost />
         <ConfirmHost />
+        {windowCloseAsk && windowCloseAsk.targets.length > 0 && (
+          <WindowCloseDialog
+            name={windowView?.name ?? ""}
+            rows={windowCloseRows}
+            target={windowCloseAsk.targets[0].name}
+            onAnswer={answerWindowClose}
+          />
+        )}
         {remoteCloseAsk && (
           <RemoteCloseDialog
             name={remoteCloseAsk.name}
@@ -8543,6 +8753,8 @@ export default function App() {
         onOpenFile={openFileFromFinder}
         workspaces={layout.workspaces}
         activeWorkspace={layout.active_workspace}
+        windowOf={(id) => otherWindowName(windowView, id)}
+        onRenameWindow={isSeparate(windowView) ? () => setRenamingWindow(true) : undefined}
         bindings={bindings}
         theme={theme}
         onChangeTheme={changeTheme}
@@ -8722,6 +8934,24 @@ export default function App() {
           setPrompt(null);
         }}
       />
+      <PromptDialog
+        open={renamingWindow && windowView !== null}
+        onOpenChange={(o) => {
+          if (!o) setRenamingWindow(false);
+        }}
+        title={t("renameWindowTitle")}
+        placeholder={t("renameWindowPlaceholder")}
+        initial={windowView?.name ?? ""}
+        maxLength={64}
+        onSubmit={(value) => {
+          setRenamingWindow(false);
+          if (!windowView) return;
+          // Em branco volta ao "Janela N" (o core decide).
+          void renameWindow(windowView.id, value).catch((error) =>
+            toastError(t("windowRenameFailed"), error),
+          );
+        }}
+      />
       <div className="tyba-aurora flex h-screen flex-col text-tyba-text">
         <WindowResizeEdges />
         <div className="tyba-window">
@@ -8747,6 +8977,16 @@ export default function App() {
             <span className="font-sans text-[14px] [font-weight:var(--tyba-mk-wordmark-weight,600)] tracking-[0.02em] text-tyba-text">
               TYBA
             </span>
+            {headerName && (
+              // Item 21 (Q2): o nome da janela ao lado da marca, só com 2+
+              // janelas. Duplo clique renomeia (Q3).
+              <span
+                className="pointer-events-auto cursor-default select-none font-sans text-[13px] font-medium text-tyba-text-faint"
+                onDoubleClick={() => setRenamingWindow(true)}
+              >
+                {headerName}
+              </span>
+            )}
             <span aria-hidden className="h-[var(--tyba-mk-hd-sep,18px)] w-px bg-[var(--tyba-mk-glass-line,var(--tyba-border))]" />
           </span>
 
@@ -9295,6 +9535,7 @@ export default function App() {
                         rows={agentRows}
                         open={open}
                         subagents={subagentsBySession}
+                        windowOf={(id) => otherWindowName(windowView, id)}
                         onSelect={(sessionId, place) => {
                           jumpToAgent(sessionId, place);
                         }}
@@ -9806,7 +10047,7 @@ export default function App() {
                     // Quadro DirAB: centrada na área à direita da barra lateral.
                     <div className="absolute inset-0 flex flex-col items-center justify-center">
                       <EmptySessions
-                        hasWorkspaces={layout.workspaces.length > 0}
+                        hasWorkspaces={ownWorkspaces.length > 0}
                         bindings={bindings}
                         hosts={sshHosts}
                         onLaunch={launchFromEmpty}

@@ -3,6 +3,7 @@ import { PLATE, PLATE_FLOAT, PLATE_LINE } from "./plate";
 import { useTranslation } from "react-i18next";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
+  AppWindow,
   ArrowLineRight,
   BookmarkSimple,
   BracketsCurly,
@@ -174,6 +175,11 @@ interface Props {
   onOpenRemote?: (hostId: string, id: string | null) => void;
   /** Ids das sessões deste app: a que já está numa aba não aparece. */
   hereIds?: ReadonlySet<string>;
+  /** Janela separada (item 21): o nome da janela dona da sessão quando não
+   * é esta — a lista mostra as de todas as janelas. */
+  windowOf?: (workspaceId: WorkspaceId) => string | null;
+  /** "Renomear janela…" (Q3): só com a janela separada. */
+  onRenameWindow?: () => void;
 }
 
 const HISTORY_SCOPES: Array<{ id: HistoryScope; label: string }> = [
@@ -306,6 +312,8 @@ export function CommandPalette({
   handoff,
   onOpenRemote,
   hereIds,
+  windowOf,
+  onRenameWindow,
 }: Props) {
   const { t, i18n } = useTranslation();
   const remoteActive = open && mode === "actions" && Boolean(onOpenRemote);
@@ -700,6 +708,12 @@ export function CommandPalette({
             <GearSix size={15} />
             {t("settings")}
           </CommandItem>
+          {onRenameWindow && (
+            <CommandItem onSelect={run(onRenameWindow)}>
+              <AppWindow size={15} />
+              {t("menuRenameWindow")}
+            </CommandItem>
+          )}
           {handoff && (
             <CommandItem disabled={handoff.disabled} onSelect={run(handoff.onRun)}>
               <ArrowLineRight
@@ -765,6 +779,11 @@ export function CommandPalette({
                     }
                   />
                   <span className="truncate">{w.name}</span>
+                  {windowOf?.(w.id) && (
+                    <span className="tyba-cmd-meta shrink-0 text-[11px] text-tyba-text-faint">
+                      {windowOf(w.id)}
+                    </span>
+                  )}
                   {w.tabs.length > 0 && (
                     <span className="tyba-cmd-meta ml-auto font-mono text-[10px] text-tyba-text-faint">
                       {w.tabs.length} {w.tabs.length === 1 ? "tab" : "tabs"}
