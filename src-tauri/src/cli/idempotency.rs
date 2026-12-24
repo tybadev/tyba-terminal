@@ -22,6 +22,9 @@ use super::{ControlRequest, ControlResponse, EXIT_FAILURE, EXIT_USAGE};
 
 pub const MAX_KEY_LEN: usize = 128;
 pub const MAX_KEYS: usize = 256;
+/// Chaves de um mesmo host remoto: um host não enche a lista dos outros
+/// (revisão do ede81d94, B5). Cheia, ele expulsa só as próprias.
+pub const MAX_KEYS_PER_HOST: usize = 64;
 pub const TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Uma chave aceitável: 1–128 caracteres de `[A-Za-z0-9._:-]` (um UUID, um
@@ -171,11 +174,14 @@ impl Cache {
                     ),
                 };
             }
-            if entries.len() >= MAX_KEYS {
+            let own = |owner: &String| *owner == prefix;
+            let full_for_host = origin != Origin::Local
+                && entries.keys().filter(|(owner, _)| own(owner)).count() >= MAX_KEYS_PER_HOST;
+            if full_for_host || entries.len() >= MAX_KEYS {
                 // A local expulsa qualquer uma; a remota, só as próprias.
                 let oldest = entries
                     .iter()
-                    .filter(|((owner, _), _)| origin == Origin::Local || *owner == prefix)
+                    .filter(|((owner, _), _)| origin == Origin::Local || own(owner))
                     .filter_map(|(k, e)| match e {
                         Entry::Done { at, .. } => Some((k.clone(), *at)),
                         Entry::Running { .. } => None,
@@ -432,5 +438,30 @@ mod tests {
         assert_eq!(entries.len(), MAX_KEYS);
         assert!(!entries.contains_key(&("relay:tailnet:00aa:".into(), "run\0r0".into())));
         assert!(entries.contains_key(&(String::new(), "run\0l1".into())));
+    }
+
+    #[test]
+    fn a_relay_host_keeps_at_most_its_quota_of_keys() {
+        let cache = Cache::default();
+        let start = Instant::now();
+        let other = Origin::Relay { host_id: "h-outro" };
+        cache.run_at(other, &request("run", Some("o"), "make"), start, || ok(0));
+        for i in 0..MAX_KEYS_PER_HOST + 10 {
+            let at = start + Duration::from_millis(1 + i as u64);
+            let key = format!("r{i}");
+            assert_eq!(
+                cache.run_at(HOST, &request("run", Some(&key), "make"), at, || ok(1)),
+                ok(1)
+            );
+        }
+        let entries = cache.entries.lock();
+        let mine = entries
+            .keys()
+            .filter(|(owner, _)| owner == "relay:tailnet:00aa:")
+            .count();
+        assert_eq!(mine, MAX_KEYS_PER_HOST);
+        // As mais velhas dele saíram; a do outro host ficou.
+        assert!(!entries.contains_key(&("relay:tailnet:00aa:".into(), "run\0r0".into())));
+        assert!(entries.contains_key(&("relay:h-outro:".into(), "run\0o".into())));
     }
 }

@@ -279,9 +279,14 @@ pub struct TabEntry {
     pub short_id: String,
     /// 1-based, dentro da sessão.
     pub position: usize,
-    /// O título da aba; sem ele, o do pane em foco; numa aba sem terminal,
-    /// o tipo da tela (`diff`, `git`…). Redigido.
+    /// O título da aba; sem ele, o do primeiro pane (na ordem da tela); numa
+    /// aba sem terminal, o tipo da tela (`diff`, `git`…). Redigido.
     pub label: String,
+    /// A aba tem título próprio (o dono a nomeou). Fica fora do JSON: serve
+    /// à lista da CLI remota, que refaz o rótulo das abas sem título sobre
+    /// os panes que o host enxerga ([`relay_policy::filter_listing`]).
+    #[serde(skip)]
+    pub titled: bool,
     /// A aba em foco na sessão.
     pub active: bool,
     /// Os ids dos panes da aba, na ordem da tela.
@@ -421,6 +426,7 @@ pub fn build_listing(layout: &LayoutState, sessions: &[Session]) -> Listing {
                     short_id: tab_short.next().unwrap_or_default(),
                     position: t_idx + 1,
                     label: tab_label(tab, sessions),
+                    titled: tab.title.as_deref().is_some_and(|t| !t.trim().is_empty()),
                     active: ws.active_tab == Some(tab.id),
                     panes: tab_panes,
                 });

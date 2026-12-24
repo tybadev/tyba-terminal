@@ -442,6 +442,15 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
       },
     ],
   },
+  "files-markdown": {
+    workspace: "ws-tyba-terminal",
+    files: {
+      section: "files",
+      tabs: [{ view: `editor:${ID.tyba}:CLAUDE.md`, preview: true }],
+      active: `editor:${ID.tyba}:CLAUDE.md`,
+      recent: [],
+    },
+  },
 };
 
 /** O turno do claude em api do quadro Main ("01:12", "handoff da aba
@@ -596,6 +605,12 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
       selection: { anchor: view.state.doc.line(47).from + 17 },
       effects: EditorView.scrollIntoView(l40.from, { y: "start", yMargin: 9 }),
     });
+  },
+  // O preview de um `.md` com blocos mermaid (dois desenhados, um inválido).
+  "files-markdown": async () => {
+    await openFilesPanel(ID.tyba);
+    (await waitFor(() => byText("button", /^Visualizar$/))).click();
+    await waitFor(() => document.querySelector(".files-md-mermaid svg"), 8000);
   },
   docker: async () => {
     await openDockerPanel(ID.claudeApi);

@@ -364,6 +364,49 @@ export const DECORATIONS: FileDecoration[] = [
  * cenário apaga (aba com alteração não salva, como no quadro). Sem quebra de
  * linha no fim: o quadro termina na 55.
  */
+/** Um `.md` com diagramas, para o preview de Markdown (`files-markdown`). */
+export const MARKDOWN_SRC = [
+  "# Request flow",
+  "",
+  "How a request moves through `tyba-service`.",
+  "",
+  "```mermaid",
+  "flowchart TD",
+  "  A[Client request] --> B{Cached?}",
+  "  B -- yes --> C[Return cached response]",
+  "  B -- no --> D[Call the service]",
+  "  D --> E[(Database)]",
+  "  E --> F[Store in cache]",
+  "  F --> C",
+  "```",
+  "",
+  "## Handshake",
+  "",
+  "```mermaid",
+  "sequenceDiagram",
+  "  participant Client",
+  "  participant Gateway",
+  "  participant Service",
+  "  Client->>Gateway: GET /health",
+  "  Gateway->>Service: forward",
+  "  Service-->>Gateway: 200 OK",
+  "  Gateway-->>Client: 200 OK",
+  "  Note over Gateway,Service: retried once on 503",
+  "```",
+  "",
+  "Any other block stays as code:",
+  "",
+  "```ts",
+  "export const retries = 1;",
+  "```",
+  "",
+  "```mermaid",
+  "flowchart TD",
+  "  A --> --> B",
+  "```",
+  "",
+].join("\n");
+
 export const TURN_PANEL_SRC = `import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
