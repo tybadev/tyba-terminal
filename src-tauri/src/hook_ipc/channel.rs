@@ -701,12 +701,18 @@ pub fn profile_env_records(
     let mut payload = serde_json::to_vec(&request).ok()?;
     payload.push(b'\n');
     stream.set_write_timeout(Some(left()?)).ok()?;
+    // O prazo de leitura entra antes do pedido: no macOS, `setsockopt` num
+    // socket que o outro lado já fechou devolve `EINVAL`, e o servidor fecha
+    // logo depois de responder.
+    stream.set_read_timeout(Some(left()?)).ok()?;
     stream.write_all(&payload).ok()?;
 
     let mut reply = Vec::new();
     let mut chunk = [0u8; 8192];
     while !reply.contains(&b'\n') {
-        stream.set_read_timeout(Some(left()?)).ok()?;
+        // Falha aqui é o outro lado já fechado (a leitura não bloqueia) e
+        // vale o prazo de antes.
+        let _ = stream.set_read_timeout(Some(left()?));
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
             return None;
