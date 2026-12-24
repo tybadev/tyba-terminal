@@ -889,17 +889,21 @@ mod tests {
         assert!(fake.dispatched.lock().is_empty());
     }
 
-    /// No completo, o pane novo ainda é do host de quem pede: o `split` só
-    /// divide pane dele (o daqui sai como um que não existe) e o `new-tab`
-    /// cai na sessão de quem chama.
+    /// No completo, o pane novo ainda é do host de quem pede, e a posição
+    /// é a do `ls` do completo (a lista inteira: 1 outro host, 2 daqui, 3
+    /// quem chama, 4 o irmão). O `split` num pane de fora é recusado como
+    /// um que não existe, nunca trocado pelo pane que teria aquela posição
+    /// na lista filtrada; o `new-tab` cai na sessão de quem chama.
     #[test]
     fn full_mode_opens_panes_only_next_to_the_hosts_own() {
         let fake = Fake::default();
         *fake.mode.lock() = RelayMode::Full;
-        let foreign = run(&fake, CALLER, &format!("split {LOCAL}")).unwrap();
-        assert_eq!(foreign.code, EXIT_TARGET);
+        for foreign in ["1", "2", LOCAL, OTHER] {
+            let out = run(&fake, CALLER, &format!("split {foreign}")).unwrap();
+            assert_eq!(out.code, EXIT_TARGET, "{foreign}");
+        }
         assert!(fake.dispatched.lock().is_empty());
-        run(&fake, CALLER, "split 2").unwrap();
+        run(&fake, CALLER, "split 4").unwrap();
         run(&fake, CALLER, "new-tab").unwrap();
         let dispatched = fake.dispatched.lock();
         assert_eq!(dispatched[0].0.target.as_deref(), Some(SIBLING));
