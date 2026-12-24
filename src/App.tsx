@@ -8123,9 +8123,12 @@ export default function App() {
           {/* Gaveta Fila/Agentes, só no pane ATIVO com agente (a sessão de
               agente ou o claude cru que o probe achou no shell): sobe do
               rodapé da janela, onde mora a pílula (GavetaPaneEstreito).
-              Recolhida, não desenha nada sobre o pane. */}
+              Recolhida, não desenha nada sobre o pane. Com o Orbit aberto o
+              pane segue montado embaixo dele, e a gaveta (portal no body)
+              apareceria por cima do canvas. */}
           {!bare &&
             !screenOverTerminal &&
+            !orbitOpen &&
             paneRect &&
             s.id === activeId &&
             hasAgentDrawer(s.kind.type, detected !== null) && (

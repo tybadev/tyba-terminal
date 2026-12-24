@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::session::store::Store;
 
 pub mod install;
+pub mod package;
 
 const RELEASES_URL: &str = "https://api.github.com/repos/tybadev/tyba-terminal/releases/latest";
 const CHECK_INTERVAL_SECS: i64 = 6 * 60 * 60;
