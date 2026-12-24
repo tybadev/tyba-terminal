@@ -2433,6 +2433,18 @@ impl LayoutManager {
         self.window_of(self.workspace_of_session(session)?)
     }
 
+    /// A janela que recebe o toast "Desfazer" do pane `session` que vai
+    /// fechar (item 21): a dona dele, com a janela separada ligada. Ler
+    /// antes de fechar — o último pane leva a sessão junto. `None` (flag
+    /// desligada, todas as janelas mostram todas as sessões): o toast vai a
+    /// todas, como antes.
+    pub fn undo_window_of_session(&self, session: SessionId) -> Option<String> {
+        if !self.separate_windows() {
+            return None;
+        }
+        self.window_of_session(session)
+    }
+
     /// A janela da vez (S3): a última que ganhou foco ou agiu.
     pub fn current_window(&self) -> Option<String> {
         self.windows.lock().current().map(str::to_string)
