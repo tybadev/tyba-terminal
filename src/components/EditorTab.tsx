@@ -651,6 +651,7 @@ export function EditorTab({
               <MarkdownView
                 text={previewText ?? loaded.text}
                 dark={isDark}
+                mermaid
                 onLink={openMarkdownLink}
               />
             )}

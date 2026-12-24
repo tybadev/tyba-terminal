@@ -58,6 +58,7 @@ import {
   SUBAGENT_FOCUS,
   SUBAGENT_TRANSCRIPTS,
   TURN_PANEL_GUTTER,
+  MARKDOWN_SRC,
   TURN_PANEL_SRC,
   WORKFLOW_JOBS,
   WORKFLOW_RUNS,
@@ -604,7 +605,10 @@ const handlers: Record<string, Handler> = {
   files_unwatch_dir: () => null,
   files_decorations: () => DECORATIONS,
   files_gutter: ({ path }) => (String(path).endsWith("TurnPanel.tsx") ? TURN_PANEL_GUTTER : []),
-  files_edit_begin: ({ path }) => ({ text: String(path).endsWith(".tsx") ? TURN_PANEL_SRC : "", hash: "preview" }),
+  files_edit_begin: ({ path }) => ({
+    text: String(path).endsWith(".tsx") ? TURN_PANEL_SRC : String(path).endsWith(".md") ? MARKDOWN_SRC : "",
+    hash: "preview",
+  }),
   lsp_status: () => LSP_READY,
   lsp_open: () => LSP_READY,
   lsp_symbol_path: ({ line }) => (Number(line) >= 39 ? ["TurnPanel"] : []),
@@ -613,14 +617,10 @@ const handlers: Record<string, Handler> = {
   lsp_close_doc: () => null,
   lsp_did_change: () => null,
   lsp_change: () => null,
-  files_read: () => ({
-    kind: "text",
-    text: TURN_PANEL_SRC,
-    offset: 0,
-    next_offset: TURN_PANEL_SRC.length,
-    total: TURN_PANEL_SRC.length,
-    truncated: false,
-  }),
+  files_read: ({ path }) => {
+    const text = String(path).endsWith(".md") ? MARKDOWN_SRC : TURN_PANEL_SRC;
+    return { kind: "text", text, offset: 0, next_offset: text.length, total: text.length, truncated: false };
+  },
 
   // Docker
   docker_available: () => true,
