@@ -71,6 +71,12 @@ Options
 <pane> is an id, a label, a position from `tyba ls`, or the end of an id.
 Sessions and tabs are named the same way (`tyba session ls`, `tyba tab ls`).
 With -s or -t, a position counts inside that session or tab.
+
+In a remote session (SSH or tailnet), tyba talks to the TYBA showing it and
+only reaches that machine's panes: ls, whoami, capture, wait, send, split
+and new-tab work; run, rename, focus, resize, swap, move, close, zoom,
+hosts, events, `skill install` and -S are refused.
+
 Exit codes: 0 ok · 1 failed · 2 usage · 3 not found or ambiguous
             4 TYBA not running · 124 timed out · 130 interrupted
 

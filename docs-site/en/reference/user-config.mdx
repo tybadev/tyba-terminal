@@ -50,6 +50,7 @@ notes_dir = ".tyba/notas"
 codex_app_server = false
 tailnet = false
 sessions_in_daemon = false
+remote_cli_full = false
 ```
 
 | Field | What it does |
@@ -68,6 +69,7 @@ sessions_in_daemon = false
 | `experimental.codex_app_server` | Experimental, off by default. See its own section below. |
 | `experimental.tailnet` | Experimental, off by default. Turns on the built-in Tailscale to open sessions between your devices; without it, nothing of the tailnet runs. Read without a restart. See [Your devices over Tailscale](/en/tailnet/devices). |
 | `experimental.sessions_in_daemon` | Experimental, off by default. The session list moves into the process that holds the terminals, so the CLI answers with the app closed and another device can read it with `-S`. Read only when TYBA opens; macOS and Linux. See [Quit the app without killing the terminal](/en/terminal/sessions-keep-running). |
+| `experimental.remote_cli_full` | Experimental, off by default. Lets `tyba` in a session opened on a device paired over the tailnet read, focus and close panes of **this** computer and send one line to an idle agent here; it applies to any process in that session. Without it, the remote session only reaches the panes of its own machine. Read on every command, without a restart. See [From inside a remote session](/en/agent/cli#from-inside-a-remote-session). |
 
 ## When the file is wrong
 

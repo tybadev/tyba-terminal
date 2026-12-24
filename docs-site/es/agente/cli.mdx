@@ -183,6 +183,37 @@ tyba wait -S tyba-a1b2c3 2 --for 10m
 
 Con `-S`, solo lectura: `session ls`, `tab ls`, `pane ls`, `capture`, `wait` y `events`. `run`, `send` y los comandos de layout rechazan el `-S` con el código 2, antes de conectar. Lo que llega del otro dispositivo se redacta aquí, por este TYBA, y nunca lleva la carpeta de la sesión. Los paneles llegan sin etiqueta ni agente, y `events -S` relee la lista cada 2 segundos, sin el estado del agente. Si el dispositivo deja de responder, la CLI dice `could not reach` y sale con 1. Con el tailnet apagado en este TYBA, lo dice y apunta a la clave `[experimental] tailnet`. Con `--json`, la respuesta lleva `"host"`.
 
+## Desde dentro de una sesión remota
+
+En una sesión que TYBA abrió en otra máquina, por [SSH](/es/ssh/hosts-y-grupos) o por el [tailnet](/es/tailnet/dispositivos), el `tyba` escrito allí habla con el TYBA que está **mostrando** esa sesión, y no con un TYBA instalado en la máquina remota. macOS y Linux.
+
+```bash
+# typed inside a session on build-box, shown by the TYBA on your laptop
+cd ~/tyba-service
+tyba ls                      # only the panes of build-box
+tyba split -- 'cargo test'   # a new pane, also on build-box
+tyba capture 2 --trim
+```
+
+Por defecto la sesión remota solo ve y toca paneles **de su misma máquina**:
+
+| | Comandos |
+| --- | --- |
+| Funcionan | `ls` (y `session ls`, `tab ls`, `pane ls`), `whoami`, `capture` y `wait`, solo sobre paneles de la misma máquina; `split` y `new-tab`, que abren el panel nuevo allí (sin `--cwd`); `send`, solo a un panel de la misma máquina |
+| Rechazados | `run`, `focus`, `close`, `resize`, `zoom`, `swap`, `move`, `rename`, `hosts`, `events`, `skill install` y el `-S` |
+
+Un panel de tu computadora, o de otra máquina, responde como un panel que no existe (código 3). Los rechazados salen con 1. TYBA tiene 30 segundos para responder a cada comando, así que un `wait` largo no cabe. `split` y `new-tab` abren como máximo 5 paneles cada 30 segundos, hasta 16 sesiones vivas por máquina. Con el código 4, la CLI dice el motivo: ningún TYBA está mostrando la sesión, el TYBA que la muestra es anterior a esto, o la sesión se abrió antes de la actualización (ábrela de nuevo).
+
+### Modo completo (`remote_cli_full`)
+
+<Warning>
+**Experimental, apagado por defecto.** Con `remote_cli_full = true` en la sección `[experimental]` de `~/.tyba/config.toml`, **cualquier proceso** de una sesión abierta en un dispositivo emparejado, incluso un agente que leyó un texto malicioso, puede leer la pantalla de los paneles de **esta** computadora (`capture`, ya redactado), cerrar y enfocar paneles de aquí, y entregar una línea de prompt a un agente de aquí que esté parado esperándote. Actívalo solo si confías en todo lo que corre en ese dispositivo.
+</Warning>
+
+El modo completo solo vale por el tailnet, nunca por SSH, y solo cuando todo esto se cumple a la vez, verificado en cada comando: la clave está encendida en **este** TYBA; este TYBA está sirviendo en el tailnet; y el dispositivo está emparejado, sin necesitar emparejarse de nuevo, con permiso para abrir sesión aquí. Si falta una, vale el comportamiento por defecto de arriba.
+
+En él la sesión remota lista todos los paneles de este TYBA, `capture`, `wait` y `send` los alcanzan, y pasan a funcionar `focus`, `close`, `resize`, `zoom`, `swap` y `move`. Siguen rechazados `run`, `rename`, `hosts`, `events`, `skill install` y el `-S`; `split` y `new-tab` solo abren al lado de un panel de la máquina que pide. `send` sigue las reglas de la sección Seguridad, abajo: solo un agente parado, nunca un shell, nunca un prompt de permiso.
+
 ## Seguridad
 
 La CLI pasa por la misma barrera que los agentes:

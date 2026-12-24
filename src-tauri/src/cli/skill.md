@@ -7,8 +7,8 @@ description: Use the `tyba` command when running inside a TYBA pane (env `TYBA_P
 # TYBA CLI
 
 Only works inside the open TYBA (`TYBA_PANE` in the env). Outside it, the CLI
-exits with code 4. Every command takes `--json`; `tyba <command> --help` shows
-the details.
+exits with code 4 (a remote session is the exception, see below). Every command
+takes `--json`; `tyba <command> --help` shows the details.
 
 ```bash
 tyba whoami    # your pane: id, session, tab, folder; exits 3 if it is gone
@@ -68,9 +68,31 @@ read-only (`"source": "host"` and `"host": {"id", "name"}`, the device that
 answered, in the JSON; panes have no label or agent, kind `unknown`).
 `tyba capture <pane> -S <device>`, `tyba wait <pane> -S <device>` and
 `tyba events -S <device>` read a pane or the changes over there the same way
-(read-only: `run` and `send` never cross the tailnet). `events -S` has no agent
-state and rereads the other device every 2 s. `-S` needs TYBA open on
-both.
+(read-only: `-S` never takes `run`, `send` or the layout commands). `events -S`
+has no agent state and rereads the other device every 2 s. `-S` needs TYBA open
+on both.
+
+## Inside a remote session (SSH or tailnet)
+
+In a session TYBA opened on another machine, `tyba` talks to the TYBA that is
+showing that session (`TYBA_PANE` is not set there). It only sees and touches
+the panes of that same machine:
+
+- Work: `ls` (and `session ls`, `tab ls`, `pane ls`), `whoami`, `capture`,
+  `wait` and `send`, for panes of the same machine only; `split` and `new-tab`,
+  which open the new pane on that machine (no `--cwd`).
+- Refused (exit 1): `run`, `focus`, `close`, `resize`, `zoom`, `swap`, `move`,
+  `rename`, `hosts`, `events`, `skill install` and `-S`.
+
+A pane of another machine reads as a missing one (exit 3). TYBA has 30 s to
+answer each command, so a long `wait` does not fit. Exit 4 means no TYBA is
+showing the session, or it was opened before this existed (reopen it).
+
+The person can turn on `[experimental] remote_cli_full` (off by default) for a
+paired tailnet device. Then every pane of that TYBA is listed, `capture`,
+`wait` and `send` reach them, and `focus`, `close`, `resize`, `zoom`, `swap`
+and `move` work; `run`, `rename`, `hosts`, `events`, `skill install` and `-S`
+stay refused, and `split`/`new-tab` only open next to a pane of your machine.
 
 ## Follow changes
 

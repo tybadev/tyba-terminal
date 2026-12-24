@@ -142,9 +142,9 @@ Antes do Noise, o portão aplica taxa por nó e global, vagas de conexão e de h
 
 ### O que o portão permite e recusa
 O portão (`tailnet::gate`) fica entre o par e o `tyba-ptyd` local. A fronteira é **WhoIs + pareamento + Noise + revogação**; o filtro é defesa em profundidade contra o par pareado e fronteira só contra quem não passou do Noise.
-- **Passa:** `Hello` (primeiro quadro, com prazo), `List` sem `pid`/`meta` e sem as sessões do Orbit, `Attach`/`Detach`, `Write`, `Resize` (com teto), `Label` (redigido e limpo), `Query`, `Kill` só de id que o par já viu listado, e a leitura do registro de sessões (respondida pelo portão com a visão do par).
-- **Nunca passa:** o `Spawn` do par (argv e env completos = RCE). O par pede "sessão nova" (id, tamanho, nome) e o spawn é montado **deste lado**: shell de login do usuário, env mínimo pela conta (passwd, nunca o env do app), `core.hooksPath` com o `pre-push` do TYBA e o shim do agente (`TYBA_BIN` = o `tyba-ptyd` local conferido, `TYBA_WRAPPER_DIR`, `TYBA_PTYD_SOCKET`), para o `claude`/`codex` digitado ali levar o guarda-corpo por texto. Sem o `pre-push`, sem a pasta do agente ou sem o `tyba-ptyd` local conferido, **não há sessão** (`SPAWN_REFUSED`). Também nunca passam `AgentEvent`, o socket da CLI, o socket de hooks, `TYBA_PANE_TOKEN`, pids, o env local, caminhos de socket, o SQLite, a LocalAPI do `tsnet`, Funnel, `serve` e web client.
-- **Nos dois sentidos:** o par que serve não abre aba, não mata e não roda nada no cliente. Textos do par passam por `clean_label` e redação; a tela ao vivo vai crua (como no SSH) e quem recebe redige antes do SQLite.
+- **Passa:** `Hello` (primeiro quadro, com prazo), `List` sem `pid`/`meta` e sem as sessões do Orbit, `Attach`/`Detach` (o `relay` do `Attach`, que liga a [CLI remota](#cli-remota-22), só fica para o aparelho que abriu aquela sessão pelo portão), `Write`, `Resize` (com teto), `Label` (redigido e limpo), `Query`, `Kill` só de id que o par já viu listado, a leitura do registro de sessões (respondida pelo portão com a visão do par) e o `RelayReply`, a resposta do par a um pedido da CLI remota, só com o `rid` que o portão mandou àquele aparelho por aquela ponte, uma vez. Do daemon para o par sai o `RelayAsk` (o pedido da CLI remota), só de sessão que o par pode tocar (listada para ele ou aberta pelo portão).
+- **Nunca passa:** o `Spawn` do par (argv e env completos = RCE). O par pede "sessão nova" (id, tamanho, nome) e o spawn é montado **deste lado**: shell de login do usuário, env mínimo pela conta (passwd, nunca o env do app), `core.hooksPath` com o `pre-push` do TYBA e o shim do agente (`TYBA_BIN` = o `tyba-ptyd` local conferido, `TYBA_WRAPPER_DIR`, `TYBA_PTYD_SOCKET`), para o `claude`/`codex` digitado ali levar o guarda-corpo por texto. Sem o `pre-push`, sem a pasta do agente ou sem o `tyba-ptyd` local conferido, **não há sessão** (`SPAWN_REFUSED`). Também nunca passam o `Relay` do par (quem pergunta é o `tyba` de uma sessão daqui, nunca o par: fecha a conexão), o `Relayed`, `AgentEvent`, o socket da CLI (`control.sock`), o socket de hooks, `TYBA_PANE_TOKEN`, pids, o env local, caminhos de socket, o SQLite, a LocalAPI do `tsnet`, Funnel, `serve` e web client.
+- **Nos dois sentidos:** o par que serve não roda nada no cliente, e sozinho não abre aba nem mata nada lá. A exceção, única e limitada, é a [CLI remota](#cli-remota-22): o `tyba` digitado numa sessão que o cliente mostra pede ao TYBA do cliente o que a tabela daquela seção deixa (no padrão, abrir pane de volta no próprio servidor e ler os panes dele; com a flag experimental, também ler, focar e fechar panes do cliente). Textos do par passam por `clean_label` e redação; a tela ao vivo vai crua (como no SSH) e quem recebe redige antes do SQLite.
 - Tetos de sessões no total e por aparelho; a tabela "sessão → aparelho" sobrevive ao reinício do app.
 
 **Limites** (o que um aparelho pareado, comprometido ou com defeito, consegue gastar aqui):
@@ -174,6 +174,55 @@ O portão (`tailnet::gate`) fica entre o par e o `tyba-ptyd` local. A fronteira 
 
 ### Recomendado: Tailnet Lock
 Ligue o [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock): com ele, o coordenador não consegue pôr um nó novo no tailnet sem a assinatura de um aparelho de confiança. O TYBA já não depende do coordenador para autenticar (camadas 3 e 4), mas o lock fecha a negação de serviço e o nó intruso no próprio tailnet. O auxiliar é compilado com suporte ao lock (sem ele, um tailnet com lock quebraria). Por enquanto o único coordenador aceito é o da Tailscale (`login.tailscale.com`); Headscale (coordenador próprio) foi aceito pelo dono e entra com a opção de URL, com o mesmo raciocínio: quem controla o coordenador nega serviço, não abre sessão.
+
+## CLI remota (2.2)
+
+O `tyba` digitado dentro de uma sessão remota (SSH ou tailnet) age no TYBA que está **mostrando** aquela sessão, não num TYBA da máquina remota. É a exceção, única e limitada, à regra de que nada vindo do servidor vira ação no cliente. Só macOS e Linux.
+
+### Caminho
+- A sessão remota nasce com um token aleatório de 256 bits (`TYBA_RELAY_TOKEN`), que o `tyba-ptyd` de lá gera, guarda só em memória e põe só no env do filho; um token herdado no env do pedido de spawn é descartado. O shim `tyba` daquela sessão roda `tyba-ptyd _cli`, que entrega o `argv` e o token ao daemon. Sessão aberta antes disso não tem token: o `tyba` de lá sai com 4 e pede para reabrir.
+- O daemon acha o PTY dono do token (comparação em tempo constante) e manda o pedido (`RelayAsk`, com um `rid` aleatório de 128 bits) pela conexão de dados daquele PTY ao TYBA ligado a ele com `relay`. A resposta (`RelayReply`) volta pelo mesmo caminho. Sem TYBA mostrando a sessão, ou com um TYBA anterior a isto, o `tyba` de lá sai com 4 e diz qual dos dois.
+- **Quem decide é só o TYBA que mostra a sessão** (`remote/relay.rs`, `cli/relay_policy.rs`). Tudo no `argv` é entrada do remoto. O pedido só vale se a sessão do token é uma sessão remota **daquele** host neste TYBA; senão é largado sem resposta. O pane de quem chama é o id que o daemon atesta, nunca algo do `argv`. A política nega por padrão, e o despacho é o mesmo do `tyba` local (`control_dispatch`), com a idempotência separada por host, para o remoto não ler nem expulsar entradas daqui.
+- **O `control.sock` (o socket da CLI local) e os eventos de agente (`AgentEvent`) continuam sem atravessar.** O token nunca é logado (nem no `Debug` do protocolo), e nem o `argv` nem a saída: o log leva só a operação, o começo do id do host e o código de saída. Um `TYBA_RELAY_TOKEN` herdado é tirado do env do agente que o TYBA abre (`agent/inherited_env.rs`) e nunca entra no env que o TYBA monta para a sessão remota: só o daemon de lá o põe.
+
+### Unidade de confiança
+O token é herdado por **todo descendente do PTY** (agente, script, e o que um texto injetado num prompt mandar o agente rodar), e o env de um processo é legível pelo mesmo usuário da máquina remota. Quem fala pela CLI remota é, portanto, "qualquer processo daquele usuário naquele host", não "a pessoa digitando naquele pane". É por isso que o padrão é o modo restrito.
+
+### Modo restrito (o padrão: todo SSH, e todo tailnet sem a flag)
+A sessão remota só enxerga e mexe em panes **do mesmo host** dela:
+
+| | Comandos |
+| --- | --- |
+| **Passam** | `ls` (e `session`/`tab`/`pane ls`), `capture`, `wait` e `whoami`, só sobre panes do mesmo host; `split` e `new-tab`, que abrem o pane novo **lá**, no mesmo host, nunca um shell daqui; `send`, só a pane do mesmo host |
+| **Recusados** | `run`, `focus`, `close`, `resize`, `zoom`, `swap`, `move`, `rename`, `hosts`, `events`, `skill install` e qualquer comando com `-S` |
+
+A lista é filtrada antes de responder: abas e sessões sem pane do host somem, posições e ids curtos são refeitos sobre o que sobra, e o que marca o foco do dono não sai. O alvo se resolve nessa lista filtrada, então um pane daqui ou de outro host responde com o mesmo código e o mesmo texto de um pane que não existe.
+
+### Modo completo (`[experimental] remote_cli_full`, desligado por padrão)
+Só vale quando **todas** valem, conferidas de novo a cada pedido: a flag está em `true` no `~/.tyba/config.toml` deste TYBA; o host é um aparelho do tailnet (`tailnet:…`; SSH nunca); este TYBA está servindo no tailnet; e o aparelho está pareado, sem precisar parear de novo, com acesso de **entrada** aqui (`incoming` ou "os dois"; quem só tem `outgoing` fica no restrito). Faltou uma, é o modo restrito.
+
+Nele passam também, sobre **qualquer** pane deste TYBA: `ls`, `capture`, `wait`, `send`, `whoami`, `focus`, `close`, `resize`, `zoom`, `swap` e `move`. Seguem recusados, como em qualquer modo: `-S`, `hosts`, `events`, `skill install`, `rename` e `run`. `split` e `new-tab` só abrem ao lado de pane do host de quem pede (o pane novo nasce sempre lá); alvo de fora do host é recusado, nunca trocado por outro.
+
+**O que isso expõe.** Com a flag ligada, qualquer processo da sessão remota, inclusive um agente que leu texto malicioso, pode:
+- **ler a tela de panes locais** (`capture`; o texto sai redigido, como no `capture` local);
+- **fechar e focar panes locais**, e redimensionar, trocar e mover;
+- **entregar uma linha de prompt a um agente local parado** (`send`). O `send` nunca cai em shell: só escreve com o agente na frente do terminal e ocioso (nunca trabalhando nem num prompt de permissão), e recusa texto que começa com `!` ou `/`, `exit`/`quit`, caractere de controle e o que o guarda-corpo recusa. Mesmo assim, o agente local passa a agir sobre texto que veio de outra máquina.
+
+Por isso sai desligado. Como toda flag do `config.toml`, ela não é barreira: o arquivo é gravável pelo usuário e por qualquer agente que rode como ele **nesta** máquina.
+
+### No portão do tailnet
+Quando a sessão foi aberta pelo tailnet, o pedido e a resposta atravessam o portão (`tailnet::gate`) do aparelho que serve:
+- O `RelayAsk` só sai para sessão que o par pode tocar (listada para ele ou aberta pelo portão), com `rid` e `argv` dentro do formato e dos tetos.
+- **Só o aparelho que abriu a sessão pelo portão recebe os pedidos dela.** O `relay` do `Attach` é tirado de qualquer outro aparelho pareado e de sessão que não nasceu pelo portão: ele vê a sessão, mas não responde à CLI dela.
+- O `rid` fica preso ao aparelho **e à ponte** para onde o pedido foi. A resposta só é aceita uma vez, só deles e dentro de 40 s (o prazo do daemon mais 10 s); outra é recusada sem chegar ao daemon. Quando a ponte cai, os `rid` dela saem.
+- No máximo 16 pedidos à espera de resposta por aparelho e 32 no total. Acima disso o pedido não é repassado (sem fila), e o `tyba` de lá espera o prazo do daemon.
+- A resposta pelo tailnet é cortada em 1 MiB de stdout e 2 KiB de stderr, para caber nos quadros do portão.
+
+### Tetos e prazos
+- **Pedido:** cabeçalho de até 16 KiB, até 64 argumentos de até 8 KiB cada.
+- **Resposta:** stdout de até 4 MiB e stderr de até 4 KiB (por SSH; pelo tailnet, os do portão, acima). O que passa é cortado, com aviso.
+- **No daemon de lá:** 8 pedidos por segundo por PTY, 4 à espera de resposta por PTY e 32 no daemon inteiro; acima disso recusa na hora, sem fila. O TYBA tem 30 s para responder.
+- **No TYBA que mostra:** 4 pedidos atendidos ao mesmo tempo por host, fora da thread de dados do terminal; acima disso responde "ocupado" (também com teto de 4; depois, larga). `split`/`new-tab`: no máximo 5 panes novos a cada 30 s e 16 sessões vivas por host.
 
 ## Perfis de conta (2.1)
 

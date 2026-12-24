@@ -183,6 +183,37 @@ tyba wait -S tyba-a1b2c3 2 --for 10m
 
 With `-S` it is read-only: `session ls`, `tab ls`, `pane ls`, `capture`, `wait` and `events`. `run`, `send` and the layout commands refuse `-S` with code 2, before connecting. What comes from the other device is redacted here, by this TYBA, and never carries the session's folder. Panes come without label or agent, and `events -S` rereads the list every 2 seconds, without agent state. If the device stops answering, the CLI says `could not reach` and exits with 1. With the tailnet off in this TYBA, it says so and points to the `[experimental] tailnet` key. With `--json`, the answer carries `"host"`.
 
+## From inside a remote session
+
+In a session TYBA opened on another machine, over [SSH](/en/ssh/hosts-and-groups) or the [tailnet](/en/tailnet/devices), `tyba` typed there talks to the TYBA that is **showing** that session, not to a TYBA installed on the remote machine. macOS and Linux.
+
+```bash
+# typed inside a session on build-box, shown by the TYBA on your laptop
+cd ~/tyba-service
+tyba ls                      # only the panes of build-box
+tyba split -- 'cargo test'   # a new pane, also on build-box
+tyba capture 2 --trim
+```
+
+By default the remote session only sees and touches panes **of its own machine**:
+
+| | Commands |
+| --- | --- |
+| Work | `ls` (and `session ls`, `tab ls`, `pane ls`), `whoami`, `capture` and `wait`, only for panes of the same machine; `split` and `new-tab`, which open the new pane there (no `--cwd`); `send`, only to a pane of the same machine |
+| Refused | `run`, `focus`, `close`, `resize`, `zoom`, `swap`, `move`, `rename`, `hosts`, `events`, `skill install` and `-S` |
+
+A pane of your computer, or of another machine, answers like a pane that does not exist (code 3). Refused commands exit with 1. TYBA has 30 seconds to answer each command, so a long `wait` does not fit. `split` and `new-tab` open at most 5 panes every 30 seconds, up to 16 live sessions per machine. With code 4, the CLI says why: no TYBA is showing the session, the TYBA showing it is older than this, or the session was opened before the update (reopen it).
+
+### Full mode (`remote_cli_full`)
+
+<Warning>
+**Experimental, off by default.** With `remote_cli_full = true` in the `[experimental]` section of `~/.tyba/config.toml`, **any process** in a session opened on a paired device, including an agent that read malicious text, can read the screen of the panes of **this** computer (`capture`, already redacted), close and focus panes here, and deliver one prompt line to an agent here that is idle waiting for you. Turn it on only if you trust everything that runs on that device.
+</Warning>
+
+Full mode only applies over the tailnet, never over SSH, and only when all of this holds at once, checked on every command: the key is on in **this** TYBA; this TYBA is serving on the tailnet; and the device is paired, does not need pairing again, and is allowed to open sessions here. If one is missing, the default above applies.
+
+In it the remote session lists every pane of this TYBA, `capture`, `wait` and `send` reach them, and `focus`, `close`, `resize`, `zoom`, `swap` and `move` start working. `run`, `rename`, `hosts`, `events`, `skill install` and `-S` stay refused; `split` and `new-tab` only open next to a pane of the machine that asks. `send` follows the rules in [Security](#security): only an idle agent, never a shell, never a permission prompt.
+
 ## Security
 
 The CLI goes through the same guard rail as agents:
