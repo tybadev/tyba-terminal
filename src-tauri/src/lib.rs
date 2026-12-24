@@ -1123,12 +1123,54 @@ const CLI_RUN_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const CLI_SEND_CONFIRM_WAIT: Duration = Duration::from_secs(10);
 
-/// Um `send` por vez no app inteiro: dois em paralelo passariam ambos pelo
-/// `Idle` e o segundo Enter poderia cair num prompt de permissão aberto pelo
-/// turno do primeiro. Quem chega com outro em curso é recusado, sem fila
-/// (fila prenderia as vagas do socket).
+/// Os `send` em curso. Um por origem (o `tyba` daqui; cada host remoto) e
+/// um por pane: dois no mesmo pane passariam ambos pelo `Idle` e o segundo
+/// Enter poderia cair num prompt de permissão aberto pelo turno do
+/// primeiro. Por origem, e não um só no app, para um laço de `send` de um
+/// host remoto não travar o `tyba send` daqui (revisão do ede81d94, B6).
+/// Quem chega com a vaga tomada é recusado, sem fila (fila prenderia as
+/// vagas do socket).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-static CLI_SEND_BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CLI_SEND_BUSY: std::sync::LazyLock<SendSlots> = std::sync::LazyLock::new(SendSlots::default);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct SendSlots(parking_lot::Mutex<std::collections::HashSet<String>>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// As vagas de um `send` (a da origem e a do pane); soltas ao sair.
+struct SendSlot<'a> {
+    slots: &'a SendSlots,
+    keys: [String; 2],
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl SendSlots {
+    /// Toma as duas vagas juntas, ou nenhuma.
+    fn claim(&self, origin: cli::idempotency::Origin<'_>, pane: &str) -> Option<SendSlot<'_>> {
+        let origin = match origin {
+            cli::idempotency::Origin::Local => "origin:local".to_string(),
+            cli::idempotency::Origin::Relay { host_id } => format!("origin:relay:{host_id}"),
+        };
+        let keys = [origin, format!("pane:{pane}")];
+        let mut busy = self.0.lock();
+        if keys.iter().any(|k| busy.contains(k)) {
+            return None;
+        }
+        busy.extend(keys.iter().cloned());
+        Some(SendSlot { slots: self, keys })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for SendSlot<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.slots.0.lock();
+        for key in &self.keys {
+            busy.remove(key);
+        }
+    }
+}
 
 /// O agente tem de estar NA FRENTE do terminal: suspenso (Ctrl-Z), em
 /// segundo plano (`&`) ou atrás de outro programa, o que se escreve iria para
@@ -1186,14 +1228,77 @@ fn set_notification_deny_label(label: String) {
     let _ = label;
 }
 
-/// O despacho de um pedido da CLI (`control.sock`): o que o `tyba` local
-/// pede e, mais tarde, o que chega pela CLI remota, pelo mesmo caminho.
+/// As sessões como a CLI as vê: sem o pane guardado para o "Desfazer" (não
+/// está na tela) e com a pasta que cada pane mostra agora (`OSC 7` ou o
+/// processo do agente), não a do spawn.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_sessions(state: &AppState) -> Vec<Session> {
+    let mut sessions = state.sessions.list();
+    sessions.retain(|s| !parked::holds(s.id));
+    for s in &mut sessions {
+        if let Some(shown) = state.pty_pool.shown_cwd(s.id) {
+            s.cwd = Some(std::path::PathBuf::from(shown.cwd));
+        }
+    }
+    sessions
+}
+
+/// O app atrás da CLI remota ([`remote::relay::Backend`]): a lista e o
+/// despacho do `tyba` local.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct AppRelay(AppHandle);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl remote::relay::Backend for AppRelay {
+    fn snapshot(&self) -> (Vec<Session>, cli::Listing) {
+        let state = self.0.state::<AppState>();
+        let sessions = cli_sessions(&state);
+        let listing = cli::build_listing(&state.layout.state(), &sessions);
+        (sessions, listing)
+    }
+
+    fn dispatch(
+        &self,
+        request: &cli::ControlRequest,
+        origin: cli::idempotency::Origin<'_>,
+        connected: &dyn Fn() -> bool,
+    ) -> cli::ControlResponse {
+        control_dispatch(&self.0, request, connected, origin)
+    }
+}
+
+/// O backend da CLI remota para o sink do link (`remote::flow::connect_link`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn relay_backend(app: &AppHandle) -> Arc<dyn remote::relay::Backend> {
+    Arc::new(AppRelay(app.clone()))
+}
+
+/// O despacho de um pedido da CLI: o que o `tyba` local pede
+/// (`control.sock`, [`Origin::Local`]) e o que chega pela CLI remota
+/// ([`Origin::Relay`], já passado pelo `relay_policy`), pelo mesmo caminho.
+/// A origem separa a idempotência e decide onde `split`/`new-tab` abrem.
+///
+/// [`Origin::Local`]: cli::idempotency::Origin::Local
+/// [`Origin::Relay`]: cli::idempotency::Origin::Relay
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn control_dispatch(
     app: &AppHandle,
     request: &cli::ControlRequest,
     connected: &dyn Fn() -> bool,
+    origin: cli::idempotency::Origin<'_>,
 ) -> cli::ControlResponse {
+    use cli::idempotency::Origin;
+    // Defesa em profundidade: a política já recusa, mas um pedido remoto
+    // nunca encadeia outro aparelho, não lista os daqui nem renomeia.
+    if matches!(origin, Origin::Relay { .. }) && cli::relay_policy::never_dispatched(request) {
+        return cli::ControlResponse::error(
+            cli::EXIT_FAILURE,
+            format!(
+                "`tyba {}` is not available from a remote session",
+                request.op
+            ),
+        );
+    }
     // S6: um aparelho pareado (`-S`) e os aparelhos
     // (`tyba hosts`), pelo tailnet. Antes de tudo: um
     // pedido com `-S` nunca age aqui (só `ls`, `capture`
@@ -1209,13 +1314,19 @@ fn control_dispatch(
     // `split` e `new-tab` abrem o shell pelo mesmo caminho do
     // `run`, com o mesmo guarda-corpo para o comando.
     if matches!(request.op.as_str(), "run" | "split" | "new-tab") {
-        return cli::idempotency::cache().run(request, || cli_run(app, request, connected));
+        return cli::idempotency::cache().run_for(origin, request, || match origin {
+            Origin::Local => cli_run(app, request, connected),
+            // O pane novo é do host de quem pediu, nunca um shell daqui.
+            Origin::Relay { host_id } => cli_relay_open(app, request, host_id, connected),
+        });
     }
     if request.op == "rename" {
         return cli_rename(app, request);
     }
     if request.op == "send" {
-        return cli::idempotency::cache().run(request, || cli_send(app, request, connected));
+        return cli::idempotency::cache().run_for(origin, request, || {
+            cli_send(app, request, connected, origin)
+        });
     }
     if request.op == "wait" {
         return cli_wait(app, request, connected);
@@ -1227,16 +1338,7 @@ fn control_dispatch(
         return cli_layout(app, request);
     }
     let state = app.state::<AppState>();
-    // A pasta de cada pane é a que ele mostra agora (`OSC 7`
-    // ou o processo do agente), não a do spawn.
-    let mut sessions = state.sessions.list();
-    // O pane guardado para o "Desfazer" não está na tela.
-    sessions.retain(|s| !parked::holds(s.id));
-    for s in &mut sessions {
-        if let Some(shown) = state.pty_pool.shown_cwd(s.id) {
-            s.cwd = Some(std::path::PathBuf::from(shown.cwd));
-        }
-    }
+    let sessions = cli_sessions(&state);
     cli::handle(request, &state.layout.state(), &sessions, |id| {
         state.pty_pool.scrollback_rows(id)
     })
@@ -1251,23 +1353,13 @@ fn cli_send(
     app: &AppHandle,
     request: &cli::ControlRequest,
     _connected: &dyn Fn() -> bool,
+    origin: cli::idempotency::Origin<'_>,
 ) -> cli::ControlResponse {
     use cli::{ControlResponse, EXIT_FAILURE};
 
     let text = match cli::checked_send_text(request) {
         Ok(text) => text,
         Err(response) => return response,
-    };
-    // Envenenado (um `send` anterior entrou em pânico) não é ocupado: segue.
-    let _busy = match CLI_SEND_BUSY.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return ControlResponse::error(
-                EXIT_FAILURE,
-                "another `tyba send` is in progress; try again",
-            )
-        }
     };
     let state = app.state::<AppState>();
     let pane = match cli::resolve_target(
@@ -1278,6 +1370,12 @@ fn cli_send(
     ) {
         Ok(pane) => pane,
         Err(response) => return response,
+    };
+    let Some(_busy) = CLI_SEND_BUSY.claim(origin, &pane) else {
+        return ControlResponse::error(
+            EXIT_FAILURE,
+            "another `tyba send` is in progress; try again",
+        );
     };
     let Ok(id) = pane.parse::<SessionId>() else {
         return ControlResponse::error(EXIT_FAILURE, "invalid pane");
@@ -1815,6 +1913,23 @@ fn cli_run(
         };
     };
 
+    cli_type_command(&state, id, pane, &command, request.wait, connected)
+}
+
+/// O fim do `tyba run`/`split`/`new-tab` com comando: espera o shell novo
+/// (`id`, pane `pane`) chegar ao prompt, digita `command` e, com `wait`,
+/// espera o bloco fechar.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_type_command(
+    state: &AppState,
+    id: SessionId,
+    pane: String,
+    command: &str,
+    wait: bool,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
     let deadline = std::time::Instant::now() + CLI_RUN_PROMPT_WAIT;
     while state.pty_pool.shell_at_prompt(id) != Some(true) {
         if state.pty_pool.hook_expected(id) == Some(false) {
@@ -1829,7 +1944,7 @@ fn cli_run(
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    let done = request.wait.then(|| cli::waiters::register(&pane));
+    let done = wait.then(|| cli::waiters::register(&pane));
     let withdraw = |done: &Option<(u64, _)>| {
         if let Some((ticket, _)) = done {
             cli::waiters::withdraw(&pane, *ticket);
@@ -1839,7 +1954,7 @@ fn cli_run(
     // se somaria ao comando. Limpa a linha antes, como o `--resume`.
     let mut line = KILL_LINE.to_vec();
     line.extend_from_slice(b"\x05\x15");
-    line.extend_from_slice(cli::typed_run_line(&command).as_bytes());
+    line.extend_from_slice(cli::typed_run_line(command).as_bytes());
     line.push(b'\r');
     {
         let _submitting = state.rich_input_submit.lock();
@@ -1879,6 +1994,149 @@ fn cli_run(
     match serde_json::to_value(result) {
         Ok(value) => ControlResponse::ok(value),
         Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    }
+}
+
+/// `tyba split`/`new-tab` da CLI remota (fatia 6), já passados pelo
+/// `relay_policy` (alvo e sessão trocados pelos ids inteiros, visíveis ao
+/// host). O pane novo nasce no daemon do host `host_id`
+/// ([`create_host_session`]): ao lado do alvo, ou numa aba da sessão de
+/// quem chamou, sem tirar o foco de quem digita aqui. Nunca um shell
+/// daqui, nunca `run`, e no máximo [`remote::relay::MAX_OPENS`] por janela
+/// (cada um é um spawn pela rede).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_relay_open(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    host_id: &str,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
+    let split = match request.op.as_str() {
+        "split" => true,
+        "new-tab" => false,
+        op => {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("`tyba {op}` is not available from a remote session"),
+            )
+        }
+    };
+    let command = match cli::checked_open_command(request) {
+        Ok(command) => command,
+        Err(response) => return response,
+    };
+    if !split && request.tab.is_some() {
+        return ControlResponse::error(cli::EXIT_USAGE, "`tyba new-tab` takes no -t");
+    }
+    if request.cwd.is_some() {
+        return ControlResponse::error(
+            cli::EXIT_USAGE,
+            "--cwd is not available from a remote session (the pane opens in the home there)",
+        );
+    }
+    let state = app.state::<AppState>();
+    if !state.boot.wait_ready(BOOT_WAIT) {
+        return ControlResponse::error(EXIT_FAILURE, "TYBA is still starting; try again");
+    }
+    // Onde, achado ANTES de criar: o pane que sumiu não deixa sessão órfã
+    // lá. O alvo do `split` é deste host (a política já resolveu na lista
+    // filtrada; conferido de novo aqui).
+    let place = if split {
+        let kind = match cli::split_kind(request.direction.as_deref()) {
+            Ok(kind) => kind,
+            Err(response) => return response,
+        };
+        let target = request.target.as_deref().unwrap_or("");
+        let missing = || {
+            ControlResponse::error(
+                cli::EXIT_TARGET,
+                format!("no pane named '{target}' (see `tyba ls`)"),
+            )
+        };
+        let Ok(source) = SessionId::parse_str(target) else {
+            return missing();
+        };
+        let on_host = state
+            .sessions
+            .get(source)
+            .is_some_and(|s| remote::relay::accepts(Some(&s.kind), host_id));
+        if !on_host {
+            return missing();
+        }
+        match state.layout.pane_of_session(source) {
+            Some(pane) => layout::Placement::Split(pane, kind),
+            None => {
+                return ControlResponse::error(
+                    cli::EXIT_TARGET,
+                    "the pane to split is no longer on screen",
+                )
+            }
+        }
+    } else {
+        match request
+            .session
+            .as_deref()
+            .map(str::parse::<layout::WorkspaceId>)
+        {
+            // A política sempre fixa a sessão de quem chama (ou a do
+            // `-s`): sem ela, a aba cairia na sessão ativa daqui.
+            None => {
+                return ControlResponse::error(
+                    EXIT_FAILURE,
+                    "this pane is not on screen in TYBA; use -s to pick a session",
+                )
+            }
+            Some(Ok(ws)) => layout::Placement::Tab(Some(ws)),
+            Some(Err(_)) => return ControlResponse::error(EXIT_FAILURE, "invalid session id"),
+        }
+    };
+    // O total de sessões vivas do host tem teto; o ritmo, a janela abaixo.
+    if !remote::relay::room_for_another(&cli_sessions(&state), host_id) {
+        return ControlResponse::error(
+            EXIT_FAILURE,
+            "too many open panes from this machine; close some and try again",
+        );
+    }
+    if !remote::relay::take_open(host_id) {
+        return ControlResponse::error(
+            EXIT_FAILURE,
+            "too many new panes from this machine; wait a moment and try again",
+        );
+    }
+    // Só o código do erro volta ao remoto: o detalhe pode trazer texto
+    // daqui (caminho, mensagem do ssh).
+    let session = match create_host_session(app, host_id, 120, 32) {
+        Ok(session) => session,
+        Err(e) => {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("could not open the pane on the server ({})", e.code),
+            )
+        }
+    };
+    let id = session.id;
+    // Sem mudar a tela daqui: sessão, aba e pane em foco ficam como estavam,
+    // mesmo com o dono numa aba sem pane (diff, git, CI).
+    if state.layout.place_unfocused(id, place).is_err() {
+        // O lugar sumiu entre achar e abrir: a sessão de lá não fica viva
+        // fora da tela.
+        dispose_shells(&state, &[id]);
+        return ControlResponse::error(EXIT_FAILURE, "the place for the new pane is gone");
+    }
+    emit_layout(app, &state);
+    let pane = id.to_string();
+    match command {
+        None => match serde_json::to_value(cli::RunResult {
+            pane,
+            exit_code: None,
+            lines: None,
+        }) {
+            Ok(value) => ControlResponse::ok(value),
+            Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+        },
+        Some(command) => cli_type_command(&state, id, pane, &command, false, connected),
     }
 }
 
@@ -3595,77 +3853,41 @@ async fn remote_session_create(
     cols: u16,
     rows: u16,
 ) -> Result<Session, crate::error::AppError> {
-    remote_daemon_blocking(move || {
-        let state = app.state::<AppState>();
-        if crate::remote::link::is_tailnet_id(&host_id) {
-            // T6b: um aparelho pareado. O spawn é montado do outro lado
-            // (o portão): daqui vão só o id, o tamanho e o nome.
-            let (link, name) = tailnet::commands::link(&app, &host_id)?;
-            link.room_for_session().map_err(|e| e.to_app_error())?;
-            let spawn = crate::daemon::client::RemoteSpawn {
-                argv: Vec::new(),
-                env: Vec::new(),
-                cwd: None,
-                label: None,
-            };
-            let exit_app = app.clone();
-            return state
-                .sessions
-                .create_remote_session(
-                    app.clone(),
-                    &state.pty_pool,
-                    uuid::Uuid::new_v4(),
-                    host_id,
-                    &name,
-                    link,
-                    spawn,
-                    cols,
-                    rows,
-                    move |id| session_exited(&exit_app, id),
-                )
-                .map_err(|e| {
-                    crate::error::AppError::new("remote.daemon_failed")
-                        .with("detail", e.to_string())
-                });
-        }
-        let alias = remote_host_alias(&state, &host_id)?;
-        let links = app
-            .try_state::<crate::remote::link::Links>()
-            .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
-        let link = crate::remote::flow::connect_link(&app, &state.store, &links, &host_id, &alias)
-            .map_err(|e| e.to_app_error())?;
+    remote_daemon_blocking(move || create_host_session(&app, &host_id, cols, rows)).await
+}
+
+/// O corpo do [`remote_session_create`], para quem já está fora da main
+/// thread (a CLI remota, `cli_relay_open`): a sessão nasce no daemon do
+/// host `host_id`, como `Remote { host_id }` — nunca um shell daqui.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn create_host_session(
+    app: &AppHandle,
+    host_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<Session, crate::error::AppError> {
+    let state = app.state::<AppState>();
+    if crate::remote::link::is_tailnet_id(host_id) {
+        // T6b: um aparelho pareado. O spawn é montado do outro lado
+        // (o portão): daqui vão só o id, o tamanho e o nome.
+        let (link, name) = tailnet::commands::link(app, host_id)?;
         link.room_for_session().map_err(|e| e.to_app_error())?;
-        let refused = |why: &str| {
-            crate::error::AppError::new("remote.spawn_refused").with("detail", why.to_string())
+        let spawn = crate::daemon::client::RemoteSpawn {
+            argv: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            relay: false,
+            label: None,
         };
-        let account = link
-            .account()
-            .ok_or_else(|| refused("o servidor não informou a conta"))?;
-        let hooks_home = link
-            .hooks_home()
-            .ok_or_else(|| refused("o servidor não informou o $HOME do login"))?;
-        let id = uuid::Uuid::new_v4();
-        let daemon = crate::remote::spawn::RemoteDaemon {
-            bin: link.bin(),
-            socket: link.ensured().0,
-        };
-        let spawn = crate::remote::spawn::remote_spawn(
-            account, hooks_home, daemon, id,
-            // Sem o modo prompt até o front tratar a aba `remote` como
-            // integrada (bloco 9): com ele, o rc troca o prompt pela linha do
-            // TYBA, que nessa aba não aparece — e não sobra onde digitar.
-            false,
-        )
-        .map_err(|e| refused(&format!("{e:?}")))?;
         let exit_app = app.clone();
-        state
+        return state
             .sessions
             .create_remote_session(
                 app.clone(),
                 &state.pty_pool,
-                id,
-                host_id,
-                &alias,
+                uuid::Uuid::new_v4(),
+                host_id.to_string(),
+                &name,
                 link,
                 spawn,
                 cols,
@@ -3674,9 +3896,55 @@ async fn remote_session_create(
             )
             .map_err(|e| {
                 crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
-            })
-    })
-    .await
+            });
+    }
+    let alias = remote_host_alias(&state, host_id)?;
+    let links = app
+        .try_state::<crate::remote::link::Links>()
+        .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
+    let link = crate::remote::flow::connect_link(app, &state.store, &links, host_id, &alias)
+        .map_err(|e| e.to_app_error())?;
+    link.room_for_session().map_err(|e| e.to_app_error())?;
+    let refused = |why: &str| {
+        crate::error::AppError::new("remote.spawn_refused").with("detail", why.to_string())
+    };
+    let account = link
+        .account()
+        .ok_or_else(|| refused("o servidor não informou a conta"))?;
+    let hooks_home = link
+        .hooks_home()
+        .ok_or_else(|| refused("o servidor não informou o $HOME do login"))?;
+    let id = uuid::Uuid::new_v4();
+    let daemon = crate::remote::spawn::RemoteDaemon {
+        bin: link.bin(),
+        socket: link.ensured().0,
+    };
+    let spawn = crate::remote::spawn::remote_spawn(
+        account, hooks_home, daemon, id,
+        // Sem o modo prompt até o front tratar a aba `remote` como
+        // integrada (bloco 9): com ele, o rc troca o prompt pela linha do
+        // TYBA, que nessa aba não aparece — e não sobra onde digitar.
+        false,
+    )
+    .map_err(|e| refused(&format!("{e:?}")))?;
+    let exit_app = app.clone();
+    state
+        .sessions
+        .create_remote_session(
+            app.clone(),
+            &state.pty_pool,
+            id,
+            host_id.to_string(),
+            &alias,
+            link,
+            spawn,
+            cols,
+            rows,
+            move |id| session_exited(&exit_app, id),
+        )
+        .map_err(|e| {
+            crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+        })
 }
 
 /// A sessão aberta e se outro app está ligado a ela agora (a faixa da
@@ -17611,7 +17879,12 @@ pub fn run() {
                 let control_app = app.handle().clone();
                 let control_handler: cli::server::ControlHandler =
                     Arc::new(move |request, connected| {
-                        control_dispatch(&control_app, &request, connected)
+                        control_dispatch(
+                            &control_app,
+                            &request,
+                            connected,
+                            cli::idempotency::Origin::Local,
+                        )
                     });
                 let events_app = app.handle().clone();
                 let remote_app = app.handle().clone();
@@ -18421,6 +18694,38 @@ mod terminal_path_external_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// Revisão do ede81d94 (B6): o `send` de um host remoto não trava o
+    /// daqui nem o de outro host; no mesmo pane, um por vez, venha de onde
+    /// vier.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn send_slots_are_per_origin_and_per_pane() {
+        use cli::idempotency::Origin;
+        let slots = SendSlots::default();
+        let h1 = Origin::Relay { host_id: "h1" };
+        let remote = slots.claim(h1, "pane-a").expect("vaga do h1");
+        assert!(slots.claim(h1, "pane-b").is_none(), "um por host");
+        let local = slots.claim(Origin::Local, "pane-b").expect("o daqui segue");
+        assert!(
+            slots
+                .claim(Origin::Relay { host_id: "h2" }, "pane-c")
+                .is_some(),
+            "outro host segue"
+        );
+        assert!(
+            slots
+                .claim(Origin::Relay { host_id: "h2" }, "pane-a")
+                .is_none(),
+            "o mesmo pane, de outra origem"
+        );
+        drop(local);
+        drop(remote);
+        assert!(
+            slots.claim(Origin::Local, "pane-a").is_some(),
+            "as vagas voltam"
+        );
+    }
     use super::*;
 
     /// O boot depois de uma queda: encerra o que a instância morta guardou,
