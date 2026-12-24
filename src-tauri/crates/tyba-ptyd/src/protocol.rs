@@ -91,13 +91,13 @@ pub const MAX_RELAY_STDERR_BYTES: usize = 4 * 1024;
 /// o argumento: pode ter segredo).
 pub fn check_relay_argv(argv: &[String]) -> Result<(), String> {
     if argv.len() > MAX_RELAY_ARGS {
-        return Err(format!("mais de {MAX_RELAY_ARGS} argumentos"));
+        return Err(format!("more than {MAX_RELAY_ARGS} arguments"));
     }
     if argv.iter().any(|a| a.len() > MAX_RELAY_ARG_BYTES) {
-        return Err(format!("argumento acima de {MAX_RELAY_ARG_BYTES} bytes"));
+        return Err(format!("argument longer than {MAX_RELAY_ARG_BYTES} bytes"));
     }
     if argv.iter().any(|a| a.contains('\0')) {
-        return Err("argumento com NUL".into());
+        return Err("argument contains NUL".into());
     }
     Ok(())
 }
@@ -106,10 +106,10 @@ pub fn check_relay_argv(argv: &[String]) -> Result<(), String> {
 /// stderr.
 pub fn check_relay_output(stdout: &[u8], stderr: &str) -> Result<(), String> {
     if stdout.len() > MAX_RELAY_STDOUT_BYTES {
-        return Err("stdout grande demais".into());
+        return Err("stdout too large".into());
     }
     if stderr.len() > MAX_RELAY_STDERR_BYTES {
-        return Err("stderr grande demais".into());
+        return Err("stderr too large".into());
     }
     Ok(())
 }

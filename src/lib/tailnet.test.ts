@@ -29,6 +29,8 @@ import {
   splitLoginUrl,
   switchOn,
   tailnetCard,
+  tailnetDeviceLabel,
+  tailnetHostOf,
 } from "./tailnet";
 
 const status = (over: Partial<TailnetStatus> = {}): TailnetStatus =>
@@ -380,5 +382,36 @@ describe("aparelhos em Conexões (T4a/T4b)", () => {
     expect(openableSessions([s("a"), s("b", { alive: false }), s("c", { orbit: true })]).map((x) => x.id)).toEqual([
       "a",
     ]);
+  });
+});
+
+describe("sessão do aparelho na lateral", () => {
+  const dev = `tailnet:${"cd".repeat(32)}`;
+
+  test("o aparelho do workspace vem da sessão remote com tailnet:", () => {
+    expect(
+      tailnetHostOf([{ type: "shell" }, undefined, { type: "remote", host_id: dev }]),
+    ).toBe(dev);
+  });
+
+  test("remote de host SSH (R2), ssh e container não viram aparelho", () => {
+    expect(
+      tailnetHostOf([
+        { type: "remote", host_id: "host-build" },
+        { type: "ssh", host_id: "host-build" },
+        { type: "container", host_id: "host-build", container_id: "c1" },
+        { type: "shell" },
+        null,
+      ]),
+    ).toBeNull();
+    expect(tailnetHostOf([])).toBeNull();
+  });
+
+  test("o grupo leva o nome do card de Conexões; sem o aparelho na lista, o genérico", () => {
+    const list = [device({ id: dev, label: "studio-mac" }), device()];
+    expect(tailnetDeviceLabel(dev, list, "aparelho")).toBe("studio-mac");
+    expect(tailnetDeviceLabel(device().id, list, "aparelho")).toBe("work-laptop");
+    expect(tailnetDeviceLabel(`tailnet:${"ef".repeat(32)}`, list, "aparelho")).toBe("aparelho");
+    expect(tailnetDeviceLabel(dev, [], "aparelho")).toBe("aparelho");
   });
 });

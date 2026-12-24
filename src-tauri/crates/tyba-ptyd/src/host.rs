@@ -55,14 +55,14 @@ pub const MAX_RELAY_IN_FLIGHT_PER_PTY: usize = 4;
 /// `Relay` em voo no daemon inteiro.
 pub const MAX_RELAY_IN_FLIGHT: usize = 32;
 /// A recusa de quem pediu além dos tetos.
-pub const RELAY_BUSY: &str = "o TYBA está ocupado com outros pedidos desta sessão (tente de novo)";
-pub const RELAY_NO_VIEWER: &str = "nenhum TYBA está mostrando esta sessão";
+pub const RELAY_BUSY: &str = "TYBA is busy with other commands from this session; try again";
+pub const RELAY_NO_VIEWER: &str = "no TYBA is showing this session";
 pub const RELAY_OLD_VIEWER: &str =
-    "o TYBA que mostra esta sessão é mais antigo e não aceita a CLI remota (atualize)";
-pub const RELAY_UNKNOWN: &str = "esta sessão não está ligada a um TYBA (reabra)";
-pub const RELAY_TIMEOUT: &str = "o TYBA não respondeu a tempo";
-pub const RELAY_GONE: &str = "o TYBA que mostrava esta sessão se desligou";
-pub const RELAY_ENDED: &str = "a sessão terminou";
+    "the TYBA showing this session is too old for the remote CLI (update it)";
+pub const RELAY_UNKNOWN: &str = "this session is not linked to a TYBA (reopen it)";
+pub const RELAY_TIMEOUT: &str = "TYBA did not answer in time";
+pub const RELAY_GONE: &str = "the TYBA showing this session disconnected";
+pub const RELAY_ENDED: &str = "the session ended";
 /// De quanto em quanto o `Relay` em espera confere se o `_cli` ainda está
 /// lá e se o PTY ainda vive: um `_cli` morto (Ctrl-C, `timeout`) ou um PTY
 /// que saiu soltam a vaga em voo em vez de segurá-la até o prazo.

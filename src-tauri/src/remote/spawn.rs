@@ -99,8 +99,15 @@ fn spawn_with(
         return Err(SpawnRefused::Hooks);
     }
     let agent = agent_env(hooks_home, daemon)?;
-    guarded_spawn(passwd, id, prompt_mode, agent, |base| {
+    let spawn = guarded_spawn(passwd, id, prompt_mode, agent, |base| {
         hooks(base, hooks_home)
+    })?;
+    // CLI remota (fatia 5): a sessão SSH nasce com o token, e o `tyba` de
+    // lá pergunta ao TYBA que a mostra. O portão do tailnet usa o mesmo
+    // `guarded_spawn` sem relay (fatia 7).
+    Ok(RemoteSpawn {
+        relay: true,
+        ..spawn
     })
 }
 
@@ -165,6 +172,7 @@ pub(crate) fn guarded_spawn(
         cwd: Some(passwd.home.clone()),
         // O nome da aba é de quem cria a sessão (`create_remote_session`).
         label: None,
+        relay: false,
     })
 }
 
