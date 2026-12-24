@@ -2929,10 +2929,13 @@ export interface ParkedNotice {
 /** "Desfazer" do toast: o core retoma o processo e recoloca no lugar. */
 export const undoClose = (id: string) => invoke<void>("undo_close", { id });
 
+/** Só o desta janela: com a janela separada o core manda à dona do pane. */
 export const onParked = (
   handler: (notice: ParkedNotice) => void,
 ): Promise<UnlistenFn> =>
-  listen<ParkedNotice>("layout://parked", (e) => handler(e.payload));
+  getCurrentWebviewWindow().listen<ParkedNotice>("layout://parked", (e) =>
+    handler(e.payload),
+  );
 
 /** O guardado saiu da espera (desfeito, prazo vencido, processo morto). */
 export const onUnparked = (
@@ -3942,10 +3945,11 @@ export const renderSnippet = (
   values: [string, string][],
 ) => invoke<string>("render_snippet", { id, command, values });
 
+/** Só a desta janela: o core manda a ação do menu à janela em foco. */
 export const onMenuAction = (
   handler: (action: string) => void,
 ): Promise<UnlistenFn> =>
-  listen<string>("tyba:menu", (e) => handler(e.payload));
+  getCurrentWebviewWindow().listen<string>("tyba:menu", (e) => handler(e.payload));
 
 export const onPtyOutput = (
   id: SessionId,

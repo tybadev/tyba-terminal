@@ -8925,10 +8925,21 @@ fn close_tab(app: AppHandle, state: State<'_, AppState>, id: layout::TabId) -> R
     // Desfazer fechamento (2.2): a aba de terminal local fica guardada.
     let on_screen = tab_sessions(&state, id);
     if view.is_none() && parkable(&state, &on_screen) {
+        let window = on_screen
+            .first()
+            .and_then(|s| state.layout.undo_window_of_session(*s));
         let (bound, hole) = state.layout.park_tab(id).map_err(|e| e.to_string())?;
         let hands = ParkHands(&app);
         let now = std::time::Instant::now();
-        parked::park(&parked::BOOK, &hands, parked::What::Tab, bound, hole, now);
+        parked::park(
+            &parked::BOOK,
+            &hands,
+            parked::What::Tab,
+            bound,
+            hole,
+            window,
+            now,
+        );
         emit_layout(&app, &state);
         return Ok(());
     }
@@ -9711,6 +9722,9 @@ fn close_pane_now(
     // Desfazer fechamento (2.2): o pane de terminal local fica guardado.
     let on_screen: Vec<SessionId> = state.layout.session_of_pane(pane_id).into_iter().collect();
     if parkable(state, &on_screen) {
+        let window = on_screen
+            .first()
+            .and_then(|s| state.layout.undo_window_of_session(*s));
         let (unbound, hole) = state.layout.park_pane(pane_id).map_err(|e| e.to_string())?;
         let hands = ParkHands(app);
         let now = std::time::Instant::now();
@@ -9720,6 +9734,7 @@ fn close_pane_now(
             parked::What::Pane,
             unbound,
             hole,
+            window,
             now,
         );
         emit_layout(app, state);
@@ -9856,7 +9871,16 @@ impl parked::Hands for ParkHands<'_> {
 
     fn notify(&self, event: parked::Event) {
         let _ = match event {
-            parked::Event::Parked(notice) => self.0.emit(parked::EVENT_PARKED, notice),
+            // Item 21: só a janela dona recebe o toast — o "Desfazer" de
+            // outra recolocaria o pane na sessão dela.
+            parked::Event::Parked(notice) => match notice.window.clone() {
+                Some(label) => self.0.emit_to(
+                    tauri::EventTarget::webview_window(label),
+                    parked::EVENT_PARKED,
+                    notice,
+                ),
+                None => self.0.emit(parked::EVENT_PARKED, notice),
+            },
             parked::Event::Gone(id) => self.0.emit(parked::EVENT_UNPARKED, id),
         };
     }
@@ -17531,8 +17555,15 @@ pub fn run() {
                 .into_values()
                 .find(|window| window.is_focused().unwrap_or(false));
             match focused {
+                // `emit_to`, não `window.emit`: no Tauri 2 o `emit` de uma
+                // janela vai a todas (o ⌘W no Orbit de uma fechava os panes
+                // da outra). O front ouve só o da janela dele.
                 Some(window) => {
-                    let _ = window.emit(menu::MENU_EVENT, action);
+                    let _ = app.emit_to(
+                        tauri::EventTarget::webview_window(window.label()),
+                        menu::MENU_EVENT,
+                        action,
+                    );
                 }
                 None => {
                     let _ = app.emit(menu::MENU_EVENT, action);
