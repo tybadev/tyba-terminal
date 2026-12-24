@@ -2,6 +2,7 @@
 //! cada um com a própria pasta temporária. Tudo sintético.
 
 use super::super::tests::{base, me, peer};
+use super::super::{Access, Direction};
 use super::*;
 use std::thread;
 
@@ -154,7 +155,7 @@ fn run(
             let mut sas = None;
             let ctx = b.ctx(Duration::from_millis(timeouts.1));
             let r = respond(window, &ctx, tb, |x, p, ctl| {
-                assert_eq!(p.stable_node_id(), "nA");
+                assert_eq!(Some(p.stable_node_id()), a.me.stable_node_id.as_deref());
                 sas = Some(x);
                 act(&ctl, plans.1);
             });
@@ -175,13 +176,47 @@ fn both_confirm_pairs_both_sides_with_the_same_sas() {
     assert_eq!(da.stable_node_id, "nB");
     assert_eq!(db.device_pubkey, a.key.public());
     assert_eq!(db.stable_node_id, "nA");
-    assert_eq!(a.store.list(), vec![da]);
-    assert_eq!(b.store.list(), vec![db]);
+    assert_eq!(a.store.list(), vec![da.clone()]);
+    assert_eq!(b.store.list(), vec![db.clone()]);
     assert!(!w.is_open(), "a janela foi usada");
 
-    // E o pareamento serve ao IK: cada lado autoriza o outro.
+    // Mão única: A discou (pediu), B abriu a janela (deixou).
+    assert_eq!(da.access, Access::Outgoing, "quem pede só acessa");
+    assert_eq!(db.access, Access::Incoming, "quem deixa só é acessado");
+    // O portão de B aceita A; o cliente de B não disca A.
     let va = check_peer(&b.me, &b.peer).unwrap();
-    assert!(b.store.authorize(&a.key.public(), &va));
+    assert!(b.store.authorize(&a.key.public(), &va, Direction::In));
+    assert!(!b.store.authorize(&a.key.public(), &va, Direction::Out));
+    // O cliente de A disca B; o portão de A recusa B.
+    let vb = check_peer(&a.me, &a.peer).unwrap();
+    assert!(a.store.authorize(&b.key.public(), &vb, Direction::Out));
+    assert!(!a.store.authorize(&b.key.public(), &vb, Direction::In));
+}
+
+/// Parear de novo no outro sentido (B pede, A deixa) soma: os dois lados
+/// ficam com `Both`, e cada um autoriza nas duas direções.
+#[test]
+fn pairing_back_the_other_way_gives_both_ways() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let w = Window::open();
+    let ((ra, _), (rb, _)) = run(&a, &b, &w, (Plan::Confirm, Plan::Confirm), (5000, 5000));
+    let created = ra.unwrap().created_at;
+    rb.unwrap();
+    // Agora B disca e A atende.
+    let w = Window::open();
+    let ((rb, _), (ra, _)) = run(&b, &a, &w, (Plan::Confirm, Plan::Confirm), (5000, 5000));
+    let (db, da) = (rb.unwrap(), ra.unwrap());
+    assert_eq!(da.access, Access::Both);
+    assert_eq!(db.access, Access::Both);
+    assert_eq!(da.created_at, created, "o pareamento é o mesmo");
+    assert_eq!(a.store.list().len(), 1);
+    assert_eq!(b.store.list().len(), 1);
+    let vb = check_peer(&a.me, &a.peer).unwrap();
+    let va = check_peer(&b.me, &b.peer).unwrap();
+    for dir in [Direction::In, Direction::Out] {
+        assert!(a.store.authorize(&b.key.public(), &vb, dir));
+        assert!(b.store.authorize(&a.key.public(), &va, dir));
+    }
 }
 
 #[test]

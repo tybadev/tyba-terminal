@@ -223,6 +223,7 @@ import { activeFile, allScreenEditors, closeTarget, screenOf, sideSlotView, sshT
 import { openGitScreen } from "./lib/gitScreen";
 import { PrDetailView } from "./components/PrDetailView";
 import { SubagentDetail } from "./components/SubagentViewer";
+import { PaneDock, type DockMode, type SubagentsView } from "./components/PaneDock";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
 import { PermissionsInvite } from "./components/PermissionsInvite";
@@ -232,6 +233,7 @@ import { SnippetSecretDialog } from "./components/SnippetSecretDialog";
 import type { SnippetInviteAction } from "./components/BlockList";
 import { DiffStat } from "./components/DiffStat";
 import { SessionHoverCard } from "./components/SessionHoverCard";
+import { SortableSessions } from "./components/SortableSessions";
 import { PromptDialog } from "./components/PromptDialog";
 import { TerminalSearch } from "./components/TerminalSearch";
 import {
@@ -266,6 +268,7 @@ import {
   createTab,
   createWorkspace,
   moveTab,
+  moveWorkspace,
   userConfigPath,
   disposeSession,
   dockerAvailable,
@@ -780,6 +783,9 @@ const DETAILS_OVERRIDES_KEY = "pref.session_details";
 const TOOLBAR_PREF_KEY = "pref.toolbar";
 const WORKTREE_DEFAULT_KEY = "pref.worktree_default";
 const FOCUS_HUD_KEY = "pref.focus_hud";
+/** Onde a rodada de subagentes aparece; o core lê a mesma chave para saber
+ *  se abre a gaveta e o detalhe lateral sozinho (`round_opens_panels`). */
+const SUBAGENTS_VIEW_KEY = "pref.subagents_view";
 const REVIEW_AGENT_KEY = "pref.review_agent";
 const DEFAULT_REVIEW_AGENT = "claude";
 const ACCOUNT_NAME_KEY = "pref.account_name";
@@ -1088,6 +1094,14 @@ export default function App() {
   const [subagentsBySession, setSubagentsBySession] = useState<
     Map<SessionId, SubagentSnapshot>
   >(() => new Map());
+  // Altura da doca do subagente por sessão (faixa, cartões, foco): só como
+  // ela se desenha. Quem está em foco é do core (`focused` do snapshot). O
+  // preview semeia por `window.__TYBA_PREVIEW_DOCK__`.
+  const [dockMode, setDockMode] = useState<Record<string, DockMode>>(
+    () =>
+      (window as unknown as { __TYBA_PREVIEW_DOCK__?: Record<string, DockMode> })
+        .__TYBA_PREVIEW_DOCK__ ?? {},
+  );
   // Gaveta Fila/Agentes de cada sessão (aberta, aba do dono): o core decide.
   const [drawers, setDrawers] = useState<Map<SessionId, DrawerState>>(
     () => new Map(),
@@ -1200,6 +1214,8 @@ export default function App() {
   const [worktreeProfileMode, setWorktreeProfileMode] = useState<ProfileMode | undefined>(undefined);
   const [worktreeDefault, setWorktreeDefault] = useState(false);
   const [focusHud, setFocusHud] = useState(false);
+  // Subagentes no pane: a doca (padrão) ou só a janela Agentes.
+  const [subagentsView, setSubagentsView] = useState<SubagentsView>("dock");
   const [launchConfigs, setLaunchConfigs] = useState<LaunchConfig[]>([]);
   const [launchDraft, setLaunchDraft] =
     useState<LaunchConfigDraftState | null>(null);
@@ -1778,6 +1794,7 @@ export default function App() {
     const editorRaw = pref(EDITOR_PREF_KEY);
     const worktreeDefaultRaw = pref(WORKTREE_DEFAULT_KEY);
     const focusHudRaw = pref(FOCUS_HUD_KEY);
+    const subagentsViewRaw = pref(SUBAGENTS_VIEW_KEY);
     const reviewAgentRaw = pref(REVIEW_AGENT_KEY);
     const promptModeRaw = pref(PROMPT_MODE_PREF_KEY);
     setSidebarWidth(parseSidebarWidth(pref(SIDEBAR_WIDTH_KEY)));
@@ -1802,6 +1819,7 @@ export default function App() {
     if (editorRaw) setEditorPref(editorRaw);
     setWorktreeDefault(worktreeDefaultRaw === "on");
     setFocusHud(focusHudRaw === "on");
+    setSubagentsView(subagentsViewRaw === "window" ? "window" : "dock");
     if (reviewAgentRaw) setReviewAgent(reviewAgentRaw);
     const richInput = parseRichInputPref(richInputRaw);
     setRichInputPref(richInput);
@@ -5403,6 +5421,11 @@ export default function App() {
     void setPref(FOCUS_HUD_KEY, value ? "on" : "off").catch(() => {});
   }, []);
 
+  const changeSubagentsView = useCallback((value: SubagentsView) => {
+    setSubagentsView(value);
+    void setPref(SUBAGENTS_VIEW_KEY, value).catch(() => {});
+  }, []);
+
   const changeToolbarPref = useCallback((next: ToolbarPref) => {
     setToolbarPref(next);
     void setPref(TOOLBAR_PREF_KEY, JSON.stringify(next)).catch(() => {});
@@ -8100,9 +8123,12 @@ export default function App() {
           {/* Gaveta Fila/Agentes, só no pane ATIVO com agente (a sessão de
               agente ou o claude cru que o probe achou no shell): sobe do
               rodapé da janela, onde mora a pílula (GavetaPaneEstreito).
-              Recolhida, não desenha nada sobre o pane. */}
+              Recolhida, não desenha nada sobre o pane. Com o Orbit aberto o
+              pane segue montado embaixo dele, e a gaveta (portal no body)
+              apareceria por cima do canvas. */}
           {!bare &&
             !screenOverTerminal &&
+            !orbitOpen &&
             paneRect &&
             s.id === activeId &&
             hasAgentDrawer(s.kind.type, detected !== null) && (
@@ -8139,6 +8165,26 @@ export default function App() {
             />
           )}
         </div>
+        {/* A doca do subagente (quadro SubagenteNoPane22): a rodada no pé do
+            pane do agente, entre a conversa e a linha do TYBA. Mora no fluxo
+            do pane, então acompanha o pane quando um vizinho fecha. */}
+        {!bare &&
+          paneRect &&
+          subagentsView === "dock" &&
+          (subagentsBySession.get(s.id)?.subagents.length ?? 0) > 0 && (
+          <PaneDock
+            sessionId={s.id}
+            snapshot={subagentsBySession.get(s.id) ?? null}
+            approvals={approvals}
+            mode={dockMode[s.id] ?? "cards"}
+            focusId={subagentsBySession.get(s.id)?.focused ?? null}
+            onMode={(m) => setDockMode((d) => ({ ...d, [s.id]: m }))}
+            onFocus={(id) => {
+              void focusSubagent(s.id, id).catch(() => {});
+              setDockMode((d) => ({ ...d, [s.id]: "focus" }));
+            }}
+          />
+        )}
         {(paneRect || bare) && line?.visible && (
           // Clicar (ou focar) a linha de outro painel passa o
           // foco do CORE para ele antes de qualquer tecla: é o
@@ -9054,7 +9100,15 @@ export default function App() {
                           className="mx-0.5 mb-1.5 mt-1 flex flex-col gap-[3px] rounded-[12px] bg-tyba-raised/35 px-2 pb-2 pt-1 shadow-[inset_0_0_0_1px_var(--tyba-line)]"
                         >
                           {header}
-                          {g.list.map(renderWorkspace)}
+                          {/* Arrastar reordena dentro do grupo; a ordem é do core. */}
+                          <SortableSessions
+                            ids={g.list.map((w) => w.id)}
+                            onMove={(m) => moveWorkspace(m.id, m.anchor, m.after)}
+                            render={(id) => {
+                              const w = g.list.find((x) => x.id === id);
+                              return w ? renderWorkspace(w) : null;
+                            }}
+                          />
                         </div>
                       );
                     })}
@@ -9477,6 +9531,8 @@ export default function App() {
                         onWorktreeDefaultChange={changeWorktreeDefault}
                         focusHud={focusHud}
                         onFocusHudChange={changeFocusHud}
+                        subagentsView={subagentsView}
+                        onSubagentsViewChange={changeSubagentsView}
                         richInputPref={richInputPref}
                         onRichInputPrefChange={(next) => {
                           void changeRichInputPref(next);

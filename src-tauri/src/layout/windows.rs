@@ -1,5 +1,11 @@
 //! A sessão ativa de cada janela (S3, decisão 5 da ADR de sessões no daemon).
 //!
+//! **Item 21 da 2.2 (janela separada) inverte a decisão 5**: com
+//! [`super::SEPARATE_WINDOWS`] cada janela é dona das suas sessões
+//! ([`super::owners`]) e só mostra sessão dela; as regras a mais estão em
+//! [`Windows::settle_separate`] e [`Windows::route`]. Desligada, vale o que
+//! está descrito abaixo.
+//!
 //! A lateral de toda janela lista todas as sessões; cada janela mostra a
 //! sessão ativa **dela**. O layout (o registro) guarda uma sessão ativa só,
 //! `active_session`: é a da **janela da vez** — a última que ganhou foco ou
@@ -31,9 +37,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 
+use super::owners::Owners;
 use super::WorkspaceId;
 
-#[derive(Default)]
 pub struct Windows {
     /// A janela da vez: a sessão ativa dela é a do layout.
     current: Option<String>,
@@ -47,6 +53,30 @@ pub struct Windows {
     /// As janelas que fecharam: um foco atrasado de uma delas não a recoloca
     /// no mapa (gate da S3a). Os labels de janela nova são únicos.
     gone: HashSet<String>,
+    /// Janela separada (item 21 da 2.2): de qual janela é cada sessão. A
+    /// conta é feita sempre; só vale para a tela com [`Self::separate`].
+    pub(super) owners: Owners,
+    /// Cada janela mostra só as suas sessões ([`super::SEPARATE_WINDOWS`]).
+    /// Desligado, tudo segue a decisão 5 (todas em todas) e o dono só é
+    /// contado.
+    pub(super) separate: bool,
+    /// A janela que tem de ganhar foco: a sessão que uma ação de fora (CLI,
+    /// aviso, "Ir") ativou é de outra janela (Q7). Quem emite o layout tira.
+    focus_request: Option<String>,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            current: None,
+            others: HashMap::new(),
+            order: Vec::new(),
+            gone: HashSet::new(),
+            owners: Owners::default(),
+            separate: super::SEPARATE_WINDOWS,
+            focus_request: None,
+        }
+    }
 }
 
 thread_local! {
@@ -115,6 +145,12 @@ impl Windows {
     /// que sumiu passa à vizinha; a que ficou sem sessão adota a primeira
     /// quando volta a haver uma.
     pub fn sync(&mut self, sessions: &[WorkspaceId]) {
+        let home = self.current.clone();
+        self.owners.sync(sessions, home.as_deref());
+        if self.separate {
+            self.sync_separate(sessions);
+            return;
+        }
         for active in self.others.values_mut().filter(|a| a.is_none()) {
             *active = sessions.first().copied();
         }
@@ -142,6 +178,9 @@ impl Windows {
         after: Option<WorkspaceId>,
         sessions: &[WorkspaceId],
     ) -> Option<WorkspaceId> {
+        if self.separate {
+            return self.settle_separate(origin, before, after, sessions);
+        }
         let Some(kept) = before.filter(|id| sessions.contains(id)) else {
             return after;
         };
@@ -163,10 +202,190 @@ impl Windows {
     /// A sessão ativa da janela `label`, com `active` a do layout. Chamar
     /// depois de [`Self::sync`].
     pub fn active_of(&self, label: &str, active: Option<WorkspaceId>) -> Option<WorkspaceId> {
-        if self.current.as_deref() == Some(label) {
-            return active;
+        let shown = if self.current.as_deref() == Some(label) {
+            active
+        } else if self.separate && self.owners.is_open(label) {
+            // A janela que nunca foi a da vez não herda a do layout: a
+            // primeira dela, ou nenhuma (a ⌘⇧N vazia).
+            match self.others.get(label) {
+                Some(own) => *own,
+                None => return self.pick_own(label, None, &self.order),
+            }
+        } else {
+            self.others.get(label).copied().unwrap_or(active)
+        };
+        if self.separate && !self.owns(label, shown) {
+            return self.pick_own(label, shown, &self.order);
         }
-        self.others.get(label).copied().unwrap_or(active)
+        shown
+    }
+
+    /// [`Self::focus`] com a regra da janela separada: devolve
+    /// `Some(sessão)` quando o layout tem de passar a ativa a `sessão`
+    /// (`Some(None)`: a janela nova, vazia, fica sem sessão ativa).
+    pub fn focus_to(
+        &mut self,
+        label: &str,
+        active: Option<WorkspaceId>,
+    ) -> Option<Option<WorkspaceId>> {
+        let own = self.focus(label, active);
+        if !self.separate || self.current.as_deref() != Some(label) {
+            return own.map(Some);
+        }
+        let shown = own.or(active);
+        if self.owns(label, shown) {
+            return own.map(Some);
+        }
+        let pick = self.pick_own(label, shown, &self.order);
+        (pick != active).then_some(pick)
+    }
+
+    /// A sessão `id`, escolhida na janela `label` (a lateral, a busca do ⌘P,
+    /// o "Ir"): se é de outra janela, ela vai para lá e aquela ganha foco
+    /// (Q1, Q7). Devolve se foi para outra janela — a de `label` não muda.
+    pub fn route(&mut self, label: Option<&str>, id: WorkspaceId) -> bool {
+        if !self.separate {
+            return false;
+        }
+        let here = label.or(self.current.as_deref());
+        let Some(owner) = self.owners.owner_of(id).map(str::to_string) else {
+            return false;
+        };
+        // A dona é a da vez: quem chama ativa no layout (e pede o foco, se
+        // veio de outra janela).
+        if here == Some(owner.as_str())
+            || self.gone.contains(&owner)
+            || self.current.as_deref() == Some(owner.as_str())
+        {
+            return false;
+        }
+        self.others.insert(owner.clone(), Some(id));
+        self.focus_request = Some(owner);
+        true
+    }
+
+    /// A janela que tem de ganhar foco (Q7), uma vez.
+    pub fn take_focus_request(&mut self) -> Option<String> {
+        self.focus_request.take()
+    }
+
+    /// Pede o foco da janela `label` (Q7).
+    pub fn request_focus(&mut self, label: &str) {
+        self.focus_request = Some(label.to_string());
+    }
+
+    /// A janela da vez.
+    pub fn current(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
+    /// A sessão é da janela `label` — ou a janela não está na conta (a
+    /// janela de teste, o splash): essa vê tudo, como antes. Sem sessão
+    /// também conta como dela (a janela vazia).
+    fn owns(&self, label: &str, id: Option<WorkspaceId>) -> bool {
+        let Some(id) = id else {
+            return true;
+        };
+        !self.owners.is_open(label) || self.owners.owner_of(id) == Some(label)
+    }
+
+    /// A sessão a mostrar na janela `label` no lugar de `wanted`, que não é
+    /// dela: a vizinha de `wanted` entre as dela (a mesma regra do
+    /// registro), senão a primeira dela, senão nenhuma.
+    fn pick_own(
+        &self,
+        label: &str,
+        wanted: Option<WorkspaceId>,
+        order: &[WorkspaceId],
+    ) -> Option<WorkspaceId> {
+        let own = self.owners.sessions_of(label, order);
+        match wanted {
+            Some(gone) if order.contains(&gone) => neighbor(order, gone, &own),
+            _ => own.first().copied(),
+        }
+    }
+
+    /// [`Self::sync`] com a janela separada: cada janela fora da vez fica
+    /// numa sessão dela — a vizinha da que saiu (fechada ou movida), senão a
+    /// primeira dela, senão nenhuma (a janela vazia).
+    fn sync_separate(&mut self, sessions: &[WorkspaceId]) {
+        let order = std::mem::take(&mut self.order);
+        let mut moved = Vec::new();
+        for (label, active) in &self.others {
+            // A janela vazia que ganhou sessão (movida para ela) a mostra.
+            let adopts = active.is_none() && !self.owners.sessions_of(label, sessions).is_empty();
+            if adopts
+                || !self.owns(label, *active)
+                || active.is_some_and(|id| !sessions.contains(&id))
+            {
+                moved.push(label.clone());
+            }
+        }
+        for label in moved {
+            let wanted = self.others.get(&label).copied().flatten();
+            let own = self.owners.sessions_of(&label, sessions);
+            let pick = match wanted {
+                Some(gone) if order.contains(&gone) => neighbor(&order, gone, &own),
+                _ => own.first().copied(),
+            };
+            self.others.insert(label, pick);
+        }
+        self.order = sessions.to_vec();
+    }
+
+    /// [`Self::settle`] com a janela separada: as sessões novas são da
+    /// janela de onde vieram (sem janela, da da vez); a ativação de uma
+    /// sessão de outra janela vai para ela e pede o foco dela (Q7), sem
+    /// mudar a da vez; e a da vez só mostra sessão dela.
+    fn settle_separate(
+        &mut self,
+        origin: Option<&str>,
+        before: Option<WorkspaceId>,
+        after: Option<WorkspaceId>,
+        sessions: &[WorkspaceId],
+    ) -> Option<WorkspaceId> {
+        let home = origin.map(str::to_string).or_else(|| self.current.clone());
+        self.owners.sync(sessions, home.as_deref());
+        let kept = before.filter(|id| sessions.contains(id));
+        // Como sem a janela separada: a janela de onde veio vira a da vez,
+        // menos quando a mutação fechou a sessão que a da vez mostrava.
+        if let Some(window) = origin {
+            if self.current.as_deref() != Some(window) && (before.is_none() || kept.is_some()) {
+                self.focus(window, kept);
+            }
+        }
+        let Some(here) = self.current.clone() else {
+            return after;
+        };
+        // A sessão que a da vez mostrava sumiu: a vizinha entre as dela,
+        // nunca outra janela.
+        if before.is_some() && kept.is_none() {
+            return if self.owns(&here, after) {
+                after
+            } else {
+                let own = self.owners.sessions_of(&here, sessions);
+                before
+                    .and_then(|gone| {
+                        self.order
+                            .contains(&gone)
+                            .then(|| neighbor(&self.order, gone, &own))
+                    })
+                    .flatten()
+                    .or_else(|| own.first().copied())
+            };
+        }
+        if after != kept {
+            if let Some(id) = after {
+                if self.route(Some(&here), id) {
+                    return kept;
+                }
+            }
+        }
+        if self.owns(&here, after) {
+            after
+        } else {
+            self.pick_own(&here, after, sessions)
+        }
     }
 }
 

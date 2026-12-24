@@ -277,6 +277,13 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     },
   },
   "shell-split": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  // A doca do subagente (o main.tsx semeia a rodada, a altura e o foco).
+  "dock-strip": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-cards": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-focus": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-stuck": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-done": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-wide": { workspace: "ws-api", tab: "tab-api-claude", branch: "main" },
   agents: {
     branch: "main",
     workspace: "ws-api",
@@ -435,6 +442,15 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
       },
     ],
   },
+  "files-markdown": {
+    workspace: "ws-tyba-terminal",
+    files: {
+      section: "files",
+      tabs: [{ view: `editor:${ID.tyba}:CLAUDE.md`, preview: true }],
+      active: `editor:${ID.tyba}:CLAUDE.md`,
+      recent: [],
+    },
+  },
 };
 
 /** O turno do claude em api do quadro Main ("01:12", "handoff da aba
@@ -556,6 +572,12 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   sidebar: () => {},
   header: () => {},
   "shell-split": () => {},
+  "dock-strip": () => {},
+  "dock-cards": () => {},
+  "dock-focus": () => {},
+  "dock-stuck": () => {},
+  "dock-done": () => {},
+  "dock-wide": () => {},
   agents: () => {},
   "git-prs": () => openGitScreen(ID.claudeApi, "prs"),
   "git-pr-detail": () => openGitScreen(ID.claudeApi, "prs", 437),
@@ -583,6 +605,12 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
       selection: { anchor: view.state.doc.line(47).from + 17 },
       effects: EditorView.scrollIntoView(l40.from, { y: "start", yMargin: 9 }),
     });
+  },
+  // O preview de um `.md` com blocos mermaid (dois desenhados, um inválido).
+  "files-markdown": async () => {
+    await openFilesPanel(ID.tyba);
+    (await waitFor(() => byText("button", /^Visualizar$/))).click();
+    await waitFor(() => document.querySelector(".files-md-mermaid svg"), 8000);
   },
   docker: async () => {
     await openDockerPanel(ID.claudeApi);

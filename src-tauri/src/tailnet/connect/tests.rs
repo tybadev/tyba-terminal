@@ -186,8 +186,7 @@ impl Drop for Daemon {
 /// `tyba-ptyd` falso e um socket qualquer (o guarda-corpo por texto é do T5).
 fn fake_agent(base: &Path) -> LocalAgent {
     let bin = base.join("tyba-ptyd");
-    std::fs::write(&bin, "#!/bin/sh\necho \"PTYD $*\"\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_exec::write_exec(&bin, 0o700, "#!/bin/sh\necho \"PTYD $*\"\n");
     LocalAgent {
         bin,
         wrapper_dir: ensure_agent_dir(base).unwrap(),
@@ -646,6 +645,52 @@ fn an_unpaired_device_does_not_connect() {
         .to_string();
     assert!(err.contains("not_paired"), "{err}");
     assert_eq!(r.node.dials.load(Ordering::SeqCst), dials);
+}
+
+/// Mão única: com o cliente `Outgoing` (pediu) e o portão `Incoming`
+/// (deixou), a ponte sobe. Com o cliente só `Incoming` (este deixou o outro
+/// acessar), o cliente daqui nem disca o outro.
+#[test]
+fn a_one_way_pairing_only_dials_from_the_side_that_asked() {
+    use super::super::pairing::Access;
+    let r = Rig::new();
+    let as_seen = |me: &str, peer: &str| check_peer(&self_info(me), &whois(peer)).unwrap();
+    let (ck, sk) = (r.client_key.public(), r.server_key.public());
+    r.server_pairings.revoke(&ck).unwrap();
+    r.server_pairings
+        .pair_labeled(
+            &ck,
+            &as_seen(SERVER_NODE, CLIENT_NODE),
+            None,
+            Access::Incoming,
+        )
+        .unwrap();
+    r.client_pairings.revoke(&sk).unwrap();
+    r.client_pairings
+        .pair_labeled(
+            &sk,
+            &as_seen(CLIENT_NODE, SERVER_NODE),
+            None,
+            Access::Outgoing,
+        )
+        .unwrap();
+    let _link = r.connect().unwrap();
+    _link.client().list().unwrap();
+
+    r.client_pairings.revoke(&sk).unwrap();
+    r.wait_state(LinkState::Down);
+    r.client_pairings
+        .pair_labeled(
+            &sk,
+            &as_seen(CLIENT_NODE, SERVER_NODE),
+            None,
+            Access::Incoming,
+        )
+        .unwrap();
+    let dials = r.node.dials.load(Ordering::SeqCst);
+    let err = r.connect().unwrap_err();
+    assert!(err.contains("not_paired"), "{err}");
+    assert_eq!(r.node.dials.load(Ordering::SeqCst), dials, "nem disca");
 }
 
 /// O "último uso" do aparelho, dos dois lados.

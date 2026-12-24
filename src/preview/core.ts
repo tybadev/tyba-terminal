@@ -52,8 +52,13 @@ import {
   PR_DETAIL,
   PR_PAGE,
   RUN_LOG,
+  DOCK_ROUND,
+  DOCK_ROUND_BRIEF,
   SUBAGENTS,
+  SUBAGENT_FOCUS,
+  SUBAGENT_TRANSCRIPTS,
   TURN_PANEL_GUTTER,
+  MARKDOWN_SRC,
   TURN_PANEL_SRC,
   WORKFLOW_JOBS,
   WORKFLOW_RUNS,
@@ -203,6 +208,7 @@ export const PERMISSIONS = {
     { id: "developer_tools", state: "unknown" },
   ],
   local_signature: true,
+  onepassword: true,
   stale_panes: [] as string[],
 };
 /** Quadro "Configurações › CLI · 2.2": S1 de partida; os cenários S2 e S3 trocam. */
@@ -543,7 +549,22 @@ const handlers: Record<string, Handler> = {
     const branch = id === ID.claudeApi || id === ID.tyba ? BRANCH : "main";
     return { root: s.repo_root, branch, dirty: id !== ID.site };
   },
-  list_subagents: ({ sessionId }) => ({ focused: null, following: false, subagents: SUBAGENTS[String(sessionId)] ?? [] }),
+  subagent_transcript: ({ agentId }) => {
+    const entries = SUBAGENT_TRANSCRIPTS[String(agentId)] ?? [];
+    return { entries, cursor: entries.length, complete: true };
+  },
+  subagent_context: () => ({ model: "opus 5.5", cwd: "~/tyba-service", folder: "tyba-service", is_worktree: false, branch: "fix/discount-order", changed_files: null }),
+  focus_subagent: ({ sessionId, agentId }) => {
+    SUBAGENT_FOCUS[String(sessionId)] = String(agentId);
+    return { focused: String(agentId), following: false, subagents: SUBAGENTS[String(sessionId)] ?? [] };
+  },
+  subagent_round_brief: ({ sessionId }) =>
+    SUBAGENTS[String(sessionId)] === DOCK_ROUND ? DOCK_ROUND_BRIEF : null,
+  list_subagents: ({ sessionId }) => ({
+    focused: SUBAGENT_FOCUS[String(sessionId)] ?? null,
+    following: false,
+    subagents: SUBAGENTS[String(sessionId)] ?? [],
+  }),
   handoff_targets: () => HANDOFF_TARGETS,
   session_handoff_preview: ({ note }) => {
     const body = [
@@ -584,7 +605,10 @@ const handlers: Record<string, Handler> = {
   files_unwatch_dir: () => null,
   files_decorations: () => DECORATIONS,
   files_gutter: ({ path }) => (String(path).endsWith("TurnPanel.tsx") ? TURN_PANEL_GUTTER : []),
-  files_edit_begin: ({ path }) => ({ text: String(path).endsWith(".tsx") ? TURN_PANEL_SRC : "", hash: "preview" }),
+  files_edit_begin: ({ path }) => ({
+    text: String(path).endsWith(".tsx") ? TURN_PANEL_SRC : String(path).endsWith(".md") ? MARKDOWN_SRC : "",
+    hash: "preview",
+  }),
   lsp_status: () => LSP_READY,
   lsp_open: () => LSP_READY,
   lsp_symbol_path: ({ line }) => (Number(line) >= 39 ? ["TurnPanel"] : []),
@@ -593,14 +617,10 @@ const handlers: Record<string, Handler> = {
   lsp_close_doc: () => null,
   lsp_did_change: () => null,
   lsp_change: () => null,
-  files_read: () => ({
-    kind: "text",
-    text: TURN_PANEL_SRC,
-    offset: 0,
-    next_offset: TURN_PANEL_SRC.length,
-    total: TURN_PANEL_SRC.length,
-    truncated: false,
-  }),
+  files_read: ({ path }) => {
+    const text = String(path).endsWith(".md") ? MARKDOWN_SRC : TURN_PANEL_SRC;
+    return { kind: "text", text, offset: 0, next_offset: text.length, total: text.length, truncated: false };
+  },
 
   // Docker
   docker_available: () => true,

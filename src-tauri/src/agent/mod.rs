@@ -34,6 +34,7 @@ pub mod process_probe;
 pub mod prompt_queue;
 pub mod session;
 pub mod statusline;
+pub mod subagent_brief;
 pub mod subagents;
 pub mod suggest;
 pub mod turn;

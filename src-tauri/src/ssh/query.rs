@@ -37,8 +37,13 @@ pub struct RemoteChips {
 /// A marca do tmux vem numa segunda linha porque a primeira pode ser vazia
 /// (`$SHELL` em branco) — e uma linha em branco ainda é uma resposta.
 const TMUX_MARK: &str = "tmux";
+///
+/// O `exit 0` no fim é obrigatório: sem tmux o `command -v` sai diferente de
+/// zero (127 no dash do Debian/Ubuntu, 1 no bash), e esse código viraria o da
+/// sonda inteira — o canal leria "sonda falhou" e o host sem tmux abriria como
+/// terminal comum em vez de integrado sem persistência.
 const PROBE_SCRIPT: &str =
-    "printf %s \"$SHELL\"; echo; command -v tmux >/dev/null 2>&1 && printf %s tmux";
+    "printf %s \"$SHELL\"; echo; command -v tmux >/dev/null 2>&1 && printf %s tmux; exit 0";
 
 /// Os chips de uma sessão numa ida só: `pasta\0branch\0` seguido do
 /// `status --porcelain -z`. O nome do pane chega como `$1`, nunca colado no
@@ -777,6 +782,28 @@ mod tests {
 
         q.host_probe().unwrap();
         assert_eq!(fs.calls().len(), 1, "a segunda pergunta sai do cache");
+    }
+
+    /// Num host sem tmux, o último comando do script sai diferente de zero
+    /// (127 no dash, 1 no bash). Rodando o script de verdade num `sh` sem tmux
+    /// no PATH, a sonda tem de sair 0 — senão o host cai em terminal comum.
+    #[test]
+    fn sonda_sai_zero_num_host_sem_tmux() {
+        let dir = std::env::temp_dir().join(format!("tyba-sonda-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", PROBE_SCRIPT])
+            .env_clear()
+            .env("PATH", &dir)
+            .env("SHELL", "/bin/bash")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir(&dir);
+        assert_eq!(out.status.code(), Some(0), "{:?}", out);
+        assert_eq!(
+            HostProbe::parse(&out.stdout).persistence,
+            crate::ssh::Persistence::Ephemeral
+        );
     }
 
     /// Regra 13: servidor sem tmux abre integrado e sem persistência — e é o

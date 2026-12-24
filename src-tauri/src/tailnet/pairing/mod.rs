@@ -27,11 +27,30 @@
 //! [`Pairings`] vive (a segunda recebe `busy`); uma conexão viva ([`Live`])
 //! não segura a trava.
 //!
+//! ## Mão única ([`Access`], dono, 2026-12-22)
+//! O pareamento tem direção: só quem **pediu** (o lado que disca,
+//! [`flow::initiate`]) abre sessão em quem **deixou** (o que abriu a janela,
+//! [`flow::respond`]). Quem pediu grava o outro com [`Access::Outgoing`];
+//! quem deixou, com [`Access::Incoming`]. Um segundo pareamento no outro
+//! sentido, com o mesmo aparelho (chave, nó e login iguais, sem
+//! `needs_repair`), soma: [`Access::Both`]. A direção sai do papel **deste**
+//! lado no pareamento, nunca do que o par diz; cada lado confere só a
+//! própria lista: o portão (`In`) só aceita quem tem entrada, o cliente
+//! (`Out`) só disca quem tem saída.
+//!
+//! No arquivo, `access` só aparece fora de `Both`, e só então a versão é a
+//! [`FORMAT_VERSION`] (3): uma lista toda `Both` (inclusive a dos pareamentos
+//! anteriores à mão única, que se leem como `Both`, para ninguém perder o
+//! acesso que já tinha) segue gravada como a versão 2, que a 2.1 lê igual. A
+//! 2.1 que lê a versão 3 recusa a lista (`pairings_corrupt`, pelo campo
+//! desconhecido): falha fechada, nunca alarga um pareamento de mão única.
+//!
 //! ## Autorização e uso
 //! - [`Pairings::authorize`] é a consulta do `authorize` do IK
 //!   (`noise::accept`): pura, sem efeito colateral — roda **antes** da
 //!   confirmação do IK, então nada de "último uso", "conectando" ou aviso.
-//!   Bate chave do aparelho + `StableNodeID` + login com um pareamento válido.
+//!   Bate chave do aparelho + `StableNodeID` + login com um pareamento válido
+//!   que dá acesso na direção pedida.
 //! - [`Pairings::admit`] o T5 chama só depois de `accept` voltar `Ok`: confere
 //!   de novo (sob a mesma trava da revogação, então uma revogação entre o
 //!   `authorize` e o `admit` não deixa a conexão passar), aplica o teto de
@@ -84,10 +103,14 @@ pub const LOCK_FILE: &str = "devices.lock";
 pub const MAX_FILE: u64 = 1 << 20;
 /// Teto de aparelhos pareados, na leitura e na escrita.
 pub const MAX_DEVICES: usize = 64;
-/// Versão que se grava. A 2 (T7b) trouxe o [`Device::label`]; a 1 ainda se
-/// lê (é a 2 sem nomes). Um app anterior que lê a 2 recusa com
-/// `pairings_version` e não sobrescreve nada.
-const FORMAT_VERSION: u32 = 2;
+/// Versão que se grava quando algum aparelho é de mão única. A 3 trouxe o
+/// [`Device::access`]; a 2 (T7b) trouxe o [`Device::label`]; a 1 ainda se
+/// lê (é a 2 sem nomes). Um app anterior que lê a 3 recusa a lista e não
+/// sobrescreve nada.
+const FORMAT_VERSION: u32 = 3;
+/// Versão que se grava quando todos são [`Access::Both`]: sem `access` no
+/// arquivo, a 2.1 lê a lista igual (ver "Mão única" no topo).
+const BOTH_WAYS_VERSION: u32 = 2;
 /// Versões que se leem.
 const READ_VERSIONS: std::ops::RangeInclusive<u32> = 1..=FORMAT_VERSION;
 /// Teto do nome de um aparelho, em `char` (o mesmo que a tela conta).
@@ -207,6 +230,44 @@ pub fn check_peer(me: &SelfInfo, peer: &PeerInfo) -> Result<VerifiedPeer, Refusa
 
 // --- registro ----------------------------------------------------------------
 
+/// Para que lado um pareamento dá acesso, do ponto de vista deste aparelho.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// Este aparelho abre sessões nele (este pediu): "este acessa".
+    Outgoing,
+    /// Ele abre sessões neste (este deixou): "acessa este".
+    Incoming,
+    /// Pareados nos dois sentidos. É o que vale para os pareamentos de antes
+    /// da mão única (sem `access` no arquivo).
+    #[default]
+    Both,
+}
+
+impl Access {
+    pub fn is_both(&self) -> bool {
+        *self == Access::Both
+    }
+
+    /// Se dá acesso a uma conexão nesta direção: `In` (o portão daqui a
+    /// recebe) pede entrada; `Out` (o cliente daqui a abre) pede saída.
+    pub fn allows(self, direction: Direction) -> bool {
+        match direction {
+            Direction::In => matches!(self, Access::Incoming | Access::Both),
+            Direction::Out => matches!(self, Access::Outgoing | Access::Both),
+        }
+    }
+
+    /// Os dois pareamentos somados.
+    fn union(self, other: Access) -> Access {
+        if self == other {
+            self
+        } else {
+            Access::Both
+        }
+    }
+}
+
 /// Um aparelho pareado.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +288,10 @@ pub struct Device {
     pub last_used_at: Option<i64>,
     /// Depois do logout deste nó: fica na lista, mas não autoriza.
     pub needs_repair: bool,
+    /// Para que lado vale ([`Access`]). Fora do arquivo quando `Both`: o
+    /// pareamento de antes da mão única se lê assim.
+    #[serde(default, skip_serializing_if = "Access::is_both")]
+    pub access: Access,
 }
 
 impl Device {
@@ -242,11 +307,16 @@ impl Device {
             && self.last_used_at.is_none_or(|t| t >= 0)
     }
 
-    fn matches(&self, key: &PublicKey, peer: &VerifiedPeer) -> bool {
+    /// O mesmo aparelho, ainda valendo (sem olhar a direção).
+    fn same(&self, key: &PublicKey, peer: &VerifiedPeer) -> bool {
         !self.needs_repair
             && self.device_pubkey == *key
             && self.stable_node_id == peer.stable_node_id
             && self.login == peer.login
+    }
+
+    fn matches(&self, key: &PublicKey, peer: &VerifiedPeer, direction: Direction) -> bool {
+        self.same(key, peer) && self.access.allows(direction)
     }
 }
 
@@ -448,16 +518,17 @@ impl Pairings {
         self.shared.inner().node.clone()
     }
 
-    /// Para o `authorize` do IK: só consulta, sem efeito colateral.
-    pub fn authorize(&self, key: &PublicKey, peer: &VerifiedPeer) -> bool {
+    /// Para o `authorize` do IK: só consulta, sem efeito colateral. O
+    /// portão pergunta com `In`, o cliente com `Out` ([`Access::allows`]).
+    pub fn authorize(&self, key: &PublicKey, peer: &VerifiedPeer, direction: Direction) -> bool {
         self.shared
             .inner()
             .devices
             .iter()
-            .any(|d| d.matches(key, peer))
+            .any(|d| d.matches(key, peer, direction))
     }
 
-    /// Depois de `accept` `Ok`: confere de novo, recusa acima de `max_live`
+    /// Depois de `accept` `Ok`: confere de novo (direção inclusive), recusa acima de `max_live`
     /// conexões vivas do aparelho **na mesma direção** (`too_many`: as que
     /// este aparelho abriu para ele não ocupam as vagas das que ele abre
     /// aqui, e vice-versa), registra a conexão viva com o
@@ -474,7 +545,11 @@ impl Pairings {
         close: impl Fn() + Send + Sync + 'static,
     ) -> Result<Live, String> {
         let mut inner = self.shared.inner();
-        let Some(i) = inner.devices.iter().position(|d| d.matches(key, peer)) else {
+        let Some(i) = inner
+            .devices
+            .iter()
+            .position(|d| d.matches(key, peer, direction))
+        else {
             return Err("unauthorized".into());
         };
         let same = |c: &&LiveConn| c.key == *key && c.direction == direction;
@@ -541,22 +616,29 @@ impl Pairings {
         saved.map(|()| true)
     }
 
-    /// Grava o pareamento confirmado dos dois lados. Substitui o que houver
-    /// com a mesma chave ou o mesmo `StableNodeID` (pareamento refeito) e
-    /// derruba as conexões vivas do que foi substituído. Aparelho que a
-    /// leitura recusaria → `pairing_invalid`. Falha ao gravar → nada muda.
+    /// Atalho dos testes: um pareamento nos dois sentidos, sem nome.
+    #[cfg(test)]
     pub fn pair(&self, key: &PublicKey, peer: &VerifiedPeer) -> Result<Device, String> {
-        self.pair_labeled(key, peer, None)
+        self.pair_labeled(key, peer, None, Access::Both)
     }
 
-    /// [`Pairings::pair`] com o nome que o par mandou no pareamento (T7b).
+    /// Grava o pareamento confirmado dos dois lados, com o nome que o par
+    /// mandou (T7b) e a direção que o papel **deste** lado dá (`Outgoing` em
+    /// quem pediu, `Incoming` em quem deixou). Se o mesmo aparelho (chave,
+    /// nó e login, sem `needs_repair`) já estava pareado, soma as direções
+    /// e mantém as conexões vivas e as datas (o acesso só cresce). Senão,
+    /// substitui o que houver com a mesma chave ou o mesmo `StableNodeID`
+    /// (pareamento refeito: vale só a direção nova) e derruba as conexões
+    /// vivas do que foi substituído. Aparelho que a leitura recusaria →
+    /// `pairing_invalid`. Falha ao gravar → nada muda.
     pub fn pair_labeled(
         &self,
         key: &PublicKey,
         peer: &VerifiedPeer,
         label: Option<String>,
+        access: Access,
     ) -> Result<Device, String> {
-        let device = Device {
+        let mut device = Device {
             device_pubkey: *key,
             stable_node_id: peer.stable_node_id.clone(),
             login: peer.login.clone(),
@@ -565,6 +647,7 @@ impl Pairings {
             created_at: now(),
             last_used_at: None,
             needs_repair: false,
+            access,
         };
         if !device.valid() {
             return Err("pairing_invalid".into());
@@ -572,10 +655,19 @@ impl Pairings {
         let mut inner = self.shared.inner();
         let replaced =
             |d: &Device| d.device_pubkey == *key || d.stable_node_id == device.stable_node_id;
+        // O mesmo aparelho, pareado de novo (no outro sentido, ou no mesmo):
+        // a direção soma, e nada do que já estava de pé cai.
+        if let Some(prev) = inner.devices.iter().find(|d| d.same(key, peer)) {
+            device.access = prev.access.union(access);
+            device.created_at = prev.created_at;
+            device.last_used_at = prev.last_used_at;
+        }
+        // As conexões vivas do mesmo aparelho seguem: cada uma já passou na
+        // direção dela, e a soma não tira nenhuma.
         let old: Vec<PublicKey> = inner
             .devices
             .iter()
-            .filter(|d| replaced(d))
+            .filter(|d| replaced(d) && !d.same(key, peer))
             .map(|d| d.device_pubkey)
             .collect();
         let mut next: Vec<Device> = inner
@@ -741,8 +833,14 @@ fn save(dir: &OwnedFd, node: Option<&str>, devices: &[Device]) -> Result<(), Str
     if devices.len() > MAX_DEVICES {
         return Err("pairings_full".into());
     }
+    // Toda `Both`: sem `access` no arquivo, e na versão que a 2.1 lê.
+    let version = if devices.iter().all(|d| d.access.is_both()) {
+        BOTH_WAYS_VERSION
+    } else {
+        FORMAT_VERSION
+    };
     let body = serde_json::to_vec_pretty(&FileFormat {
-        version: FORMAT_VERSION,
+        version,
         node: node.map(str::to_string),
         devices: devices.to_vec(),
     })

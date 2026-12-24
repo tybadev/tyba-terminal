@@ -11276,13 +11276,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_runs_with_the_owner_login_path_not_the_app_path() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin do dono");
         std::fs::create_dir(&bin).unwrap();
         let tool = bin.join("tyba-fixture-tool");
-        std::fs::write(&tool, "#!/bin/sh\necho achei\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&tool, 0o755, "#!/bin/sh\necho achei\n");
         let login_path = format!("{}:/usr/bin:/bin", bin.display());
 
         let (in_dir, out_dir) = (dir.path().join("in"), dir.path().join("out"));
@@ -17598,7 +17596,15 @@ mod tests {
             std::fs::read_to_string(out.join("url.txt")).unwrap(),
             "http://localhost:5998"
         );
-        let stored = runs.store.get_orbit_run(&run.id).unwrap().unwrap();
+        // O banco é gravado depois da memória (`publish_current`): espera.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let stored = loop {
+            let stored = runs.store.get_orbit_run(&run.id).unwrap().unwrap();
+            if stored.nodes["p"].url.is_some() || Instant::now() >= deadline {
+                break stored;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert_eq!(
             stored.nodes["p"].url.as_deref(),
             Some("http://localhost:5998")
