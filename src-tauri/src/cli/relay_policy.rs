@@ -7,11 +7,16 @@
 //!   alheio sai com o mesmo código e o mesmo texto de um pane que não existe.
 //! - [`RelayMode::Full`] (aparelho que pode abrir sessão aqui: `Incoming`
 //!   ou `Both` no registro DESTE aparelho, reavaliado a cada pedido; quem só
-//!   tem `Outgoing` fica no modo restrito): tudo, menos o
-//!   que nunca atravessa.
+//!   tem `Outgoing` fica no modo restrito): enxerga e mexe em todos os
+//!   panes daqui (`ls`, `capture`, `wait`, `send`, `whoami`, `focus`,
+//!   `close`, `resize`, `zoom`, `swap`, `move`). O que ABRE pane
+//!   ([`opens`]: `split`, `new-tab`) segue as regras do restrito, porque o
+//!   pane novo nasce sempre no host de quem pede, nunca um shell daqui.
 //!
 //! Nunca atravessa, em modo nenhum: `-S` (encadearia um terceiro aparelho),
-//! `hosts`, `events` (stream) e `skill install` (escreve no disco daqui).
+//! `hosts`, `events` (stream), `skill install` (escreve no disco daqui),
+//! `rename` (decisão da revisão do #711) e `run` (não há onde abri-lo sem
+//! um shell daqui; `split`/`new-tab -- cmd` abrem no host de quem pede).
 
 use super::{
     resolve_pane, resolve_scope, short_ids, ControlRequest, ControlResponse, Invocation, Listing,
@@ -201,10 +206,24 @@ pub fn decide(
             "`tyba {op}` is not available from a remote session"
         ));
     }
-    match mode {
-        RelayMode::Full => Decision::Dispatch(invocation.clone()),
-        RelayMode::Scoped => scoped(invocation, listing, on_host),
+    if is_scoped(mode, op) {
+        scoped(invocation, listing, on_host)
+    } else {
+        Decision::Dispatch(invocation.clone())
     }
+}
+
+/// Os comandos que abrem pane: o pane novo é sempre do host de quem pede.
+fn opens(op: &str) -> bool {
+    matches!(op, "split" | "new-tab")
+}
+
+/// O pedido `op` segue as regras do restrito (alvo resolvido na lista que o
+/// host enxerga, e só o que ele lista)? Sempre no modo restrito; no
+/// completo, o que abre pane ([`opens`]) e o que não atravessa em modo
+/// nenhum (`run`, `rename`: o restrito os recusa).
+pub fn is_scoped(mode: RelayMode, op: &str) -> bool {
+    mode == RelayMode::Scoped || opens(op) || matches!(op, "run" | "rename")
 }
 
 fn scoped(invocation: &Invocation, listing: &Listing, on_host: impl Fn(&str) -> bool) -> Decision {
@@ -460,11 +479,11 @@ mod tests {
             ("whoami", true, true),
             ("split 1", true, true),
             ("new-tab", true, true),
-            ("rename 1 x", true, false),
-            ("rename -t t-mine x", true, false),
-            ("rename -s work x", true, false),
+            ("rename 1 x", false, false),
+            ("rename -t t-mine x", false, false),
+            ("rename -s work x", false, false),
             ("send 1 hello", true, true),
-            ("run -- make", true, false),
+            ("run -- make", false, false),
             ("focus 1", true, false),
             ("close 1", true, false),
             ("resize 1 50", true, false),
@@ -761,8 +780,29 @@ mod tests {
         let request = dispatched(decide_line("capture 1", RelayMode::Full));
         assert_eq!(request.target.as_deref(), Some("1"));
         assert_eq!(
-            dispatched(decide_line("run -- make", RelayMode::Full)).op,
-            "run"
+            dispatched(decide_line("close 1", RelayMode::Full)).op,
+            "close"
         );
+    }
+
+    /// No modo completo, o que abre pane segue as regras do restrito: o
+    /// alvo do `split` se resolve na lista que o host enxerga (um pane
+    /// daqui sai como um que não existe) e vai fixado pelo id inteiro.
+    #[test]
+    fn full_mode_opens_panes_by_the_scoped_rules() {
+        let full = decide_line("split 1", RelayMode::Full);
+        let scoped = decide_line("split 1", RelayMode::Scoped);
+        assert_eq!(full, scoped);
+        assert_eq!(dispatched(full).target.as_deref(), Some(MINE));
+        let foreign = decide_line(&format!("split {LOCAL}"), RelayMode::Full);
+        assert!(is_refused(&foreign), "{foreign:?}");
+        assert_eq!(
+            decide_line("new-tab -s work", RelayMode::Full),
+            decide_line("new-tab -s work", RelayMode::Scoped)
+        );
+        assert!(is_scoped(RelayMode::Full, "split"));
+        assert!(is_scoped(RelayMode::Full, "new-tab"));
+        assert!(!is_scoped(RelayMode::Full, "capture"));
+        assert!(is_scoped(RelayMode::Scoped, "capture"));
     }
 }

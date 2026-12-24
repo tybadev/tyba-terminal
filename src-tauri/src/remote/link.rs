@@ -1000,7 +1000,7 @@ impl Links {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::daemon::client::PtyPair;
     use crate::remote::hello_list::tests::{
@@ -1487,7 +1487,7 @@ mod tests {
     /// fazer quando o `cargo test --workspace` já o compilou; o `cargo test
     /// --lib` do app sozinho não o compila) e copiado para `dir`: a cópia
     /// não muda no meio do teste se outro build relinkar o original.
-    fn real_ptyd(dir: &Path) -> PathBuf {
+    pub(crate) fn real_ptyd(dir: &Path) -> PathBuf {
         static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let built = BUILT.get_or_init(|| {
             // `target/debug/deps/<teste>` ou, no layout novo do cargo,
@@ -1739,6 +1739,9 @@ print("[notification:%d]" % code)
     }
 
     impl crate::remote::relay::Backend for RelayApp {
+        fn mode(&self, _host_id: &str) -> crate::cli::relay_policy::RelayMode {
+            crate::cli::relay_policy::RelayMode::Scoped
+        }
         fn snapshot(&self) -> (Vec<crate::session::Session>, crate::cli::Listing) {
             use crate::cli::{Listing, PaneEntry, TabEntry, WorkspaceEntry};
             use crate::session::{SessionKind, SessionStatus};

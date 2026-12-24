@@ -1,5 +1,5 @@
-//! CLI remota, do lado do TYBA que mostra a sessão SSH (fatias 5 e 6 da
-//! nota `tyba/v2.2/cli-remota.md`).
+//! CLI remota, do lado do TYBA que mostra a sessão remota: SSH (fatias 5
+//! e 6 da nota `tyba/v2.2/cli-remota.md`) e tailnet (fatia 7).
 //!
 //! O `tyba` de dentro de um PTY do daemon de lá (`tyba-ptyd _cli`) chega
 //! aqui como `RelayAsk` na conexão de dados daquele PTY. Tudo no `argv` é do
@@ -12,8 +12,11 @@
 //! 2. Só vale se a sessão `id` (a do token, atestada pelo daemon) é
 //!    `Remote` DESTE host. Senão é largado sem resposta ([`accepts`]).
 //! 3. O pane de quem chama é esse `id`, nunca algo do `argv`.
-//! 4. SSH é sempre [`RelayMode::Scoped`]: [`relay_policy::decide`] nega por
-//!    padrão e resolve os alvos na lista que o host enxerga.
+//! 4. O modo é perguntado ao app a cada pedido ([`Backend::mode`]). SSH é
+//!    sempre [`RelayMode::Scoped`]; o tailnet só é [`RelayMode::Full`]
+//!    quando o aparelho pode abrir sessão AQUI agora
+//!    (`tailnet::service::relay_mode`). [`relay_policy::decide`] nega por
+//!    padrão e, no restrito, resolve os alvos na lista que o host enxerga.
 //! 5. O despacho é o mesmo do `tyba` local (`control_dispatch`), com a
 //!    idempotência no espaço do host ([`Origin::Relay`]).
 //!
@@ -51,6 +54,20 @@ const DISPATCH_DEADLINE: Duration = Duration::from_secs(27);
 pub const MAX_OPENS: usize = 5;
 pub const OPENS_WINDOW: Duration = Duration::from_secs(30);
 
+/// O stdout de uma resposta pelo tailnet. O portão de lá lê cada quadro do
+/// par com o teto de corpo dele (`tailnet::gate::Limits::max_body`, 1 MiB,
+/// menor que o do protocolo): acima disso a ponte cairia.
+pub const TAILNET_STDOUT_BYTES: usize = 1 << 20;
+/// O stderr de uma resposta pelo tailnet. Ele vai no cabeçalho, que o
+/// portão de lá lê com teto de 16 KiB; em JSON um byte de controle vira
+/// até 6, então 2 KiB cabem com folga em qualquer caso.
+pub const TAILNET_STDERR_BYTES: usize = 2 * 1024;
+// Nunca acima dos tetos do protocolo (o daemon de lá recusaria).
+const _: () = assert!(
+    TAILNET_STDOUT_BYTES <= MAX_RELAY_STDOUT_BYTES
+        && TAILNET_STDERR_BYTES <= MAX_RELAY_STDERR_BYTES
+);
+
 /// Sessões vivas de um host acima das quais o `split`/`new-tab` remoto é
 /// recusado (revisão do ede81d94, B2): a janela de [`MAX_OPENS`] limita o
 /// ritmo, isto limita o total.
@@ -79,6 +96,9 @@ pub trait Backend: Send + Sync + 'static {
     /// As sessões como o `control_dispatch` as vê (sem as guardadas para o
     /// "Desfazer") e a lista INTEIRA da tela.
     fn snapshot(&self) -> (Vec<Session>, Listing);
+    /// Quanto o host `host_id` pode pedir AGORA (perguntado a cada pedido).
+    /// Na dúvida, [`RelayMode::Scoped`].
+    fn mode(&self, host_id: &str) -> RelayMode;
     /// O mesmo despacho do `tyba` local.
     fn dispatch(
         &self,
@@ -115,13 +135,14 @@ fn refused(code: i32, message: &str) -> Rendered {
 }
 
 /// Responde o pedido `argv` do pane `caller` (o `id` atestado), da sessão
-/// do host `host_id`, em modo restrito. `sessions` e `listing` são os
+/// do host `host_id`, no modo `mode`. `sessions` e `listing` são os
 /// daqui, inteiros; `dispatch` é o despacho do app. Devolve a operação (para
 /// o log) e o que a CLI remota imprime.
 pub fn answer(
     argv: &[String],
     caller: Uuid,
     host_id: &str,
+    mode: RelayMode,
     sessions: &[Session],
     listing: &Listing,
     dispatch: impl FnOnce(&ControlRequest, Origin<'_>) -> ControlResponse,
@@ -133,7 +154,7 @@ pub fn answer(
     let prepared = cli::prepare(argv, &ctx);
     let op = op_name(&prepared);
     let on_host = relay_policy::on_host(sessions, host_id);
-    let decision = relay_policy::decide(&prepared, RelayMode::Scoped, listing, &on_host);
+    let decision = relay_policy::decide(&prepared, mode, listing, &on_host);
     let invocation = match &prepared {
         Prepared::Request(invocation) => Some(invocation.as_ref()),
         _ => None,
@@ -151,9 +172,12 @@ pub fn answer(
         Decision::Dispatch(invocation) => {
             let mut invocation = *invocation;
             let request = &mut invocation.request;
+            // No modo completo, o que não abre pane vai como veio (o alvo
+            // é qualquer pane daqui, resolvido pelo app).
+            let scoped = relay_policy::is_scoped(mode, &request.op);
             // Defesa em profundidade: o alvo fixado pela política é deste
             // host (o `whoami` é o próprio `caller`).
-            if let Some(target) = request.target.as_deref() {
+            if let Some(target) = request.target.as_deref().filter(|_| scoped) {
                 if request.op != "whoami" && !on_host(target) {
                     let message = format!("no pane named '{target}' (see `tyba ls`)");
                     return (
@@ -187,7 +211,7 @@ pub fn answer(
                 request.session = Some(ws.id.clone());
             }
             let response = dispatch(&invocation.request, Origin::Relay { host_id });
-            let response = if invocation.request.op == "whoami" {
+            let response = if scoped && invocation.request.op == "whoami" {
                 scoped_whoami(response, &relay_policy::filter_listing(listing, &on_host))
             } else {
                 response
@@ -228,31 +252,35 @@ pub fn handle(
     if !accepts(kind, host_id) {
         return None;
     }
+    // A cada pedido: o pareamento, o `needs_repair` e o portão daqui mudam
+    // com a sessão aberta.
+    let mode = backend.mode(host_id);
     Some(answer(
         argv,
         caller,
         host_id,
+        mode,
         &sessions,
         &listing,
         |request, origin| backend.dispatch(request, origin, connected),
     ))
 }
 
-/// O que cabe no `RelayReply`: o stdout até o teto do protocolo (cortado,
-/// com um aviso no stderr) e o stderr até o dele, sem partir um caractere.
-fn fit(rendered: Rendered) -> (i32, Vec<u8>, String) {
+/// O que cabe no `RelayReply`: o stdout até `max_stdout` (cortado, com um
+/// aviso no stderr) e o stderr até `max_stderr`, sem partir um caractere.
+fn fit(rendered: Rendered, max_stdout: usize, max_stderr: usize) -> (i32, Vec<u8>, String) {
     let Rendered {
         mut stdout,
         stderr,
         code,
     } = rendered;
     let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
-    if stdout.len() > MAX_RELAY_STDOUT_BYTES {
-        stdout.truncate(MAX_RELAY_STDOUT_BYTES);
+    if stdout.len() > max_stdout {
+        stdout.truncate(max_stdout);
         stderr.insert_str(0, "tyba: output truncated for the remote CLI\n");
     }
-    if stderr.len() > MAX_RELAY_STDERR_BYTES {
-        let mut end = MAX_RELAY_STDERR_BYTES;
+    if stderr.len() > max_stderr {
+        let mut end = max_stderr;
         while !stderr.is_char_boundary(end) {
             end -= 1;
         }
@@ -349,11 +377,20 @@ pub fn take_open(host_id: &str) -> bool {
 
 /// Responde pela conexão de dados que trouxe o pedido. Falha só no log.
 fn reply(client: &Weak<DaemonClient>, rid: &str, host: &str, op: &str, rendered: Rendered) {
-    let (code, stdout, stderr) = fit(rendered);
+    let code = rendered.code;
     let sent = client
         .upgrade()
         .ok_or_else(|| "o link fechou".to_string())
-        .and_then(|c| c.relay_reply(rid, code, stdout, stderr));
+        .and_then(|c| {
+            // Os tetos do caminho: o do protocolo, ou o do portão de lá.
+            let (max_stdout, max_stderr) = if c.is_tailnet() {
+                (TAILNET_STDOUT_BYTES, TAILNET_STDERR_BYTES)
+            } else {
+                (MAX_RELAY_STDOUT_BYTES, MAX_RELAY_STDERR_BYTES)
+            };
+            let (code, stdout, stderr) = fit(rendered, max_stdout, max_stderr);
+            c.relay_reply(rid, code, stdout, stderr)
+        });
     match sent {
         Ok(()) => eprintln!("[tyba] cli remota: {op} ({host}) -> {code}"),
         Err(e) => eprintln!(
@@ -363,7 +400,7 @@ fn reply(client: &Weak<DaemonClient>, rid: &str, host: &str, op: &str, rendered:
     }
 }
 
-/// O sink do link SSH do host `host_id`: cada `RelayAsk` vai a um worker
+/// O sink do link (SSH ou tailnet) do host `host_id`: cada `RelayAsk` vai a um worker
 /// (nunca roda na thread de dados). `client` é fraco: o sink mora dentro
 /// dele.
 pub fn sink(backend: Arc<dyn Backend>, host_id: String, client: Weak<DaemonClient>) -> RelaySink {
@@ -531,15 +568,32 @@ mod tests {
     }
 
     /// O backend falso: o despacho anota o pedido e a origem.
-    #[derive(Default)]
     struct Fake {
         dispatched: parking_lot::Mutex<Vec<(ControlRequest, String)>>,
         response: parking_lot::Mutex<Option<ControlResponse>>,
+        /// O modo que o app diria agora, e quantas vezes foi perguntado.
+        mode: parking_lot::Mutex<RelayMode>,
+        modes: parking_lot::Mutex<Vec<()>>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Fake {
+            Fake {
+                dispatched: Default::default(),
+                response: Default::default(),
+                mode: parking_lot::Mutex::new(RelayMode::Scoped),
+                modes: Default::default(),
+            }
+        }
     }
 
     impl Backend for Fake {
         fn snapshot(&self) -> (Vec<Session>, Listing) {
             (sessions(), listing())
+        }
+        fn mode(&self, _host_id: &str) -> RelayMode {
+            self.modes.lock().push(());
+            *self.mode.lock()
         }
         fn dispatch(
             &self,
@@ -685,6 +739,7 @@ mod tests {
             &args("new-tab"),
             CALLER.parse().unwrap(),
             HOST,
+            RelayMode::Scoped,
             &sessions(),
             &full,
             |_, _| {
@@ -743,15 +798,134 @@ mod tests {
 
     #[test]
     fn the_answer_is_cut_to_the_protocol_caps() {
-        let (code, stdout, stderr) = fit(Rendered {
-            stdout: vec![b'x'; MAX_RELAY_STDOUT_BYTES + 10],
-            stderr: "é".repeat(MAX_RELAY_STDERR_BYTES).into_bytes(),
-            code: 0,
-        });
+        let (code, stdout, stderr) = fit(
+            Rendered {
+                stdout: vec![b'x'; MAX_RELAY_STDOUT_BYTES + 10],
+                stderr: "é".repeat(MAX_RELAY_STDERR_BYTES).into_bytes(),
+                code: 0,
+            },
+            MAX_RELAY_STDOUT_BYTES,
+            MAX_RELAY_STDERR_BYTES,
+        );
         assert_eq!(code, 0);
         assert_eq!(stdout.len(), MAX_RELAY_STDOUT_BYTES);
         assert!(stderr.len() <= MAX_RELAY_STDERR_BYTES);
         assert!(stderr.starts_with("tyba: output truncated"));
+    }
+
+    /// Pelo tailnet a resposta cabe nos tetos de quadro do portão de lá,
+    /// mesmo com o stderr todo de bytes de controle (6 por byte em JSON).
+    #[test]
+    fn a_tailnet_answer_fits_the_gates_frame_caps() {
+        let limits = crate::tailnet::gate::Limits::default();
+        let (code, stdout, stderr) = fit(
+            Rendered {
+                stdout: vec![b'x'; TAILNET_STDOUT_BYTES + 10],
+                stderr: "\u{1b}".repeat(MAX_RELAY_STDERR_BYTES).into_bytes(),
+                code: 3,
+            },
+            TAILNET_STDOUT_BYTES,
+            TAILNET_STDERR_BYTES,
+        );
+        assert!(stdout.len() <= limits.max_body as usize);
+        assert!(stderr.starts_with("tyba: output truncated"));
+        let header = serde_json::to_vec(&crate::daemon::protocol::Request::RelayReply {
+            seq: u64::MAX,
+            rid: "0".repeat(32),
+            code,
+            stderr,
+        })
+        .unwrap();
+        assert!(
+            header.len() <= limits.max_header as usize,
+            "{}",
+            header.len()
+        );
+    }
+
+    /// Modo completo (fatia 7): o host enxerga e mexe em todos os panes
+    /// daqui, pelo mesmo despacho e com a origem do relay; o alvo vai como
+    /// veio (o app resolve na lista inteira).
+    #[test]
+    fn full_mode_reaches_every_pane_through_the_same_dispatch() {
+        let fake = Fake::default();
+        *fake.mode.lock() = RelayMode::Full;
+        // Um pane daqui, que o restrito diria que não existe.
+        run(&fake, CALLER, &format!("capture {LOCAL}")).unwrap();
+        run(&fake, CALLER, "close 1").unwrap();
+        run(&fake, CALLER, "pane ls").unwrap();
+        let dispatched = fake.dispatched.lock();
+        let seen: Vec<(&str, Option<&str>)> = dispatched
+            .iter()
+            .map(|(r, _)| (r.op.as_str(), r.target.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            [("capture", Some(LOCAL)), ("close", Some("1")), ("ls", None)]
+        );
+        for (_, origin) in dispatched.iter() {
+            assert_eq!(origin, "Relay { host_id: \"h1\" }");
+        }
+    }
+
+    /// O que não atravessa em modo nenhum segue recusado no completo, sem
+    /// despacho: `-S`, `hosts`, `events`, `skill install`, `rename`, `run`.
+    #[test]
+    fn full_mode_still_refuses_what_never_crosses() {
+        let fake = Fake::default();
+        *fake.mode.lock() = RelayMode::Full;
+        for line in [
+            "pane ls -S box",
+            "capture 1 -S box",
+            "hosts",
+            "events",
+            "skill install",
+            "rename 1 x",
+            "run -- make",
+        ] {
+            let out = run(&fake, CALLER, line).unwrap();
+            assert_ne!(out.code, 0, "{line}");
+        }
+        assert!(fake.dispatched.lock().is_empty());
+    }
+
+    /// No completo, o pane novo ainda é do host de quem pede: o `split` só
+    /// divide pane dele (o daqui sai como um que não existe) e o `new-tab`
+    /// cai na sessão de quem chama.
+    #[test]
+    fn full_mode_opens_panes_only_next_to_the_hosts_own() {
+        let fake = Fake::default();
+        *fake.mode.lock() = RelayMode::Full;
+        let foreign = run(&fake, CALLER, &format!("split {LOCAL}")).unwrap();
+        assert_eq!(foreign.code, EXIT_TARGET);
+        assert!(fake.dispatched.lock().is_empty());
+        run(&fake, CALLER, "split 2").unwrap();
+        run(&fake, CALLER, "new-tab").unwrap();
+        let dispatched = fake.dispatched.lock();
+        assert_eq!(dispatched[0].0.target.as_deref(), Some(SIBLING));
+        assert_eq!(dispatched[1].0.session.as_deref(), Some(WS_WORK));
+    }
+
+    /// O modo é perguntado a cada pedido (o pareamento muda com a sessão
+    /// aberta): o que valia no pedido anterior não vale no seguinte. E só
+    /// depois de a sessão ser aceita: o pedido largado nem pergunta.
+    #[test]
+    fn the_mode_is_asked_again_on_every_request() {
+        let fake = Fake::default();
+        let capture = format!("capture {LOCAL}");
+        assert_eq!(run(&fake, CALLER, &capture).unwrap().code, EXIT_TARGET);
+        assert!(fake.dispatched.lock().is_empty());
+        *fake.mode.lock() = RelayMode::Full;
+        run(&fake, CALLER, &capture).unwrap();
+        assert_eq!(fake.dispatched.lock().len(), 1, "no completo, despacha");
+        *fake.mode.lock() = RelayMode::Scoped;
+        assert_eq!(run(&fake, CALLER, &capture).unwrap().code, EXIT_TARGET);
+        assert_eq!(fake.dispatched.lock().len(), 1, "de volta ao restrito");
+        assert_eq!(fake.modes.lock().len(), 3);
+        // Sessão de outro host ou daqui: largado antes de qualquer modo.
+        assert!(run(&fake, LOCAL, &capture).is_none());
+        assert!(run(&fake, OTHER, &capture).is_none());
+        assert_eq!(fake.modes.lock().len(), 3);
     }
 
     #[test]
@@ -791,6 +965,9 @@ mod tests {
         struct Never;
         impl Backend for Never {
             fn snapshot(&self) -> (Vec<Session>, Listing) {
+                panic!("não chega ao app")
+            }
+            fn mode(&self, _: &str) -> RelayMode {
                 panic!("não chega ao app")
             }
             fn dispatch(
@@ -881,6 +1058,7 @@ mod tests {
             &args("wait 1"),
             CALLER.parse().unwrap(),
             HOST,
+            RelayMode::Scoped,
             &sessions(),
             &listing(),
             |request, origin| {

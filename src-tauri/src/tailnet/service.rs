@@ -49,9 +49,10 @@ use super::connect::{Dialer, Limits, TailnetDial};
 use super::gate::{self, Gate, PAIR_PREFACE};
 use super::identity::{DeviceKey, PublicKey};
 use super::pairing::flow::{self, Control, Ctx, Failure, Window};
-use super::pairing::{Access, Device, Pairings};
+use super::pairing::{Access, Device, Direction, Pairings};
 use super::state::{NodeState, PeerInfo, Serving};
 use super::{Node, Options, GATE_PORT};
+use crate::cli::relay_policy::RelayMode;
 use crate::remote::link::TAILNET_PREFIX;
 
 /// O que a tela recebe. O nome do evento sai de [`Event::name`].
@@ -227,6 +228,34 @@ pub fn parse_device_id(id: &str) -> Option<PublicKey> {
         .collect::<Result<_, _>>()
         .ok()?;
     PublicKey::from_slice(&bytes)
+}
+
+/// Quanto o `tyba` de uma sessão do host `host_id` pode pedir a ESTE TYBA
+/// (CLI remota, fatia 7). Modo completo só quando TODAS valem, senão o
+/// restrito (nega por padrão):
+/// - `host_id` é de um aparelho do tailnet (`tailnet:<chave>`; todo SSH cai
+///   aqui);
+/// - este TYBA está servindo (`serving` é [`Serving::Listening`]);
+/// - o aparelho está em `devices`, sem `needs_repair`;
+/// - e o pareamento dele dá entrada ([`Access::Incoming`] ou
+///   [`Access::Both`]): ele pode abrir sessão aqui agora, então o modo
+///   completo não lhe dá nada que ele já não tenha. Quem só tem
+///   [`Access::Outgoing`] (este acessa o outro, mas não o contrário) fica
+///   no restrito.
+///
+/// Pura: quem chama lê o estado na hora de cada pedido
+/// ([`Service::relay_mode`]).
+pub fn relay_mode(host_id: &str, serving: &Serving, devices: &[DeviceView]) -> RelayMode {
+    let trusted = parse_device_id(host_id).is_some()
+        && *serving == Serving::Listening
+        && devices
+            .iter()
+            .any(|d| d.id == host_id && !d.needs_repair && d.access.allows(Direction::In));
+    if trusted {
+        RelayMode::Full
+    } else {
+        RelayMode::Scoped
+    }
 }
 
 /// `tyba-<6 hex>` derivado da chave do aparelho: estável entre subidas sem
@@ -608,6 +637,19 @@ impl Service {
             .iter()
             .map(|d| view(d, &core.pairings))
             .collect())
+    }
+
+    /// O modo da CLI remota para o host `host_id`, com o estado de agora
+    /// ([`relay_mode`]). Sem a lista de aparelhos (tailnet desligado, erro
+    /// de leitura), restrito.
+    pub fn relay_mode(self: &Arc<Self>, host_id: &str) -> RelayMode {
+        let serving = self
+            .running_node()
+            .map_or(Serving::No, |node| node.serving());
+        match self.devices() {
+            Ok(devices) => relay_mode(host_id, &serving, &devices),
+            Err(_) => RelayMode::Scoped,
+        }
     }
 
     fn key_of(id: &str) -> Result<PublicKey, String> {

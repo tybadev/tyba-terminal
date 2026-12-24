@@ -1439,3 +1439,123 @@ fn here_notices_from_the_gate_are_coalesced() {
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(n.load(Ordering::SeqCst), 2, "a de depois");
 }
+
+// --- CLI remota: o modo completo (fatia 7) -----------------------------------
+
+/// Chaves sintéticas no formato do `host_id` (`tailnet:<64 hex>`).
+fn relay_host(byte: &str) -> String {
+    format!("tailnet:{}", byte.repeat(32))
+}
+
+fn relay_device(id: &str, access: Access, needs_repair: bool) -> DeviceView {
+    DeviceView {
+        id: id.into(),
+        name: Some("tyba-000001".into()),
+        label: None,
+        stable_node_id: "nX".into(),
+        login: "dono@example.com".into(),
+        created_at: 1,
+        last_used_at: None,
+        needs_repair,
+        connected_here: 0,
+        access,
+    }
+}
+
+/// Modo completo só com TUDO valendo: aparelho do tailnet, este TYBA
+/// servindo, o aparelho na lista sem `needs_repair`, e com entrada.
+#[test]
+fn relay_mode_is_full_only_for_a_device_that_can_open_sessions_here() {
+    let host = relay_host("a1");
+    for access in [Access::Incoming, Access::Both] {
+        let devices = [relay_device(&host, access, false)];
+        assert_eq!(
+            relay_mode(&host, &Serving::Listening, &devices),
+            RelayMode::Full,
+            "{access:?}"
+        );
+    }
+}
+
+/// Só `Outgoing` (este TYBA acessa o aparelho, mas ele não acessa este):
+/// restrito.
+#[test]
+fn relay_mode_is_scoped_for_an_outgoing_only_pairing() {
+    let host = relay_host("a1");
+    let devices = [relay_device(&host, Access::Outgoing, false)];
+    assert_eq!(
+        relay_mode(&host, &Serving::Listening, &devices),
+        RelayMode::Scoped
+    );
+}
+
+/// Este TYBA não está servindo (portão desligado, `listen` que falhou):
+/// o aparelho não abre sessão aqui agora, então restrito.
+#[test]
+fn relay_mode_is_scoped_when_this_tyba_is_not_serving() {
+    let host = relay_host("a1");
+    let devices = [relay_device(&host, Access::Both, false)];
+    let failed = Serving::Failed {
+        reason: "listen".into(),
+    };
+    for serving in [Serving::No, failed] {
+        assert_eq!(
+            relay_mode(&host, &serving, &devices),
+            RelayMode::Scoped,
+            "{serving:?}"
+        );
+    }
+}
+
+/// O nó de um dos lados mudou (`needs_repair`): restrito até parear de novo.
+#[test]
+fn relay_mode_is_scoped_for_a_device_that_needs_repairing() {
+    let host = relay_host("a1");
+    for access in [Access::Incoming, Access::Both] {
+        let devices = [relay_device(&host, access, true)];
+        assert_eq!(
+            relay_mode(&host, &Serving::Listening, &devices),
+            RelayMode::Scoped
+        );
+    }
+}
+
+/// Aparelho desconhecido (revogado, nunca pareado, lista vazia) e a chave
+/// de OUTRO aparelho pareado: restrito.
+#[test]
+fn relay_mode_is_scoped_for_an_unknown_device() {
+    let host = relay_host("a1");
+    let other = [relay_device(&relay_host("b2"), Access::Both, false)];
+    assert_eq!(
+        relay_mode(&host, &Serving::Listening, &other),
+        RelayMode::Scoped
+    );
+    assert_eq!(
+        relay_mode(&host, &Serving::Listening, &[]),
+        RelayMode::Scoped
+    );
+}
+
+/// Todo SSH é restrito, e um `host_id` que só parece do tailnet também:
+/// mesmo que a lista tivesse uma linha com o mesmo texto.
+#[test]
+fn relay_mode_is_scoped_for_ssh_and_malformed_ids() {
+    for host in [
+        "h1",
+        "ssh:servidor",
+        "",
+        "tailnet:",
+        "tailnet:aaaa",
+        // Maiúsculas e tamanho errado não são uma chave.
+        &format!("tailnet:{}", "A1".repeat(32)),
+        &format!("tailnet:{}", "a1".repeat(33)),
+        &format!("x{}", relay_host("a1")),
+    ] {
+        let devices = [relay_device(host, Access::Both, false)];
+        assert_eq!(
+            relay_mode(host, &Serving::Listening, &devices),
+            RelayMode::Scoped,
+            "{host:?}"
+        );
+    }
+}

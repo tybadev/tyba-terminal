@@ -1257,6 +1257,16 @@ impl remote::relay::Backend for AppRelay {
         (sessions, listing)
     }
 
+    /// Modo completo só para o aparelho do tailnet que pode abrir sessão
+    /// aqui agora ([`tailnet::service::relay_mode`]); SSH, tailnet
+    /// desligado e todo o resto, restrito.
+    fn mode(&self, host_id: &str) -> cli::relay_policy::RelayMode {
+        match tailnet::commands::service(&self.0) {
+            Ok(service) => service.relay_mode(host_id),
+            Err(_) => cli::relay_policy::RelayMode::Scoped,
+        }
+    }
+
     fn dispatch(
         &self,
         request: &cli::ControlRequest,
