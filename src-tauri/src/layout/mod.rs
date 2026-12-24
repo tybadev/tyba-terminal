@@ -503,6 +503,14 @@ pub struct Workspace {
     pub created_at: DateTime<Utc>,
 }
 
+/// Onde [`LayoutManager::place_unfocused`] põe a sessão: ao lado de um
+/// pane, ou numa aba nova (da sessão dada, ou da ativa).
+#[derive(Debug, Clone, Copy)]
+pub enum Placement {
+    Split(PaneId, SplitKind),
+    Tab(Option<WorkspaceId>),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LayoutState {
     pub workspaces: Vec<Workspace>,
@@ -2636,6 +2644,48 @@ impl LayoutManager {
         })
     }
 
+    /// Põe a sessão `session` no layout sem mudar o que o dono olha: a sessão
+    /// ativa, a aba ativa (e o histórico) de cada sessão e o pane em foco de
+    /// cada aba ficam como estavam, numa mutação só. É o pane que a CLI
+    /// remota abre (revisão do ede81d94, B1): vale também com o foco numa
+    /// aba de tela (diff, git, CI), que não tem pane para voltar.
+    pub fn place_unfocused(&self, session: SessionId, place: Placement) -> Result<(), LayoutError> {
+        self.mutate(|layout, _| {
+            let active = layout.active_session;
+            let views: Vec<_> = layout
+                .sessions
+                .iter()
+                .map(|s| {
+                    let panes: Vec<_> = s.tabs.iter().map(|t| (t.id, t.active_pane)).collect();
+                    (s.id, s.active_tab, s.history.clone(), panes)
+                })
+                .collect();
+            match place {
+                Placement::Split(pane, kind) => {
+                    layout.split_pane(pane, kind, session)?;
+                }
+                Placement::Tab(workspace) => {
+                    layout.create_tab(session, workspace)?;
+                }
+            }
+            layout.active_session = active;
+            for (id, active_tab, history, panes) in views {
+                let Some(s) = layout.sessions.iter_mut().find(|s| s.id == id) else {
+                    continue;
+                };
+                s.active_tab = active_tab;
+                s.history = history;
+                for (tab, pane) in panes {
+                    if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.active_pane = pane;
+                    }
+                }
+            }
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
+    }
+
     pub fn close_tab(&self, tab: TabId) -> Result<Vec<SessionId>, LayoutError> {
         self.mutate_as(
             |_| Some(tyba_registry::Change::CloseTab { tab }),
@@ -4012,6 +4062,39 @@ mod tests {
             first_pane
         );
         assert_eq!(state.workspaces[0].tabs[0].active_pane, Some(first_pane));
+    }
+
+    /// Revisão do ede81d94 (B1): o pane que a CLI remota abre não muda a
+    /// tela, nem com o foco numa aba sem pane (uma tela, como diff/git/CI).
+    #[test]
+    fn place_unfocused_never_changes_what_the_owner_looks_at() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        mgr.create_workspace("b", None, sid()).unwrap();
+        mgr.open_view_tab("settings").unwrap();
+        let before = mgr.state();
+        assert_eq!(mgr.focused_pane(), None, "o dono olha uma tela sem pane");
+        let ws_a = |state: &LayoutState| {
+            state
+                .workspaces
+                .iter()
+                .find(|w| w.id == a)
+                .cloned()
+                .unwrap()
+        };
+        let pane_a = ws_a(&before).tabs[0].active_pane.unwrap();
+
+        mgr.place_unfocused(sid(), Placement::Split(pane_a, SplitKind::H))
+            .unwrap();
+        mgr.place_unfocused(sid(), Placement::Tab(Some(a))).unwrap();
+
+        let after = mgr.state();
+        assert_eq!(after.active_workspace, before.active_workspace);
+        assert_eq!(mgr.focused_pane(), None);
+        let (was, now) = (ws_a(&before), ws_a(&after));
+        assert_eq!(now.tabs.len(), 2, "a aba nova entrou");
+        assert_eq!(now.active_tab, was.active_tab);
+        assert_eq!(now.tabs[0].active_pane, Some(pane_a), "o foco da aba ficou");
     }
 
     #[test]

@@ -44,10 +44,10 @@ export function OrbitToolbar({
       {/* Só no claro do TYBA (Muriki): o escuro não ganha cor no campo. */}
       <div
         aria-hidden
-        className="pointer-events-none absolute -bottom-[60px] left-1/2 z-[4] hidden h-[200px] w-[760px] -translate-x-1/2 blur-[10px] [[data-theme='light']:not([data-imported])_&]:block"
+        className="pointer-events-none absolute -bottom-[60px] left-1/2 z-[4] hidden h-[200px] w-[760px] -translate-x-1/2 blur-[32px] [[data-theme='light']:not([data-imported])_&]:block"
         style={{
           background:
-            "radial-gradient(40% 60% at 25% 50%, color-mix(in srgb, var(--tyba-primary) 35%, transparent), transparent 70%), radial-gradient(35% 55% at 82% 45%, color-mix(in srgb, var(--tyba-amber-fill) 45%, transparent), transparent 70%)",
+            "radial-gradient(40% 60% at 25% 50%, color-mix(in srgb, var(--tyba-primary) 20%, transparent), transparent 70%), radial-gradient(35% 55% at 82% 45%, color-mix(in srgb, var(--tyba-amber-fill) 26%, transparent), transparent 70%)",
         }}
       />
       <div
