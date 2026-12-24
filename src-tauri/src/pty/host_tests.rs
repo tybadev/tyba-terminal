@@ -134,6 +134,7 @@ fn remote_spawn(script: &str) -> RemoteSpawn {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         cwd: None,
+        relay: false,
     }
 }
 

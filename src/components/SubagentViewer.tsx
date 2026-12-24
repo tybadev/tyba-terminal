@@ -860,7 +860,7 @@ export function SubagentDetail({
         scrollClassName="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 pb-3 pt-1.5"
       />
       {run && (live || delivered || result) && (
-        <footer className="flex shrink-0 items-center gap-2 px-3.5 py-2 text-[11px] shadow-[inset_0_1px_0_var(--tyba-line)]">
+        <footer className="flex h-9 shrink-0 items-center gap-2 px-3.5 text-[11px] shadow-[inset_0_1px_0_var(--tyba-line)]">
           <span className="text-tyba-text-faint">
             {live ? t("subagentFollowsEnd") : delivered ? t("subagentDelivered") : null}
           </span>

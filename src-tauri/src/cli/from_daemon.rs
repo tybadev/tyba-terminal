@@ -64,6 +64,7 @@ pub fn listing_from_registry(layout: &Layout, ptys: &[PtyInfo]) -> Listing {
                     short_id: tab_short.next().unwrap_or_default(),
                     position: t_idx + 1,
                     label: tab_label(tab),
+                    titled: tab.title.as_deref().is_some_and(|t| !t.trim().is_empty()),
                     active: session.active_tab == Some(tab.id),
                     panes: tab_panes,
                 });

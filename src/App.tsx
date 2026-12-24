@@ -191,7 +191,16 @@ import {
   remoteGuardBar,
   type RemoteGuardBar,
 } from "./lib/remoteTab";
-import { clockTime, liveTailnetSessions, presentDevices, presentIn } from "./lib/tailnet";
+import {
+  clockTime,
+  isTailnetHost,
+  liveTailnetSessions,
+  presentDevices,
+  presentIn,
+  tailnetDeviceLabel,
+  tailnetHostOf,
+} from "./lib/tailnet";
+import { useTailnetDeviceList } from "./lib/useTailnetDeviceList";
 import { useTailnetHere } from "./lib/useTailnetHere";
 import { TailnetHerePill } from "./components/TailnetHerePill";
 import { RemoteDaemonNote } from "./components/RemoteDaemonNote";
@@ -3787,6 +3796,23 @@ export default function App() {
     [sessionById, sessionCommands, typedSshHostIds],
   );
 
+  // Sessão num aparelho pareado do tailnet (`remote` com `tailnet:`): também é
+  // um contexto, mas não SSH — nada do caminho de Host vale para ela. Fica
+  // fora de `workspaceSshHostId` de propósito: quem herda pergunta primeiro
+  // pelo SSH (que segue igual) e só depois por esta.
+  const workspaceTailnetHostId = useCallback(
+    (w: Workspace | null | undefined): string | null => {
+      if (!w) return null;
+      return tailnetHostOf(
+        w.tabs.flatMap((tab) =>
+          tab.root ? leafSessions(tab.root).map((sid) => sessionById.get(sid)?.kind) : [],
+        ),
+      );
+    },
+    [sessionById],
+  );
+  const tailnetDeviceList = useTailnetDeviceList();
+
   const workspaceSshHost = useCallback(
     (w: Workspace): string | null => {
       const id = workspaceSshHostId(w);
@@ -3872,6 +3898,7 @@ export default function App() {
     const groupedWorkspaces = groupWorkspaces(workspaces);
     const local: Workspace[] = [];
     const byHost = new Map<string, Workspace[]>();
+    const byDevice = new Map<string, Workspace[]>();
     for (const w of groupedWorkspaces.loose) {
       if (
         isConfigWorkspace(w) ||
@@ -3882,19 +3909,26 @@ export default function App() {
       )
         continue;
       const hostId = workspaceSshHostId(w);
-      if (hostId) byHost.set(hostId, [...(byHost.get(hostId) ?? []), w]);
+      if (hostId) {
+        byHost.set(hostId, [...(byHost.get(hostId) ?? []), w]);
+        continue;
+      }
+      const device = workspaceTailnetHostId(w);
+      if (device) byDevice.set(device, [...(byDevice.get(device) ?? []), w]);
       else local.push(w);
     }
     const out: {
       key: string;
-      kind: "local" | "ssh" | "manual";
+      kind: "local" | "ssh" | "tailnet" | "manual";
       label: string;
       host: Host | null;
+      /** Só no grupo `tailnet`: o `tailnet:<chave>` do aparelho. */
+      device: string | null;
       color: string | null;
       list: Workspace[];
     }[] = [];
     if (local.length > 0) {
-      out.push({ key: "\u0000local", kind: "local", label: "", host: null, color: null, list: local });
+      out.push({ key: "\u0000local", kind: "local", label: "", host: null, device: null, color: null, list: local });
     }
     for (const [hostId, list] of byHost) {
       const host = sshHosts.find((h) => h.id === hostId) ?? null;
@@ -3903,6 +3937,19 @@ export default function App() {
         kind: "ssh",
         label: host?.alias ?? host?.hostname ?? hostId,
         host,
+        device: null,
+        color: null,
+        list,
+      });
+    }
+    // Aparelho do tailnet: o grupo de um host, com o nome do card de Conexões.
+    for (const [device, list] of byDevice) {
+      out.push({
+        key: `\u0000tailnet:${device}`,
+        kind: "tailnet",
+        label: tailnetDeviceLabel(device, tailnetDeviceList, t("tailnetDeviceFallback")),
+        host: null,
+        device,
         color: null,
         list,
       });
@@ -3913,6 +3960,7 @@ export default function App() {
         kind: "manual",
         label: name,
         host: null,
+        device: null,
         color:
           hostGroups.find((g) => g.name === name)?.color ??
           list.find((w) => w.color)?.color ??
@@ -3921,7 +3969,15 @@ export default function App() {
       });
     }
     return out;
-  }, [groupWorkspaces, workspaceSshHostId, sshHosts, hostGroups]);
+  }, [
+    groupWorkspaces,
+    workspaceSshHostId,
+    workspaceTailnetHostId,
+    tailnetDeviceList,
+    sshHosts,
+    hostGroups,
+    t,
+  ]);
 
   const sidebarGroups = useMemo(
     () => buildSidebarGroups(ownWorkspaces),
@@ -4093,6 +4149,25 @@ export default function App() {
     async (kind: SplitKind) => {
       if (!activeWorkspace || !activeTab?.active_pane) return;
       const hostId = workspaceSshHostId(activeWorkspace);
+      // Aparelho do tailnet: o split abre outra sessão lá (o caminho do R2),
+      // nunca SSH com esse id nem um shell local.
+      const device = hostId ? null : workspaceTailnetHostId(activeWorkspace);
+      if (device) {
+        let session: Session;
+        try {
+          session = await remoteSessionCreate(device, 80, 24);
+        } catch (e) {
+          toastError(t("remoteOpenFailed"), translateError(e, t));
+          return;
+        }
+        setSessions((prev) => applySessionFromCommand(prev, session));
+        try {
+          await splitPane(activeTab.active_pane as string, kind, session.id);
+        } catch {
+          void disposeSession(session.id).catch(() => {});
+        }
+        return;
+      }
       const session = await createSession({
         kind: hostId ? { type: "ssh", host_id: hostId } : { type: "shell" },
         cwd: hostId ? undefined : (activeWorkspace.repo_root ?? undefined),
@@ -4107,7 +4182,7 @@ export default function App() {
         void disposeSession(session.id).catch(() => {});
       }
     },
-    [activeWorkspace, activeTab, activeId, workspaceSshHostId],
+    [activeWorkspace, activeTab, activeId, workspaceSshHostId, workspaceTailnetHostId, t],
   );
 
   const cyclePane = useCallback(() => {
@@ -4805,7 +4880,25 @@ export default function App() {
         // e um encerrado que o evento já trouxe não é desfeito pela cópia.
         setSessions((prev) => applySessionFromCommand(prev, session));
         try {
-          await createTab(session.id, activeWorkspace?.id);
+          // Aberta de uma tela cheia (Conexões, Configurações…): workspace
+          // próprio com o nome do host. A aba no workspace da tela o tiraria
+          // da lista de telas e a sessão remota cairia em "Este computador".
+          const screen =
+            activeWorkspace &&
+            (isConfigWorkspace(activeWorkspace) ||
+              isConnectionsWorkspace(activeWorkspace) ||
+              isWorktreesWorkspace(activeWorkspace) ||
+              isStatsWorkspace(activeWorkspace) ||
+              isAgentBoardWorkspace(activeWorkspace));
+          if (screen) {
+            const host = sshHosts.find((h) => h.id === hostId);
+            const name = isTailnetHost(hostId)
+              ? tailnetDeviceLabel(hostId, tailnetDeviceList, t("tailnetDeviceFallback"))
+              : (host?.alias ?? host?.hostname ?? hostId);
+            await createWorkspace(name, null, session.id);
+          } else {
+            await createTab(session.id, activeWorkspace?.id);
+          }
         } catch (e) {
           // A nova nasceu agora: sem aba, encerra lá. A aberta segue viva
           // lá, desanexada (sem aba, ninguém a fecharia).
@@ -4827,7 +4920,29 @@ export default function App() {
         toastError(t("remoteOpenFailed"), translateError(e, t));
       }
     },
-    [activeId, activeWorkspace, t, refreshRemoteElsewhere],
+    [activeId, activeWorkspace, t, refreshRemoteElsewhere, sshHosts, tailnetDeviceList],
+  );
+  // "+" do grupo de um aparelho do tailnet: outra sessão lá, num workspace
+  // novo (como o "+" do grupo SSH), e não uma aba no workspace ativo — que
+  // pode ser local e mudaria de grupo.
+  const newTailnetWorkspace = useCallback(
+    async (device: string, name: string) => {
+      let session: Session;
+      try {
+        session = await remoteSessionCreate(device, 100, 30);
+      } catch (e) {
+        toastError(t("remoteOpenFailed"), translateError(e, t));
+        return;
+      }
+      setSessions((prev) => applySessionFromCommand(prev, session));
+      try {
+        await createWorkspace(name, null, session.id);
+      } catch (e) {
+        void disposeSession(session.id).catch(() => {});
+        toastError(t("remoteOpenFailed"), translateError(e, t));
+      }
+    },
+    [t],
   );
   // "Ir" do card do agente de uma aba de host (Inbox): a aba, se ela existe;
   // senão anexa a sessão de lá numa aba nova (decisão 8 do bloco 9).
@@ -5180,6 +5295,24 @@ export default function App() {
       return;
     }
     const hostId = workspaceSshHostId(activeWorkspace);
+    // Aparelho do tailnet: a aba nova é outra sessão lá (o caminho do R2).
+    const device = hostId ? null : workspaceTailnetHostId(activeWorkspace);
+    if (device) {
+      let session: Session;
+      try {
+        session = await remoteSessionCreate(device, 100, 30);
+      } catch (e) {
+        toastError(t("remoteOpenFailed"), translateError(e, t));
+        return;
+      }
+      setSessions((prev) => applySessionFromCommand(prev, session));
+      try {
+        await createTab(session.id, activeWorkspace.id);
+      } catch {
+        void disposeSession(session.id).catch(() => {});
+      }
+      return;
+    }
     const session = await createSession({
       kind: hostId ? { type: "ssh", host_id: hostId } : { type: "shell" },
       cwd: hostId ? undefined : (activeWorkspace.repo_root ?? undefined),
@@ -5192,7 +5325,7 @@ export default function App() {
     } catch {
       void disposeSession(session.id).catch(() => {});
     }
-  }, [activeWorkspace, openNewSession, workspaceSshHostId]);
+  }, [activeWorkspace, openNewSession, workspaceSshHostId, workspaceTailnetHostId, t]);
 
   // Sessão aberta pelo core para um PR ("Abrir no TYBA"): se já existia e
   // está numa aba, só vai até ela; senão ganha uma aba no workspace ativo. Nos
@@ -8291,9 +8424,12 @@ export default function App() {
           {/* Gaveta Fila/Agentes, só no pane ATIVO com agente (a sessão de
               agente ou o claude cru que o probe achou no shell): sobe do
               rodapé da janela, onde mora a pílula (GavetaPaneEstreito).
-              Recolhida, não desenha nada sobre o pane. */}
+              Recolhida, não desenha nada sobre o pane. Com o Orbit aberto o
+              pane segue montado embaixo dele, e a gaveta (portal no body)
+              apareceria por cima do canvas. */}
           {!bare &&
             !screenOverTerminal &&
+            !orbitOpen &&
             paneRect &&
             s.id === activeId &&
             hasAgentDrawer(s.kind.type, detected !== null) && (
@@ -9256,7 +9392,7 @@ export default function App() {
                       const collapsed = !!collapsedGroups[g.key];
                       const dots = g.list.map(workspaceDotOf);
                       const live =
-                        g.kind === "ssh" &&
+                        (g.kind === "ssh" || g.kind === "tailnet") &&
                         g.list.some((w) =>
                           w.tabs.some((tab) =>
                             (tab.root ? leafSessions(tab.root) : []).some(
@@ -9286,7 +9422,7 @@ export default function App() {
                           >
                             {g.kind === "local" ? (
                               <Monitor size={15} className="shrink-0" />
-                            ) : g.kind === "ssh" ? (
+                            ) : g.kind === "ssh" || g.kind === "tailnet" ? (
                               <HardDrives size={15} className="shrink-0" />
                             ) : (
                               <span
@@ -9306,6 +9442,8 @@ export default function App() {
                                 onClick={() => {
                                   if (g.kind === "local") openNewSession();
                                   else if (g.kind === "ssh" && g.host) void connectToHost(g.host);
+                                  else if (g.kind === "tailnet" && g.device)
+                                    void newTailnetWorkspace(g.device, g.label);
                                   else newSessionInGroup(g.label);
                                 }}
                                 className="text-[15px] font-medium leading-none text-tyba-text-faint transition-colors hover:text-tyba-text"
