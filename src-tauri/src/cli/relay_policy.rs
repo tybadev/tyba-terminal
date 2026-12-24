@@ -79,12 +79,31 @@ pub fn filter_listing(listing: &Listing, on_host: impl Fn(&str) -> bool) -> List
         .iter()
         .filter_map(|ws| {
             let mut ws = ws.clone();
+            // O foco é o que o dono olha daqui: nunca atravessa.
+            ws.active = false;
             ws.panes.retain(|p| on_host(&p.id));
             if ws.panes.is_empty() {
                 return None;
             }
+            let visible_label = |id: &str| {
+                ws.panes
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.label.clone())
+            };
             ws.tabs.retain_mut(|tab| {
                 tab.panes.retain(|p| on_host(p));
+                tab.active = false;
+                // Aba sem título: SEMPRE o nome do primeiro pane que o host
+                // enxerga. Nunca o rótulo que veio da lista inteira (o de um
+                // pane daqui, ou qualquer coisa que siga o foco do dono).
+                if !tab.titled {
+                    tab.label = tab
+                        .panes
+                        .first()
+                        .and_then(|p| visible_label(p))
+                        .unwrap_or_default();
+                }
                 !tab.panes.is_empty()
             });
             for (i, tab) in ws.tabs.iter_mut().enumerate() {
@@ -118,10 +137,42 @@ pub fn filter_listing(listing: &Listing, on_host: impl Fn(&str) -> bool) -> List
     Listing { workspaces }
 }
 
+/// O `whoami` que o app calculou na lista INTEIRA, refeito sobre a que o
+/// host enxerga (`visible`, do [`filter_listing`]): a posição da aba e os
+/// ids curtos contariam quantas abas e sessões daqui existem. Pane fora da
+/// lista visível sai sem lugar nenhum na tela.
+pub fn scope_whoami(mut result: WhoamiResult, visible: &Listing) -> WhoamiResult {
+    let placed = visible
+        .workspaces
+        .iter()
+        .find_map(|w| w.panes.iter().find(|p| p.id == result.pane).map(|p| (w, p)));
+    let tab = placed.and_then(|(w, p)| w.tabs.iter().find(|t| t.id == p.tab));
+    result.workspace = placed.map(|(w, _)| w.label.clone());
+    result.session_id = placed.map(|(w, _)| w.id.clone());
+    result.session_short_id = placed.map(|(w, _)| w.short_id.clone());
+    result.session_label = placed.map(|(w, _)| w.label.clone());
+    result.tab_id = tab.map(|t| t.id.clone());
+    result.tab_position = tab.map(|t| t.position);
+    result.tab_label = tab.map(|t| t.label.clone());
+    if placed.is_none() {
+        result.label = None;
+    }
+    result
+}
+
 /// Os comandos que nunca atravessam (fora `-S` e `skill install`, que o
 /// [`decide`] confere antes).
 fn never(op: &str) -> bool {
     matches!(op, "hosts" | "events")
+}
+
+/// O que um pedido remoto nunca faz aqui, em modo nenhum, conferido de novo
+/// no despacho (defesa em profundidade): `-S`, `hosts`, `events` e `rename`
+/// (revisão do ede81d94: conferir o nome sobre a lista inteira vira oráculo
+/// de ids daqui, e um rótulo tomado pelo remoto desviaria um `tyba send
+/// <rótulo>` local para o pane dele).
+pub fn never_dispatched(request: &ControlRequest) -> bool {
+    request.server.is_some() || matches!(request.op.as_str(), "hosts" | "events" | "rename")
 }
 
 /// Decide o pedido remoto já preparado ([`super::prepare`]). `listing` é a
@@ -202,46 +253,6 @@ fn scoped(invocation: &Invocation, listing: &Listing, on_host: impl Fn(&str) -> 
                 Err(response) => Decision::from_error(response),
             }
         }
-        "rename" => {
-            if let Some(target) = request.target.as_deref() {
-                return match resolve_pane(&visible, request, target) {
-                    Ok(id) => {
-                        pin_target(&mut allowed.request, id);
-                        Decision::Dispatch(Box::new(allowed))
-                    }
-                    Err(response) => Decision::from_error(response),
-                };
-            }
-            match pin_scope(&visible, &mut allowed.request) {
-                Ok(()) => {}
-                Err(response) => return Decision::from_error(response),
-            }
-            // A aba (ou a sessão) só se TODOS os panes dela, na lista
-            // inteira, forem do host: o nome também é dos panes daqui.
-            let panes: Vec<&str> = match (&allowed.request.tab, &allowed.request.session) {
-                (Some(tab), _) => listing
-                    .workspaces
-                    .iter()
-                    .flat_map(|w| &w.tabs)
-                    .filter(|t| &t.id == tab)
-                    .flat_map(|t| t.panes.iter().map(String::as_str))
-                    .collect(),
-                (None, Some(session)) => listing
-                    .workspaces
-                    .iter()
-                    .filter(|w| &w.id == session)
-                    .flat_map(|w| w.panes.iter().map(|p| p.id.as_str()))
-                    .collect(),
-                (None, None) => Vec::new(),
-            };
-            if !panes.is_empty() && panes.iter().all(|p| on_host(p)) {
-                Decision::Dispatch(Box::new(allowed))
-            } else {
-                Decision::refuse(
-                    "this tab or session also holds panes from other machines; rename it in TYBA",
-                )
-            }
-        }
         "new-tab" => match pin_scope(&visible, &mut allowed.request) {
             Ok(()) => Decision::Dispatch(Box::new(allowed)),
             Err(response) => Decision::from_error(response),
@@ -305,6 +316,7 @@ mod tests {
             label: id.into(),
             active: false,
             panes: panes.iter().map(|p| p.to_string()).collect(),
+            titled: true,
         }
     }
 
@@ -400,6 +412,19 @@ mod tests {
         assert!(ws.tabs.iter().all(|t| !t.short_id.is_empty()));
     }
 
+    /// O foco daqui (sessão e aba ativas) nunca aparece na lista remota.
+    #[test]
+    fn filter_listing_never_shows_the_focus() {
+        let mut full = listing();
+        full.workspaces[0].active = true;
+        full.workspaces[0].tabs[0].active = true;
+        full.workspaces[0].tabs[1].active = true;
+        let filtered = filter_listing(&full, mine);
+        let ws = &filtered.workspaces[0];
+        assert!(!ws.active);
+        assert!(ws.tabs.iter().all(|t| !t.active));
+    }
+
     #[test]
     fn filter_listing_with_nothing_of_the_host_is_empty() {
         let filtered = filter_listing(&listing(), |_| false);
@@ -412,8 +437,10 @@ mod tests {
             let Decision::Respond(response) = decide_line(line, RelayMode::Scoped) else {
                 panic!("{line}: expected a response");
             };
-            let got: Listing = serde_json::from_value(response.result.unwrap()).unwrap();
-            assert_eq!(got, filter_listing(&listing(), mine), "{line}");
+            // `titled` não vai no JSON: compara o que sai pelo fio.
+            let expected = serde_json::to_value(filter_listing(&listing(), mine)).unwrap();
+            assert_eq!(response.result.unwrap(), expected, "{line}");
+            assert!(!expected.to_string().contains("titled"));
         }
     }
 
@@ -433,7 +460,9 @@ mod tests {
             ("whoami", true, true),
             ("split 1", true, true),
             ("new-tab", true, true),
-            ("rename 1 x", true, true),
+            ("rename 1 x", true, false),
+            ("rename -t t-mine x", true, false),
+            ("rename -s work x", true, false),
             ("send 1 hello", true, true),
             ("run -- make", true, false),
             ("focus 1", true, false),
@@ -472,6 +501,26 @@ mod tests {
                 let decision = decide_line(line, mode);
                 assert!(is_refused(&decision), "{line} {mode:?}: {decision:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_dispatch_backstop_refuses_what_never_crosses() {
+        let request = |line: &str| match prepare(&args(line), &PaneCtx::default()) {
+            Prepared::Request(invocation) => invocation.request,
+            other => panic!("{line}: {other:?}"),
+        };
+        for line in [
+            "rename 1 x",
+            "rename -t t x",
+            "hosts",
+            "events",
+            "pane ls -S box",
+        ] {
+            assert!(never_dispatched(&request(line)), "{line}");
+        }
+        for line in ["ls", "split 1", "new-tab", "send 1 hi", "capture 1"] {
+            assert!(!never_dispatched(&request(line)), "{line}");
         }
     }
 
@@ -585,29 +634,105 @@ mod tests {
         );
     }
 
+    /// Aba sem título: sempre o nome do primeiro pane que o host enxerga,
+    /// qualquer que seja o rótulo da lista inteira (o de um pane daqui, o
+    /// de outro pane do host). Com título próprio, o título.
     #[test]
-    fn rename_of_a_tab_or_session_needs_every_pane_on_the_host() {
-        let request = dispatched(decide_line("rename -t t-mine x", RelayMode::Scoped));
-        assert_eq!(request.tab.as_deref(), Some("t-mine"));
-        assert!(is_refused(&decide_line(
-            "rename -t t-mixed x",
-            RelayMode::Scoped
-        )));
-        assert!(is_refused(&decide_line(
+    fn an_untitled_tab_takes_its_first_visible_panes_name() {
+        let mut full = listing();
+        for t in &mut full.workspaces[0].tabs {
+            t.titled = false;
+        }
+        // Aba mista: o rótulo inteiro era o do pane daqui.
+        full.workspaces[0].tabs[0].label = "editor".into();
+        // Aba com dois panes do host, rótulo que não é o do primeiro (o que
+        // seguiria o foco do dono).
+        full.workspaces[0].tabs[1].panes = vec![MINE2.into(), MINE.into()];
+        full.workspaces[0].tabs[1].label = "server".into();
+        let filtered = filter_listing(&full, mine);
+        let tabs = &filtered.workspaces[0].tabs;
+        assert_eq!(tabs[0].label, "server");
+        assert_eq!(tabs[1].label, "logs");
+        // Título próprio fica, mesmo igual ao nome de um pane daqui.
+        let mut titled = listing();
+        titled.workspaces[0].tabs[0].label = "deploy".into();
+        assert_eq!(
+            filter_listing(&titled, mine).workspaces[0].tabs[0].label,
+            "deploy"
+        );
+    }
+
+    /// Pendente do #709: o `whoami` do app vem da lista inteira; refeito
+    /// sobre a visível, não conta abas nem sessões daqui.
+    #[test]
+    fn scoped_whoami_does_not_leak_the_full_listing() {
+        let full = listing();
+        // A sessão "local" (só daqui) vem antes: na lista inteira a sessão
+        // "work" seria a 2ª, e a aba t-mine a 2ª.
+        let mut full_first = full.clone();
+        full_first.workspaces.rotate_right(1);
+        let from_app = WhoamiResult {
+            pane: MINE2.into(),
+            session: MINE2.into(),
+            exists: true,
+            workspace: Some("work".into()),
+            session_id: Some(full.workspaces[0].id.clone()),
+            session_short_id: Some("LEAK-SHORT".into()),
+            session_label: Some("work".into()),
+            tab_id: Some("t-mine".into()),
+            tab_position: Some(7),
+            tab_label: Some("LEAK-LABEL".into()),
+            label: Some("logs".into()),
+            cwd: Some("/srv".into()),
+        };
+        let visible = filter_listing(&full_first, mine);
+        let scoped = scope_whoami(from_app.clone(), &visible);
+        let ws = &visible.workspaces[0];
+        assert_eq!(
+            scoped.session_short_id.as_deref(),
+            Some(ws.short_id.as_str())
+        );
+        assert_eq!(scoped.tab_position, Some(2));
+        assert_eq!(scoped.tab_label.as_deref(), Some("t-mine"));
+        assert_eq!(scoped.label.as_deref(), Some("logs"));
+        assert_eq!(scoped.cwd.as_deref(), Some("/srv"));
+        // Pane que o host não enxerga: sem lugar nenhum.
+        let gone = scope_whoami(
+            WhoamiResult {
+                pane: LOCAL.into(),
+                ..from_app
+            },
+            &visible,
+        );
+        assert_eq!(
+            (gone.session_id, gone.tab_position, gone.label),
+            (None, None, None)
+        );
+    }
+
+    /// `rename` não atravessa (revisão do ede81d94): conferir o nome sobre a
+    /// lista inteira vira oráculo de ids daqui, e um rótulo tomado pelo
+    /// remoto desviaria um `tyba send <rótulo>` local para o pane dele.
+    #[test]
+    fn rename_never_crosses_in_scoped_mode() {
+        for line in [
+            "rename server x",
+            "rename 1 x",
+            "rename -t t-mine x",
+            "rename -t t-other x",
             "rename -s work x",
-            RelayMode::Scoped
-        )));
-        // Aba e sessão alheias: o mesmo erro de alvo de uma que não existe.
-        let foreign = decide_line("rename -t t-other x", RelayMode::Scoped);
-        assert!(matches!(
-            foreign,
-            Decision::Refuse {
-                code: EXIT_TARGET,
-                ..
-            }
-        ));
-        let request = dispatched(decide_line("rename server x", RelayMode::Scoped));
-        assert_eq!(request.target.as_deref(), Some(MINE));
+            "rename -s nowhere x",
+        ] {
+            let decision = decide_line(line, RelayMode::Scoped);
+            assert_eq!(
+                decision,
+                Decision::Refuse {
+                    code: EXIT_FAILURE,
+                    message: "`tyba rename` is not available from a remote session".into(),
+                },
+                "{line}"
+            );
+        }
     }
 
     #[test]
