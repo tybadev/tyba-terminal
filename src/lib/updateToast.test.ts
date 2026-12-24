@@ -16,7 +16,7 @@ function status(dismissed = false, install: UpdateInstall = none): UpdateStatus 
 describe("updateToastView", () => {
   test("sem versão nova ou dispensada: nada", () => {
     expect(updateToastView(null, none)).toEqual({ kind: "hidden" });
-    const ready: UpdateInstall = { seq: 2, state: "ready", version: "2.2.0", terminals: "closed" };
+    const ready: UpdateInstall = { seq: 2, state: "ready", version: "2.2.0", terminals: "closed", admin_password: false };
     expect(updateToastView(status(true), ready)).toEqual({ kind: "hidden" });
   });
 
@@ -44,12 +44,25 @@ describe("updateToastView", () => {
       state: "ready",
       version: "2.2.1",
       terminals: "not_restored",
+      admin_password: false,
     };
     expect(updateToastView(status(), ready)).toEqual({
       kind: "ready",
       version: "2.2.1",
       terminals: "not_restored",
+      adminPassword: false,
     });
+  });
+
+  test("pronta de pacote: avisa do pedido de senha", () => {
+    const ready: UpdateInstall = {
+      seq: 2,
+      state: "ready",
+      version: "2.2.1",
+      terminals: "not_restored",
+      admin_password: true,
+    };
+    expect(updateToastView(status(), ready)).toMatchObject({ kind: "ready", adminPassword: true });
   });
 
   test("download falhou: volta o aviso, com o texto da falha", () => {
@@ -65,7 +78,7 @@ describe("updateToastView", () => {
 describe("newerInstall", () => {
   test("fica o de seq maior, chegue em que ordem chegar", () => {
     const downloading: UpdateInstall = { seq: 1, state: "downloading", version: "2.2.0" };
-    const ready: UpdateInstall = { seq: 2, state: "ready", version: "2.2.0", terminals: "closed" };
+    const ready: UpdateInstall = { seq: 2, state: "ready", version: "2.2.0", terminals: "closed", admin_password: false };
     expect(newerInstall(null, downloading)).toBe(downloading);
     expect(newerInstall(downloading, ready)).toBe(ready);
     expect(newerInstall(ready, downloading)).toBe(ready);
