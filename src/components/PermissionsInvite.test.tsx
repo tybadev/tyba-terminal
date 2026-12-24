@@ -14,6 +14,7 @@ const M3: PermissionsReport = {
     { id: "microphone", state: "not_asked" },
   ],
   local_signature: false,
+  onepassword: false,
   stale_panes: [],
 };
 

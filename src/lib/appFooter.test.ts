@@ -6,6 +6,7 @@ import {
   FOOTER_STEP,
   FOOTER_TOP_STEP,
   drawerBox,
+  remeasureAfterMotion,
   footerKeeps,
 } from "./appFooter";
 import { STRIP_HYSTERESIS, pickStripLevel } from "./orbitStrip";
@@ -94,5 +95,52 @@ describe("drawerBox", () => {
   it("split: ancora no pane ativo, o da direita", () => {
     const box = drawerBox({ ...base, paneLeft: 868, paneRight: 1512 });
     expect(box.left + box.width).toBe(1494);
+  });
+});
+
+describe("remeasureAfterMotion", () => {
+  // O pane do claude ocupa a janela depois que o zsh ao lado fecha: o FLIP
+  // anima a imagem do lugar antigo. A gaveta mede de novo quando acaba.
+  const motion = () => {
+    let finish!: () => void;
+    const finished = new Promise<Animation>((r) => (finish = () => r({} as Animation)));
+    return { anim: { finished }, finish };
+  };
+
+  it("mede de novo quando a animação do pane termina", async () => {
+    const m = motion();
+    let measured = 0;
+    remeasureAfterMotion({ getAnimations: () => [m.anim] }, () => measured++, new WeakSet(), () => true);
+    expect(measured).toBe(0);
+    m.finish();
+    await m.anim.finished;
+    await Promise.resolve();
+    expect(measured).toBe(1);
+  });
+
+  it("cada animação conta uma vez, e cancelada também mede", async () => {
+    let reject!: () => void;
+    const finished = new Promise<Animation>((_, r) => (reject = () => r(new Error("cancel"))));
+    const anim = { finished };
+    const seen = new WeakSet<object>();
+    let measured = 0;
+    const host = { getAnimations: () => [anim] };
+    remeasureAfterMotion(host, () => measured++, seen, () => true);
+    remeasureAfterMotion(host, () => measured++, seen, () => true);
+    reject();
+    await finished.catch(() => {});
+    await Promise.resolve();
+    expect(measured).toBe(1);
+  });
+
+  it("desmontado, não mede; sem getAnimations, não quebra", async () => {
+    const m = motion();
+    let measured = 0;
+    remeasureAfterMotion({ getAnimations: () => [m.anim] }, () => measured++, new WeakSet(), () => false);
+    m.finish();
+    await m.anim.finished;
+    await Promise.resolve();
+    expect(measured).toBe(0);
+    remeasureAfterMotion({}, () => measured++, new WeakSet(), () => true);
   });
 });

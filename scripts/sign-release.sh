@@ -11,9 +11,15 @@
 # disco: mora só no 1Password e é lida com `op read` na hora de assinar. O CI
 # builda e cria o rascunho; este script confere que a tag aponta para um
 # commit da main, baixa o rascunho, confere SHA256SUMS e a procedência de
-# cada instalador presa a esse commit, e assina o AppImage e o setup NSIS (os
-# instaladores que se atualizam sozinhos) com o `tauri` e o verificador de um
-# checkout LIMPO desse commit — nada do worktree local roda na assinatura.
+# cada instalador presa a esse commit, e assina o AppImage, o setup NSIS, o
+# .deb e o .rpm (os instaladores que se atualizam sozinhos; os dois pacotes só
+# com a flag experimental, e neles a assinatura vale root) com o `tauri` e o
+# verificador de um checkout LIMPO desse commit — nada do worktree local roda
+# na assinatura: todo `bun` e o `tauri` rodam com a pasta corrente nesse
+# checkout, recebendo caminhos absolutos, e do rascunho só são baixados os
+# quatro instaladores e o SHA256SUMS. O .deb e o .rpm têm de ter o nome exato
+# da versão, conferido antes de a senha ser pedida; tag cujo commit é anterior
+# à assinatura de pacotes é recusada.
 # Monta o latest.json, confere tudo contra a chave pública da tag e sobe para
 # o rascunho. NÃO publica: imprime o comando para o dono publicar. Depois de
 # publicado, o workflow update-gate.yml confere de novo.
@@ -91,7 +97,9 @@ src="$tmp/src"
 mkdir "$rel" "$src"
 
 # Checkout limpo do commit da tag: o verificador, a chave pública e o `tauri`
-# que assinam vêm dele, nunca do worktree (que agente pode ter tocado).
+# que assinam vêm dele, nunca do worktree (que agente pode ter tocado). Todo
+# `bun` e o `tauri` rodam em subshell com a pasta corrente nele — nunca na
+# pasta de onde o script foi chamado nem na dos assets baixados.
 git -C "$ROOT" archive "$sha" | tar -x -C "$src"
 (cd "$src" && bun install --frozen-lockfile --ignore-scripts >/dev/null) \
   || die "bun install falhou no checkout limpo de $sha"
@@ -102,6 +110,19 @@ PUB="$src/src-tauri/update-key.pub"
 [ -f "$MANIFEST" ] || die "o commit $sha não tem scripts/update-manifest.mjs"
 [ -s "$PUB" ] || die "chave pública de update ausente em $sha: o dono gera o par fora do TYBA (docs/SECURITY.md) e versiona só o .pub"
 
+# O nome exato do .deb e do .rpm desta versão, perguntado ao verificador da
+# tag (uma regra só). Verificador que não sabe responder é de um commit
+# anterior à assinatura de pacotes: o release assinado a partir dele seria
+# devolvido a rascunho pela trava, e reassinar não resolveria.
+package_name() {
+  (cd "$src" && bun "$MANIFEST" package-name --tag "$tag" --platform "$1") \
+    || die "o commit $sha da tag $tag é anterior à assinatura de pacotes (o verificador dele não conhece $1) — corte outra tag a partir da main atual"
+}
+want_deb=$(package_name linux-x86_64-deb)
+want_rpm=$(package_name linux-x86_64-rpm)
+[ -n "$want_deb" ] && [ -n "$want_rpm" ] \
+  || die "o verificador de $sha não devolveu o nome dos pacotes de $tag"
+
 # Continuidade da chave: a do tauri.conf.json (quando existir) e a do
 # release publicado anterior têm de ser esta, salvo rotação explícita.
 keyargs=(--pubkey "$PUB" --conf "$src/src-tauri/tauri.conf.json" --allow-rotation "$rotate")
@@ -109,7 +130,7 @@ if [ -f "$src/src-tauri/update-key.rotated-from" ]; then
   keyargs+=(--rotated-from "$src/src-tauri/update-key.rotated-from")
 fi
 gh release list -R "$REPO" --exclude-drafts -L 1000 --json tagName --jq '.[].tagName' > "$tmp/tags.txt"
-prev=$(bun "$MANIFEST" previous --tag "$tag" --tags "$tmp/tags.txt")
+prev=$(cd "$src" && bun "$MANIFEST" previous --tag "$tag" --tags "$tmp/tags.txt")
 if [ -n "$prev" ]; then
   git -C "$ROOT" fetch -q --no-tags origin "refs/tags/$prev" || die "tag anterior $prev não existe em origin"
   prev_sha=$(git -C "$ROOT" rev-parse "FETCH_HEAD^{commit}")
@@ -120,32 +141,33 @@ if [ -n "$prev" ]; then
     echo "release anterior $prev sem update-key.pub: primeira chave, nada a comparar"
   fi
 fi
-bun "$MANIFEST" keycheck "${keyargs[@]}"
+(cd "$src" && bun "$MANIFEST" keycheck "${keyargs[@]}")
 
-# Baixa os instaladores e o SHA256SUMS. latest.json e .sig de uma rodada
-# anterior ficam de fora: vão ser refeitos e sobem com --clobber.
+# Baixa só o que a assinatura usa: os quatro instaladores e o SHA256SUMS.
+# Qualquer outro asset do rascunho fica de fora (latest.json e .sig de uma
+# rodada anterior também: vão ser refeitos e sobem com --clobber).
 names=()
 while IFS= read -r n; do
   [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "nome de asset inesperado: $n"
-  case "$n" in latest.json|*.sig) continue ;; esac
-  names+=("$n")
+  case "$n" in
+    *.AppImage|*-setup.exe|*.deb|*.rpm|SHA256SUMS.txt) names+=("$n") ;;
+  esac
 done < <(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
-[ "${#names[@]}" -gt 0 ] || die "rascunho $tag sem assets"
+[ "${#names[@]}" -gt 0 ] || die "rascunho $tag sem instaladores"
 patterns=()
 for n in "${names[@]}"; do patterns+=(-p "$n"); done
 gh release download "$tag" -R "$REPO" -D "$rel" "${patterns[@]}"
 
-cd "$rel"
-[ -f SHA256SUMS.txt ] || die "rascunho sem SHA256SUMS.txt"
+[ -f "$rel/SHA256SUMS.txt" ] || die "rascunho sem SHA256SUMS.txt"
 
 # Todo arquivo baixado tem de ter exatamente uma linha no SHA256SUMS, e bater.
 # O SHA256SUMS traz o caminho do bundler (./appimage/X.AppImage); o asset é
 # só o nome. As linhas de sidecars/ não são asset e ficam de fora.
 for n in "${names[@]}"; do
   [ "$n" = SHA256SUMS.txt ] && continue
-  expected=$(awk -v n="$n" '{ p = $2; sub(/^\*/, "", p); k = split(p, a, "/"); if (a[k] == n) print $1 }' SHA256SUMS.txt)
+  expected=$(awk -v n="$n" '{ p = $2; sub(/^\*/, "", p); k = split(p, a, "/"); if (a[k] == n) print $1 }' "$rel/SHA256SUMS.txt")
   [ "$(printf '%s' "$expected" | grep -c .)" -eq 1 ] || die "$n não tem exatamente uma linha no SHA256SUMS.txt"
-  actual=$(shasum -a 256 "$n" | awk '{ print $1 }')
+  actual=$(shasum -a 256 "$rel/$n" | awk '{ print $1 }')
   [ "$actual" = "$expected" ] || die "$n não bate com o SHA256SUMS.txt"
   echo "sha256 ok: $n"
 done
@@ -161,11 +183,17 @@ only_one() {
 }
 app=$(only_one '*.AppImage')
 exe=$(only_one '*-setup.exe')
+deb=$(only_one '*.deb')
+rpm=$(only_one '*.rpm')
+
+# Antes da senha e da chave: pacote com outro nome não chega a ser assinado.
+[ "$deb" = "$want_deb" ] || die "o .deb do rascunho é $deb, esperado $want_deb"
+[ "$rpm" = "$want_rpm" ] || die "o .rpm do rascunho é $rpm, esperado $want_rpm"
 
 # Procedência: saiu do release.yml deste repo, rodado na tag, a partir
 # EXATAMENTE do commit conferido acima, em runner do GitHub.
-for f in "$app" "$exe"; do
-  gh attestation verify "$f" -R "$REPO" \
+for f in "$app" "$exe" "$deb" "$rpm"; do
+  gh attestation verify "$rel/$f" -R "$REPO" \
     --cert-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$tag" \
     --source-ref "refs/tags/$tag" \
     --source-digest "$sha" \
@@ -180,23 +208,27 @@ echo
 # O 1Password pede a digital aqui. A chave só existe nesta variável e no env
 # do `tauri signer` filho; nunca em arquivo.
 key=$(op read "$KEY_REF") || die "não consegui ler a chave do 1Password ($KEY_REF)"
-for f in "$app" "$exe"; do
-  TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$pw" \
-    "$TAURI" signer sign "$rel/$f" >/dev/null \
+for f in "$app" "$exe" "$deb" "$rpm"; do
+  (cd "$src" && TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$pw" \
+    "$TAURI" signer sign "$rel/$f" >/dev/null) \
     || { unset key pw; die "falha ao assinar $f"; }
-  [ -s "$f.sig" ] || { unset key pw; die "o tauri signer não gerou $f.sig"; }
+  [ -s "$rel/$f.sig" ] || { unset key pw; die "o tauri signer não gerou $f.sig"; }
 done
 unset key pw
 
 # Monta o latest.json e confere cada assinatura contra a chave pública da
-# tag — o mesmo código que a trava roda depois de publicar.
-bun "$MANIFEST" build --tag "$tag" --dir "$rel" --pubkey "$PUB" \
-  --asset "linux-x86_64=$app" --asset "windows-x86_64=$exe"
+# tag — o mesmo código que a trava roda depois de publicar. Nas chaves de
+# pacote ele exige o nome exato do .deb e do .rpm desta versão.
+(cd "$src" && bun "$MANIFEST" build --tag "$tag" --dir "$rel" --pubkey "$PUB" \
+  --asset "linux-x86_64=$app" --asset "windows-x86_64=$exe" \
+  --asset "linux-x86_64-deb=$deb" --asset "linux-x86_64-rpm=$rpm")
 
-gh release upload "$tag" -R "$REPO" --clobber latest.json "$app.sig" "$exe.sig"
+gh release upload "$tag" -R "$REPO" --clobber "$rel/latest.json" \
+  "$rel/$app.sig" "$rel/$exe.sig" "$rel/$deb.sig" "$rel/$rpm.sig"
 
 echo
-echo "Assinado e enviado ao rascunho $tag: latest.json, $app.sig, $exe.sig."
+echo "Assinado e enviado ao rascunho $tag: latest.json, $app.sig, $exe.sig,"
+echo "$deb.sig, $rpm.sig."
 echo "Para publicar:"
 echo "  gh release edit $tag -R $REPO --draft=false --latest"
 echo "Depois de publicar, o workflow update-gate.yml confere o latest.json e"

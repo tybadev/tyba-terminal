@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +40,19 @@ const MAX_RECENT_ACTIVITY: usize = 2;
 /// Quanto a gaveta aberta sozinha fica na tela depois que a rodada assenta,
 /// antes de o core recolhê-la para a pílula.
 pub const PANEL_AUTO_CLOSE_MS: u64 = 3_000;
+
+/// Onde a rodada de subagentes aparece (Configurações › Agentes): `dock`
+/// (padrão, a doca no pé do pane do agente) ou `window` (só a janela
+/// Agentes, como antes da 2.2).
+pub const SUBAGENTS_VIEW_PREF: &str = "pref.subagents_view";
+
+/// A rodada que começa abre sozinha a gaveta e o detalhe lateral? Só no
+/// modo `window`: com a doca, a rodada já aparece dentro do pane do agente
+/// e abrir os dois repetiria a mesma coisa por cima do split. Valor
+/// desconhecido cai no padrão (doca).
+pub fn round_opens_panels(view_pref: Option<&str>) -> bool {
+    view_pref == Some("window")
+}
 
 /// Um `agent_id` real de subagente do Claude Code é hexadecimal (17 chars nesta
 /// máquina). Item de fila / prompt enfileirado não carrega um id assim — o gate
@@ -91,6 +104,10 @@ pub struct SubagentRun {
     /// fim que já estava no arquivo é o da volta anterior: só conta fim por
     /// arquivo depois que ele crescer além disto.
     pub stale_end_len: Option<u64>,
+    /// Quem abriu este subagente, quando foi OUTRO subagente (`parentAgentId`
+    /// do `meta.json`). Só o core usa: enquanto o filho roda, o sidecar parado
+    /// do pai não é fim (ver [`SessionSubagents::waiting_on_children`]).
+    pub parent_agent_id: Option<String>,
 }
 
 /// Ferramenta + argumento curto, já recortados para uma linha.
@@ -498,6 +515,7 @@ impl SessionSubagents {
             description_confirmed: false,
             recent: Vec::new(),
             stale_end_len: None,
+            parent_agent_id: None,
         });
     }
 
@@ -573,6 +591,7 @@ impl SessionSubagents {
                     description_confirmed: false,
                     recent: Vec::new(),
                     stale_end_len: None,
+                    parent_agent_id: None,
                 });
             }
         }
@@ -716,6 +735,7 @@ impl SessionSubagents {
             description_confirmed: false,
             recent: Vec::new(),
             stale_end_len: None,
+            parent_agent_id: None,
         });
         true
     }
@@ -913,6 +933,27 @@ impl SessionSubagents {
             focused: self.focused.clone(),
             following: self.detail_follow,
             subagents: ordered.into_iter().map(SubagentRunDto::redacted).collect(),
+        }
+    }
+
+    /// Subagentes que abriram outro subagente ainda `Running`. Quem espera um
+    /// filho em background encerra o turno com uma fala `assistant` e fica
+    /// parado até a notificação dele: no sidecar isso é igual a um fim.
+    fn waiting_on_children(&self) -> HashSet<String> {
+        self.runs
+            .iter()
+            .filter(|run| run.status == SubagentStatus::Running)
+            .filter_map(|run| run.parent_agent_id.clone())
+            .collect()
+    }
+
+    fn set_parent(&mut self, agent_id: &str, parent_agent_id: String) {
+        if let Some(run) = self
+            .runs
+            .iter_mut()
+            .find(|run| run.agent_id.as_deref() == Some(agent_id))
+        {
+            run.parent_agent_id = Some(parent_agent_id);
         }
     }
 
@@ -1126,6 +1167,7 @@ impl SubagentTracker {
             .or_else(|| parent_transcript_path.and_then(|p| meta_description_by_id(p, &agent_id)));
         let confirmed = real.is_some();
         let description = real.or(description);
+        let opened_by = parent_transcript_path.and_then(|p| meta_parent_agent_id(p, &agent_id));
         let (payload, targets, coordination) = {
             let mut sessions = self.sessions.lock().expect("subagents lock");
             let entry = sessions.get_mut(&session)?;
@@ -1139,6 +1181,9 @@ impl SubagentTracker {
             );
             if confirmed {
                 entry.confirm_description(&agent_id);
+            }
+            if let Some(opened_by) = opened_by {
+                entry.set_parent(&agent_id, opened_by);
             }
             let coordination = (!entry.coordinated).then_some(Coordination {
                 panel_disarmed: entry.panel_disarmed,
@@ -1395,6 +1440,42 @@ impl SubagentTracker {
         run.transcript_path.clone()
     }
 
+    /// Os nós da rodada mais nova da sessão, com o transcript resolvido, para
+    /// a ficha do subagente. Nó sem `agent_id` (spawn ainda sem id) fica de
+    /// fora: não há transcript para somar.
+    pub fn latest_round_members(
+        &self,
+        session: SessionId,
+    ) -> Option<(u32, Vec<crate::agent::subagent_brief::RoundMember>)> {
+        let mut sessions = self.sessions.lock().expect("subagents lock");
+        let entry = sessions.get_mut(&session)?;
+        let round = entry.runs.iter().map(|run| run.round).max()?;
+        let mut members = Vec::new();
+        for run in entry.runs.iter_mut().filter(|run| run.round == round) {
+            let Some(agent_id) = run.agent_id.clone() else {
+                continue;
+            };
+            if run.transcript_path.is_none() {
+                let hint = (!run.description.is_empty()).then_some(run.description.as_str());
+                run.transcript_path = resolve_transcript(
+                    run.parent_transcript_path.as_deref(),
+                    &agent_id,
+                    &run.agent_type,
+                    hint,
+                );
+            }
+            members.push(crate::agent::subagent_brief::RoundMember {
+                agent_id,
+                description: redact(&run.description).into_owned(),
+                running: run.status != SubagentStatus::Done,
+                started_at_ms: run.started_at_ms,
+                activity_at_ms: run.activity_at_ms,
+                transcript_path: run.transcript_path.clone(),
+            });
+        }
+        Some((round, members))
+    }
+
     /// O detalhe lateral da sessão tem o que mostrar: o subagente em foco
     /// existe, ou há rodada correndo. Sem isso ele seria só "Nenhum subagente
     /// em foco." (tracker reiniciado, sessão sem subagentes).
@@ -1459,6 +1540,18 @@ pub(crate) fn session_orchestrator_idle(sessions: &SharedSessions, session: Sess
         .ok()
         .and_then(|map| map.get(&session).map(|entry| entry.orchestrator_idle))
         .unwrap_or(false)
+}
+
+/// Ids que não podem fechar pelo sidecar agora: têm filho rodando.
+pub(crate) fn session_waiting_on_children(
+    sessions: &SharedSessions,
+    session: SessionId,
+) -> HashSet<String> {
+    sessions
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&session).map(SessionSubagents::waiting_on_children))
+        .unwrap_or_default()
 }
 
 pub(crate) fn finish_by_file_blocked(
@@ -1580,11 +1673,28 @@ fn meta_description_by_id(parent_transcript: &Path, agent_id: &str) -> Option<St
     read_meta_description(&sidecar_dir(parent_transcript).join(format!("agent-{bare}.meta.json")))
 }
 
+/// O `parentAgentId` do `meta.json`: só existe em subagente aberto por outro
+/// subagente (o filho direto do orquestrador não tem).
+fn meta_parent_agent_id(parent_transcript: &Path, agent_id: &str) -> Option<String> {
+    let bare = agent_id.strip_prefix("agent-").unwrap_or(agent_id);
+    if !is_plausible_subagent_id(bare) {
+        return None;
+    }
+    let meta = sidecar_dir(parent_transcript).join(format!("agent-{bare}.meta.json"));
+    read_meta_field(&meta, "parentAgentId")
+        .map(|parent| strip_agent_prefix(&parent))
+        .filter(|parent| is_plausible_subagent_id(parent) && parent != bare)
+}
+
 fn read_meta_description(meta: &Path) -> Option<String> {
+    read_meta_field(meta, "description")
+}
+
+fn read_meta_field(meta: &Path, key: &str) -> Option<String> {
     let body = std::fs::read(meta).ok().filter(|b| b.len() <= 64 * 1024)?;
     let value: Value = serde_json::from_slice(&body).ok()?;
     value
-        .get("description")
+        .get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|d| !d.is_empty())
@@ -1689,6 +1799,17 @@ mod tests {
             .iter()
             .find(|run| run.agent_id.as_deref() == Some(agent_id))
             .map(|run| run.status)
+    }
+
+    #[test]
+    fn only_the_window_mode_opens_panels_on_a_new_round() {
+        assert!(!round_opens_panels(None), "padrão é a doca");
+        assert!(!round_opens_panels(Some("dock")));
+        assert!(
+            !round_opens_panels(Some("lixo")),
+            "desconhecido cai no padrão"
+        );
+        assert!(round_opens_panels(Some("window")));
     }
 
     #[test]
@@ -1935,6 +2056,45 @@ mod tests {
             Some("Listar arquivos .ts")
         );
         assert_eq!(meta_description(&dir.path().join("agent-zzz.jsonl")), None);
+    }
+
+    /// `parentAgentId` só existe no meta de quem foi aberto por outro
+    /// subagente; valor que não é um id (ou é o próprio) não vale.
+    #[test]
+    fn meta_parent_is_read_only_from_a_grandchild_meta() {
+        const CHILD: &str = "a1111111111111111";
+        const GRANDCHILD: &str = "a2222222222222222";
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("main.jsonl");
+        let sidecar = sidecar_dir(&parent);
+        fs::create_dir_all(&sidecar).unwrap();
+        let meta =
+            |id: &str, body: String| write(&sidecar.join(format!("agent-{id}.meta.json")), &body);
+        meta(
+            CHILD,
+            r#"{"agentType":"general-purpose","toolUseId":"toolu_a","spawnDepth":1}"#.into(),
+        );
+        meta(
+            GRANDCHILD,
+            format!(
+                r#"{{"agentType":"general-purpose","parentAgentId":"{CHILD}","spawnDepth":2}}"#
+            ),
+        );
+        assert_eq!(meta_parent_agent_id(&parent, CHILD), None);
+        assert_eq!(
+            meta_parent_agent_id(&parent, GRANDCHILD).as_deref(),
+            Some(CHILD)
+        );
+        meta(
+            GRANDCHILD,
+            format!(r#"{{"agentType":"general-purpose","parentAgentId":"{GRANDCHILD}"}}"#),
+        );
+        assert_eq!(meta_parent_agent_id(&parent, GRANDCHILD), None);
+        meta(
+            GRANDCHILD,
+            r#"{"agentType":"general-purpose","parentAgentId":"../x"}"#.into(),
+        );
+        assert_eq!(meta_parent_agent_id(&parent, GRANDCHILD), None);
     }
 
     #[test]

@@ -822,7 +822,6 @@ fn with_hooks_of(
 mod tests {
     use super::*;
     use crate::remote::install::tests::{chmod, mode, Faults, Host, LocalFs};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
@@ -1302,10 +1301,7 @@ mod tests {
         let real = root.path().join("real");
         std::fs::create_dir_all(&own).unwrap();
         std::fs::create_dir_all(&real).unwrap();
-        let exe = |p: &Path, body: &str| {
-            std::fs::write(p, body).unwrap();
-            chmod(p, 0o700);
-        };
+        let exe = |p: &Path, body: &str| crate::test_exec::write_exec(p, 0o700, body);
         for (name, body) in agent.files() {
             exe(&own.join(name), body);
             exe(
@@ -1377,10 +1373,7 @@ mod tests {
         for dir in [&a, &b, &real] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let exe = |p: &Path, body: &str| {
-            std::fs::write(p, body).unwrap();
-            chmod(p, 0o700);
-        };
+        let exe = |p: &Path, body: &str| crate::test_exec::write_exec(p, 0o700, body);
         for (name, body) in HookSet::agent().files() {
             exe(&a.join(name), body);
             exe(&b.join(name), body);
@@ -1973,12 +1966,7 @@ mod tests {
         // O hook do usuário (em `.git/hooks`) roda com a mesma entrada, e o
         // código dele vale.
         let user = work.join(".git/hooks/pre-push");
-        std::fs::write(
-            &user,
-            "#!/bin/sh\ncat > \"$WORK/.entrada\"\necho \"$1\" > \"$WORK/.args\"\nexit \"${SAIDA:-0}\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&user, 0o755, "#!/bin/sh\ncat > \"$WORK/.entrada\"\necho \"$1\" > \"$WORK/.args\"\nexit \"${SAIDA:-0}\"\n",);
         ok(git(&work, "git push -q origin feat", true));
         let input = std::fs::read_to_string(work.join(".entrada")).unwrap();
         assert!(input.contains("refs/heads/feat"), "{input}");

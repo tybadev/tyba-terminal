@@ -14,6 +14,7 @@ import type {
   PrListItem,
   PrPage,
   RemoteHostDaemon,
+  RoundBrief,
   RunLog,
   Session,
   SubagentRun,
@@ -363,6 +364,49 @@ export const DECORATIONS: FileDecoration[] = [
  * cenário apaga (aba com alteração não salva, como no quadro). Sem quebra de
  * linha no fim: o quadro termina na 55.
  */
+/** Um `.md` com diagramas, para o preview de Markdown (`files-markdown`). */
+export const MARKDOWN_SRC = [
+  "# Request flow",
+  "",
+  "How a request moves through `tyba-service`.",
+  "",
+  "```mermaid",
+  "flowchart TD",
+  "  A[Client request] --> B{Cached?}",
+  "  B -- yes --> C[Return cached response]",
+  "  B -- no --> D[Call the service]",
+  "  D --> E[(Database)]",
+  "  E --> F[Store in cache]",
+  "  F --> C",
+  "```",
+  "",
+  "## Handshake",
+  "",
+  "```mermaid",
+  "sequenceDiagram",
+  "  participant Client",
+  "  participant Gateway",
+  "  participant Service",
+  "  Client->>Gateway: GET /health",
+  "  Gateway->>Service: forward",
+  "  Service-->>Gateway: 200 OK",
+  "  Gateway-->>Client: 200 OK",
+  "  Note over Gateway,Service: retried once on 503",
+  "```",
+  "",
+  "Any other block stays as code:",
+  "",
+  "```ts",
+  "export const retries = 1;",
+  "```",
+  "",
+  "```mermaid",
+  "flowchart TD",
+  "  A --> --> B",
+  "```",
+  "",
+].join("\n");
+
 export const TURN_PANEL_SRC = `import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -527,6 +571,22 @@ const sub = (id: string, description: string, tool: string, detail: string, secs
   recent_activity: [],
 });
 
+/** A rodada da doca (quadro SubagenteNoPane22): um com teste falhando, dois
+ *  no mesmo arquivo, um parado e um concluído. */
+export const DOCK_ROUND: SubagentRun[] = [
+  { ...sub("sa-fix", "Fix discount order", "Bash", "bun test billing", 192), activity_at_ms: NOW - 4000 },
+  { ...sub("sa-tests", "Update invoice tests", "Read", "src/billing/invoice.ts", 125), activity_at_ms: NOW - 2000 },
+  { ...sub("sa-find", "Find tax call sites", "Bash", "rg -n tax --type ts ../", 230), agent_type: "Explore", activity_at_ms: NOW - 160_000 },
+  {
+    ...sub("sa-sec", "Security review of PR 42", "Grep", "console.log", 98),
+    status: "done",
+    ended_at_ms: NOW - 30_000,
+    summary: "Two findings: discount.ts:14 accepts a negative rate; invoice.ts:52 logs the customer's tax id.",
+    activity_tool: null,
+    activity_detail: null,
+  },
+];
+
 export const SUBAGENTS: Record<string, SubagentRun[]> = {
   [ID.claudeApi]: [
     sub("sa-sleep", "Run sleep 2", "Bash", 'sleep 2 && echo "sleep 2 concluído"', 6),
@@ -535,6 +595,133 @@ export const SUBAGENTS: Record<string, SubagentRun[]> = {
   ],
   [ID.tyba]: [{ ...sub("sa-explore", "achar o TurnPanel", "Grep", "TurnPanel", 40), agent_type: "Explore" }],
 };
+
+/** Transcripts sintéticos da rodada da doca, por subagente (escritos à mão). */
+const diff = (added: number, removed: number, lines: string[]) => ({ lines, total: lines.length, added, removed });
+export const SUBAGENT_TRANSCRIPTS: Record<string, unknown[]> = {
+  "sa-fix": [
+    { seq: 1, kind: "user_text", text: "Fix the discount order in billing: apply the discount before tax, keep the invoice totals." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "f1", text: "src/billing/discount.ts", detail: "src/billing/discount.ts" },
+    { seq: 3, kind: "tool_result", tool_use_id: "f1", text: "120 lines", output_lines: ["export function applyDiscount(total: Money, rule: Rule) {"], output_total: 120 },
+    { seq: 4, kind: "tool_use", tool_name: "Edit", tool_use_id: "f2", text: "src/billing/discount.ts", detail: "src/billing/discount.ts",
+      diff: diff(12, 4, ["-  const base = total.gross;", "+  const base = total.net;", "+  if (rule.rate < 0) throw new RangeError(\"rate\");"]) },
+    { seq: 5, kind: "tool_result", tool_use_id: "f2", text: "ok" },
+    { seq: 6, kind: "tool_use", tool_name: "Edit", tool_use_id: "f3", text: "src/billing/billing.service.ts", detail: "src/billing/billing.service.ts",
+      diff: diff(6, 2, ["-    const taxed = applyTax(total);", "-    return applyDiscount(taxed, rule);", "+    const discounted = applyDiscount(total, rule);", "+    return applyTax(discounted);"]) },
+    { seq: 7, kind: "tool_result", tool_use_id: "f3", text: "ok" },
+    { seq: 8, kind: "tool_use", tool_name: "Bash", tool_use_id: "f4", text: "bun test billing", detail: "bun test billing", runs_tests: true },
+    { seq: 9, kind: "tool_result", tool_use_id: "f4", text: "11 pass, 1 fail", is_error: true,
+      output_lines: ["✗ invoice > applies discount before tax", "  expected 90.00, received 99.00", "11 pass", "1 fail"], output_total: 40,
+      tests: { runner: "bun", total: 12, passed: 11, failed: 1, duration: "1.8s", groups_total: 3,
+        groups: [{ name: "src/billing/invoice.test.ts", passed: 3, total: 4, failed: 1, failures: [{ name: "applies discount before tax", error: "expected 90.00, received 99.00" }] }] } },
+    { seq: 10, kind: "assistant_text", text: "One invoice test still expects the old order. Checking whether the test or the code is wrong." },
+    { seq: 11, kind: "tool_use", tool_name: "Read", tool_use_id: "f5", text: "src/billing/invoice.test.ts", detail: "src/billing/invoice.test.ts" },
+    { seq: 12, kind: "tool_result", tool_use_id: "f5", text: "88 lines", output_total: 88 },
+    { seq: 13, kind: "tool_use", tool_name: "Bash", tool_use_id: "f6", text: "bun test billing", detail: "bun test billing", runs_tests: true },
+  ],
+  "sa-tests": [
+    { seq: 1, kind: "user_text", text: "Update the invoice tests for the new discount order." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "u1", text: "src/billing/invoice.test.ts", detail: "src/billing/invoice.test.ts" },
+    { seq: 3, kind: "tool_result", tool_use_id: "u1", text: "88 lines", output_total: 88 },
+    { seq: 4, kind: "tool_use", tool_name: "Edit", tool_use_id: "u2", text: "src/billing/invoice.test.ts", detail: "src/billing/invoice.test.ts",
+      diff: diff(28, 3, ["+  it(\"applies discount before tax\", () => {", "+    expect(total(order)).toEqual(money(90));", "+  });"]) },
+    { seq: 5, kind: "tool_result", tool_use_id: "u2", text: "ok" },
+    { seq: 6, kind: "tool_use", tool_name: "Edit", tool_use_id: "u3", text: "src/billing/billing.service.ts", detail: "src/billing/billing.service.ts",
+      diff: diff(2, 1, ["-export function total(order: Order) {", "+export function total(order: Order): Money {"]) },
+    { seq: 7, kind: "tool_result", tool_use_id: "u3", text: "ok" },
+    { seq: 8, kind: "tool_use", tool_name: "Bash", tool_use_id: "u4", text: "bun test invoice", detail: "bun test invoice", runs_tests: true },
+    { seq: 9, kind: "tool_result", tool_use_id: "u4", text: "4 pass", output_lines: ["4 pass", "0 fail"], output_total: 6,
+      tests: { runner: "bun", total: 4, passed: 4, failed: 0, duration: "0.6s", groups_total: 1, groups: [{ name: "src/billing/invoice.test.ts", passed: 4, total: 4, failed: 0, failures: [] }] } },
+  ],
+  "sa-find": [
+    { seq: 1, kind: "user_text", text: "Find every place that calls applyTax or computes tax by hand." },
+    { seq: 2, kind: "tool_use", tool_name: "Grep", tool_use_id: "g1", text: "applyTax", detail: "applyTax" },
+    { seq: 3, kind: "tool_result", tool_use_id: "g1", text: "4 matches", output_lines: ["src/billing/billing.service.ts:41", "src/billing/invoice.ts:18", "src/billing/tax.ts:7", "src/billing/tax.test.ts:12"], output_total: 4 },
+    { seq: 4, kind: "tool_use", tool_name: "Grep", tool_use_id: "g2", text: "\\* 0\\.(1|2)", detail: "\\* 0\\.(1|2)" },
+    { seq: 5, kind: "tool_result", tool_use_id: "g2", text: "0 matches", output_total: 0 },
+    { seq: 6, kind: "tool_use", tool_name: "Bash", tool_use_id: "g3", text: "rg -n tax --type ts ../", detail: "rg -n tax --type ts ../" },
+  ],
+  "sa-sec": [
+    { seq: 1, kind: "user_text", text: "Security review of PR 42: read-only, report findings with file:line." },
+    { seq: 2, kind: "tool_use", tool_name: "Bash", tool_use_id: "s1", text: "git diff main...fix/discount-order --stat", detail: "git diff main...fix/discount-order --stat" },
+    { seq: 3, kind: "tool_result", tool_use_id: "s1", text: "3 files changed", output_lines: [" src/billing/discount.ts | 18 +++++---", " src/billing/billing.service.ts | 8 ++--", " src/billing/invoice.test.ts | 41 ++++++++++"], output_total: 3 },
+    { seq: 4, kind: "tool_use", tool_name: "Read", tool_use_id: "s2", text: "src/billing/discount.ts", detail: "src/billing/discount.ts" },
+    { seq: 5, kind: "tool_result", tool_use_id: "s2", text: "120 lines", output_total: 120 },
+    { seq: 6, kind: "tool_use", tool_name: "Read", tool_use_id: "s3", text: "src/billing/invoice.ts", detail: "src/billing/invoice.ts" },
+    { seq: 7, kind: "tool_result", tool_use_id: "s3", text: "64 lines", output_total: 64 },
+    { seq: 8, kind: "tool_use", tool_name: "Grep", tool_use_id: "s4", text: "console.log", detail: "console.log" },
+    { seq: 9, kind: "tool_result", tool_use_id: "s4", text: "1 match", output_lines: ["src/billing/invoice.ts:52"], output_total: 1 },
+    { seq: 10, kind: "assistant_text", text: "Two findings. 1) discount.ts:14 accepts a negative rate, so a discount can raise the price. 2) invoice.ts:52 logs the customer's tax id in plain text. Nothing else blocks the PR." },
+  ],
+};
+
+/** A ficha que o core montaria desses transcripts (`subagent_round_brief`),
+ *  escrita à mão na forma do core. */
+const touch = (path: string, added: number, removed: number) => ({ path, display: path, added, removed });
+export const DOCK_ROUND_BRIEF: RoundBrief = {
+  round: 1,
+  at_ms: NOW,
+  briefs: [
+    {
+      agent_id: "sa-fix",
+      files: [touch("src/billing/discount.ts", 12, 4), touch("src/billing/billing.service.ts", 6, 2)],
+      added: 18,
+      removed: 6,
+      tests: {
+        runner: "bun", total: 12, passed: 11, failed: 1, duration: "1.8s", groups_total: 3,
+        groups: [{ name: "src/billing/invoice.test.ts", passed: 3, total: 4, failed: 1, failures: [{ name: "applies discount before tax", error: "expected 90.00, received 99.00" }] }],
+      },
+      errors: 1,
+      steps: ["read", "edit", "edit", "fail", "read", "now"],
+      last_text: "One invoice test still expects the old order. Checking whether the test or the code is wrong.",
+      last_activity_ms: NOW - 4000,
+      stuck_ms: null,
+      overlaps: [{ path: "src/billing/billing.service.ts", display: "src/billing/billing.service.ts", with_agent_id: "sa-tests", with_description: "Update invoice tests" }],
+    },
+    {
+      agent_id: "sa-tests",
+      files: [touch("src/billing/invoice.test.ts", 28, 3), touch("src/billing/billing.service.ts", 2, 1)],
+      added: 30,
+      removed: 4,
+      tests: { runner: "bun", total: 4, passed: 4, failed: 0, duration: "0.6s", groups_total: 1, groups: [{ name: "src/billing/invoice.test.ts", passed: 4, total: 4, failed: 0, failures: [] }] },
+      errors: 0,
+      steps: ["read", "edit", "edit", "run"],
+      last_text: null,
+      last_activity_ms: NOW - 2000,
+      stuck_ms: null,
+      overlaps: [{ path: "src/billing/billing.service.ts", display: "src/billing/billing.service.ts", with_agent_id: "sa-fix", with_description: "Fix discount order" }],
+    },
+    {
+      agent_id: "sa-find",
+      files: [],
+      added: 0,
+      removed: 0,
+      tests: null,
+      errors: 0,
+      steps: ["search", "search", "now"],
+      last_text: null,
+      last_activity_ms: NOW - 160_000,
+      stuck_ms: 160_000,
+      overlaps: [],
+    },
+    {
+      agent_id: "sa-sec",
+      files: [],
+      added: 0,
+      removed: 0,
+      tests: null,
+      errors: 0,
+      steps: ["run", "read", "read", "search"],
+      last_text: "Two findings. 1) discount.ts:14 accepts a negative rate, so a discount can raise the price. 2) invoice.ts:52 logs the customer's tax id in plain text. Nothing else blocks the PR.",
+      last_activity_ms: NOW - 30_000,
+      stuck_ms: null,
+      overlaps: [],
+    },
+  ],
+};
+
+/** O subagente em foco por sessão (o `focused` do core), semeado pela tela. */
+export const SUBAGENT_FOCUS: Record<string, string> = {};
 
 export const HANDOFF_TARGETS: HandoffTarget[] = [
   { agent: "codex", label: "Codex", available: true, reason: null },

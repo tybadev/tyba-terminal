@@ -286,8 +286,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
 /// um `tyba-ptyd` falso que só ecoa o que recebe e um socket qualquer.
 fn fake_agent(base: &Path) -> LocalAgent {
     let bin = base.join("tyba-ptyd");
-    std::fs::write(&bin, "#!/bin/sh\necho \"PTYD $*\"\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_exec::write_exec(&bin, 0o700, "#!/bin/sh\necho \"PTYD $*\"\n");
     LocalAgent {
         bin,
         wrapper_dir: ensure_agent_dir(base).unwrap(),
@@ -714,6 +713,41 @@ fn unpaired_or_revoked_peer_is_refused_without_side_effects() {
         after_revoke,
         "nada gravado depois da revogação"
     );
+}
+
+/// Mão única: o aparelho que este pediu (este acessa, `Outgoing`) não
+/// entra pelo portão daqui; o que este deixou (`Incoming`) entra.
+#[test]
+fn an_outgoing_only_pairing_is_refused_at_the_gate() {
+    use super::super::pairing::Access;
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let verified = check_peer(&me(), &whois(PEER_NODE, OWNER)).unwrap();
+    let k = r.peer_key.public();
+    r.pairings.revoke(&k).unwrap();
+    r.pairings
+        .pair_labeled(&k, &verified, None, Access::Outgoing)
+        .unwrap();
+    let before = file_bytes(&r);
+    let (p, h) = dial_as(&r, &r.peer_key, whois(PEER_NODE, OWNER)).unwrap();
+    assert!(p.is_none(), "o handshake não fecha");
+    assert_eq!(join(h), End::Handshake(noise::Error::Unauthorized));
+    assert_eq!(
+        d.dials.load(Ordering::SeqCst),
+        0,
+        "o daemon nunca foi aberto"
+    );
+    assert_eq!(r.pairings.live_count(&k), 0);
+    assert_eq!(file_bytes(&r), before, "recusa não grava nada");
+
+    // Só quem deixou: entra.
+    r.pairings.revoke(&k).unwrap();
+    r.pairings
+        .pair_labeled(&k, &verified, None, Access::Incoming)
+        .unwrap();
+    let (mut p, _h) = dial(&r);
+    p.hello();
+    assert_eq!(r.pairings.live_count(&k), 1);
 }
 
 #[test]

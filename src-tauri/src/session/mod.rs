@@ -4673,12 +4673,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("tyba-shim-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");
         let stub = dir.join("claude");
-        std::fs::write(&stub, "#!/bin/sh\necho STUB-RODOU \"$@\"\n").expect("stub");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+        crate::test_exec::write_exec(&stub, 0o755, "#!/bin/sh\necho STUB-RODOU \"$@\"\n");
         let rc = dir.join("rc.sh");
         std::fs::write(&rc, TYBA_BASH_RC).expect("rc");
         let log = dir.join("shim.log");
@@ -4761,12 +4756,7 @@ command claude beta
         for (shell, rc_body) in [("bash", TYBA_BASH_RC), ("zsh", TYBA_ZSH_RC)] {
             let dir = tempfile::tempdir().expect("dir");
             let stub = dir.path().join("claude");
-            std::fs::write(&stub, "#!/bin/sh\necho STUB-RODOU \"$@\"\n").expect("stub");
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-                    .expect("chmod");
-            }
+            crate::test_exec::write_exec(&stub, 0o755, "#!/bin/sh\necho STUB-RODOU \"$@\"\n");
             let rc = dir.path().join("rc.sh");
             std::fs::write(&rc, format!("{rc_body}\necho FIM-DO-RC\n")).expect("rc");
             let log = dir.path().join("shim.log");
@@ -4935,25 +4925,22 @@ command claude beta
     /// o primeiro salto.
     #[cfg(unix)]
     fn write_shim_v2_stubs() -> (tempfile::TempDir, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("dir de stubs");
 
         let claude = dir.path().join("claude");
-        std::fs::write(&claude, "#!/bin/sh\necho STUB-RODOU \"$@\"\n").unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&claude, 0o755, "#!/bin/sh\necho STUB-RODOU \"$@\"\n");
 
         let tyba = dir.path().join("tyba");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &tyba,
+            0o755,
             "#!/bin/sh\n\
              [ \"$1\" = \"_jail\" ] || exit 1\n\
              echo \"TYBA-BIN-CALLED $*\" >> \"$TYBA_BIN_LOG\"\n\
              shift\n\
              [ \"$1\" = \"--\" ] && shift\n\
              exec \"${0%/*}/claude\" \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&tyba, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let bin_path = dir.path().to_path_buf();
         (dir, bin_path)
@@ -4964,37 +4951,32 @@ command claude beta
     /// dele ser o status que a shell vê).
     #[cfg(unix)]
     fn make_stub_claude_exit_with(bin_path: &Path, code: i32) {
-        use std::os::unix::fs::PermissionsExt;
         let claude = bin_path.join("claude");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &claude,
+            0o755,
             format!("#!/bin/sh\necho STUB-RODOU \"$@\"\nexit {code}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     /// Stubs do shim do codex: `codex` de verdade e um `tyba` que só aceita
     /// `_codex`, registra a chamada e passa para o stub.
     #[cfg(unix)]
     fn write_codex_shim_stubs() -> (tempfile::TempDir, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("dir de stubs");
         let codex = dir.path().join("codex");
-        std::fs::write(&codex, "#!/bin/sh\necho STUB-CODEX \"$@\"\n").unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&codex, 0o755, "#!/bin/sh\necho STUB-CODEX \"$@\"\n");
         let tyba = dir.path().join("tyba");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &tyba,
+            0o755,
             "#!/bin/sh\n\
              [ \"$1\" = \"_codex\" ] || exit 1\n\
              echo \"TYBA-BIN-CALLED $*\" >> \"$TYBA_BIN_LOG\"\n\
              shift\n\
              [ \"$1\" = \"--\" ] && shift\n\
              exec \"${0%/*}/codex\" \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&tyba, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let bin = dir.path().to_path_buf();
         (dir, bin)
     }
@@ -5053,13 +5035,11 @@ command claude beta
     #[test]
     #[cfg(unix)]
     fn codex_wrapper_routes_to_tyba_or_the_real_binary() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, bin) = write_codex_shim_stubs();
         let wrapper_dir = dir.path().join("wrapper");
         std::fs::create_dir_all(&wrapper_dir).unwrap();
         let wrapper = wrapper_dir.join("codex");
-        std::fs::write(&wrapper, TYBA_CODEX_WRAPPER).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&wrapper, 0o755, TYBA_CODEX_WRAPPER);
         let log = dir.path().join("tyba-bin.log");
         let path = format!("{}:{}:/usr/bin:/bin", wrapper_dir.display(), bin.display());
         let run = |with_tyba: bool| {
@@ -5435,7 +5415,6 @@ claude mcp list
     #[test]
     #[cfg(unix)]
     fn codex_goes_through_the_core_only_in_an_orbit_terminal() {
-        use std::os::unix::fs::PermissionsExt;
         for (shell, rc_body) in [("bash", TYBA_BASH_RC), ("zsh", TYBA_ZSH_RC)] {
             if std::process::Command::new(shell)
                 .arg("--version")
@@ -5446,20 +5425,18 @@ claude mcp list
             }
             let dir = tempfile::tempdir().unwrap();
             let codex = dir.path().join("codex");
-            std::fs::write(&codex, "#!/bin/sh\necho CODEX-RODOU \"$@\"\n").unwrap();
-            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_exec(&codex, 0o755, "#!/bin/sh\necho CODEX-RODOU \"$@\"\n");
             let tyba = dir.path().join("tyba");
-            std::fs::write(
+            crate::test_exec::write_exec(
                 &tyba,
+                0o755,
                 "#!/bin/sh\n\
                  case \"$1\" in _jail-codex|_codex) ;; *) exit 1 ;; esac\n\
                  echo \"TYBA-BIN-CALLED $*\" >> \"$TYBA_BIN_LOG\"\n\
                  shift\n\
                  [ \"$1\" = \"--\" ] && shift\n\
                  exec \"${0%/*}/codex\" \"$@\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&tyba, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let rc = dir.path().join("rc.sh");
             std::fs::write(&rc, rc_body).unwrap();
             let bin_log = dir.path().join("tyba-bin.log");
@@ -5514,13 +5491,11 @@ claude mcp list
     #[test]
     #[cfg(unix)]
     fn the_rc_puts_the_wrapper_first_so_command_claude_is_caught() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, bin_path) = write_shim_v2_stubs();
         let wrapper_dir = dir.path().join("wrapper");
         std::fs::create_dir(&wrapper_dir).unwrap();
         let wrapper = wrapper_dir.join("claude");
-        std::fs::write(&wrapper, TYBA_CLAUDE_WRAPPER).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_exec::write_exec(&wrapper, 0o700, TYBA_CLAUDE_WRAPPER);
         let rc = dir.path().join("rc.sh");
         std::fs::write(&rc, TYBA_BASH_RC).unwrap();
         let tyba_bin = bin_path.join("tyba");
@@ -5723,13 +5698,11 @@ sh -c 'claude via-script'
     #[test]
     #[cfg(unix)]
     fn the_wrapper_never_recurses_into_itself() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, bin_path) = write_shim_v2_stubs();
         let wrapper_dir = dir.path().join("wrapper");
         std::fs::create_dir(&wrapper_dir).unwrap();
         let wrapper = wrapper_dir.join("claude");
-        std::fs::write(&wrapper, TYBA_CLAUDE_WRAPPER).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_exec::write_exec(&wrapper, 0o700, TYBA_CLAUDE_WRAPPER);
         let wrapper_s = wrapper.to_str().unwrap();
         let wrapper_dir_s = wrapper_dir.to_str().unwrap();
         let real = bin_path.join("claude");
@@ -5770,13 +5743,11 @@ sh -c 'claude via-script'
     #[test]
     #[cfg(unix)]
     fn the_wrapper_hands_every_call_to_tyba_jail() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, bin_path) = write_shim_v2_stubs();
         let wrapper_dir = dir.path().join("wrapper");
         std::fs::create_dir(&wrapper_dir).unwrap();
         let wrapper = wrapper_dir.join("claude");
-        std::fs::write(&wrapper, TYBA_CLAUDE_WRAPPER).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_exec::write_exec(&wrapper, 0o700, TYBA_CLAUDE_WRAPPER);
         let bin_log = dir.path().join("tyba-bin.log");
         let path = format!("{}:/usr/bin:/bin", bin_path.display());
         let (code, out) = run_wrapper(

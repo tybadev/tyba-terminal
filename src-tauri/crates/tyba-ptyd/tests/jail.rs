@@ -4,7 +4,6 @@
 //! TYBA cujo `claude` seria o shim: o `_jail` tem de pulá-las.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,10 +17,24 @@ for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n";
 /// Um shim de pasta de agente que, se rodasse, denunciaria.
 const TRAP: &str = "#!/bin/sh\necho SHIM-DO-AGENTE\nexit 99\n";
 
+/// Grava o executável falso por um `sh` filho, nunca por este processo: com
+/// `std::fs::write`, o `fork` de outro teste em paralelo herdava o fd de
+/// escrita até o `exec` dele, e o `exec` do script falhava com `ETXTBSY`
+/// ("Text file busy"). O corpo vai como argumento, não por pipe (ver
+/// `test_exec` no crate do app).
 fn exe(path: &Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success(), "executável {}", path.display());
 }
 
 struct World {
