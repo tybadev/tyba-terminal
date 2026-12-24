@@ -326,6 +326,9 @@ const resources = {
       windowMoveFailed: "Não deu para mover a sessão",
       windowRenameFailed: "Não deu para renomear a janela",
       windowCloseFailed: "Não deu para fechar a janela",
+      windowCloseRunningTitle: "Fechar a janela com agente em execução?",
+      windowCloseRunningDetail: "“{{title}}” está trabalhando nesta janela.",
+      windowCloseRunningConfirm: "Fechar janela",
       windowCloseTitle: "Fechar a {{name}}?",
       windowCloseBody_one:
         "1 sessão ainda está viva nesta janela. Escolha o que acontece com ela — nada some sem você decidir.",
@@ -4340,6 +4343,9 @@ const resources = {
       windowMoveFailed: "Could not move the session",
       windowRenameFailed: "Could not rename the window",
       windowCloseFailed: "Could not close the window",
+      windowCloseRunningTitle: "Close the window with an agent running?",
+      windowCloseRunningDetail: "“{{title}}” is working in this window.",
+      windowCloseRunningConfirm: "Close window",
       windowCloseTitle: "Close {{name}}?",
       windowCloseBody_one:
         "1 session is still alive in this window. Choose what happens to it — nothing goes away without your say.",

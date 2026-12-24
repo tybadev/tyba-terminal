@@ -94,8 +94,10 @@ import { errorCode, translateError } from "./lib/errors";
 import { agentBinaryName } from "./lib/shellAgentNotice";
 import { resumeCandidates, showAgentResumeInvite } from "./lib/agentResume";
 import {
+  isRunningAgent,
   paneRunningAgent,
   tabRunningAgent,
+  windowCloseConfirms,
   workspaceRunningAgent,
 } from "./lib/closeGuard";
 import { dismissToast, pushToast, toastError } from "./lib/toast";
@@ -334,6 +336,7 @@ import {
   renameWindow,
   moveWorkspaceToWindow,
   closeWindow,
+  closeWindowPlan,
   type WindowsView,
   type WindowClosePlan,
   applyLaunchConfig,
@@ -5484,6 +5487,41 @@ export default function App() {
     [t],
   );
 
+  // ⌘W sem nada para fechar, ou com o Orbit na frente (a grade fica
+  // escondida embaixo), fecha a janela. O pedido passa pelo core como o X:
+  // é ele quem pergunta "Mover / Encerrar" ou esconde a `main`. O agente de
+  // um nó do Orbit não está no layout: o core não sabe dele, a pergunta é
+  // daqui.
+  const closeThisWindow = useCallback(async (orbit = false) => {
+    const win = getCurrentWindow();
+    const node = orbit
+      ? (sessions.find(
+          (s) => isRunningAgent(s) && !findSessionLocation(layout.workspaces, s.id),
+        ) ?? null)
+      : null;
+    const running =
+      node ??
+      ownWorkspaces
+        .map((w) => workspaceRunningAgent(w, sessionById))
+        .find((s) => s !== null) ??
+      null;
+    if (running) {
+      const plan = node ? null : await closeWindowPlan(win.label).catch(() => null);
+      if (
+        windowCloseConfirms(running, plan, windowView?.separate ?? false) &&
+        !(await requestConfirm({
+          title: t("windowCloseRunningTitle"),
+          detail: t("windowCloseRunningDetail", { title: running.title }),
+          confirmLabel: t("windowCloseRunningConfirm"),
+          destructive: true,
+        }))
+      ) {
+        return;
+      }
+    }
+    await win.close().catch((error) => toastError(t("windowCloseFailed"), error));
+  }, [t, sessions, layout.workspaces, ownWorkspaces, sessionById, windowView?.separate]);
+
   const closeActivePane = useCallback(async () => {
     // Tela cheia aberta: o pane fica escondido por baixo e não é o alvo.
     const screen = screenOf(sideView);
@@ -5497,7 +5535,10 @@ export default function App() {
       }
       return;
     }
-    if (!activeTab) return;
+    if (!activeTab) {
+      await closeThisWindow();
+      return;
+    }
     if (!activeTab.active_pane && !(await confirmCloseDirtyEditors(activeTab))) return;
     if (activeTab.active_pane) {
       const running = activeTab.root
@@ -5537,6 +5578,7 @@ export default function App() {
     confirmCloseRemote,
     refreshSessions,
     closePaneAnimated,
+    closeThisWindow,
   ]);
 
   const closeTabAndRefresh = useCallback(
@@ -5989,7 +6031,12 @@ export default function App() {
       } else if (action === "newTab") {
         void newTab();
       } else if (action === "closePane") {
-        void closeActivePane();
+        if (!orbitOpenRef.current) {
+          void closeActivePane();
+        } else if (!guardDesignExit(() => void closeThisWindow(true))) {
+          // Marcas no Design Mode: o guarda pergunta antes, como ao sair do Orbit.
+          void closeThisWindow(true);
+        }
       } else if (action === "openFolder") {
         void openProjectFolder();
       } else if (action === "toggleOrbit") {
@@ -6074,6 +6121,7 @@ export default function App() {
       toggleSidebar,
       newTab,
       closeActivePane,
+      closeThisWindow,
       openProjectFolder,
       newWindow,
       cycleWorkspace,
