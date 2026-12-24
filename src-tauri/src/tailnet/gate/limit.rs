@@ -421,6 +421,14 @@ impl Sessions {
         changed
     }
 
+    /// A sessão `id` foi aberta pelo portão para `device` (e já abriu)?
+    /// Sessão da grade, de outro aparelho ou ainda abrindo: não.
+    pub fn opened_by(&self, id: Uuid, device: &PublicKey) -> bool {
+        self.lock()
+            .get(&id)
+            .is_some_and(|(k, p)| k == device && *p == Phase::Open)
+    }
+
     /// As sessões abertas e o aparelho de cada uma (para a T7).
     pub fn open(&self) -> Vec<(Uuid, PublicKey)> {
         self.lock()

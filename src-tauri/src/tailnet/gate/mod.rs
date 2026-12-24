@@ -40,7 +40,11 @@
 //! `tyba` digitado ali pergunta ao TYBA do aparelho que mostra a sessão. O
 //! `RelayAsk` do daemon chega pela conexão da ponte que se ligou com
 //! `relay` e só sai para o par se o [`filter`] deixar (id do `Known`) e se
-//! couber no teto do aparelho ([`limit::RelayRids`]); o `rid` fica preso
+//! couber no teto do aparelho ([`limit::RelayRids`]). Só responde à CLI
+//! remota de uma sessão o aparelho que a ABRIU pelo portão
+//! ([`Gate::relay_attach`]): o `Known` é do portão inteiro, e sem isso outro
+//! aparelho pareado se ligaria por último com `relay` e passaria a receber
+//! (e responder) os pedidos de uma sessão alheia. O `rid` fica preso
 //! ao aparelho e à ponte, e só o `RelayReply` deles, uma vez, vai ao
 //! daemon. Nada disto é logado (o `argv` e o stdout são do usuário). O que
 //! o pedido pode fazer é decidido do outro lado, por quem responde
@@ -983,6 +987,7 @@ impl Gate {
         {
             let sent = match filter::request(frame, &self.known, &pending) {
                 Verdict::Forward(f) => {
+                    let f = self.relay_attach(f, &device);
                     match &f.header {
                         Request::Detach { id, .. } => self.detach(conn, Some(*id)),
                         // Digitar, redimensionar ou matar sem `Attach` também
@@ -1069,6 +1074,17 @@ impl Gate {
             self.sessions.cancel(id);
         }
         End::Dropped
+    }
+
+    /// O `Attach` como vai ao daemon: o `relay` só fica para o aparelho que
+    /// abriu a sessão pelo portão. Para qualquer outro (ou sessão da grade,
+    /// que não nasceu pelo portão), o `attach` segue, sem `relay`: ele vê a
+    /// sessão e digita nela, mas não responde ao `tyba` de lá.
+    fn relay_attach(&self, mut frame: Frame<Request>, device: &PublicKey) -> Frame<Request> {
+        if let Request::Attach { id, relay, .. } = &mut frame.header {
+            *relay = *relay && self.sessions.opened_by(*id, device);
+        }
+        frame
     }
 
     /// Um `Spawn` do portão se resolveu no daemon. Aberto sem a reserva (o

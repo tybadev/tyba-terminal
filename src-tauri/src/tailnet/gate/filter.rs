@@ -24,7 +24,8 @@
 //!   é o que amarra a resposta ao id).
 //! - CLI remota (v9 + relay): o `tyba` de uma sessão daqui pergunta ao
 //!   TYBA do aparelho que a mostra. O `Attach` leva o `relay` que o par
-//!   pediu (só em id do [`Known`]); o `RelayAsk` do daemon só sai para id
+//!   pediu (só em id do [`Known`], e o portão o tira de quem não abriu a
+//!   sessão); o `RelayAsk` do daemon só sai para id
 //!   do [`Known`], com `rid` e `argv` dentro dos tetos, e o portão ainda
 //!   prende o `rid` ao aparelho e à ponte que o receberam
 //!   ([`super::limit::RelayRids`]); o `RelayReply` do par vira
@@ -382,8 +383,9 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
             Request::Detach { seq, id, processed },
             body,
         ),
-        // O `relay` é o do par: ele diz se responde à CLI remota desta
-        // sessão (que ele já pode ver e em que já pode digitar).
+        // O `relay` é o que o par pediu; o portão ainda o tira de quem não
+        // abriu a sessão ([`super::Gate::relay_attach`]): o `Known` é do
+        // portão inteiro, não do aparelho.
         Request::Attach { seq, id, relay } => touch(
             seq,
             id,
