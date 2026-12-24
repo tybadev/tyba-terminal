@@ -124,10 +124,11 @@ jobs:
             echo "::error::$TAG publicado sem latest.json — rode scripts/sign-release.sh $TAG antes de publicar"
             exit 1
           fi
-          # Os instaladores que se atualizam sozinhos. URL do manifesto que
-          # aponte para outro asset não é baixada e o verificador recusa.
+          # Os instaladores que se atualizam sozinhos (.deb e .rpm, só com a
+          # flag experimental). URL do manifesto que aponte para outro asset
+          # não é baixada e o verificador recusa.
           gh release download "$TAG" -D "$dir" \
-            -p latest.json -p '*.AppImage' -p '*-setup.exe'
+            -p latest.json -p '*.AppImage' -p '*-setup.exe' -p '*.deb' -p '*.rpm'
 
           node scripts/update-manifest.mjs verify --tag "$TAG" --dir "$dir" \
             --pubkey "$k/update-key.pub" --assets "$RUNNER_TEMP/assets.txt"
