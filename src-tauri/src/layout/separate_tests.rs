@@ -418,3 +418,58 @@ fn the_cli_in_a_pane_acts_in_its_window_without_taking_the_turn() {
         .len();
     assert_eq!(tabs, 2);
 }
+
+/// Desfazer fechamento com a janela separada: o toast é da janela dona do
+/// pane (lida antes de fechar, porque o último pane leva a sessão junto), e
+/// o "Desfazer" dela recoloca ali, sem mexer na outra janela. Com o toast
+/// em todas, o clique na Janela 1 recolocava como aba na sessão dela.
+#[test]
+fn undoing_a_close_comes_back_in_the_window_that_owned_it() {
+    let mgr = booted(true);
+    let a = mgr.create_workspace("a", None, sid()).unwrap();
+    mgr.window_focused(FIRST_WINDOW).unwrap();
+    mgr.window_opened(SECOND);
+    mgr.window_focused(SECOND).unwrap();
+    let pane = sid();
+    let b = {
+        let _w = in_window(SECOND);
+        mgr.create_workspace("b", None, pane).unwrap()
+    };
+    assert_eq!(mgr.undo_window_of_session(pane).as_deref(), Some(SECOND));
+
+    let pane_id = mgr.pane_of_session(pane).unwrap();
+    let (_, hole) = {
+        let _w = in_window(SECOND);
+        mgr.park_pane(pane_id).unwrap()
+    };
+    assert!(mgr.state().workspaces.iter().all(|w| w.id != b));
+    assert_eq!(mgr.undo_window_of_session(pane), None);
+
+    {
+        let _w = in_window(SECOND);
+        mgr.put_back(hole).unwrap();
+    }
+    let back = mgr.workspace_of_session(pane).unwrap();
+    assert_eq!(mgr.window_of(back).as_deref(), Some(SECOND));
+    assert_eq!(shown(&mgr, SECOND), Some(back));
+    assert_eq!(shown(&mgr, FIRST_WINDOW), Some(a));
+    let first_tabs = mgr
+        .state()
+        .workspaces
+        .iter()
+        .find(|w| w.id == a)
+        .unwrap()
+        .tabs
+        .len();
+    assert_eq!(first_tabs, 1);
+}
+
+/// Sem a janela separada todas as janelas mostram todas as sessões: o
+/// toast segue indo a todas.
+#[test]
+fn with_the_flag_off_the_undo_toast_goes_to_every_window() {
+    let mgr = booted(false);
+    let pane = sid();
+    mgr.create_workspace("a", None, pane).unwrap();
+    assert_eq!(mgr.undo_window_of_session(pane), None);
+}

@@ -53,6 +53,11 @@ pub struct Notice {
     /// lugar: a tela solta a marca de "fechando" dele.
     pub pane: Option<Uuid>,
     pub hold_ms: u64,
+    /// A janela (item 21) dona do que fechou: o toast vai só a ela, e o
+    /// "Desfazer" sai de lá. `None`: a todas (janela separada desligada, ou
+    /// sem dono conhecido).
+    #[serde(skip)]
+    pub window: Option<String>,
 }
 
 /// O pane que o fechamento de pane tirou, pelo buraco.
@@ -205,6 +210,7 @@ pub fn park(
     what: What,
     sessions: Vec<SessionId>,
     hole: Hole,
+    window: Option<String>,
     now: Instant,
 ) -> Option<Uuid> {
     for (i, s) in sessions.iter().enumerate() {
@@ -223,6 +229,7 @@ pub fn park(
         what,
         pane,
         hold_ms: HOLD.as_millis() as u64,
+        window,
     }));
     Some(id)
 }
@@ -461,7 +468,7 @@ mod tests {
         let (sessions, hole) = take(&fake, pane);
         let now = Instant::now();
 
-        let id = park(&book, &fake, What::Pane, sessions, hole, now).unwrap();
+        let id = park(&book, &fake, What::Pane, sessions, hole, None, now).unwrap();
         assert_eq!(fake.log(), [format!("STOP {pty}")]);
         assert!(book.holds(pty));
         assert_eq!(*fake.remembered.borrow(), [pty]);
@@ -471,7 +478,8 @@ mod tests {
                 id,
                 what: What::Pane,
                 pane: Some(pane),
-                hold_ms: 60_000
+                hold_ms: 60_000,
+                window: None,
             })
         );
 
@@ -492,7 +500,16 @@ mod tests {
         let (book, fake) = (Book::default(), Fake::default());
         let (pane, pty) = two_panes(&fake);
         let (sessions, hole) = take(&fake, pane);
-        let id = park(&book, &fake, What::Pane, sessions, hole, Instant::now()).unwrap();
+        let id = park(
+            &book,
+            &fake,
+            What::Pane,
+            sessions,
+            hole,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
         {
             let mut l = fake.layout.borrow_mut();
             let left = l.sessions[0].tabs[0].active_pane.unwrap();
@@ -510,7 +527,7 @@ mod tests {
         let (pane, pty) = two_panes(&fake);
         let (sessions, hole) = take(&fake, pane);
         let now = Instant::now();
-        let id = park(&book, &fake, What::Pane, sessions, hole, now).unwrap();
+        let id = park(&book, &fake, What::Pane, sessions, hole, None, now).unwrap();
         fake.log();
 
         assert_eq!(expire(&book, &fake, now + HOLD - Duration::from_secs(1)), 0);
@@ -528,7 +545,16 @@ mod tests {
         let (book, fake) = (Book::default(), Fake::default());
         let (pane, pty) = two_panes(&fake);
         let (sessions, hole) = take(&fake, pane);
-        let id = park(&book, &fake, What::Pane, sessions, hole, Instant::now()).unwrap();
+        let id = park(
+            &book,
+            &fake,
+            What::Pane,
+            sessions,
+            hole,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
         fake.log();
 
         assert!(!exited(&book, &fake, Uuid::new_v4()), "outra sessão: nada");
@@ -547,7 +573,7 @@ mod tests {
             let (pane, pty) = two_panes(&fake);
             let (sessions, hole) = take(&fake, pane);
             let at = start + Duration::from_secs(10 * i);
-            let id = park(&book, &fake, What::Pane, sessions, hole, at).unwrap();
+            let id = park(&book, &fake, What::Pane, sessions, hole, None, at).unwrap();
             parked.push((id, pty));
         }
         assert_eq!(fake.remembered.borrow().len(), 3);
@@ -594,7 +620,15 @@ mod tests {
         fake.refuse_stop = Some(pty);
         let first = sessions[0];
         assert_eq!(
-            park(&book, &fake, What::Tab, sessions, hole, Instant::now()),
+            park(
+                &book,
+                &fake,
+                What::Tab,
+                sessions,
+                hole,
+                None,
+                Instant::now()
+            ),
             None
         );
         assert_eq!(
@@ -618,7 +652,7 @@ mod tests {
         let (pane, pty) = two_panes(&fake);
         let (sessions, hole) = take(&fake, pane);
         let now = Instant::now();
-        park(&book, &fake, What::Pane, sessions, hole, now).unwrap();
+        park(&book, &fake, What::Pane, sessions, hole, None, now).unwrap();
         fake.log();
         fake.panic_dispose = true;
         let hook = std::panic::take_hook();
@@ -638,7 +672,16 @@ mod tests {
         let (book, fake) = (Book::default(), Fake::default());
         let (pane, _) = two_panes(&fake);
         let (sessions, hole) = take(&fake, pane);
-        let id = park(&book, &fake, What::Pane, sessions, hole, Instant::now()).unwrap();
+        let id = park(
+            &book,
+            &fake,
+            What::Pane,
+            sessions,
+            hole,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
         undo(&book, &fake, id).unwrap();
         assert_eq!(undo(&book, &fake, id), Err(GONE.to_string()));
     }
