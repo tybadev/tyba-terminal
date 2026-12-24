@@ -1782,6 +1782,21 @@ samp {
   padding: 0;
   white-space: pre;
 }
+/* Diagrama Mermaid: o SVG fica no tamanho natural e rola na horizontal
+   dentro do bloco. As `--mermaid-*` são as variáveis que a lib lê do host. */
+.files-md-mermaid {
+  margin: 0.9em 0;
+  overflow-x: auto;
+  --mermaid-fontFamily: var(--tyba-font-sans);
+  --mermaid-textColor: var(--tyba-text);
+  --mermaid-titleColor: var(--tyba-text);
+  --mermaid-lineColor: var(--tyba-text-muted);
+}
+.files-md-mermaid-note {
+  margin: -0.4em 0 0.9em;
+  font-size: 0.75rem;
+  color: var(--tyba-text-faint);
+}
 .files-markdown table {
   display: block;
   border-collapse: collapse;

@@ -54,6 +54,11 @@ pub const KEY_EXPERIMENTAL_TAILNET: &str = "experimental.tailnet";
 /// local (e o SQLite de layout fica como cópia legada). Sem `true`, tudo como
 /// antes. Lida só no boot ([`crate::layout::sessions_in_daemon_enabled`]).
 pub const KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON: &str = "experimental.sessions_in_daemon";
+/// Item 23 da 2.2: quem instalou por .deb ou .rpm atualiza pelo app, com o
+/// `pkexec` pedindo a senha de administrador. Sem `true`, só o aviso de
+/// sempre. Sem par no SQLite nem na UI; lida a cada check e a cada clique por
+/// [`crate::update::install`].
+pub const KEY_EXPERIMENTAL_UPDATE_PACKAGES: &str = "experimental.update_packages";
 /// `[security] git_jail`: todo git que o TYBA dispara roda na jaula. Ausente =
 /// ligada; `false` volta ao detector (só repositório com config perigosa
 /// vista). Ver [`crate::sandbox::git::wrap`].
@@ -161,6 +166,12 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
     },
     Field {
+        section: "experimental",
+        name: "update_packages",
+        key: KEY_EXPERIMENTAL_UPDATE_PACKAGES,
+        kind: Kind::Bool,
+    },
+    Field {
         section: "security",
         name: "git_jail",
         key: KEY_SECURITY_GIT_JAIL,
@@ -189,6 +200,7 @@ pub const FILE_KEYS: &[&str] = &[
     KEY_EXPERIMENTAL_CODEX_APP_SERVER,
     KEY_EXPERIMENTAL_TAILNET,
     KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON,
+    KEY_EXPERIMENTAL_UPDATE_PACKAGES,
     KEY_SECURITY_GIT_JAIL,
 ];
 
@@ -701,6 +713,17 @@ mod tests {
         }
         assert!(crate::config::edit::set("", KEY_ORBIT_NOTES_DIR, "../x").is_err());
         assert!(crate::config::edit::set("", KEY_ORBIT_NOTES_DIR, "notas").is_ok());
+    }
+
+    #[test]
+    fn update_packages_flag_is_a_bool_and_absent_by_default() {
+        assert!(!ok("").values.contains_key(KEY_EXPERIMENTAL_UPDATE_PACKAGES));
+        let p = ok("[experimental]\nupdate_packages = true\n");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.values[KEY_EXPERIMENTAL_UPDATE_PACKAGES], "true");
+        let p = ok("[experimental]\nupdate_packages = \"true\"\n");
+        assert!(!p.values.contains_key(KEY_EXPERIMENTAL_UPDATE_PACKAGES));
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
     }
 
     #[test]

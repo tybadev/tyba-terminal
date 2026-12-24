@@ -766,7 +766,7 @@ impl Gate {
                 deadline: Instant::now() + lim.handshake_timeout,
             };
             noise::accept(&self.cfg.key, &b, &mut io, |k| {
-                self.cfg.pairings.authorize(k, peer)
+                self.cfg.pairings.authorize(k, peer, Direction::In)
             })
         };
         drop(handshaking);
@@ -1077,6 +1077,8 @@ impl Gate {
             meta: None,
             sweep: Sweep::Never,
             label: s.label.clone(),
+            // CLI remota fechada no portão por ora (fatia 7 a abre).
+            relay: false,
         })
     }
 }

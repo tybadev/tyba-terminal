@@ -863,7 +863,7 @@ export function ConnectionsView({
           {tailnet && (
             <Button size="sm" variant="outline" onClick={() => setPairing(true)}>
               <Devices />
-              {t("tailnetPairDeviceShort")}
+              {t("tailnetPairDevice")}
             </Button>
           )}
           <Button
@@ -882,10 +882,13 @@ export function ConnectionsView({
       </header>
       {pairing && tailnet && (
         <TailnetPairDialog
-          side="initiate"
+          // O "Parear" de um cartão já vem em "Acessar outro computador" (2.2 Q4);
+          // o botão da barra abre a pergunta da direção (Q2).
+          side={repairing !== null ? "initiate" : undefined}
           selfName={tailnet}
           node={tailnet}
           host={repairing ?? ""}
+          onOpenSession={onOpenRemote ? setOpening : undefined}
           onClose={() => {
             setPairing(false);
             setRepairing(null);

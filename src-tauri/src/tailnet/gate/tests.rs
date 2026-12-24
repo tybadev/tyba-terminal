@@ -186,7 +186,7 @@ fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>, alive: &Mutex<Vec<Uui
                 line_echo: Some(true),
             },
             Request::Write { seq, .. } => Reply::Ok { seq },
-            Request::Attach { seq, id } => Reply::Attached {
+            Request::Attach { seq, id, .. } => Reply::Attached {
                 seq,
                 id,
                 exited: None,
@@ -286,8 +286,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
 /// um `tyba-ptyd` falso que só ecoa o que recebe e um socket qualquer.
 fn fake_agent(base: &Path) -> LocalAgent {
     let bin = base.join("tyba-ptyd");
-    std::fs::write(&bin, "#!/bin/sh\necho \"PTYD $*\"\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_exec::write_exec(&bin, 0o700, "#!/bin/sh\necho \"PTYD $*\"\n");
     LocalAgent {
         bin,
         wrapper_dir: ensure_agent_dir(base).unwrap(),
@@ -365,6 +364,7 @@ fn spawn(
         meta: None,
         sweep: Sweep::Never,
         label: Some("aba".into()),
+        relay: false,
     }
 }
 
@@ -444,6 +444,7 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
             meta: Some(Opaque("token".into())),
             sweep: Sweep::Never,
             label: None,
+            relay: false,
         },
         Request::Spawn {
             seq: 5,
@@ -456,6 +457,7 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
             meta: None,
             sweep: Sweep::OnKillAndExit,
             label: None,
+            relay: false,
         },
     ];
     for (i, req) in cases.into_iter().enumerate() {
@@ -489,6 +491,7 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
         sweep,
         label,
         id: got,
+        relay,
         ..
     }) = seen.iter().find(|r| matches!(r, Request::Spawn { .. }))
     else {
@@ -501,6 +504,7 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
     assert_eq!(meta, &None);
     assert_eq!(*sweep, Sweep::Never);
     assert_eq!(label.as_deref(), Some("aba"));
+    assert!(!relay, "CLI remota fechada no portão (fatia 3)");
     let home = r.home.path().to_str().unwrap();
     assert_eq!(cwd.as_deref(), Some(home));
     let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
@@ -604,7 +608,11 @@ fn push_to_main_is_refused_in_a_session_opened_through_the_tailnet() {
     let id = Uuid::new_v4();
     assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
     let seq = p.seq();
-    p.send(Request::Attach { seq, id });
+    p.send(Request::Attach {
+        seq,
+        id,
+        relay: false,
+    });
     let mut screen = Vec::new();
     match p.recv_frame() {
         Some(Frame {
@@ -707,6 +715,41 @@ fn unpaired_or_revoked_peer_is_refused_without_side_effects() {
     );
 }
 
+/// Mão única: o aparelho que este pediu (este acessa, `Outgoing`) não
+/// entra pelo portão daqui; o que este deixou (`Incoming`) entra.
+#[test]
+fn an_outgoing_only_pairing_is_refused_at_the_gate() {
+    use super::super::pairing::Access;
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let verified = check_peer(&me(), &whois(PEER_NODE, OWNER)).unwrap();
+    let k = r.peer_key.public();
+    r.pairings.revoke(&k).unwrap();
+    r.pairings
+        .pair_labeled(&k, &verified, None, Access::Outgoing)
+        .unwrap();
+    let before = file_bytes(&r);
+    let (p, h) = dial_as(&r, &r.peer_key, whois(PEER_NODE, OWNER)).unwrap();
+    assert!(p.is_none(), "o handshake não fecha");
+    assert_eq!(join(h), End::Handshake(noise::Error::Unauthorized));
+    assert_eq!(
+        d.dials.load(Ordering::SeqCst),
+        0,
+        "o daemon nunca foi aberto"
+    );
+    assert_eq!(r.pairings.live_count(&k), 0);
+    assert_eq!(file_bytes(&r), before, "recusa não grava nada");
+
+    // Só quem deixou: entra.
+    r.pairings.revoke(&k).unwrap();
+    r.pairings
+        .pair_labeled(&k, &verified, None, Access::Incoming)
+        .unwrap();
+    let (mut p, _h) = dial(&r);
+    p.hello();
+    assert_eq!(r.pairings.live_count(&k), 1);
+}
+
 #[test]
 fn not_serving_until_running_and_a_new_node_requires_repairing() {
     let d = FakeDaemon::start();
@@ -793,7 +836,14 @@ fn list_hides_the_orbit_pids_and_meta_and_only_listed_ids_pass() {
     assert_eq!(p.recv(), Some(Reply::Ok { seq: 3 }));
     for (seq, req) in [
         (4, Request::Kill { seq: 4, id: ORBIT }),
-        (5, Request::Attach { seq: 5, id: ORBIT }),
+        (
+            5,
+            Request::Attach {
+                seq: 5,
+                id: ORBIT,
+                relay: false,
+            },
+        ),
         (6, Request::Query { seq: 6, id: ORBIT }),
     ] {
         p.send(req);
@@ -1600,7 +1650,11 @@ fn presence_follows_attach_detach_and_the_end_of_the_bridge() {
     assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
     assert!(r.gate.presence().is_empty());
 
-    p.send(Request::Attach { seq: 2, id: GRID });
+    p.send(Request::Attach {
+        seq: 2,
+        id: GRID,
+        relay: false,
+    });
     assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
     let here = r.gate.presence();
     assert_eq!(here.len(), 1);
@@ -1618,7 +1672,11 @@ fn presence_follows_attach_detach_and_the_end_of_the_bridge() {
     q.hello();
     q.send(Request::List { seq: 1 });
     assert!(matches!(q.recv(), Some(Reply::Ptys { .. })));
-    q.send(Request::Attach { seq: 2, id: GRID });
+    q.send(Request::Attach {
+        seq: 2,
+        id: GRID,
+        relay: false,
+    });
     assert!(matches!(q.recv(), Some(Reply::Attached { .. })));
     assert_eq!(r.gate.presence().len(), 1);
     assert_eq!(lock(&entered).len(), 1);
@@ -1647,7 +1705,11 @@ fn drop_device_disconnects_and_keeps_the_sessions() {
     p.hello();
     let id = Uuid::new_v4();
     assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
-    p.send(Request::Attach { seq: 9, id });
+    p.send(Request::Attach {
+        seq: 9,
+        id,
+        relay: false,
+    });
     assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
     assert_eq!(r.gate.presence().len(), 1);
     r.gate.drop_device(&r.peer_key.public());
@@ -1930,7 +1992,11 @@ fn an_attach_detach_loop_gives_one_enter_notice() {
     assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
     let cycle = |p: &mut Peer| {
         let seq = p.seq();
-        p.send(Request::Attach { seq, id: GRID });
+        p.send(Request::Attach {
+            seq,
+            id: GRID,
+            relay: false,
+        });
         assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
         let seq = p.seq();
         p.send(Request::Detach {
@@ -1989,7 +2055,7 @@ fn flooding_daemon() -> (
                             seq,
                             ptys: listed(),
                         },
-                        Request::Attach { seq, id } => {
+                        Request::Attach { seq, id, .. } => {
                             let attached = Reply::Attached {
                                 seq,
                                 id,
@@ -2042,7 +2108,11 @@ fn a_slow_peer_is_cut_instead_of_holding_the_daemon() {
     p.hello();
     p.send(Request::List { seq: 1 });
     assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
-    p.send(Request::Attach { seq: 2, id: GRID });
+    p.send(Request::Attach {
+        seq: 2,
+        id: GRID,
+        relay: false,
+    });
     // O par para de ler: a ponte cai sozinha, e a conexão com o daemon
     // fecha (o falso para de mandar e diz quanto foi).
     assert_eq!(join(h), End::Dropped);

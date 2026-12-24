@@ -342,15 +342,16 @@ export function pairReducer(state: PairState, action: PairAction): PairState {
  * Para onde vai um evento de pareamento que chega: `buffer` enquanto o
  * `invoke` que abre a tentativa não voltou (o `waiting` da nova chega antes
  * do id, inclusive na segunda janela, quando ainda há um id velho);
- * `apply` com uma tentativa de pé; `drop` de outro lado.
+ * `apply` com uma tentativa de pé; `drop` de outro lado ou com a direção
+ * ainda por escolher (`null`, a pergunta do diálogo único).
  */
 export function routePairEvent(
   opening: boolean,
   attempt: number | null,
   event: TailnetPairingEvent,
-  side: PairSide,
+  side: PairSide | null,
 ): "buffer" | "apply" | "drop" {
-  if (event.side !== side) return "drop";
+  if (side === null || event.side !== side) return "drop";
   if (opening || attempt === null) return "buffer";
   return "apply";
 }

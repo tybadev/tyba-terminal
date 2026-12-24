@@ -39,6 +39,8 @@ pub mod protocol;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod registry_host;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod relay;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod remote;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod remote_previous;

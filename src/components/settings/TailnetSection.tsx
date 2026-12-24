@@ -13,7 +13,6 @@ import {
   Laptop,
   LinkBreak,
   PencilSimple,
-  Plus,
   Prohibit,
   ShieldCheck,
   SignOut,
@@ -564,7 +563,7 @@ export function TailnetSection() {
                 title={devices.length >= MAX_DEVICES ? t("tailnetDevicesFull") : undefined}
               >
                 <SettingButton
-                  icon={<Plus size={14} />}
+                  icon={<Devices size={14} />}
                   disabled={devices.length >= MAX_DEVICES}
                   onClick={() => setDialog("pair")}
                 >
@@ -690,7 +689,7 @@ export function TailnetSection() {
       )}
 
       {dialog === "pair" && (
-        <TailnetPairDialog side="respond" selfName={selfName} node={node} onClose={() => setDialog(null)} />
+        <TailnetPairDialog selfName={selfName} node={node} onClose={() => setDialog(null)} />
       )}
 
       {dialog === "logout" && (

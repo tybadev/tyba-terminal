@@ -10,7 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 
-use crate::agent::subagents::{session_orchestrator_idle, SharedCoordinator, SharedSessions};
+use crate::agent::subagents::{
+    session_orchestrator_idle, session_waiting_on_children, SharedCoordinator, SharedSessions,
+};
 use crate::session::redact::{looks_like_key_body, redact, LineRedactor, REDACTION_MARK};
 use crate::session::SessionId;
 use crate::status::test_report::{self, TestReport};
@@ -1163,6 +1165,7 @@ fn watch_loop<R: Runtime>(
             });
         }
         let orchestrator_idle = session_orchestrator_idle(sessions, session);
+        let waiting = session_waiting_on_children(sessions, session);
         let (to_emit, completions) = {
             let Ok(mut guard) = state.lock() else {
                 break;
@@ -1184,7 +1187,14 @@ fn watch_loop<R: Runtime>(
                 target.test_runs = std::mem::take(&mut result.test_runs);
                 let (cycles, last_len) =
                     advance_stable_cycles(target.stable_cycles, target.last_len, result.file_len);
-                target.stable_cycles = cycles;
+                // Pai esperando o filho que ele abriu: o sidecar parado não é
+                // fim nem morte. O contador recomeça quando o filho acaba,
+                // para a notificação dele chegar ao pai antes de valer o EOF.
+                target.stable_cycles = if waiting.contains(&target.agent_id) {
+                    0
+                } else {
+                    cycles
+                };
                 target.last_len = last_len;
                 if !target.finished
                     && target.stable_cycles >= STABLE_CYCLES
