@@ -7377,6 +7377,7 @@ export default function App() {
   const searchedGroups = searchSidebarGroups(
     sessionQuery.trim() ? allSidebarGroups : sidebarGroups,
     sessionQuery,
+    workspaceCwd,
   );
   const searchedRows = searchedGroups.flatMap((g) => g.list);
   const facetsById = new Map(searchedRows.map((w) => [w.id, workspaceFacetsOf(w)]));
