@@ -66,8 +66,9 @@ pub struct ClosePlan {
     pub sessions: Vec<WorkspaceId>,
     /// É a última janela aberta: fecha sem perguntar e volta com as suas.
     pub last: bool,
-    /// Para onde as sessões podem ir ("Mover para a Janela N"), na ordem
-    /// das janelas; a primeira é a sugerida.
+    /// Para onde as sessões podem ir ("Mover para a Janela N"); a primeira
+    /// é a sugerida. Aqui, na ordem das janelas; o `LayoutManager` põe a
+    /// última usada primeiro.
     pub targets: Vec<WindowEntry>,
 }
 

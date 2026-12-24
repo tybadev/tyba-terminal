@@ -63,6 +63,9 @@ pub struct Windows {
     /// A janela que tem de ganhar foco: a sessão que uma ação de fora (CLI,
     /// aviso, "Ir") ativou é de outra janela (Q7). Quem emite o layout tira.
     focus_request: Option<String>,
+    /// As janelas da última usada para a mais antiga: o "Mover para a
+    /// Janela N" ao fechar sugere a última usada (Q5).
+    recent: Vec<String>,
 }
 
 impl Default for Windows {
@@ -75,6 +78,7 @@ impl Default for Windows {
             owners: Owners::default(),
             separate: super::SEPARATE_WINDOWS,
             focus_request: None,
+            recent: Vec::new(),
         }
     }
 }
@@ -125,16 +129,39 @@ impl Windows {
             self.others.insert(previous, active);
         }
         self.current = Some(label.to_string());
+        self.recent.retain(|w| w != label);
+        self.recent.insert(0, label.to_string());
         match self.others.remove(label) {
             Some(Some(own)) if Some(own) != active => Some(own),
             _ => None,
         }
     }
 
+    /// A janela `label` abriu (de novo): o foco dela volta a valer. Só a
+    /// `main` do macOS reabre com o mesmo label — as outras nascem com um
+    /// novo.
+    pub fn reopened(&mut self, label: &str) {
+        self.gone.remove(label);
+    }
+
+    /// As janelas `targets` da última usada para a mais antiga; as que
+    /// nunca tiveram foco vêm depois, na ordem em que estavam (Q5: o
+    /// "Mover" sugere a primeira).
+    pub fn by_recent<T>(&self, targets: &mut [T], id: impl Fn(&T) -> &str) {
+        let rank = |w: &str| {
+            self.recent
+                .iter()
+                .position(|r| r == w)
+                .unwrap_or(usize::MAX)
+        };
+        targets.sort_by_key(|t| rank(id(t)));
+    }
+
     /// A janela fechou: esquece a sessão dela. A próxima a ganhar foco vira
     /// a da vez sem guardar nada.
     pub fn closed(&mut self, label: &str) {
         self.gone.insert(label.to_string());
+        self.recent.retain(|w| w != label);
         self.others.remove(label);
         if self.current.as_deref() == Some(label) {
             self.current = None;
@@ -415,6 +442,32 @@ mod tests {
 
     use super::*;
 
+    /// Q5: o "Mover" ao fechar sugere a última janela usada; a que nunca
+    /// teve foco vai para o fim, na ordem de antes.
+    #[test]
+    fn close_targets_start_with_the_last_used_window() {
+        let mut w = Windows::default();
+        w.focus("a", None);
+        w.focus("c", None);
+        w.focus("b", None);
+        let mut targets = vec!["a", "d", "c"];
+        w.by_recent(&mut targets, |t| t);
+        assert_eq!(targets, ["c", "a", "d"]);
+        w.closed("c");
+        let mut targets = vec!["a", "c"];
+        w.by_recent(&mut targets, |t| t);
+        assert_eq!(targets, ["a", "c"]);
+    }
+
+    /// A regra de antes do item 21 (todas as sessões em toda janela), com
+    /// a janela separada desligada à mão: o que estes testes fixam.
+    fn decision_5() -> Windows {
+        Windows {
+            separate: false,
+            ..Windows::default()
+        }
+    }
+
     fn ids(n: usize) -> Vec<WorkspaceId> {
         (0..n).map(|_| Uuid::new_v4()).collect()
     }
@@ -452,7 +505,7 @@ mod tests {
     #[test]
     fn a_closed_session_moves_the_other_window_to_the_neighbor() {
         let s = ids(3);
-        let mut w = Windows::default();
+        let mut w = decision_5();
         w.sync(&s);
         w.focus("a", Some(s[1]));
         w.focus("b", Some(s[1]));
@@ -470,7 +523,7 @@ mod tests {
     #[test]
     fn several_sessions_gone_at_once_skip_to_a_live_one() {
         let s = ids(4);
-        let mut w = Windows::default();
+        let mut w = decision_5();
         w.sync(&s);
         w.focus("a", Some(s[1]));
         // "a" sai em s[1]; "b" vai para s[0].
@@ -483,7 +536,7 @@ mod tests {
     /// volta a haver uma.
     #[test]
     fn a_window_without_session_adopts_the_first_one() {
-        let mut w = Windows::default();
+        let mut w = decision_5();
         w.focus("a", None);
         w.focus("b", None);
         let s = ids(1);
@@ -496,7 +549,7 @@ mod tests {
     #[test]
     fn settle_never_changes_another_window() {
         let s = ids(3);
-        let mut w = Windows::default();
+        let mut w = decision_5();
         w.sync(&s);
         w.focus("b", Some(s[1]));
         w.focus("a", Some(s[1]));

@@ -133,6 +133,11 @@ pub struct ControlRequest {
     /// `session|tab|pane ls` mostra, como o dono digitou. Só no `ls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// O pane de quem chamou (`TYBA_PANE`), em todo pedido feito de dentro
+    /// de um pane. Janela separada (item 21, Q7): o `tyba` age na janela
+    /// daquele pane. Nunca escolhe alvo: só diz de qual janela veio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 /// O aparelho que o app resolveu e alcançou num `-S` (S6): a forma única
@@ -2000,6 +2005,7 @@ pub fn prepare(args: &[String], ctx: &PaneCtx) -> Prepared {
             return Prepared::Done(buffered(|_, err| usage_error(err, command, &message)))
         }
     };
+    invocation.request.caller = ctx.pane.clone().filter(|p| !p.trim().is_empty());
     if invocation.split {
         match split_origin(ctx.pane.clone()) {
             Ok(pane) => invocation.request.split_of = Some(pane),

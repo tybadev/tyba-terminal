@@ -328,3 +328,93 @@ fn closing_the_shown_session_picks_a_neighbor_of_the_same_window() {
     assert_eq!(shown(&mgr, FIRST_WINDOW), None);
     assert_eq!(shown(&mgr, SECOND), Some(b));
 }
+
+/// Q5: fechar sugere a última janela usada, não a primeira aberta.
+#[test]
+fn closing_suggests_the_last_used_window() {
+    let mgr = booted(true);
+    mgr.window_opened(SECOND);
+    mgr.window_opened("tyba-3");
+    mgr.window_focused(FIRST_WINDOW).unwrap();
+    mgr.window_focused("tyba-3").unwrap();
+    mgr.window_focused(SECOND).unwrap();
+    let plan = mgr.close_window_plan(SECOND).unwrap();
+    let targets: Vec<&str> = plan.targets.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(targets, vec!["tyba-3", FIRST_WINDOW]);
+}
+
+/// A `main` do macOS fechada com outra janela aberta sai da conta e volta
+/// com o mesmo label: o foco dela volta a valer.
+#[test]
+fn a_window_reopened_with_the_same_label_takes_focus_again() {
+    let mgr = booted(true);
+    let a = mgr.create_workspace("a", None, sid()).unwrap();
+    mgr.window_opened(SECOND);
+    mgr.window_focused(FIRST_WINDOW).unwrap();
+    mgr.close_window(FIRST_WINDOW, Some(SECOND)).unwrap();
+    assert!(!mgr.window_is_open(FIRST_WINDOW));
+    assert_eq!(mgr.window_of(a).as_deref(), Some(SECOND));
+    mgr.window_opened(FIRST_WINDOW);
+    mgr.window_focused(FIRST_WINDOW).unwrap();
+    assert_eq!(mgr.current_window().as_deref(), Some(FIRST_WINDOW));
+    // Volta vazia: a sessão ficou com quem a recebeu.
+    assert_eq!(listed(&mgr, FIRST_WINDOW), Vec::<WorkspaceId>::new());
+    assert_eq!(shown(&mgr, FIRST_WINDOW), None);
+}
+
+/// Q7: o pane diz de qual janela é; a sessão que cada janela mostra.
+#[test]
+fn a_pane_knows_its_window() {
+    let mgr = booted(true);
+    let pane = sid();
+    let a = mgr.create_workspace("a", None, pane).unwrap();
+    mgr.window_opened(SECOND);
+    mgr.move_session_to_window(a, SECOND).unwrap();
+    assert_eq!(mgr.window_of_session(pane).as_deref(), Some(SECOND));
+    assert_eq!(mgr.active_workspace_in(SECOND), Some(a));
+    assert_eq!(mgr.focused_session_in(SECOND), Some(pane));
+    assert_eq!(mgr.active_workspace_in(FIRST_WINDOW), None);
+    assert_eq!(mgr.window_of_session(sid()), None);
+}
+
+/// Q7: o `tyba new-tab` de um pane da Janela 2, com o dono na Janela 1, é
+/// o que o `control_dispatch` faz: a aba nova vai para a sessão que a
+/// Janela 2 mostra, como vinda dela, e a vez volta à Janela 1. Nenhuma
+/// janela pede foco e a Janela 1 não muda.
+#[test]
+fn the_cli_in_a_pane_acts_in_its_window_without_taking_the_turn() {
+    let mgr = booted(true);
+    let a = mgr.create_workspace("a", None, sid()).unwrap();
+    let pane = sid();
+    let b = mgr.create_workspace("b", None, pane).unwrap();
+    mgr.window_opened(SECOND);
+    mgr.move_session_to_window(b, SECOND).unwrap();
+    mgr.window_focused(SECOND).unwrap();
+    mgr.window_focused(FIRST_WINDOW).unwrap();
+    assert_eq!(shown(&mgr, FIRST_WINDOW), Some(a));
+    let _ = mgr.take_focus_request();
+
+    let window = mgr.window_of_session(pane).unwrap();
+    assert_eq!(window, SECOND);
+    let before = mgr.current_window();
+    let ws = mgr.active_workspace_in(&window).unwrap();
+    {
+        let _in_window = in_window(&window);
+        mgr.create_tab(sid(), Some(ws)).unwrap();
+    }
+    mgr.window_focused(before.as_deref().unwrap()).unwrap();
+
+    assert_eq!(mgr.current_window().as_deref(), Some(FIRST_WINDOW));
+    assert_eq!(shown(&mgr, FIRST_WINDOW), Some(a));
+    assert_eq!(shown(&mgr, SECOND), Some(b));
+    assert_eq!(mgr.take_focus_request(), None);
+    let tabs = mgr
+        .state()
+        .workspaces
+        .iter()
+        .find(|w| w.id == b)
+        .unwrap()
+        .tabs
+        .len();
+    assert_eq!(tabs, 2);
+}
