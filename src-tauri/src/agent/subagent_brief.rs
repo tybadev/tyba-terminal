@@ -359,6 +359,7 @@ mod tests {
             is_error: false,
             tests: None,
             runs_tests: false,
+            report: None,
         }
     }
 

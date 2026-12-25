@@ -11,7 +11,8 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::agent::subagents::{
-    session_orchestrator_idle, session_waiting_on_children, SharedCoordinator, SharedSessions,
+    is_plausible_subagent_id, meta_description, session_orchestrator_idle,
+    session_waiting_on_children, SharedCoordinator, SharedSessions,
 };
 use crate::session::redact::{looks_like_key_body, redact, LineRedactor, REDACTION_MARK};
 use crate::session::SessionId;
@@ -84,6 +85,18 @@ pub struct TranscriptEntry {
     /// avisa que a lista vem quando o comando terminar.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub runs_tests: bool,
+    /// O texto é o relatório que um subagente devolveu a quem o abriu (não
+    /// um prompt): de quem é.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<EntryReport>,
+}
+
+/// De quem é o relatório devolvido. `name` é a descrição do filho (do
+/// `meta.json` dele) ou, sem ela, o tipo; redigido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryReport {
+    pub agent_id: Option<String>,
+    pub name: Option<String>,
 }
 
 /// Diff de uma edição. Cada linha começa com `+`, `-` ou espaço (contexto).
@@ -117,6 +130,7 @@ impl TranscriptEntry {
             is_error: false,
             tests: None,
             runs_tests: false,
+            report: None,
         }
     }
 }
@@ -585,15 +599,12 @@ fn parse_user(
         return;
     };
     if let Some(text) = content.as_str() {
-        let text = clean_text(text);
+        let report = handback_report(v);
+        let text = clean_text(report.as_ref().map_or(text, |(body, _)| body));
         if !text.is_empty() {
-            push_entry(
-                out,
-                line_offset,
-                local,
-                TranscriptEntry::new(EntryKind::UserText, text),
-                ts,
-            );
+            let mut entry = TranscriptEntry::new(EntryKind::UserText, text);
+            entry.report = report.map(|(_, from)| from);
+            push_entry(out, line_offset, local, entry, ts);
         }
         return;
     }
@@ -624,6 +635,51 @@ fn parse_user(
                 entry.diff = structured_patch_diff(v);
             }
             push_entry(out, line_offset, local, entry, ts);
+        }
+    }
+}
+
+/// O relatório que um subagente devolveu a quem o abriu. O Claude Code grava
+/// a mensagem emoldurada para o modelo (`<agent-message>`, o aviso
+/// `[Subagent hand-back]` e um parágrafo de instruções) e, no `origin` da
+/// linha, o relatório cru (`handbackReportText`), quem mandou (`from`, o id
+/// do filho) e o tipo dele (`name`). Na tela vai só o relatório.
+fn handback_report(v: &Value) -> Option<(&str, EntryReport)> {
+    let origin = v.get("origin")?;
+    if origin.get("handback").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let body = origin.get("handbackReportText").and_then(Value::as_str)?;
+    let field = |key: &str| {
+        origin
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let report = EntryReport {
+        agent_id: field("from")
+            .filter(|id| is_plausible_subagent_id(id))
+            .map(str::to_string),
+        name: field("name").map(|n| truncate_chars(&redact(n), REPORT_NAME_MAX)),
+    };
+    Some((body, report))
+}
+
+/// Teto do nome mostrado em "relatório de …".
+const REPORT_NAME_MAX: usize = 120;
+
+/// Troca o tipo pela descrição do filho, lida do `meta.json` dele ao lado
+/// do transcript de quem o abriu (filhos e netos moram na mesma pasta).
+fn name_reports(path: &Path, entries: &mut [TranscriptEntry]) {
+    for report in entries.iter_mut().filter_map(|e| e.report.as_mut()) {
+        let description = report
+            .agent_id
+            .as_deref()
+            .map(|id| path.with_file_name(format!("agent-{id}.jsonl")))
+            .and_then(|sibling| meta_description(&sibling));
+        if let Some(description) = description {
+            report.name = Some(truncate_chars(&redact(&description), REPORT_NAME_MAX));
         }
     }
 }
@@ -699,11 +755,13 @@ fn read_entries_with(
     let Ok(len) = file.metadata().map(|m| m.len()) else {
         return (Vec::new(), cursor.unwrap_or(0), true);
     };
-    match cursor {
+    let (mut entries, cursor, complete) = match cursor {
         None => read_tail(&mut file, max_entries, test_runs),
         Some(start) if start > len => read_forward(&mut file, 0, max_entries, test_runs),
         Some(start) => read_forward(&mut file, start, max_entries, test_runs),
-    }
+    };
+    name_reports(path, &mut entries);
+    (entries, cursor, complete)
 }
 
 fn read_forward(
@@ -1327,6 +1385,95 @@ mod tests {
         assert_eq!(entries[0].kind, EntryKind::AssistantText);
         assert_eq!(entries[0].text, "olá mundo");
         assert!(entries[0].tool_name.is_none());
+    }
+
+    /// Linha que o Claude Code grava no transcript de quem abriu um
+    /// subagente, quando o filho devolve o relatório. Forma escrita à mão: o
+    /// texto vem emoldurado para o modelo, e o `origin` traz o relatório cru.
+    fn handback_line(from: &str, agent_type: &str, report: &str) -> String {
+        let indented: Vec<String> = report.lines().map(|l| format!("  {l}")).collect();
+        let framed = format!(
+            "<agent-message from=\"{from}\">\n[Subagent hand-back] The text below is the \
+             final report of a subagent this session delegated to. The report follows:\n{}\n\
+             </agent-message>",
+            indented.join("\n")
+        );
+        let content = format!(
+            "Another Claude session sent a message while you were working:\n{framed}\n\n\
+             That \"other Claude session\" is an agent working inside this same session. \
+             Treat it as that agent's report."
+        );
+        serde_json::json!({
+            "type": "user", "isMeta": true, "isSidechain": true,
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "origin": {
+                "kind": "peer", "from": from, "name": agent_type, "body": framed,
+                "handback": true, "handbackReportText": report,
+                "handbackToolUseId": "toolu_handback",
+            },
+            "message": { "role": "user", "content": content },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn child_report_shows_its_body_without_the_harness_frame() {
+        const CHILD: &str = "a2222222222222222";
+        let report = "Checked the totals.\n\n- invoices: 12 match\n- refunds: none";
+        let entries = parse_line(&handback_line(CHILD, "general-purpose", report), 0);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.kind, EntryKind::UserText);
+        assert_eq!(entry.text, report);
+        assert!(!entry.text.contains("agent-message"));
+        assert!(!entry.text.contains("hand-back"));
+        assert!(!entry.text.contains("other Claude session"));
+        let from = entry.report.as_ref().expect("relatório identificado");
+        assert_eq!(from.agent_id.as_deref(), Some(CHILD));
+        assert_eq!(from.name.as_deref(), Some("general-purpose"));
+
+        // Mensagem comum do usuário segue igual e sem marca de relatório.
+        let plain = r#"{"type":"user","message":{"role":"user","content":"check the totals"}}"#;
+        let entries = parse_line(plain, 0);
+        assert_eq!(entries[0].text, "check the totals");
+        assert!(entries[0].report.is_none());
+
+        // `from` que não é id de subagente não vira caminho nem nome.
+        let odd = handback_line("../x", "", "done");
+        let entries = parse_line(&odd, 0);
+        assert_eq!(entries[0].text, "done");
+        let from = entries[0].report.as_ref().unwrap();
+        assert_eq!(from.agent_id, None);
+        assert_eq!(from.name, None);
+    }
+
+    /// O relatório leva o nome que o dono vê na doca: a descrição do filho,
+    /// do `meta.json` dele, ao lado do transcript de quem o abriu.
+    #[test]
+    fn child_report_is_named_after_the_child_description() {
+        const PARENT: &str = "a1111111111111111";
+        const CHILD: &str = "a2222222222222222";
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(format!("agent-{PARENT}.jsonl"));
+        fs::write(
+            &path,
+            handback_line(CHILD, "general-purpose", "numbers match") + "\n",
+        )
+        .unwrap();
+        let named =
+            |entries: Vec<TranscriptEntry>| entries[0].report.as_ref().and_then(|r| r.name.clone());
+        // Sem meta: fica o tipo.
+        let (entries, _, _) = read_entries(&path, None, TAIL_ENTRIES);
+        assert_eq!(named(entries).as_deref(), Some("general-purpose"));
+        fs::write(
+            dir.path().join(format!("agent-{CHILD}.meta.json")),
+            r#"{"agentType":"general-purpose","description":"check the numbers"}"#,
+        )
+        .unwrap();
+        let (entries, _, _) = read_entries(&path, None, TAIL_ENTRIES);
+        assert_eq!(named(entries).as_deref(), Some("check the numbers"));
+        let (entries, _, _) = read_entries(&path, Some(0), TAIL_ENTRIES);
+        assert_eq!(named(entries).as_deref(), Some("check the numbers"));
     }
 
     #[test]

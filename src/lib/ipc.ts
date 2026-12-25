@@ -3086,6 +3086,9 @@ export interface TranscriptEntry {
   tests?: TestReport | null;
   /** O Bash roda um executor de testes conhecido (a lista vem no fim). */
   runs_tests?: boolean;
+  /** O texto é o relatório que um subagente devolveu a quem o abriu; `name`
+   * é a descrição dele (ou o tipo), já escolhida pelo core. */
+  report?: { agent_id: string | null; name: string | null } | null;
 }
 
 export interface TestReport {
