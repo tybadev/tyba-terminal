@@ -4,13 +4,16 @@ import { useTranslation } from "react-i18next";
 import {
   disambiguators,
   needsYou,
+  railDotMark,
   tokenValues,
+  type RailDotMark,
 } from "../lib/agentsSidebar";
 import { agentLabelOf, type AgentRow } from "../lib/agentsBoard";
 import { formatElapsed } from "../lib/agentTree";
 import { buildSubagentTree, type SubagentTreeRow } from "../lib/subagentTree";
 import { turnElapsedMs } from "../lib/sessionStatus";
 import { useNow } from "./ui/loading";
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "./ui/hover-card";
 import type { SessionId, SubagentSnapshot } from "../lib/ipc";
 import type { SessionPlace } from "../lib/agentsBoard";
 
@@ -171,6 +174,153 @@ function SubagentLine({
   );
 }
 
+// Marca do ponto no trilho (quadro AgentesLateral22): cor sozinha em 6px não
+// se lê de relance. Vai num círculo próprio, por baixo do ponto, para não
+// disputar o `box-shadow` com o brilho de estado dele.
+/** Do ponto até o cartão flutuante: a folga do trilho mais os 8px do quadro. */
+const RAIL_FLOAT_GAP = 12;
+
+const RAIL_MARK: Record<NonNullable<RailDotMark>, string> = {
+  ring: "shadow-[0_0_0_3px_color-mix(in_srgb,var(--tyba-amber-fill)_30%,transparent),0_0_0_1px_var(--tyba-amber-fill)]",
+  halo: "shadow-[0_0_0_2.5px_color-mix(in_srgb,var(--tyba-text)_14%,transparent)]",
+};
+
+/**
+ * O cartão de um agente: estado e tempo, robô + agente · sessão, o que ele faz
+ * e a árvore de subagentes. É o mesmo na lateral aberta e no cartão flutuante
+ * do trilho (`floating`), onde quem dá o fundo e a borda é a caixa de fora.
+ */
+function AgentCard({
+  row,
+  values,
+  now,
+  subagents,
+  elsewhere,
+  floating = false,
+  onSelect,
+  onSelectSubagent,
+}: {
+  row: AgentRow;
+  values: ReturnType<typeof tokenValues>;
+  now: number;
+  subagents: SubagentSnapshot | undefined;
+  elsewhere: string | null;
+  floating?: boolean;
+  onSelect: Props["onSelect"];
+  onSelectSubagent: Props["onSelectSubagent"];
+}) {
+  const { t } = useTranslation();
+  const marca = needsYou(row);
+  const status = row.session.status;
+  const turn = row.session.last_turn;
+  // Tempo só do que o core mediu: esperando o dono, desde quando ele
+  // passou a esperar; rodando, desde o começo do turno aberto; parado,
+  // desde o fim do último turno.
+  const running = turnElapsedMs(row.session, now);
+  const waitingSince = row.session.waiting_since_ms;
+  const time =
+    marca && waitingSince != null
+      ? t("agentAgo", { time: ago(waitingSince, now) })
+      : running !== null
+      ? formatElapsed(running)
+      : status.state !== "running" && turn
+        ? t("agentAgo", { time: ago(turn.ended_at_ms, now) })
+        : null;
+  const name = agentName(row);
+  // Quadro Sidebar: "quer rodar bun run test" quando pede permissão;
+  // rodando, o que ele faz e o saldo de linhas ("editando handoff.rs ·
+  // +18 −4"), só do que o core mandou.
+  const usage = row.session.agent_usage;
+  const lines =
+    status.state === "running" && (usage?.lines_added || usage?.lines_removed)
+      ? `+${usage?.lines_added ?? 0} −${usage?.lines_removed ?? 0}`
+      : null;
+  const asks =
+    status.state === "awaiting_input" && status.reason !== "reply" && status.hint
+      ? t("agentWantsToRun", { command: status.hint })
+      : null;
+  const detail =
+    asks ??
+    ([values.detail ?? row.session.status_note, lines].filter(Boolean).join(" · ") ||
+      null);
+  const stateText =
+    row.visual.labelKey === "sessionInProgress" ? t("sidebarRunning") : values.state_text;
+  const tree = buildSubagentTree(subagents?.subagents ?? []);
+  return (
+    /* O cartão não é mais um botão: as linhas de subagente são botões,
+       e botão dentro de botão não existe. O botão do agente cobre o
+       cartão inteiro por baixo (`after:inset-0`) e as linhas ficam por
+       cima dele. */
+    <div
+      className={`relative flex shrink-0 flex-col gap-1 rounded-[10px] px-3 py-2.5 text-left transition-colors ${
+        floating
+          ? ""
+          : marca
+            ? "tyba-pill-on outline outline-[1.5px] -outline-offset-[1.5px] outline-tyba-amber-fill"
+            : "bg-[var(--tyba-mk-ag-bg,color-mix(in_oklab,var(--tyba-raised)_60%,transparent))] shadow-[inset_0_0_0_1px_var(--tyba-line)] hover:bg-tyba-raised/80"
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => onSelect(row.session.id, row.place)}
+        aria-label={`${values.workspace} — ${values.state_text}`}
+        className="flex min-w-0 flex-col gap-1 text-left after:absolute after:inset-0 after:rounded-[10px]"
+      >
+        <span
+          className={`flex min-w-0 items-center gap-1.5 text-[11.5px] font-semibold ${
+            marca ? "text-tyba-amber" : row.visual.textClass
+          }`}
+        >
+          <span
+            aria-hidden
+            className={`size-[7px] shrink-0 rounded-full ${row.visual.dotClass}`}
+          />
+          <span className="min-w-0 truncate">
+            {marca ? t("agentNeedsYou") : capitalize(stateText)}
+            {time && ` · ${time}`}
+          </span>
+          {elsewhere && (
+            <span className="ml-auto shrink-0 text-[11px] font-medium text-tyba-text-faint">
+              {elsewhere}
+            </span>
+          )}
+        </span>
+        <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-tyba-text">
+          <RobotIcon />
+          <span className="min-w-0 truncate">
+            {name ? `${name} · ${values.workspace}` : values.workspace}
+          </span>
+        </span>
+        {detail && (
+          <span className="min-w-0 truncate font-mono text-[10.5px] leading-[15px] text-tyba-text-muted">
+            {detail}
+          </span>
+        )}
+      </button>
+      {tree.rows.length > 0 && (
+        <span className="mt-0.5 grid gap-px">
+          {tree.rows.map((sub) => (
+            <SubagentLine
+              key={sub.key}
+              row={sub}
+              now={now}
+              onOpen={
+                onSelectSubagent &&
+                ((agentId) => onSelectSubagent(row.session.id, row.place, agentId))
+              }
+            />
+          ))}
+          {tree.more > 0 && (
+            <span className="flex h-[19px] items-center font-mono text-[10.5px] text-tyba-text-faint">
+              {t("agentsMoreSubagents", { count: tree.more })}
+            </span>
+          )}
+        </span>
+      )}
+    </div>
+  );
+}
+
 /**
  * A frota, sempre visível — o painel de agentes do herdr, na língua do TYBA,
  * no cartão do quadro aprovado (Sidebar, 2026-11-15): estado e tempo em cima,
@@ -223,130 +373,65 @@ export function AgentsSidebar({
         const values = tokenValues(row, t, marcas.get(row.session.id) ?? null);
         const marca = needsYou(row);
         const elsewhere = windowOf?.(row.place.workspaceId) ?? null;
+        const snapshot = subagents?.get(row.session.id);
         if (!open) {
           /* No trilho fechado sobra o ponto: nome truncado em duas letras
-             não identifica ninguém, e a cor já diz o que importa. */
+             não identifica ninguém. Quem é e o que faz aparece no cartão ao
+             lado, com o ponteiro parado no ponto; o clique segue pulando
+             para o agente. */
+          const tree = buildSubagentTree(snapshot?.subagents ?? []);
+          const mark = railDotMark(marca, tree.rows.length + tree.more);
           return (
-            <button
-              key={row.session.id}
-              type="button"
-              onClick={() => onSelect(row.session.id, row.place)}
-              aria-label={`${values.workspace} — ${values.state_text}`}
-              className="flex h-6 shrink-0 items-center justify-center rounded-[6px] hover:bg-tyba-text/[.05]"
-            >
-              <span
-                className={`size-1.5 rounded-full ${row.visual.dotClass}`}
-                aria-hidden
-              />
-            </button>
+            <HoverCard key={row.session.id} openDelay={300}>
+              <HoverCardTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => onSelect(row.session.id, row.place)}
+                  aria-label={`${values.workspace} — ${values.state_text}`}
+                  className="flex h-6 shrink-0 items-center justify-center rounded-[6px] hover:bg-tyba-text/[.07] data-[state=open]:bg-tyba-text/[.07]"
+                >
+                  <span className="relative flex" aria-hidden>
+                    {mark && (
+                      <span className={`absolute inset-0 rounded-full ${RAIL_MARK[mark]}`} />
+                    )}
+                    <span className={`size-1.5 rounded-full ${row.visual.dotClass}`} />
+                  </span>
+                </button>
+              </HoverCardTrigger>
+              {/* Em portal (o `HoverCardContent` já é um): a lateral e a
+                  lista cortam e mascaram o que transborda. */}
+              <HoverCardContent
+                side="right"
+                align="start"
+                sideOffset={RAIL_FLOAT_GAP}
+                alignOffset={-6}
+                className="tyba-agent-float w-[248px] overflow-visible rounded-[12px] border-0 bg-tyba-raised p-1"
+              >
+                <AgentCard
+                  row={row}
+                  values={values}
+                  now={now}
+                  subagents={snapshot}
+                  elsewhere={elsewhere}
+                  floating
+                  onSelect={onSelect}
+                  onSelectSubagent={onSelectSubagent}
+                />
+              </HoverCardContent>
+            </HoverCard>
           );
         }
-        const status = row.session.status;
-        const turn = row.session.last_turn;
-        // Tempo só do que o core mediu: esperando o dono, desde quando ele
-        // passou a esperar; rodando, desde o começo do turno aberto; parado,
-        // desde o fim do último turno.
-        const running = turnElapsedMs(row.session, now);
-        const waitingSince = row.session.waiting_since_ms;
-        const time =
-          marca && waitingSince != null
-            ? t("agentAgo", { time: ago(waitingSince, now) })
-            : running !== null
-            ? formatElapsed(running)
-            : status.state !== "running" && turn
-              ? t("agentAgo", { time: ago(turn.ended_at_ms, now) })
-              : null;
-        const name = agentName(row);
-        // Quadro Sidebar: "quer rodar bun run test" quando pede permissão;
-        // rodando, o que ele faz e o saldo de linhas ("editando handoff.rs ·
-        // +18 −4"), só do que o core mandou.
-        const usage = row.session.agent_usage;
-        const lines =
-          status.state === "running" && (usage?.lines_added || usage?.lines_removed)
-            ? `+${usage?.lines_added ?? 0} −${usage?.lines_removed ?? 0}`
-            : null;
-        const asks =
-          status.state === "awaiting_input" && status.reason !== "reply" && status.hint
-            ? t("agentWantsToRun", { command: status.hint })
-            : null;
-        const detail =
-          asks ??
-          ([values.detail ?? row.session.status_note, lines].filter(Boolean).join(" · ") ||
-            null);
-        const stateText =
-          row.visual.labelKey === "sessionInProgress" ? t("sidebarRunning") : values.state_text;
-        const tree = buildSubagentTree(subagents?.get(row.session.id)?.subagents ?? []);
         return (
-          /* O cartão não é mais um botão: as linhas de subagente são botões,
-             e botão dentro de botão não existe. O botão do agente cobre o
-             cartão inteiro por baixo (`after:inset-0`) e as linhas ficam por
-             cima dele. */
-          <div
+          <AgentCard
             key={row.session.id}
-            className={`relative flex shrink-0 flex-col gap-1 rounded-[10px] px-3 py-2.5 text-left transition-colors ${
-              marca
-                ? "tyba-pill-on outline outline-[1.5px] -outline-offset-[1.5px] outline-tyba-amber-fill"
-                : "bg-[var(--tyba-mk-ag-bg,color-mix(in_oklab,var(--tyba-raised)_60%,transparent))] shadow-[inset_0_0_0_1px_var(--tyba-line)] hover:bg-tyba-raised/80"
-            }`}
-          >
-          <button
-            type="button"
-            onClick={() => onSelect(row.session.id, row.place)}
-            aria-label={`${values.workspace} — ${values.state_text}`}
-            className="flex min-w-0 flex-col gap-1 text-left after:absolute after:inset-0 after:rounded-[10px]"
-          >
-            <span
-              className={`flex min-w-0 items-center gap-1.5 text-[11.5px] font-semibold ${
-                marca ? "text-tyba-amber" : row.visual.textClass
-              }`}
-            >
-              <span
-                aria-hidden
-                className={`size-[7px] shrink-0 rounded-full ${row.visual.dotClass}`}
-              />
-              <span className="min-w-0 truncate">
-                {marca ? t("agentNeedsYou") : capitalize(stateText)}
-                {time && ` · ${time}`}
-              </span>
-              {elsewhere && (
-                <span className="ml-auto shrink-0 text-[11px] font-medium text-tyba-text-faint">
-                  {elsewhere}
-                </span>
-              )}
-            </span>
-            <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-tyba-text">
-              <RobotIcon />
-              <span className="min-w-0 truncate">
-                {name ? `${name} · ${values.workspace}` : values.workspace}
-              </span>
-            </span>
-            {detail && (
-              <span className="min-w-0 truncate font-mono text-[10.5px] leading-[15px] text-tyba-text-muted">
-                {detail}
-              </span>
-            )}
-          </button>
-            {tree.rows.length > 0 && (
-              <span className="mt-0.5 grid gap-px">
-                {tree.rows.map((sub) => (
-                  <SubagentLine
-                    key={sub.key}
-                    row={sub}
-                    now={now}
-                    onOpen={
-                      onSelectSubagent &&
-                      ((agentId) => onSelectSubagent(row.session.id, row.place, agentId))
-                    }
-                  />
-                ))}
-                {tree.more > 0 && (
-                  <span className="flex h-[19px] items-center font-mono text-[10.5px] text-tyba-text-faint">
-                    {t("agentsMoreSubagents", { count: tree.more })}
-                  </span>
-                )}
-              </span>
-            )}
-          </div>
+            row={row}
+            values={values}
+            now={now}
+            subagents={snapshot}
+            elsewhere={elsewhere}
+            onSelect={onSelect}
+            onSelectSubagent={onSelectSubagent}
+          />
         );
       })}
     </section>

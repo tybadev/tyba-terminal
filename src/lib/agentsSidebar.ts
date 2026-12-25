@@ -105,6 +105,15 @@ export const visibleRows = (
 export const needsYou = (row: AgentRow): boolean => wantsAttention(row);
 
 /**
+ * A marca do ponto no trilho fechado: anel âmbar em quem espera o dono, halo
+ * neutro em quem tem subagente em curso. O anel vence — quem espera você é o
+ * que não pode passar batido.
+ */
+export type RailDotMark = "ring" | "halo" | null;
+export const railDotMark = (waitsForYou: boolean, liveSubagents: number): RailDotMark =>
+  waitsForYou ? "ring" : liveSubagents > 0 ? "halo" : null;
+
+/**
  * O rótulo que separa linhas que sairiam idênticas.
  *
  * Duas sessões no mesmo workspace rodando o mesmo agente produzem duas linhas

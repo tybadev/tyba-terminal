@@ -6,6 +6,7 @@ import {
   DEFAULT_AGENT_ROWS,
   disambiguators,
   needsYou,
+  railDotMark,
   rowHasValue,
   tokenValues,
   visibleRows,
@@ -212,5 +213,17 @@ describe("linhas que sairiam idênticas ganham desempate", () => {
 
   test("sem desempate o nome fica limpo", () => {
     expect(tokenValues(row(rodando), label).workspace).toBe("rio-api");
+  });
+});
+
+describe("railDotMark", () => {
+  test("anel em quem espera o dono, halo em quem tem subagente em curso", () => {
+    expect(railDotMark(true, 0)).toBe("ring");
+    expect(railDotMark(false, 2)).toBe("halo");
+    expect(railDotMark(false, 0)).toBeNull();
+  });
+
+  test("esperando o dono com subagente em curso: o anel vence", () => {
+    expect(railDotMark(true, 3)).toBe("ring");
   });
 });
