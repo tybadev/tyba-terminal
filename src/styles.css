@@ -197,6 +197,14 @@
     var(--tyba-violet) 75%,
     transparent
   );
+  --tyba-flow-gradient-y: linear-gradient(
+    180deg,
+    transparent,
+    var(--tyba-green) 15%,
+    var(--tyba-cyan) 45%,
+    var(--tyba-violet) 75%,
+    transparent
+  );
 
   /* ---------- Tipografia ----------
      A fonte da UI é escolha do usuário (como o tema). Papel:
@@ -505,6 +513,7 @@
   --tyba-filament: linear-gradient(90deg, #1152d2, #fdce04);
   --tyba-filament-v: linear-gradient(180deg, #1152d2, #fdce04);
   --tyba-flow-gradient: linear-gradient(90deg, transparent, #1152d2 25%, #fdce04 75%, transparent);
+  --tyba-flow-gradient-y: linear-gradient(180deg, transparent, #1152d2 25%, #fdce04 75%, transparent);
 
   /* Vidro v2 (página Vidro do canvas, validado 2026-10-26): o campo do
      bem-medical em força total atrás, camadas de branco translúcido por cima
@@ -1267,16 +1276,37 @@ samp {
 /* Fronteira de ROLAGEM, para lista que corre por baixo de um bloco fixo.
    Não é linha, e a diferença não é só de discrição: a linha afirma "aqui
    há uma divisão" o tempo todo, e o fade só existe quando há conteúdo
-   escondido acima — ele informa "tem mais coisa aí em cima". Lista curta
-   não fade nada, porque não há o que apagar naquela faixa.
+   escondido — ele informa "tem mais coisa aí". Lista curta não fade nada,
+   porque não há o que apagar naquela faixa.
    `mask-image`, e não os dois gradientes opacos da técnica clássica de
    sombra de rolagem: aquela precisa da cor do fundo para se auto-esconder,
    e sobre `.tyba-glass` a cor pintaria uma faixa sólida sobre o vidro.
-   Efeito colateral aceito: rolando até o fim, o último item fica meio
-   apagado. Se incomodar, o conserto é estado de rolagem — não outro CSS. */
-.tyba-scroll-fade {
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
+   As pontas têm estado (`SidebarScroll`): `--ini` quando há item escondido
+   acima, `--fim` quando há abaixo. Antes o fade era fixo e só embaixo: o
+   item rolado sumia seco no topo e o último ficava meio apagado no fim. */
+.tyba-fade-y--ini {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 20px);
+  mask-image: linear-gradient(to bottom, transparent, #000 20px);
+}
+.tyba-fade-y--fim {
+  -webkit-mask-image: linear-gradient(to top, transparent, #000 20px);
+  mask-image: linear-gradient(to top, transparent, #000 20px);
+}
+.tyba-fade-y--ini.tyba-fade-y--fim {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 20px,
+    #000 calc(100% - 20px),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 20px,
+    #000 calc(100% - 20px),
+    transparent
+  );
 }
 
 /* Fronteira de rolagem HORIZONTAL, com estado.
@@ -1357,8 +1387,22 @@ samp {
   transition: opacity 90ms ease-in;
 }
 
+/* O mesmo filete na vertical, para as listas da lateral. Aqui ele acende
+   com o ponteiro sobre a lista, não ao rolar: a lista é alta e a pergunta
+   "onde estou" vem antes do gesto. */
+.tyba-filete-y {
+  position: absolute;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--tyba-flow-gradient-y);
+  opacity: 0;
+  transition: opacity 240ms ease-out;
+  pointer-events: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tyba-filete,
+  .tyba-filete-y,
   .tyba-filete--vivo {
     transition: none;
   }
