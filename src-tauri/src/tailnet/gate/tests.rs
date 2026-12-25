@@ -2169,7 +2169,10 @@ fn a_slow_peer_is_cut_instead_of_holding_the_daemon() {
     let bytes = sent
         .recv_timeout(WAIT)
         .expect("o daemon ficou preso no par");
-    assert!(bytes > 256 << 10, "{bytes}");
+    // `>=`: a fila conta o cabeçalho de cada quadro, então o 16.º bloco de
+    // 16 KiB já passa do teto, e o 17.º `write` do falso pode perder a
+    // corrida com o fechamento.
+    assert!(bytes >= 256 << 10, "{bytes}");
     assert!(r.gate.presence().is_empty());
     drop(p);
 }

@@ -84,6 +84,9 @@ pub enum InstallState {
     Ready {
         version: String,
         terminals: Terminals,
+        /// O clique em "Reiniciar" abre o pedido de senha do sistema
+        /// ([`asks_admin_password`]).
+        admin_password: bool,
     },
     Error {
         version: String,
@@ -191,6 +194,12 @@ fn dir_accepts_writes(dir: &Path) -> bool {
         let _ = std::fs::remove_file(&probe);
     }
     created
+}
+
+/// Instalar pede a senha de administrador: só o .deb e o .rpm, que passam
+/// pelo `pkexec`. AppImage e setup do Windows trocam o app sem privilégio.
+pub fn asks_admin_password(kind: InstallKind) -> bool {
+    matches!(kind, InstallKind::Package(_))
 }
 
 pub fn terminals_on_restart(os: Os) -> Terminals {
@@ -653,6 +662,7 @@ fn finish(
                 InstallState::Ready {
                     version: prepared.version,
                     terminals: terminals_on_restart(current_os()),
+                    admin_password: asks_admin_password(current_kind()),
                 },
             );
         }
@@ -1105,6 +1115,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_package_install_asks_for_the_admin_password() {
+        assert!(asks_admin_password(InstallKind::Package(
+            package::Kind::Deb
+        )));
+        assert!(asks_admin_password(InstallKind::Package(
+            package::Kind::Rpm
+        )));
+        assert!(!asks_admin_password(InstallKind::AppImage));
+        assert!(!asks_admin_password(InstallKind::Nsis));
+        assert!(!asks_admin_password(InstallKind::Other));
+    }
+
+    #[test]
     fn downloads_once_per_version() {
         let v = "2.2.0";
         assert!(should_download(&InstallState::None, v));
@@ -1113,6 +1136,7 @@ mod tests {
         let ready = InstallState::Ready {
             version: v.into(),
             terminals: Terminals::NotRestored,
+            admin_password: false,
         };
         assert!(!should_download(&ready, v));
         // Versão mais nova que a pronta: baixa a nova.
@@ -1132,11 +1156,12 @@ mod tests {
             state: InstallState::Ready {
                 version: "2.2.0".into(),
                 terminals: Terminals::Closed,
+                admin_password: false,
             },
         };
         assert_eq!(
             serde_json::to_value(&snap).unwrap(),
-            serde_json::json!({"seq": 3, "state": "ready", "version": "2.2.0", "terminals": "closed"})
+            serde_json::json!({"seq": 3, "state": "ready", "version": "2.2.0", "terminals": "closed", "admin_password": false})
         );
         assert_eq!(
             serde_json::to_value(Snapshot::default()).unwrap(),
