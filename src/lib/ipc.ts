@@ -4052,7 +4052,7 @@ export interface UpdateInfo {
 export type UpdateInstall = { seq: number } & (
   | { state: "none" }
   | { state: "downloading"; version: string }
-  | { state: "ready"; version: string; terminals: "closed" | "not_restored" }
+  | { state: "ready"; version: string; terminals: "closed" | "not_restored"; admin_password: boolean }
   | { state: "error"; version: string; message: string }
 );
 
