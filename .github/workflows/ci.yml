@@ -5,7 +5,10 @@ on:
     # The integration branch also runs on push: that is what saves the Rust
     # cache there. PRs into it can only restore caches from their base branch
     # or the default one — without this, every PR compiled from scratch.
-    branches: [main, v2/integracao-hibrida]
+    # The pattern covers each version's integration branch (v2.2/integracao):
+    # a fixed name went stale when the branch changed and the cache stopped
+    # being saved.
+    branches: [main, v2/integracao-hibrida, 'v*/integracao']
   pull_request:
 
 # A new push to the same PR (or another merge into the integration branch)
