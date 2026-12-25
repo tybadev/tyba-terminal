@@ -3038,6 +3038,8 @@ export interface SubagentRun {
   activity_at_ms?: number | null;
   /** Ações anteriores, mais nova primeiro (até 2), redigidas pelo core. */
   recent_activity?: { tool: string; detail: string | null; at_ms: number }[];
+  /** Subagente que abriu este; ausente quando foi o agente principal. */
+  parent_agent_id?: string | null;
 }
 
 export interface SubagentSnapshot {

@@ -2688,6 +2688,24 @@ export default function App() {
     [activeWorkspace, sideView, subagentsBySession],
   );
 
+  // Linha de subagente no cartão da lateral: pula para o agente e abre o
+  // subagente onde a rodada já aparece — a doca do pane em foco, ou a janela
+  // Agentes para quem escolheu só ela. Aqui a linha nunca fecha nada.
+  const openSubagentFromSidebar = useCallback(
+    (sessionId: SessionId, place: SessionPlace, agentId: string) => {
+      jumpToAgent(sessionId, place);
+      if (subagentsView === "dock") {
+        void focusSubagent(sessionId, agentId).catch(() => {});
+        setDockMode((d) => ({ ...d, [sessionId]: "focus" }));
+        return;
+      }
+      void focusSubagent(sessionId, agentId)
+        .then(() => openAgentsPanel(sessionId))
+        .catch(() => {});
+    },
+    [jumpToAgent, subagentsView],
+  );
+
   // Conta as duas seções do quadro: o agente deduzido da tela também pede alguém, e o
 
   // Uma lista só, consumida pelo contador e pela seção da barra lateral. Duas
@@ -9600,6 +9618,7 @@ export default function App() {
                         onSelect={(sessionId, place) => {
                           jumpToAgent(sessionId, place);
                         }}
+                        onSelectSubagent={openSubagentFromSidebar}
                       />
                     </SidebarScroll>
                   </div>
