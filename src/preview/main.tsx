@@ -7,7 +7,7 @@ import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { PREFS, handle, setup, state } from "./core";
 import { SCENARIO_SETUP, runScenario } from "./scenarios";
 import { ID } from "./fixtures";
-import { DOCK_ROUND, SUBAGENTS, SUBAGENT_FOCUS } from "./fixtures-screens";
+import { DOCK_ROUND, SUBAGENTS, SUBAGENT_FOCUS, TREE_ROUND, TREE_STUCK_ROUND } from "./fixtures-screens";
 
 type DockSeed = "strip" | "cards" | "focus";
 
@@ -48,6 +48,11 @@ if (screen.startsWith("dock-")) {
   };
 } else if (!screen.startsWith("settings-")) {
   PREFS["pref.subagents_view"] = "window";
+}
+// A árvore de subagentes no cartão da lateral (quadro AgentesLateral22).
+if (screen.startsWith("agents-tree")) {
+  SUBAGENTS[ID.claudeApi] = TREE_ROUND;
+  SUBAGENTS[ID.tyba] = TREE_STUCK_ROUND;
 }
 localStorage.setItem("tyba.theme", state.mode ?? state.theme);
 localStorage.setItem("tyba.theme.migrated", "1");

@@ -596,6 +596,34 @@ export const SUBAGENTS: Record<string, SubagentRun[]> = {
   [ID.tyba]: [{ ...sub("sa-explore", "achar o TurnPanel", "Grep", "TurnPanel", 40), agent_type: "Explore" }],
 };
 
+/** A árvore do cartão da lateral (quadro AgentesLateral22): subagente que
+ *  abre subagente, três níveis, e mais linhas do que cabem. */
+const leaf = (id: string, agent_type: string, description: string, secs: number, parent?: string): SubagentRun => ({
+  ...sub(id, description, "Read", "src/auth/mod.rs", secs),
+  agent_type,
+  parent_agent_id: parent ?? null,
+});
+export const TREE_ROUND: SubagentRun[] = [
+  leaf("sa-auth", "Explore", "map the auth module", 48),
+  leaf("sa-migr", "general-purpose", "write migration tests", 70),
+  leaf("sa-fixt", "Explore", "find test fixtures", 21, "sa-migr"),
+  leaf("sa-seed", "Explore", "read seed files", 6, "sa-fixt"),
+  leaf("sa-plan", "Plan", "split the rollout", 62),
+  leaf("sa-flags", "Explore", "list feature flags", 12),
+];
+/** Estados: um parado e um rodando. */
+export const TREE_STUCK_ROUND: SubagentRun[] = [
+  {
+    ...leaf("sa-ledger", "general-purpose", "reconcile ledger", 300),
+    status: "done",
+    blocked: true,
+    ended_at_ms: NOW - 60_000,
+    activity_tool: null,
+    activity_detail: null,
+  },
+  leaf("sa-hooks", "Explore", "trace webhook retries", 33),
+];
+
 /** Transcripts sintéticos da rodada da doca, por subagente (escritos à mão). */
 const diff = (added: number, removed: number, lines: string[]) => ({ lines, total: lines.length, added, removed });
 export const SUBAGENT_TRANSCRIPTS: Record<string, unknown[]> = {

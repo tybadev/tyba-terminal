@@ -8,6 +8,7 @@ import {
 } from "../lib/agentsSidebar";
 import { agentLabelOf, type AgentRow } from "../lib/agentsBoard";
 import { formatElapsed } from "../lib/agentTree";
+import { buildSubagentTree, type SubagentTreeRow } from "../lib/subagentTree";
 import { turnElapsedMs } from "../lib/sessionStatus";
 import { useNow } from "./ui/loading";
 import type { SessionId, SubagentSnapshot } from "../lib/ipc";
@@ -18,8 +19,10 @@ interface Props {
   /** Barra lateral aberta. Fechada, sobra o trilho: só os pontos. */
   open: boolean;
   onSelect: (sessionId: SessionId, place: SessionPlace) => void;
-  /** Subagentes de cada sessão, para a linha "↳ tipo: o que faz". */
+  /** Subagentes de cada sessão, para a árvore do cartão. */
   subagents?: Map<SessionId, SubagentSnapshot>;
+  /** Clique numa linha de subagente: abre aquele subagente no pane. */
+  onSelectSubagent?: (sessionId: SessionId, place: SessionPlace, agentId: string) => void;
   /** Janela separada (item 21): o nome da janela dona do workspace quando
    * ela não é esta. A seção segue global. */
   windowOf?: (workspaceId: string) => string | null;
@@ -102,6 +105,72 @@ function ago(ms: number, now: number): string {
 const capitalize = (text: string) =>
   text ? text[0].toUpperCase() + text.slice(1) : text;
 
+const SUB_DOT: Record<SubagentTreeRow["light"], string> = {
+  running: "bg-tyba-green-fill",
+  waiting: "bg-tyba-text-ghost",
+  blocked: "bg-tyba-amber-fill",
+};
+
+// A guia do recuo é neutra e é só da linha (quadro AgentesLateral22): um
+// nível, dois níveis; mais fundo que isso o core da árvore já achatou.
+const SUB_INDENT = [
+  "-mx-[5px] rounded-[5px] px-[5px]",
+  "-mr-[5px] ml-[7px] rounded-r-[5px] pl-[9px] pr-[5px] shadow-[inset_1px_0_0_var(--tyba-line)]",
+  "-mr-[5px] ml-[19px] rounded-r-[5px] pl-[9px] pr-[5px] shadow-[inset_1px_0_0_var(--tyba-line)]",
+] as const;
+
+/**
+ * Uma linha da árvore de subagentes: ponto do estado, tipo, o que faz e, à
+ * direita, o tempo de quem roda ou "parado". Com id, é um botão que abre o
+ * subagente no pane; o pedido de spawn ainda sem id é só texto.
+ */
+function SubagentLine({
+  row,
+  now,
+  onOpen,
+}: {
+  row: SubagentTreeRow;
+  now: number;
+  onOpen?: (agentId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const { run } = row;
+  const aside =
+    row.light === "blocked"
+      ? t("subagentsStatusBlocked")
+      : row.light === "running"
+        ? formatElapsed(now - run.started_at_ms)
+        : null;
+  const body = (
+    <>
+      <span aria-hidden className={`size-[5px] shrink-0 rounded-full ${SUB_DOT[row.light]}`} />
+      <b className="shrink-0 font-semibold text-tyba-text">{run.agent_type}</b>
+      <span className="min-w-0 truncate">{run.description}</span>
+      {aside && (
+        <span
+          className={`ml-auto shrink-0 pl-1.5 ${
+            row.light === "blocked" ? "text-tyba-amber" : "text-tyba-text-faint"
+          }`}
+        >
+          {aside}
+        </span>
+      )}
+    </>
+  );
+  const shape = `flex h-[19px] min-w-0 items-center gap-1.5 whitespace-nowrap text-left font-mono text-[10.5px] text-tyba-text-muted ${SUB_INDENT[row.depth]}`;
+  const agentId = run.agent_id;
+  if (!agentId || !onOpen) return <span className={shape}>{body}</span>;
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(agentId)}
+      className={`${shape} relative z-[1] hover:bg-tyba-text/[.07] hover:text-tyba-text`}
+    >
+      {body}
+    </button>
+  );
+}
+
 /**
  * A frota, sempre visível — o painel de agentes do herdr, na língua do TYBA,
  * no cartão do quadro aprovado (Sidebar, 2026-11-15): estado e tempo em cima,
@@ -112,7 +181,14 @@ const capitalize = (text: string) =>
  * responde "o que está acontecendo agora". A seção inteira desaparece quando
  * não há agente nenhum.
  */
-export function AgentsSidebar({ rows, open, onSelect, subagents, windowOf }: Props) {
+export function AgentsSidebar({
+  rows,
+  open,
+  onSelect,
+  subagents,
+  onSelectSubagent,
+  windowOf,
+}: Props) {
   const { t } = useTranslation();
   // Calculado sobre a lista inteira, e não por linha: saber se uma linha é
   // ambígua exige olhar as outras.
@@ -199,20 +275,25 @@ export function AgentsSidebar({ rows, open, onSelect, subagents, windowOf }: Pro
             null);
         const stateText =
           row.visual.labelKey === "sessionInProgress" ? t("sidebarRunning") : values.state_text;
-        const subs = (subagents?.get(row.session.id)?.subagents ?? []).filter(
-          (s) => s.status !== "done",
-        );
+        const tree = buildSubagentTree(subagents?.get(row.session.id)?.subagents ?? []);
         return (
-          <button
+          /* O cartão não é mais um botão: as linhas de subagente são botões,
+             e botão dentro de botão não existe. O botão do agente cobre o
+             cartão inteiro por baixo (`after:inset-0`) e as linhas ficam por
+             cima dele. */
+          <div
             key={row.session.id}
-            type="button"
-            onClick={() => onSelect(row.session.id, row.place)}
-            aria-label={`${values.workspace} — ${values.state_text}`}
-            className={`flex shrink-0 flex-col gap-1 rounded-[10px] px-3 py-2.5 text-left transition-colors ${
+            className={`relative flex shrink-0 flex-col gap-1 rounded-[10px] px-3 py-2.5 text-left transition-colors ${
               marca
                 ? "tyba-pill-on outline outline-[1.5px] -outline-offset-[1.5px] outline-tyba-amber-fill"
                 : "bg-[var(--tyba-mk-ag-bg,color-mix(in_oklab,var(--tyba-raised)_60%,transparent))] shadow-[inset_0_0_0_1px_var(--tyba-line)] hover:bg-tyba-raised/80"
             }`}
+          >
+          <button
+            type="button"
+            onClick={() => onSelect(row.session.id, row.place)}
+            aria-label={`${values.workspace} — ${values.state_text}`}
+            className="flex min-w-0 flex-col gap-1 text-left after:absolute after:inset-0 after:rounded-[10px]"
           >
             <span
               className={`flex min-w-0 items-center gap-1.5 text-[11.5px] font-semibold ${
@@ -244,15 +325,28 @@ export function AgentsSidebar({ rows, open, onSelect, subagents, windowOf }: Pro
                 {detail}
               </span>
             )}
-            {subs.slice(0, 2).map((s, i) => (
-              <span
-                key={s.agent_id ?? i}
-                className="min-w-0 truncate border-l border-[var(--tyba-line)] pl-2 font-mono text-[10.5px] leading-[15px] text-tyba-text-muted"
-              >
-                ↳ {s.agent_type}: {s.description}
-              </span>
-            ))}
           </button>
+            {tree.rows.length > 0 && (
+              <span className="mt-0.5 grid gap-px">
+                {tree.rows.map((sub) => (
+                  <SubagentLine
+                    key={sub.key}
+                    row={sub}
+                    now={now}
+                    onOpen={
+                      onSelectSubagent &&
+                      ((agentId) => onSelectSubagent(row.session.id, row.place, agentId))
+                    }
+                  />
+                ))}
+                {tree.more > 0 && (
+                  <span className="flex h-[19px] items-center font-mono text-[10.5px] text-tyba-text-faint">
+                    {t("agentsMoreSubagents", { count: tree.more })}
+                  </span>
+                )}
+              </span>
+            )}
+          </div>
         );
       })}
     </section>

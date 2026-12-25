@@ -105,8 +105,9 @@ pub struct SubagentRun {
     /// arquivo depois que ele crescer além disto.
     pub stale_end_len: Option<u64>,
     /// Quem abriu este subagente, quando foi OUTRO subagente (`parentAgentId`
-    /// do `meta.json`). Só o core usa: enquanto o filho roda, o sidecar parado
-    /// do pai não é fim (ver [`SessionSubagents::waiting_on_children`]).
+    /// do `meta.json`). No core: enquanto o filho roda, o sidecar parado do
+    /// pai não é fim (ver [`SessionSubagents::waiting_on_children`]). Na tela:
+    /// o recuo da árvore de subagentes da lateral.
     pub parent_agent_id: Option<String>,
 }
 
@@ -138,6 +139,9 @@ pub struct SubagentRunDto {
     pub activity_at_ms: Option<u64>,
     /// Ações anteriores, mais nova primeiro, redigidas; vazio se terminado.
     pub recent_activity: Vec<RecentActivityDto>,
+    /// Subagente que abriu este, quando não foi o agente principal: a lateral
+    /// desenha a árvore com ele. É só um id, como o `agent_id`.
+    pub parent_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -194,6 +198,7 @@ impl SubagentRunDto {
                     })
                     .collect()
             },
+            parent_agent_id: run.parent_agent_id.clone(),
         }
     }
 }
@@ -1900,6 +1905,35 @@ mod tests {
         assert_eq!(run.status, SubagentStatus::Done);
         assert_eq!(run.ended_at_ms, Some(20));
         assert_eq!(run.summary.as_deref(), Some("achei dois bugs"));
+    }
+
+    /// A lateral desenha a árvore pelo pai que vai no payload: sem ele, o
+    /// subagente aberto por outro aparece solto, igual aos demais.
+    #[test]
+    fn snapshot_carries_who_opened_each_subagent() {
+        let mut session = SessionSubagents::default();
+        session.promote("a1".into(), "general-purpose".into(), None, None, None, 10);
+        session.promote("a2".into(), "Explore".into(), None, None, None, 20);
+        session.set_parent("a2", "a1".into());
+        let snapshot = session.to_snapshot();
+        let parent_of = |id: &str| {
+            snapshot
+                .subagents
+                .iter()
+                .find(|run| run.agent_id.as_deref() == Some(id))
+                .and_then(|run| run.parent_agent_id.clone())
+        };
+        assert_eq!(parent_of("a1"), None);
+        assert_eq!(parent_of("a2").as_deref(), Some("a1"));
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let sent: Vec<_> = json["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["parent_agent_id"].clone())
+            .collect();
+        assert!(sent.contains(&serde_json::json!("a1")));
+        assert!(sent.contains(&serde_json::Value::Null));
     }
 
     #[test]
