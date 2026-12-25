@@ -4,10 +4,10 @@
 // está andando? o que mudou? deu certo?" sem ler o transcript — o passo a
 // passo é o último nível. A ficha vem pronta do core (`subagent_round_brief`):
 // aqui só se desenha. Observar nunca pilota: nada aqui fala com o agente.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import { CaretDown, CaretUp, Warning, X } from "@phosphor-icons/react";
+import { ArrowElbowDownRight, CaretDown, CaretRight, CaretUp, Warning, X } from "@phosphor-icons/react";
 
 import {
   subagentRoundBrief,
@@ -27,6 +27,7 @@ import {
   groupByRound,
   type AgentTreeRow,
 } from "@/lib/agentTree";
+import { dockTrail, fitDockStrip, orderDockFamilies, stripChipWidth } from "@/lib/dockFamilies";
 import { NowBox } from "./AgentsPanel";
 import { RobotIcon } from "./AgentsSidebar";
 import { SubagentTranscript } from "./SubagentViewer";
@@ -88,8 +89,35 @@ function flagOf(brief: SubagentBrief | undefined, atMs: number, now: number): Fl
 
 const FLAG_RANK = { stuck: 0, overlap: 1, tests: 2 } as const;
 
-const Dot = ({ row }: { row: AgentTreeRow }) => (
-  <span className={`size-[7px] shrink-0 rounded-full ${LIGHT_CLASS[row.light]}`} />
+/** Pai que espera um filho rodando: ponto apagado, como no cartão da lateral. */
+const Dot = ({ row, waiting = false }: { row: AgentTreeRow; waiting?: boolean }) => (
+  <span
+    className={`size-[7px] shrink-0 rounded-full ${
+      waiting && row.light === "running" ? "bg-tyba-text-ghost" : LIGHT_CLASS[row.light]
+    }`}
+  />
+);
+
+/** A largura da faixa, medida: é ela que diz quantas pílulas cabem. */
+function useWidth(el: HTMLElement | null) {
+  const [width, setWidth] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    if (!el) return setWidth(null);
+    setWidth(el.clientWidth);
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [el]);
+  return width;
+}
+
+/** Um "↳" por nível: filho um, filho de filho dois. */
+const Elbows = ({ depth }: { depth: number }) => (
+  <span className="flex shrink-0 text-tyba-text-faint">
+    {Array.from({ length: depth }, (_, i) => (
+      <ArrowElbowDownRight key={i} size={10} weight="bold" className={i > 0 ? "-ml-[3px]" : ""} />
+    ))}
+  </span>
 );
 
 const finished = (row: AgentTreeRow) =>
@@ -136,6 +164,8 @@ export function PaneDock({
   );
   const round = useMemo(() => groupByRound(tree.rows)[0] ?? null, [tree.rows]);
   const roundBrief = useRoundBrief(sessionId, snapshot, running);
+  const [stripEl, setStripEl] = useState<HTMLElement | null>(null);
+  const stripWidth = useWidth(stripEl);
   if (!round) return null;
 
   // A ficha é da rodada mais nova do core; de outra rodada (resposta velha
@@ -152,7 +182,36 @@ export function PaneDock({
     const f = flags.get(r.key);
     return f ? FLAG_RANK[f.kind] : finished(r) ? 9 : 5;
   };
-  const rows = [...round.rows].sort((a, b) => rank(a) - rank(b));
+  // A família anda junta, no lugar da pior exceção de dentro dela (quadro
+  // DocaSubDoSub22); quem concluiu fica no fim, como já ficava.
+  const { families, nest } = orderDockFamilies(round.rows, rank);
+  const rows = families.flat();
+  const nestOf = (r: AgentTreeRow) => nest.get(r.key) ?? { depth: 0 as const, parent: null, waitingOn: 0 };
+  // Faixa: o que cabe na largura medida; o resto vira "+N".
+  const strip = fitDockStrip(
+    families,
+    stripWidth,
+    (r) => stripChipWidth(nestOf(r).depth),
+    (r) => Boolean(flags.get(r.key)),
+  );
+  const chip = (r: AgentTreeRow) => {
+    const n = nestOf(r);
+    return (
+      <button
+        key={r.key}
+        type="button"
+        title={n.parent ? t("dockOpenedBy", { who: nameOf(n.parent) }) : undefined}
+        onClick={() => r.run.agent_id && onFocus(r.run.agent_id)}
+        style={n.depth > 0 ? { minWidth: 44 + n.depth * 14 } : undefined}
+        className="inline-flex h-6 min-w-[44px] max-w-[200px] shrink items-center gap-1.5 rounded-full px-2 text-tyba-text-muted hover:bg-tyba-text/[.06] hover:text-tyba-text"
+      >
+        {n.depth > 0 && <Elbows depth={n.depth} />}
+        <Dot row={r} waiting={n.waitingOn > 0} />
+        <span className="truncate">{nameOf(r)}</span>
+        {flags.get(r.key) && <Warning size={10} weight="bold" className="shrink-0 text-tyba-amber" />}
+      </button>
+    );
+  };
   const flagged = rows.filter((r) => flags.get(r.key)).length;
   const focused = rows.find((r) => r.run.agent_id === focusId) ?? rows[0] ?? null;
   const runningCount = round.counts.running + round.counts.starting;
@@ -179,19 +238,31 @@ export function PaneDock({
         </span>
       )}
       {mode === "strip" ? (
-        <span className="ml-1 flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-          {rows.map((r) => (
+        <span ref={setStripEl} className="ml-1 flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+          {strip.shown.map((family) =>
+            family.length === 1 ? (
+              chip(family[0])
+            ) : (
+              // A família inteira dentro de um contorno só.
+              <span
+                key={family[0].key}
+                className="inline-flex min-w-0 shrink items-center rounded-full shadow-[inset_0_0_0_1px_var(--tyba-line)]"
+              >
+                {family.map(chip)}
+              </span>
+            ),
+          )}
+          {strip.more > 0 && (
             <button
-              key={r.key}
               type="button"
-              onClick={() => r.run.agent_id && onFocus(r.run.agent_id)}
-              className="inline-flex h-6 min-w-[44px] max-w-[200px] shrink items-center gap-1.5 rounded-full px-2 text-tyba-text-muted hover:bg-tyba-text/[.06] hover:text-tyba-text"
+              title={t("dockMore", { count: strip.more })}
+              onClick={() => onMode("cards")}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 font-mono text-tyba-text-faint hover:bg-tyba-text/[.06] hover:text-tyba-text"
             >
-              <Dot row={r} />
-              <span className="truncate">{nameOf(r)}</span>
-              {flags.get(r.key) && <Warning size={10} weight="bold" className="shrink-0 text-tyba-amber" />}
+              +{strip.more}
+              {strip.moreFlagged && <Warning size={10} weight="bold" className="shrink-0 text-tyba-amber" />}
             </button>
-          ))}
+          )}
         </span>
       ) : (
         <span className="flex-1" />
@@ -240,6 +311,8 @@ export function PaneDock({
               brief={briefOf(r)}
               flag={flags.get(r.key) ?? null}
               onOpen={() => r.run.agent_id && onFocus(r.run.agent_id)}
+              waitingOn={nestOf(r).waitingOn}
+              openedBy={nestOf(r).parent ? nameOf(nestOf(r).parent!) : null}
             />
           ))}
         </div>
@@ -259,8 +332,12 @@ export function PaneDock({
                       on ? "tyba-pill-on" : "hover:bg-tyba-text/[.04]"
                     }`}
                   >
-                    <span className="flex w-full min-w-0 items-center gap-2 text-[12.5px]">
-                      <Dot row={r} />
+                    <span
+                      className="flex w-full min-w-0 items-center gap-2 text-[12.5px]"
+                      style={{ paddingLeft: nestOf(r).depth * 12 }}
+                    >
+                      {nestOf(r).depth > 0 && <Elbows depth={1} />}
+                      <Dot row={r} waiting={nestOf(r).waitingOn > 0} />
                       <span className={`min-w-0 flex-1 truncate ${on ? "font-semibold text-tyba-text" : finished(r) ? "text-tyba-text-faint" : "text-tyba-text-muted"}`}>
                         {nameOf(r)}
                       </span>
@@ -287,7 +364,8 @@ export function PaneDock({
                     r.key === focused?.key ? "bg-tyba-text/[.08] text-tyba-text" : "text-tyba-text-faint"
                   }`}
                 >
-                  <Dot row={r} />
+                  {nestOf(r).depth > 0 && <Elbows depth={nestOf(r).depth} />}
+                  <Dot row={r} waiting={nestOf(r).waitingOn > 0} />
                   <span className="truncate">{nameOf(r)}</span>
                   {flags.get(r.key) && <Warning size={10} weight="bold" className="shrink-0 text-tyba-amber" />}
                 </button>
@@ -300,6 +378,12 @@ export function PaneDock({
                   brief={briefOf(focused)}
                   flag={flags.get(focused.key) ?? null}
                   now={now}
+                  waitingOn={nestOf(focused).waitingOn}
+                  trail={dockTrail(focused, nest).map((p) => ({
+                    key: p.key,
+                    label: nameOf(p),
+                    onOpen: () => p.run.agent_id && onFocus(p.run.agent_id),
+                  }))}
                 />
                 <div className="px-3.5 pb-1 pt-3 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-tyba-text-faint shadow-[inset_0_1px_0_var(--tyba-line)]">
                   {t("dockStepByStep")}
@@ -387,11 +471,16 @@ function Ficha({
   brief,
   flag,
   now,
+  waitingOn,
+  trail,
 }: {
   row: AgentTreeRow;
   brief: SubagentBrief | undefined;
   flag: Flag;
   now: number;
+  waitingOn: number;
+  /** Quem abriu, do mais antigo para o mais novo; vazio quando foi o agente. */
+  trail: { key: string; label: string; onOpen: () => void }[];
 }) {
   const { t } = useTranslation();
   const run = row.run;
@@ -403,8 +492,25 @@ function Ficha({
   const result = brief?.last_text ?? run.summary;
   return (
     <div className="flex flex-col gap-3 px-3.5 pb-3.5 pt-3">
+      {trail.length > 0 && (
+        <div className="-mb-1 flex min-w-0 items-center gap-1 text-[11.5px] text-tyba-text-faint">
+          {trail.map((p) => (
+            <span key={p.key} className="flex min-w-0 shrink items-center gap-1">
+              <button
+                type="button"
+                onClick={p.onOpen}
+                className="min-w-0 truncate rounded-[4px] text-tyba-text-muted hover:text-tyba-text hover:underline"
+              >
+                {p.label}
+              </button>
+              <CaretRight size={9} weight="bold" className="shrink-0" />
+            </span>
+          ))}
+          <span className="min-w-0 shrink-[2] truncate">{nameOf(row)}</span>
+        </div>
+      )}
       <div className="flex min-w-0 items-center gap-2.5">
-        <Dot row={row} />
+        <Dot row={row} waiting={waitingOn > 0} />
         <span className="min-w-0 truncate text-[13.5px] font-semibold text-tyba-text">{nameOf(row)}</span>
         <span className="hidden shrink-0 text-[11.5px] text-tyba-text-faint @min-[560px]:inline">{run.agent_type}</span>
         <span className="flex-1" />
@@ -421,6 +527,9 @@ function Ficha({
       </div>
       {brief && <Ribbon steps={brief.steps} />}
       <Signals brief={brief} />
+      {waitingOn > 0 && (
+        <span className="text-[11.5px] text-tyba-text-muted">{t("dockWaitingOn", { count: waitingOn })}</span>
+      )}
 
       {flag?.kind === "stuck" && (
         <Callout>
@@ -521,11 +630,16 @@ function Card({
   brief,
   flag,
   onOpen,
+  waitingOn,
+  openedBy,
 }: {
   row: AgentTreeRow;
   brief: SubagentBrief | undefined;
   flag: Flag;
   onOpen: () => void;
+  waitingOn: number;
+  /** Quem abriu este subagente; `null` quando foi o agente. */
+  openedBy: string | null;
 }) {
   const { t } = useTranslation();
   const line = subagentLine(row.run);
@@ -540,8 +654,14 @@ function Card({
           : "tyba-pill-on"
       }`}
     >
+      {openedBy && (
+        <span className="-mb-0.5 flex w-full min-w-0 items-center gap-1 text-[10.5px] text-tyba-text-faint">
+          <ArrowElbowDownRight size={10} weight="bold" className="shrink-0" />
+          <span className="truncate">{t("dockOpenedBy", { who: openedBy })}</span>
+        </span>
+      )}
       <span className="flex w-full min-w-0 items-center gap-2.5 text-[13px] font-semibold">
-        <Dot row={row} />
+        <Dot row={row} waiting={waitingOn > 0} />
         <span className={`min-w-0 flex-1 truncate ${done ? "text-tyba-text-muted" : "text-tyba-text"}`}>
           {nameOf(row)}
         </span>
@@ -557,6 +677,10 @@ function Card({
         </span>
       ) : done ? (
         <span className="line-clamp-2 text-[11.5px] leading-snug text-tyba-text-muted">{row.run.summary}</span>
+      ) : waitingOn > 0 ? (
+        <span className="text-[11.5px] leading-snug text-tyba-text-muted">
+          {t("dockWaitingOn", { count: waitingOn })}
+        </span>
       ) : line && (line.kind === "run" || line.kind === "tool") ? (
         <span className="-mt-2 -ml-[17px] block w-[calc(100%+17px)]">
           <NowBox line={line} compact />

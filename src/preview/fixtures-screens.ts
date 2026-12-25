@@ -627,6 +627,29 @@ export const TREE_STUCK_ROUND: SubagentRun[] = [
 /** Transcripts sintéticos da rodada da doca, por subagente (escritos à mão). */
 const diff = (added: number, removed: number, lines: string[]) => ({ lines, total: lines.length, added, removed });
 export const SUBAGENT_TRANSCRIPTS: Record<string, unknown[]> = {
+  "sa-migr": [
+    { seq: 1, kind: "user_text", text: "Write migration tests for the users table: up, down and a rollback after a partial backfill." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "m1", text: "db/migrations/0042_users_email.sql", detail: "db/migrations/0042_users_email.sql" },
+    { seq: 3, kind: "tool_result", tool_use_id: "m1", text: "31 lines", output_total: 31 },
+    { seq: 4, kind: "tool_use", tool_name: "Edit", tool_use_id: "m2", text: "tests/migrations/users.test.ts", detail: "tests/migrations/users.test.ts",
+      diff: diff(34, 0, ["+describe(\"0042 users email\", () => {", "+  it(\"migrates up\", async () => {", "+    await migrate(\"0042\");"]) },
+    { seq: 5, kind: "tool_result", tool_use_id: "m2", text: "ok" },
+    { seq: 6, kind: "assistant_text", text: "I need the fixtures the old suite used before writing the rollback test." },
+    { seq: 7, kind: "tool_use", tool_name: "Agent", tool_use_id: "m3", text: "find test fixtures", detail: "find test fixtures" },
+  ],
+  "sa-fixt": [
+    { seq: 1, kind: "user_text", text: "Find the fixtures the old migration suite used and where they are loaded." },
+    { seq: 2, kind: "tool_use", tool_name: "Grep", tool_use_id: "x1", text: "loadFixture", detail: "loadFixture" },
+    { seq: 3, kind: "tool_result", tool_use_id: "x1", text: "3 matches", output_lines: ["tests/helpers/db.ts:12", "tests/fixtures/index.ts:4", "tests/legacy/users.test.ts:9"], output_total: 3 },
+    { seq: 4, kind: "tool_use", tool_name: "Read", tool_use_id: "x2", text: "tests/fixtures/index.ts", detail: "tests/fixtures/index.ts" },
+    { seq: 5, kind: "tool_result", tool_use_id: "x2", text: "22 lines", output_total: 22 },
+    { seq: 6, kind: "assistant_text", text: "Fixtures live in tests/fixtures; the seeds are loaded from db/seeds." },
+    { seq: 7, kind: "tool_use", tool_name: "Read", tool_use_id: "x3", text: "src/auth/mod.rs", detail: "src/auth/mod.rs" },
+  ],
+  "sa-seed": [
+    { seq: 1, kind: "user_text", text: "Read the seed files and list the tables each one fills." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "e1", text: "db/seeds/users.sql", detail: "db/seeds/users.sql" },
+  ],
   "sa-fix": [
     { seq: 1, kind: "user_text", text: "Fix the discount order in billing: apply the discount before tax, keep the invoice totals." },
     { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "f1", text: "src/billing/discount.ts", detail: "src/billing/discount.ts" },
@@ -745,6 +768,99 @@ export const DOCK_ROUND_BRIEF: RoundBrief = {
       stuck_ms: null,
       overlaps: [],
     },
+  ],
+};
+
+// --- Doca com sub do sub (quadro DocaSubDoSub22) -----------------------------
+// Rodadas sintéticas, escritas à mão: um subagente que abre outro, três
+// níveis, e uma rodada cheia para a faixa.
+const nestDone: SubagentRun = {
+  ...leaf("sa-plan", "Plan", "split the rollout", 95),
+  status: "done",
+  ended_at_ms: NOW - 40_000,
+  summary: "Three steps: ship the schema behind a flag, backfill in batches, then flip the read path.",
+  activity_tool: null,
+  activity_detail: null,
+};
+const nestParent: SubagentRun = {
+  ...leaf("sa-migr", "general-purpose", "write migration tests", 70),
+  activity_tool: "Agent",
+  activity_detail: "find test fixtures",
+  activity_at_ms: NOW - 21_000,
+};
+const nestChild = leaf("sa-fixt", "Explore", "find test fixtures", 21, "sa-migr");
+/** Um filho: `write migration tests` abriu `find test fixtures`. */
+export const NEST_ROUND_1: SubagentRun[] = [
+  leaf("sa-auth", "Explore", "map the auth module", 48),
+  nestParent,
+  nestChild,
+  nestDone,
+];
+/** Filho de filho: `find test fixtures` abriu `read seed files`. */
+export const NEST_ROUND_2: SubagentRun[] = [
+  leaf("sa-auth", "Explore", "map the auth module", 48),
+  nestParent,
+  { ...nestChild, activity_tool: "Agent", activity_detail: "read seed files", activity_at_ms: NOW - 6000 },
+  { ...leaf("sa-seed", "Explore", "read seed files", 6, "sa-fixt"), activity_detail: "db/seeds/users.sql" },
+  nestDone,
+];
+/** Rodada cheia: treze subagentes, duas famílias, um filho parado. */
+export const NEST_ROUND_MANY: SubagentRun[] = [
+  ...NEST_ROUND_2,
+  leaf("sa-flags", "Explore", "list feature flags", 80),
+  { ...leaf("sa-lint", "general-purpose", "fix lint warnings", 210), activity_tool: "Agent", activity_detail: "read eslint rules" },
+  { ...leaf("sa-rules", "Explore", "read eslint rules", 190, "sa-lint"), activity_tool: "Bash", activity_detail: "rg -n no-floating ../", activity_at_ms: NOW - 150_000 },
+  leaf("sa-docs", "general-purpose", "update the changelog", 90),
+  leaf("sa-bench", "general-purpose", "run the benchmarks", 120),
+  leaf("sa-types", "Explore", "check the public types", 100),
+  leaf("sa-deps", "Explore", "audit the dependencies", 110),
+  leaf("sa-ci", "Explore", "read the CI config", 75),
+];
+
+const nestBrief = (
+  agent_id: string,
+  steps: RoundBrief["briefs"][number]["steps"],
+  extra: Partial<RoundBrief["briefs"][number]> = {},
+): RoundBrief["briefs"][number] => ({
+  agent_id,
+  files: [],
+  added: 0,
+  removed: 0,
+  tests: null,
+  errors: 0,
+  steps,
+  last_text: null,
+  last_activity_ms: NOW - 3000,
+  stuck_ms: null,
+  overlaps: [],
+  ...extra,
+});
+export const NEST_ROUND_BRIEF: RoundBrief = {
+  round: 1,
+  at_ms: NOW,
+  briefs: [
+    nestBrief("sa-auth", ["search", "read", "read", "now"]),
+    nestBrief("sa-migr", ["read", "read", "edit", "now"], {
+      files: [touch("tests/migrations/users.test.ts", 34, 0)],
+      added: 34,
+      last_text: "I need the fixtures the old suite used before writing the rollback test.",
+      last_activity_ms: NOW - 21_000,
+    }),
+    nestBrief("sa-fixt", ["search", "read", "now"], {
+      last_text: "Fixtures live in tests/fixtures; the seeds are loaded from db/seeds.",
+    }),
+    nestBrief("sa-seed", ["read", "now"]),
+    nestBrief("sa-plan", ["read", "read", "search", "read"], {
+      last_text: "Three steps: ship the schema behind a flag, backfill in batches, then flip the read path.",
+    }),
+    nestBrief("sa-flags", ["search", "now"]),
+    nestBrief("sa-lint", ["run", "edit", "edit", "now"], { files: [touch("src/jobs/retry.ts", 6, 4)], added: 6, removed: 4 }),
+    nestBrief("sa-rules", ["read", "search", "now"], { stuck_ms: 150_000, last_activity_ms: NOW - 150_000 }),
+    nestBrief("sa-docs", ["read", "edit", "now"], { files: [touch("CHANGELOG.md", 9, 0)], added: 9 }),
+    nestBrief("sa-bench", ["run", "now"]),
+    nestBrief("sa-types", ["read", "read", "now"]),
+    nestBrief("sa-deps", ["read", "now"]),
+    nestBrief("sa-ci", ["read", "now"]),
   ],
 };
 
