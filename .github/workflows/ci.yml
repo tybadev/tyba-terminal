@@ -10,6 +10,10 @@ on:
     # being saved.
     branches: [main, v2/integracao-hibrida, 'v*/integracao']
   pull_request:
+  # Merge queue: the gates run on the exact commit the queue is about to merge
+  # (the PR on top of the ones ahead of it), so nobody re-runs CI by hand after
+  # a neighbouring merge.
+  merge_group:
 
 # A new push to the same PR (or another merge into the integration branch)
 # cancels the run it replaces instead of queueing behind it for the same
