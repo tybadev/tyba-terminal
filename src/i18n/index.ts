@@ -125,6 +125,7 @@ const resources = {
       updateRestart: "Reiniciar",
       updateRestartClosesTerminals: "Ao reiniciar, os terminais abertos serão fechados.",
       updateRestartLeavesTerminals: "Ao reiniciar, os terminais abertos não voltam na versão nova.",
+      updateRestartAsksAdminPassword: "O sistema vai pedir a senha de administrador para instalar.",
       updateInstallFailed: "Não deu para instalar a atualização",
       updateFailedHint:
         "Não deu para baixar a atualização; o TYBA tenta de novo depois. O link abre o changelog, de onde dá para baixar a versão nova.",
@@ -4145,6 +4146,7 @@ const resources = {
       updateRestart: "Restart",
       updateRestartClosesTerminals: "Restarting closes the open terminals.",
       updateRestartLeavesTerminals: "Open terminals won't come back in the new version.",
+      updateRestartAsksAdminPassword: "The system will ask for the administrator password to install.",
       updateInstallFailed: "Couldn't install the update",
       updateFailedHint:
         "Couldn't download the update; TYBA will try again later. The link opens the changelog, where you can get the new version.",
