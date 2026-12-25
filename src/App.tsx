@@ -82,6 +82,7 @@ import { uiScaleFactor } from "./uiScale";
 import { AgentsBoard } from "./components/AgentsBoard";
 import { AgentsQueue } from "./components/AgentsQueue";
 import { AgentsSidebar, RobotIcon } from "./components/AgentsSidebar";
+import { SidebarScroll } from "./components/SidebarScroll";
 import { Input } from "./components/ui/input";
 import { FilterChip } from "./components/ui/filter-chip";
 import { CommandPalette } from "./components/CommandPalette";
@@ -9405,10 +9406,11 @@ export default function App() {
                       {t("sessionsTitle")}
                     </span>
                   ) : null}
-                  <nav
-                    className={`tyba-scroll-fade flex min-h-[96px] flex-[3] flex-col overflow-y-auto pb-2 ${
-                      open ? "px-3" : "mt-2 gap-0.5 px-1"
-                    }`}
+                  <SidebarScroll
+                    as="nav"
+                    className={`min-h-[96px] flex-[3] ${open ? "" : "mt-2"}`}
+                    scrollClassName={`flex flex-col pb-2 ${open ? "px-3" : "gap-0.5 px-1"}`}
+                    showFilete={open}
                   >
                     {/* Vazia, a caixa tracejada do quadro SidebarVazia (`.vz`). */}
                     {open && visibleGroups.length === 0 && (
@@ -9538,9 +9540,9 @@ export default function App() {
                         </div>
                       );
                     })}
-                  </nav>
+                  </SidebarScroll>
                   <div
-                    className={`flex min-h-[96px] flex-[2] flex-col overflow-hidden shadow-[inset_0_1px_0_var(--tyba-line)] ${
+                    className={`flex min-h-[96px] flex-[2] flex-col shadow-[inset_0_1px_0_var(--tyba-line)] ${
                       open ? "mx-3" : "mx-1"
                     }`}
                   >
@@ -9581,7 +9583,15 @@ export default function App() {
                         />
                       </div>
                     )}
-                    <div className="tyba-scroll-fade min-h-0 flex-1 overflow-y-auto pb-2">
+                    {/* O filete fica na calha, fora da caixa (por isso ela não
+                        corta o que transborda): encostado, ele repetiria o
+                        defeito da barra colada nos cartões. */}
+                    <SidebarScroll
+                      className="min-h-0 flex-1"
+                      scrollClassName="pb-2"
+                      fileteClassName="-right-[7px]"
+                      showFilete={open}
+                    >
                       <AgentsSidebar
                         rows={agentRows}
                         open={open}
@@ -9591,7 +9601,7 @@ export default function App() {
                           jumpToAgent(sessionId, place);
                         }}
                       />
-                    </div>
+                    </SidebarScroll>
                   </div>
                 </aside>
                 {sidebar === "open" && (
