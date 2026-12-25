@@ -1018,11 +1018,10 @@ impl DaemonClient {
     }
 
     /// Liga quem responde à CLI remota dos PTYs deste daemon (fatia 5): os
-    /// `attach` daqui em diante vão com `relay: true`. Só no SSH: o daemon
-    /// local não tem CLI remota, e o portão do tailnet ainda fecha o relay
-    /// (fatia 7).
+    /// `attach` daqui em diante vão com `relay: true`. Só no remoto (SSH e
+    /// tailnet): o daemon local não tem CLI remota.
     pub fn set_relay_sink(&self, sink: RelaySink) {
-        if self.is_remote() && !self.is_tailnet() {
+        if self.is_remote() {
             *self.relay_sink.lock() = Some(sink);
         }
     }
@@ -2875,10 +2874,10 @@ mod tests {
         pair_dial_with(answers, Duration::ZERO)
     }
 
-    /// Fatia 5: só o conector SSH (ponte ou forward) liga a CLI remota; o
-    /// daemon local não tem, e o portão do tailnet ainda fecha o relay.
+    /// Os conectores remotos (SSH na fatia 5, tailnet na 7) ligam a CLI
+    /// remota: sem sink o `attach` vai sem relay, com ele vai com relay.
     #[test]
-    fn only_an_ssh_connector_takes_a_relay_sink() {
+    fn a_remote_connector_takes_a_relay_sink() {
         let sink: RelaySink = Arc::new(|_| {});
         let (dial, _spawns, _dropped) = pair_dial(true);
         let ssh = DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT).unwrap();
@@ -2887,8 +2886,9 @@ mod tests {
         assert!(ssh.relay_hook().is_some());
         let (dial, _spawns, _dropped) = pair_dial(true);
         let tailnet = DaemonClient::connect_via(Connector::Tailnet(dial), SPAWN_TIMEOUT).unwrap();
+        assert!(tailnet.relay_hook().is_none(), "sem sink, attach sem relay");
         tailnet.set_relay_sink(Arc::clone(&sink));
-        assert!(tailnet.relay_hook().is_none());
+        assert!(tailnet.relay_hook().is_some());
         // Um `rid` que não está em aberto não sai.
         assert!(ssh.relay_reply("00", 0, Vec::new(), String::new()).is_err());
     }

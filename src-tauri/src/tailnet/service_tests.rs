@@ -1439,3 +1439,197 @@ fn here_notices_from_the_gate_are_coalesced() {
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(n.load(Ordering::SeqCst), 2, "a de depois");
 }
+
+// --- CLI remota: o modo completo (fatia 7) -----------------------------------
+
+/// Chaves sintéticas no formato do `host_id` (`tailnet:<64 hex>`).
+fn relay_host(byte: &str) -> String {
+    format!("tailnet:{}", byte.repeat(32))
+}
+
+fn relay_device(id: &str, access: Access, needs_repair: bool) -> DeviceView {
+    DeviceView {
+        id: id.into(),
+        name: Some("tyba-000001".into()),
+        label: None,
+        stable_node_id: "nX".into(),
+        login: "dono@example.com".into(),
+        created_at: 1,
+        last_used_at: None,
+        needs_repair,
+        connected_here: 0,
+        access,
+    }
+}
+
+/// O modo com a flag ligada e o tailnet neste estado.
+fn mode_with(host: &str, serving: Serving, devices: &[DeviceView]) -> RelayMode {
+    relay_mode(true, host, || Some((serving, devices.to_vec())))
+}
+
+/// Modo completo só com TUDO valendo: a flag, aparelho do tailnet, este
+/// TYBA servindo, o aparelho na lista sem `needs_repair`, e com entrada.
+#[test]
+fn relay_mode_is_full_only_for_a_device_that_can_open_sessions_here() {
+    let host = relay_host("a1");
+    for access in [Access::Incoming, Access::Both] {
+        let devices = [relay_device(&host, access, false)];
+        assert_eq!(
+            mode_with(&host, Serving::Listening, &devices),
+            RelayMode::Full,
+            "{access:?}"
+        );
+    }
+}
+
+/// A flag `[experimental] remote_cli_full` desligada (o padrão): restrito
+/// mesmo com todas as outras condições valendo, e o tailnet nem é
+/// consultado. Só `"true"` liga.
+#[test]
+fn relay_mode_is_scoped_with_the_flag_off_without_asking_the_tailnet() {
+    let host = relay_host("a1");
+    let devices = vec![relay_device(&host, Access::Both, false)];
+    assert_eq!(
+        relay_mode(true, &host, || Some((Serving::Listening, devices))),
+        RelayMode::Full,
+        "com a flag, este mesmo estado é o completo"
+    );
+    let asked = std::cell::Cell::new(false);
+    let mode = relay_mode(false, &host, || {
+        asked.set(true);
+        Some((
+            Serving::Listening,
+            vec![relay_device(&host, Access::Both, false)],
+        ))
+    });
+    assert_eq!(mode, RelayMode::Scoped);
+    assert!(!asked.get(), "flag desligada: o tailnet nem é consultado");
+    assert!(relay_full_flag(Some("true")));
+    for off in [None, Some("false"), Some(""), Some("1"), Some("TRUE")] {
+        assert!(!relay_full_flag(off), "{off:?}");
+    }
+}
+
+/// Só `Outgoing` (este TYBA acessa o aparelho, mas ele não acessa este):
+/// restrito.
+#[test]
+fn relay_mode_is_scoped_for_an_outgoing_only_pairing() {
+    let host = relay_host("a1");
+    let devices = [relay_device(&host, Access::Outgoing, false)];
+    assert_eq!(
+        mode_with(&host, Serving::Listening, &devices),
+        RelayMode::Scoped
+    );
+}
+
+/// Este TYBA não está servindo (portão desligado, `listen` que falhou):
+/// o aparelho não abre sessão aqui agora, então restrito. Sem estado do
+/// tailnet (desligado, erro de leitura), também.
+#[test]
+fn relay_mode_is_scoped_when_this_tyba_is_not_serving() {
+    let host = relay_host("a1");
+    let devices = [relay_device(&host, Access::Both, false)];
+    let failed = Serving::Failed {
+        reason: "listen".into(),
+    };
+    for serving in [Serving::No, failed] {
+        assert_eq!(
+            mode_with(&host, serving.clone(), &devices),
+            RelayMode::Scoped,
+            "{serving:?}"
+        );
+    }
+    assert_eq!(relay_mode(true, &host, || None), RelayMode::Scoped);
+}
+
+/// O nó de um dos lados mudou (`needs_repair`): restrito até parear de novo.
+#[test]
+fn relay_mode_is_scoped_for_a_device_that_needs_repairing() {
+    let host = relay_host("a1");
+    for access in [Access::Incoming, Access::Both] {
+        let devices = [relay_device(&host, access, true)];
+        assert_eq!(
+            mode_with(&host, Serving::Listening, &devices),
+            RelayMode::Scoped
+        );
+    }
+}
+
+/// Aparelho desconhecido (revogado, nunca pareado, lista vazia) e a chave
+/// de OUTRO aparelho pareado: restrito.
+#[test]
+fn relay_mode_is_scoped_for_an_unknown_device() {
+    let host = relay_host("a1");
+    let other = [relay_device(&relay_host("b2"), Access::Both, false)];
+    assert_eq!(
+        mode_with(&host, Serving::Listening, &other),
+        RelayMode::Scoped
+    );
+    assert_eq!(mode_with(&host, Serving::Listening, &[]), RelayMode::Scoped);
+}
+
+/// Todo SSH é restrito, e um `host_id` que só parece do tailnet também,
+/// mesmo que a lista tivesse uma linha com o mesmo texto. E sem consultar
+/// o tailnet: um `tyba ls` numa sessão SSH não abre o núcleo dele.
+#[test]
+fn relay_mode_is_scoped_for_ssh_and_malformed_ids_without_asking_the_tailnet() {
+    for host in [
+        "h1",
+        "ssh:servidor",
+        "",
+        "tailnet:",
+        "tailnet:aaaa",
+        // Maiúsculas e tamanho errado não são uma chave.
+        &format!("tailnet:{}", "A1".repeat(32)),
+        &format!("tailnet:{}", "a1".repeat(33)),
+        &format!("x{}", relay_host("a1")),
+    ] {
+        let asked = std::cell::Cell::new(false);
+        let mode = relay_mode(true, host, || {
+            asked.set(true);
+            Some((
+                Serving::Listening,
+                vec![relay_device(host, Access::Both, false)],
+            ))
+        });
+        assert_eq!(mode, RelayMode::Scoped, "{host:?}");
+        assert!(!asked.get(), "{host:?}");
+    }
+}
+
+/// O `Service::relay_mode` de verdade (nó falso, pareamento real em disco):
+/// o `host_id` do link de um aparelho é o `id` do `DeviceView` dele
+/// ([`device_id`]), e o modo acompanha o estado a cada chamada — a flag, o
+/// pareamento, a revogação e o nó parando de servir.
+#[test]
+fn the_service_gives_full_mode_only_to_a_paired_device_while_serving() {
+    let s = side("nA", None, None);
+    let peer_key = DeviceKey::generate().unwrap().public();
+    let host = device_id(&peer_key);
+    // Nó parado: nada serve.
+    assert_eq!(s.svc.relay_mode(true, &host), RelayMode::Scoped);
+    running(&s);
+    assert_eq!(s.svc.status().serving, Serving::Listening);
+    // Servindo, mas o aparelho ainda não está pareado.
+    assert_eq!(s.svc.relay_mode(true, &host), RelayMode::Scoped);
+    let (pairings, _, _) = s.svc.parts();
+    let peer = check_peer(&self_info("nA"), &whois("nPEER", "tyba-ppp")).unwrap();
+    pairings.pair(&peer_key, &peer).unwrap();
+    let listed = s.svc.devices().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, host, "o id da tela é o host_id do link");
+    assert_eq!(s.svc.relay_mode(true, &host), RelayMode::Full);
+    // A flag desligada vence tudo; SSH e outro aparelho seguem restritos.
+    assert_eq!(s.svc.relay_mode(false, &host), RelayMode::Scoped);
+    assert_eq!(s.svc.relay_mode(true, "h1"), RelayMode::Scoped);
+    let stranger = device_id(&DeviceKey::generate().unwrap().public());
+    assert_eq!(s.svc.relay_mode(true, &stranger), RelayMode::Scoped);
+    // Revogado: restrito no pedido seguinte.
+    assert_eq!(s.svc.revoke(&host), Ok(true));
+    assert_eq!(s.svc.relay_mode(true, &host), RelayMode::Scoped);
+    // Pareado de novo, mas o nó parou: não serve mais.
+    pairings.pair(&peer_key, &peer).unwrap();
+    assert_eq!(s.svc.relay_mode(true, &host), RelayMode::Full);
+    s.svc.stop().unwrap();
+    assert_eq!(s.svc.relay_mode(true, &host), RelayMode::Scoped);
+}

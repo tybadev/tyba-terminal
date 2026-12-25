@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -170,6 +170,89 @@ impl Drop for KeySlot {
                 m.remove(&self.key);
             }
         }
+    }
+}
+
+/// Um `rid` da CLI remota em aberto: o aparelho e a ponte que o receberam.
+struct Rid {
+    device: PublicKey,
+    conn: u64,
+    at: Instant,
+}
+
+/// Os `rid` da CLI remota que o portão repassou e ainda esperam resposta
+/// (fatia 7 da CLI remota). Um `RelayReply` só vai ao daemon se o `rid`
+/// está aqui, para o MESMO aparelho e a MESMA ponte que receberam o
+/// `RelayAsk`, e sai daqui ao passar (uso único). Teto por aparelho e no
+/// total: acima dele o `RelayAsk` não é repassado (sem fila; o daemon
+/// encerra o pedido no prazo dele). O `rid` vence em `ttl` (o prazo do
+/// daemon e folga).
+pub struct RelayRids {
+    max_total: usize,
+    max_per_device: usize,
+    ttl: Duration,
+    inner: Mutex<HashMap<String, Rid>>,
+}
+
+impl RelayRids {
+    pub fn new(max_total: usize, max_per_device: usize, ttl: Duration) -> RelayRids {
+        RelayRids {
+            max_total,
+            max_per_device,
+            ttl,
+            inner: Mutex::default(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Rid>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// O `RelayAsk` com este `rid` vai sair para `device` pela ponte `conn`.
+    /// `false` (não sai): `rid` repetido, ou o teto do aparelho ou do total.
+    pub fn issue(&self, rid: &str, device: &PublicKey, conn: u64, now: Instant) -> bool {
+        let mut m = self.lock();
+        m.retain(|_, r| now.saturating_duration_since(r.at) < self.ttl);
+        if m.contains_key(rid) {
+            return false;
+        }
+        let mine = m.values().filter(|r| r.device == *device).count();
+        if m.len() >= self.max_total || mine >= self.max_per_device {
+            return false;
+        }
+        m.insert(
+            rid.to_string(),
+            Rid {
+                device: *device,
+                conn,
+                at: now,
+            },
+        );
+        true
+    }
+
+    /// O `RelayReply` de `device` pela ponte `conn` pode ir ao daemon? Só
+    /// uma vez, só de quem recebeu o `RelayAsk`, e dentro do prazo. A
+    /// tentativa de outro aparelho (ou de outra ponte) não gasta o `rid`.
+    pub fn redeem(&self, rid: &str, device: &PublicKey, conn: u64, now: Instant) -> bool {
+        let mut m = self.lock();
+        match m.get(rid) {
+            Some(r) if r.device == *device && r.conn == conn => {}
+            _ => return false,
+        }
+        m.remove(rid)
+            .is_some_and(|r| now.saturating_duration_since(r.at) < self.ttl)
+    }
+
+    /// A ponte `conn` acabou: os `rid` dela não voltam mais (o daemon já os
+    /// falhou) e deixam de contar no teto do aparelho.
+    pub fn forget_conn(&self, conn: u64) {
+        self.lock().retain(|_, r| r.conn != conn);
+    }
+
+    #[cfg(test)]
+    pub fn open(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -338,6 +421,14 @@ impl Sessions {
         changed
     }
 
+    /// A sessão `id` foi aberta pelo portão para `device` (e já abriu)?
+    /// Sessão da grade, de outro aparelho ou ainda abrindo: não.
+    pub fn opened_by(&self, id: Uuid, device: &PublicKey) -> bool {
+        self.lock()
+            .get(&id)
+            .is_some_and(|(k, p)| k == device && *p == Phase::Open)
+    }
+
     /// As sessões abertas e o aparelho de cada uma (para a T7).
     pub fn open(&self) -> Vec<(Uuid, PublicKey)> {
         self.lock()
@@ -361,6 +452,76 @@ mod tests {
         burst: 5.0,
         per_sec: 2.0,
     };
+
+    fn device(n: u8) -> PublicKey {
+        PublicKey::from_slice(&[n; 32]).unwrap()
+    }
+
+    const TTL: Duration = Duration::from_secs(40);
+    // Sintéticos, no formato do daemon (128 bits em hex).
+    const RID_A: &str = "000000000000000000000000000000a1";
+    const RID_B: &str = "000000000000000000000000000000b2";
+
+    /// O `rid` é de quem recebeu o `RelayAsk`: outro aparelho, outra ponte
+    /// do mesmo aparelho e um `rid` que o portão nunca repassou não passam,
+    /// e a tentativa alheia não gasta o `rid` do dono.
+    #[test]
+    fn a_rid_only_answers_for_the_device_and_bridge_it_went_to() {
+        let rids = RelayRids::new(8, 4, TTL);
+        let t = Instant::now();
+        let (a, b) = (device(1), device(2));
+        assert!(rids.issue(RID_A, &a, 7, t));
+        assert!(!rids.redeem(RID_A, &b, 9, t), "outro aparelho");
+        assert!(!rids.redeem(RID_A, &b, 7, t), "outro aparelho, mesma ponte");
+        assert!(
+            !rids.redeem(RID_A, &a, 8, t),
+            "outra ponte do mesmo aparelho"
+        );
+        assert!(!rids.redeem(RID_B, &a, 7, t), "rid que nunca saiu");
+        assert!(rids.redeem(RID_A, &a, 7, t), "o dono ainda responde");
+    }
+
+    /// Uso único: a segunda resposta com o mesmo `rid` não passa, e um
+    /// `rid` repetido pelo daemon não é repassado de novo.
+    #[test]
+    fn a_rid_is_single_use() {
+        let rids = RelayRids::new(8, 4, TTL);
+        let t = Instant::now();
+        let a = device(1);
+        assert!(rids.issue(RID_A, &a, 7, t));
+        assert!(!rids.issue(RID_A, &device(2), 9, t), "rid repetido");
+        assert!(rids.redeem(RID_A, &a, 7, t));
+        assert!(!rids.redeem(RID_A, &a, 7, t), "já usado");
+        assert_eq!(rids.open(), 0);
+    }
+
+    /// Teto por aparelho e no total: acima dele, recusa na hora (sem fila);
+    /// a resposta, o prazo e o fim da ponte devolvem a vaga.
+    #[test]
+    fn open_rids_are_capped_per_device_and_in_total() {
+        let rids = RelayRids::new(3, 2, TTL);
+        let t = Instant::now();
+        let (a, b, c) = (device(1), device(2), device(3));
+        let rid = |n: u32| format!("{n:032x}");
+        assert!(rids.issue(&rid(1), &a, 1, t));
+        assert!(rids.issue(&rid(2), &a, 1, t));
+        assert!(!rids.issue(&rid(3), &a, 1, t), "teto do aparelho");
+        assert!(rids.issue(&rid(4), &b, 2, t), "outro aparelho tem as dele");
+        assert!(!rids.issue(&rid(5), &c, 3, t), "teto do total");
+        // A resposta devolve a vaga.
+        assert!(rids.redeem(&rid(1), &a, 1, t));
+        assert!(rids.issue(&rid(6), &c, 3, t));
+        // O fim da ponte também.
+        rids.forget_conn(1);
+        assert!(rids.issue(&rid(7), &a, 4, t));
+        assert!(!rids.redeem(&rid(2), &a, 1, t), "o rid da ponte que caiu");
+        // E o prazo: vencido, não responde e não conta mais.
+        let late = t + TTL;
+        assert!(!rids.redeem(&rid(4), &b, 2, late), "vencido");
+        assert!(rids.issue(&rid(8), &b, 2, late));
+        assert!(rids.issue(&rid(9), &b, 2, late));
+        assert_eq!(rids.open(), 2, "os vencidos saíram");
+    }
 
     #[test]
     fn per_node_burst_then_refill() {

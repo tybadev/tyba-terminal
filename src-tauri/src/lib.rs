@@ -1257,6 +1257,26 @@ impl remote::relay::Backend for AppRelay {
         (sessions, listing)
     }
 
+    /// Modo completo só com a flag `[experimental] remote_cli_full` ligada
+    /// e para o aparelho do tailnet que pode abrir sessão aqui agora
+    /// ([`tailnet::service::relay_mode`]). Flag desligada (o padrão), SSH,
+    /// tailnet desligado e todo o resto: restrito, sem consultar o tailnet.
+    fn mode(&self, host_id: &str) -> cli::relay_policy::RelayMode {
+        use cli::relay_policy::RelayMode;
+        let flag = self
+            .0
+            .state::<AppState>()
+            .config
+            .get(config::schema::KEY_EXPERIMENTAL_REMOTE_CLI_FULL);
+        if !tailnet::service::relay_full_flag(flag.as_deref()) {
+            return RelayMode::Scoped;
+        }
+        match tailnet::commands::service(&self.0) {
+            Ok(service) => service.relay_mode(true, host_id),
+            Err(_) => RelayMode::Scoped,
+        }
+    }
+
     fn dispatch(
         &self,
         request: &cli::ControlRequest,

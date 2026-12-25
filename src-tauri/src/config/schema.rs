@@ -59,6 +59,12 @@ pub const KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON: &str = "experimental.sessions_in_
 /// sempre. Sem par no SQLite nem na UI; lida a cada check e a cada clique por
 /// [`crate::update::install`].
 pub const KEY_EXPERIMENTAL_UPDATE_PACKAGES: &str = "experimental.update_packages";
+/// CLI remota, modo completo ([`crate::tailnet::service::relay_mode`]): o
+/// `tyba` de uma sessão de um aparelho pareado enxerga e mexe em todos os
+/// panes daqui. Sem `true`, a CLI remota é sempre restrita (só os panes do
+/// próprio host), para qualquer aparelho. Sem par no SQLite nem na UI; lida
+/// a cada pedido.
+pub const KEY_EXPERIMENTAL_REMOTE_CLI_FULL: &str = "experimental.remote_cli_full";
 /// `[security] git_jail`: todo git que o TYBA dispara roda na jaula. Ausente =
 /// ligada; `false` volta ao detector (só repositório com config perigosa
 /// vista). Ver [`crate::sandbox::git::wrap`].
@@ -172,6 +178,12 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
     },
     Field {
+        section: "experimental",
+        name: "remote_cli_full",
+        key: KEY_EXPERIMENTAL_REMOTE_CLI_FULL,
+        kind: Kind::Bool,
+    },
+    Field {
         section: "security",
         name: "git_jail",
         key: KEY_SECURITY_GIT_JAIL,
@@ -201,6 +213,7 @@ pub const FILE_KEYS: &[&str] = &[
     KEY_EXPERIMENTAL_TAILNET,
     KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON,
     KEY_EXPERIMENTAL_UPDATE_PACKAGES,
+    KEY_EXPERIMENTAL_REMOTE_CLI_FULL,
     KEY_SECURITY_GIT_JAIL,
 ];
 
@@ -723,6 +736,17 @@ mod tests {
         assert_eq!(p.values[KEY_EXPERIMENTAL_UPDATE_PACKAGES], "true");
         let p = ok("[experimental]\nupdate_packages = \"true\"\n");
         assert!(!p.values.contains_key(KEY_EXPERIMENTAL_UPDATE_PACKAGES));
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn remote_cli_full_flag_is_a_bool_and_absent_by_default() {
+        assert!(!ok("").values.contains_key(KEY_EXPERIMENTAL_REMOTE_CLI_FULL));
+        let p = ok("[experimental]\nremote_cli_full = true\n");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.values[KEY_EXPERIMENTAL_REMOTE_CLI_FULL], "true");
+        let p = ok("[experimental]\nremote_cli_full = \"true\"\n");
+        assert!(!p.values.contains_key(KEY_EXPERIMENTAL_REMOTE_CLI_FULL));
         assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
     }
 

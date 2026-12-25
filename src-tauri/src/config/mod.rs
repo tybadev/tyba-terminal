@@ -157,6 +157,7 @@ fn diff(old: &Values, new: &Values) -> (bool, bool, bool, bool) {
                 || *key == schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER
                 || *key == schema::KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON
                 || *key == schema::KEY_EXPERIMENTAL_UPDATE_PACKAGES
+                || *key == schema::KEY_EXPERIMENTAL_REMOTE_CLI_FULL
                 || *key == schema::KEY_SECURITY_GIT_JAIL
             {
                 // Lidas a cada uso (notas do Orbit, sessão do Codex): sem evento.
