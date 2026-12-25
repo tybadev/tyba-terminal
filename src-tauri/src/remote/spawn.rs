@@ -104,7 +104,7 @@ fn spawn_with(
     })?;
     // CLI remota (fatia 5): a sessão SSH nasce com o token, e o `tyba` de
     // lá pergunta ao TYBA que a mostra. O portão do tailnet usa o mesmo
-    // `guarded_spawn` sem relay (fatia 7).
+    // `guarded_spawn` e põe o `relay` no `Spawn` que ele monta (fatia 7).
     Ok(RemoteSpawn {
         relay: true,
         ..spawn

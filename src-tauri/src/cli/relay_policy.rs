@@ -7,15 +7,22 @@
 //!   alheio sai com o mesmo código e o mesmo texto de um pane que não existe.
 //! - [`RelayMode::Full`] (aparelho que pode abrir sessão aqui: `Incoming`
 //!   ou `Both` no registro DESTE aparelho, reavaliado a cada pedido; quem só
-//!   tem `Outgoing` fica no modo restrito): tudo, menos o
-//!   que nunca atravessa.
+//!   tem `Outgoing` fica no modo restrito): enxerga e mexe em todos os
+//!   panes daqui (`ls`, `capture`, `wait`, `send`, `whoami`, `focus`,
+//!   `close`, `resize`, `zoom`, `swap`, `move`). O que ABRE pane
+//!   ([`opens`]: `split`, `new-tab`) só abre ao lado de pane do host de
+//!   quem pede (o pane novo nasce sempre lá, nunca um shell daqui), mas a
+//!   posição se resolve na MESMA lista que o `ls` deste modo mostra (a
+//!   inteira): alvo de fora do host é recusado, nunca trocado por outro.
 //!
 //! Nunca atravessa, em modo nenhum: `-S` (encadearia um terceiro aparelho),
-//! `hosts`, `events` (stream) e `skill install` (escreve no disco daqui).
+//! `hosts`, `events` (stream), `skill install` (escreve no disco daqui),
+//! `rename` (decisão da revisão do #711) e `run` (não há onde abri-lo sem
+//! um shell daqui; `split`/`new-tab -- cmd` abrem no host de quem pede).
 
 use super::{
     resolve_pane, resolve_scope, short_ids, ControlRequest, ControlResponse, Invocation, Listing,
-    Prepared, Rendered, WhoamiResult, EXIT_FAILURE,
+    Prepared, Rendered, WhoamiResult, EXIT_FAILURE, EXIT_TARGET,
 };
 use crate::session::{Session, SessionKind};
 
@@ -201,10 +208,74 @@ pub fn decide(
             "`tyba {op}` is not available from a remote session"
         ));
     }
-    match mode {
-        RelayMode::Full => Decision::Dispatch(invocation.clone()),
-        RelayMode::Scoped => scoped(invocation, listing, on_host),
+    if mode == RelayMode::Full && opens(op) {
+        open_in_full(invocation, listing, on_host)
+    } else if is_scoped(mode, op) {
+        scoped(invocation, listing, on_host)
+    } else {
+        Decision::Dispatch(invocation.clone())
     }
+}
+
+/// `split`/`new-tab` no modo completo. O alvo (ou a sessão do `-s`) se
+/// resolve na lista INTEIRA, a mesma que o `ls` do modo completo mostra, e
+/// só então tem de ser do host de quem pede: o de fora sai com o texto de
+/// um que não existe. Resolver na lista filtrada faria o `split 2` agir, em
+/// silêncio, num pane que não é o 2 do `ls`.
+fn open_in_full(
+    invocation: &Invocation,
+    listing: &Listing,
+    on_host: impl Fn(&str) -> bool,
+) -> Decision {
+    let request = &invocation.request;
+    let mut allowed = invocation.clone();
+    if request.op == "split" {
+        let target = request.target.as_deref().unwrap_or("");
+        return match resolve_pane(listing, request, target) {
+            Ok(id) if on_host(&id) => {
+                pin_target(&mut allowed.request, id);
+                Decision::Dispatch(Box::new(allowed))
+            }
+            Ok(_) => Decision::Refuse {
+                code: EXIT_TARGET,
+                message: format!("no pane named '{target}' (see `tyba ls`)"),
+            },
+            Err(response) => Decision::from_error(response),
+        };
+    }
+    // `new-tab`: a sessão do `-s` tem de ter pane do host.
+    if let Err(response) = pin_scope(listing, &mut allowed.request) {
+        return Decision::from_error(response);
+    }
+    let hosts_session = |id: &str| {
+        listing
+            .workspaces
+            .iter()
+            .any(|w| w.id == id && w.panes.iter().any(|p| on_host(&p.id)))
+    };
+    match (
+        request.session.as_deref(),
+        allowed.request.session.as_deref(),
+    ) {
+        (Some(wanted), Some(id)) if !hosts_session(id) => Decision::Refuse {
+            code: EXIT_TARGET,
+            message: format!("no session named '{wanted}' (see `tyba session ls`)"),
+        },
+        _ => Decision::Dispatch(Box::new(allowed)),
+    }
+}
+
+/// Os comandos que abrem pane: o pane novo é sempre do host de quem pede.
+fn opens(op: &str) -> bool {
+    matches!(op, "split" | "new-tab")
+}
+
+/// O pedido `op` segue as regras do restrito (alvo resolvido na lista que o
+/// host enxerga, e só o que ele lista)? Sempre no modo restrito; no
+/// completo, o que abre pane ([`opens`]) e o que não atravessa em modo
+/// nenhum (`run`, `rename`: o restrito os recusa).
+pub fn is_scoped(mode: RelayMode, op: &str) -> bool {
+    mode == RelayMode::Scoped || opens(op) || matches!(op, "run" | "rename")
 }
 
 fn scoped(invocation: &Invocation, listing: &Listing, on_host: impl Fn(&str) -> bool) -> Decision {
@@ -458,13 +529,16 @@ mod tests {
             ("capture 1", true, true),
             ("wait 1", true, true),
             ("whoami", true, true),
-            ("split 1", true, true),
+            // O 2 é do host nas duas listas (a inteira e a filtrada).
+            ("split 2", true, true),
+            // O 1 da lista inteira é um pane daqui: no completo, recusado.
+            ("split 1", false, true),
             ("new-tab", true, true),
-            ("rename 1 x", true, false),
-            ("rename -t t-mine x", true, false),
-            ("rename -s work x", true, false),
+            ("rename 1 x", false, false),
+            ("rename -t t-mine x", false, false),
+            ("rename -s work x", false, false),
             ("send 1 hello", true, true),
-            ("run -- make", true, false),
+            ("run -- make", false, false),
             ("focus 1", true, false),
             ("close 1", true, false),
             ("resize 1 50", true, false),
@@ -761,8 +835,75 @@ mod tests {
         let request = dispatched(decide_line("capture 1", RelayMode::Full));
         assert_eq!(request.target.as_deref(), Some("1"));
         assert_eq!(
-            dispatched(decide_line("run -- make", RelayMode::Full)).op,
-            "run"
+            dispatched(decide_line("close 1", RelayMode::Full)).op,
+            "close"
         );
+    }
+
+    /// No modo completo, a posição do `split` é a do `ls` DESTE modo (a
+    /// lista inteira): o 1 é o pane daqui (recusado, com o texto de um que
+    /// não existe), o 2 é o primeiro do host. Nunca a posição da lista
+    /// filtrada, que agiria em silêncio noutro pane. No restrito, o 1 é o
+    /// primeiro do host, como o `ls` de lá mostra.
+    #[test]
+    fn full_mode_opens_panes_at_the_position_its_own_ls_shows() {
+        let shown = listing();
+        let at = |n: usize| {
+            shown
+                .workspaces
+                .iter()
+                .flat_map(|w| w.panes.iter())
+                .find(|p| p.position == n)
+                .map(|p| p.id.clone())
+        };
+        assert_eq!(at(1).as_deref(), Some(LOCAL));
+        assert_eq!(at(2).as_deref(), Some(MINE));
+        let local = decide_line("split 1", RelayMode::Full);
+        assert_eq!(
+            local,
+            Decision::Refuse {
+                code: EXIT_TARGET,
+                message: "no pane named '1' (see `tyba ls`)".into()
+            }
+        );
+        let mine = dispatched(decide_line("split 2", RelayMode::Full));
+        assert_eq!(mine.target.as_deref(), Some(MINE));
+        assert_eq!((mine.session, mine.tab), (None, None));
+        // O de outro host e o daqui pelo id: recusados; o que não existe sai
+        // com o mesmo código.
+        for foreign in [LOCAL, OTHER, "0000000d-0000-4000-8000-00000000ddd1"] {
+            let decision = decide_line(&format!("split {foreign}"), RelayMode::Full);
+            assert!(
+                matches!(decision, Decision::Refuse { code, .. } if code == EXIT_TARGET),
+                "{foreign}: {decision:?}"
+            );
+        }
+        assert_eq!(
+            dispatched(decide_line("split 1", RelayMode::Scoped))
+                .target
+                .as_deref(),
+            Some(MINE)
+        );
+        // `new-tab -s`: a sessão se resolve na lista inteira e tem de ter
+        // pane do host.
+        assert_eq!(
+            decide_line("new-tab -s work", RelayMode::Full),
+            decide_line("new-tab -s work", RelayMode::Scoped)
+        );
+        for session in ["other", "local", "2"] {
+            let decision = decide_line(&format!("new-tab -s {session}"), RelayMode::Full);
+            assert!(
+                matches!(decision, Decision::Refuse { code, .. } if code == EXIT_TARGET),
+                "{session}: {decision:?}"
+            );
+        }
+        assert_eq!(
+            dispatched(decide_line("new-tab", RelayMode::Full)).session,
+            None
+        );
+        assert!(is_scoped(RelayMode::Full, "split"));
+        assert!(is_scoped(RelayMode::Full, "new-tab"));
+        assert!(!is_scoped(RelayMode::Full, "capture"));
+        assert!(is_scoped(RelayMode::Scoped, "capture"));
     }
 }

@@ -22,11 +22,17 @@
 //!   Com um só pedido por `seq` no daemon, o `Spawned` de um `seq` é o do
 //!   `Spawn` pendente nele (o `Spawned` não traz o id; o `seq` único em voo
 //!   é o que amarra a resposta ao id).
-//! - CLI remota (v9 + relay), FECHADA por ora: o `Relay` do par fecha a
-//!   conexão; o `relay` do `Spawn` e do `Attach` sai `false` (o portão não
-//!   pede token nem se diz assinante); `RelayReply` é recusado sem ir ao
-//!   daemon, e `RelayAsk`/`Relayed` nunca saem para o par. O repasse entra
-//!   numa fatia própria (rid preso ao aparelho, limites).
+//! - CLI remota (v9 + relay): o `tyba` de uma sessão daqui pergunta ao
+//!   TYBA do aparelho que a mostra. O `Attach` leva o `relay` que o par
+//!   pediu (só em id do [`Known`], e o portão o tira de quem não abriu a
+//!   sessão); o `RelayAsk` do daemon só sai para id
+//!   do [`Known`], com `rid` e `argv` dentro dos tetos, e o portão ainda
+//!   prende o `rid` ao aparelho e à ponte que o receberam
+//!   ([`super::limit::RelayRids`]); o `RelayReply` do par vira
+//!   [`Verdict::Answer`] (o portão confere o `rid` antes de mandar ao
+//!   daemon). O `Relay` do par fecha a conexão (quem pergunta é o `tyba`
+//!   DAQUI, nunca o par), o `relay` do `Spawn` do par é ignorado (quem
+//!   monta o spawn é o portão) e o `Relayed` nunca sai.
 //! - `Hello` fora do começo e `AgentEvent` fecham a conexão. Do registro
 //!   (v9), só a leitura (S6): o `RegistryGet` não vai ao daemon por esta
 //!   conexão; o portão responde com a visão do par ([`super::registry`]).
@@ -126,6 +132,11 @@ impl Pending {
         self.lock().contains_key(&seq)
     }
 
+    /// Tira o `RelayReply` em voo no `seq` (o portão não o mandou ao daemon).
+    pub fn cancel_ack(&self, seq: u64) {
+        self.resolve(seq, |k| *k == InFlight::Ack);
+    }
+
     /// Tira o `Spawn` em voo no `seq` (o portão não o mandou ao daemon).
     pub fn cancel_spawn(&self, seq: u64) -> Option<Uuid> {
         match self.resolve(seq, |k| matches!(k, InFlight::Spawn(_))) {
@@ -168,6 +179,14 @@ pub enum Verdict {
     /// O portão responde a leitura do registro ([`super::registry`]), por
     /// uma conexão própria com o daemon.
     Registry(u64),
+    /// A resposta do par a um `RelayAsk` (CLI remota), já em voo no `seq`
+    /// e dentro dos tetos: só vai ao daemon se o `rid` foi repassado a este
+    /// aparelho, por esta ponte ([`super::limit::RelayRids::redeem`]).
+    Answer {
+        seq: u64,
+        rid: String,
+        frame: Frame<Request>,
+    },
     /// Fora do protocolo: a conexão fecha.
     Close,
 }
@@ -190,12 +209,23 @@ pub const IN_FLIGHT: &str = "seq ainda em voo";
 pub const TOO_BIG: &str = "tamanho de terminal acima do teto";
 /// O par só lê o registro deste aparelho.
 pub const READ_ONLY: &str = "o registro pelo tailnet é só leitura";
+/// `RelayReply` com um `rid` que o portão não repassou a este aparelho (ou
+/// já respondido, ou vencido).
+pub const RELAY_UNKNOWN: &str = "rid desconhecido ou já respondido";
+
+/// O `rid` como o daemon o gera (`tyba_ptyd::relay::new_rid`): 128 bits em
+/// hex minúsculo. Qualquer outra coisa não passa, em nenhum sentido.
+fn valid_rid(rid: &str) -> bool {
+    rid.len() == 32 && rid.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// Decide um pedido do par. O que vai ao daemon (e o `Open`) fica em voo
 /// em `pending` antes de sair daqui.
 pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdict {
     let Frame { header, body } = frame;
-    if !body.is_empty() && !matches!(header, Request::Write { .. }) {
+    // Corpo só no `Write` (a colagem) e no `RelayReply` (o stdout).
+    let takes_body = matches!(header, Request::Write { .. } | Request::RelayReply { .. });
+    if !body.is_empty() && !takes_body {
         return match seq_of(&header) {
             Some(seq) => refuse(seq, OUTSIDE),
             None => Verdict::Close,
@@ -221,10 +251,29 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
         } => Verdict::Close,
         Request::RelayReply {
             seq,
-            rid: _,
-            code: _,
-            stderr: _,
-        } => refuse(seq, OUTSIDE),
+            rid,
+            code,
+            stderr,
+        } => {
+            if !valid_rid(&rid) || tyba_ptyd::protocol::check_relay_output(&body, &stderr).is_err()
+            {
+                return refuse(seq, OUTSIDE);
+            }
+            if !pending.begin(seq, InFlight::Ack) {
+                return refuse(seq, IN_FLIGHT);
+            }
+            let reply = Request::RelayReply {
+                seq,
+                rid: rid.clone(),
+                code,
+                stderr,
+            };
+            Verdict::Answer {
+                seq,
+                rid,
+                frame: Frame::with_body(reply, body),
+            }
+        }
         Request::RegistryGet { seq } => {
             if pending.busy(seq) {
                 refuse(seq, IN_FLIGHT)
@@ -261,8 +310,8 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
             meta,
             sweep,
             label,
-            // CLI remota fechada no portão: o spawn que ele monta sai sem
-            // relay ([`NewSession`] não leva o campo).
+            // CLI remota: quem decide o `relay` do spawn é o portão, que o
+            // monta ([`NewSession`] não leva o campo).
             relay: _,
         } => {
             if !argv.is_empty()
@@ -334,15 +383,14 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
             Request::Detach { seq, id, processed },
             body,
         ),
-        Request::Attach { seq, id, relay: _ } => touch(
+        // O `relay` é o que o par pediu; o portão ainda o tira de quem não
+        // abriu a sessão ([`super::Gate::relay_attach`]): o `Known` é do
+        // portão inteiro, não do aparelho.
+        Request::Attach { seq, id, relay } => touch(
             seq,
             id,
             InFlight::Attach(id),
-            Request::Attach {
-                seq,
-                id,
-                relay: false,
-            },
+            Request::Attach { seq, id, relay },
             body,
         ),
         Request::Observe { seq, id } => touch(
@@ -507,12 +555,19 @@ pub fn reply(
             outcome: _,
         }
         | Reply::RegistryUpdated { version: _ }
-        | Reply::RelayAsk {
-            id: _,
-            rid: _,
-            argv: _,
-        }
         | Reply::Relayed { code: _, stderr: _ } => return None,
+        // CLI remota: o `tyba` da sessão `id` pergunta a quem se ligou a
+        // ela com `relay`. Só de sessão que o par pode tocar; quem chama
+        // ainda prende o `rid` ao aparelho antes de o quadro sair.
+        Reply::RelayAsk { id, rid, argv } => {
+            if !known.contains(&id)
+                || !valid_rid(&rid)
+                || tyba_ptyd::protocol::check_relay_argv(&argv).is_err()
+            {
+                return None;
+            }
+            (Reply::RelayAsk { id, rid, argv }, Vec::new())
+        }
     };
     Some(Frame { header, body })
 }
@@ -1004,11 +1059,24 @@ mod tests {
         assert_eq!(body(Reply::Output { id: S }), b"tela");
     }
 
-    /// CLI remota fechada no portão (fatia 3): o `Relay` do par fecha a
-    /// conexão, o `RelayReply` não chega ao daemon, e o `relay` do `Attach`
-    /// e do `Spawn` não passa.
+    // Sintéticos, no formato do daemon (128 bits em hex).
+    const RID: &str = "000000000000000000000000000000a1";
+
+    fn relay_reply(seq: u64, rid: &str) -> Request {
+        Request::RelayReply {
+            seq,
+            rid: rid.into(),
+            code: 0,
+            stderr: String::new(),
+        }
+    }
+
+    /// CLI remota: o `Relay` do par fecha a conexão (quem pergunta é o
+    /// `tyba` daqui); o `relay` do `Spawn` do par não chega ao spawn (o
+    /// portão o monta); o `Attach` leva o `relay` do par, só em id do
+    /// `Known`.
     #[test]
-    fn relay_requests_from_the_peer_are_refused_or_stripped() {
+    fn the_peer_never_asks_and_only_attaches_with_relay_to_a_known_id() {
         let known = known_with(&[S]);
         let pending = Pending::default();
         let relay = Request::Relay {
@@ -1017,100 +1085,161 @@ mod tests {
             argv: vec!["pane".into(), "ls".into()],
         };
         assert!(matches!(req(relay, &known, &pending), Verdict::Close));
-        for body in [Vec::new(), b"saida".to_vec()] {
-            let v = request(
-                Frame::with_body(
-                    Request::RelayReply {
-                        seq: 3,
-                        rid: "00".repeat(16),
-                        code: 0,
-                        stderr: String::new(),
-                    },
-                    body,
-                ),
+        for relay in [true, false] {
+            let v = req(
+                Request::Attach {
+                    seq: 4,
+                    id: S,
+                    relay,
+                },
                 &known,
                 &pending,
             );
-            assert!(
-                matches!(
-                    &v,
-                    Verdict::Refuse(Frame {
-                        header: Reply::Error { seq: 3, .. },
-                        ..
-                    })
-                ),
-                "{v:?}"
+            let Verdict::Forward(Frame { header, .. }) = v else {
+                panic!("{v:?}")
+            };
+            assert_eq!(
+                header,
+                Request::Attach {
+                    seq: 4,
+                    id: S,
+                    relay
+                }
+            );
+            rep(
+                Reply::Attached {
+                    seq: 4,
+                    id: S,
+                    exited: None,
+                    seen: 0,
+                    lost: 0,
+                    start: None,
+                },
+                &known,
+                &pending,
             );
         }
-        assert!(!pending.busy(3), "nada em voo: não foi ao daemon");
+        // Sessão de fora (do Orbit): não se liga, com ou sem relay.
         let v = req(
             Request::Attach {
-                seq: 4,
-                id: S,
+                seq: 5,
+                id: ORBIT,
                 relay: true,
             },
             &known,
             &pending,
         );
-        let Verdict::Forward(Frame { header, .. }) = v else {
-            panic!("{v:?}")
-        };
-        assert_eq!(
-            header,
-            Request::Attach {
-                seq: 4,
-                id: S,
-                relay: false
-            }
-        );
-        let Request::Spawn {
-            seq,
-            id,
-            cols,
-            rows,
-            ..
-        } = spawn(5, NOVO)
-        else {
-            unreachable!()
-        };
+        assert!(refused_with(&v, 5, UNKNOWN_ID), "{v:?}");
         let peer_spawn = Request::Spawn {
-            seq,
-            id,
+            seq: 6,
+            id: NOVO,
             argv: vec![],
             env: vec![],
             cwd: None,
-            cols,
-            rows,
+            cols: 80,
+            rows: 24,
             meta: None,
             sweep: Sweep::Never,
             label: None,
             relay: true,
         };
-        // O `NewSession` não leva `relay`: quem monta o spawn (o portão)
-        // o põe `false`.
+        // O `NewSession` não leva `relay`: quem monta o spawn é o portão.
         assert!(matches!(
             req(peer_spawn, &known, &pending),
-            Verdict::Open(NewSession { seq: 5, .. })
+            Verdict::Open(NewSession { seq: 6, .. })
         ));
     }
 
-    /// `RelayAsk` e `Relayed` do daemon nunca saem para o par.
+    /// O `RelayReply` do par nunca vira `Forward`: sai como `Answer` (em
+    /// voo no `seq`, com o stdout no corpo) para o portão conferir o `rid`.
+    /// Fora do formato ou dos tetos, é recusado aqui, sem ficar em voo.
     #[test]
-    fn relay_replies_from_the_daemon_never_reach_the_peer() {
+    fn a_relay_reply_is_handed_to_the_gate_and_capped() {
+        use tyba_ptyd::protocol::{MAX_RELAY_STDERR_BYTES, MAX_RELAY_STDOUT_BYTES};
         let known = known_with(&[S]);
         let pending = Pending::default();
-        for r in [
-            Reply::RelayAsk {
-                id: S,
-                rid: "00".repeat(16),
-                argv: vec!["pane".into(), "ls".into()],
-            },
-            Reply::Relayed {
-                code: 0,
-                stderr: String::new(),
-            },
+        let v = request(
+            Frame::with_body(relay_reply(3, RID), b"saida".to_vec()),
+            &known,
+            &pending,
+        );
+        let Verdict::Answer { seq, rid, frame } = v else {
+            panic!("{v:?}")
+        };
+        assert_eq!((seq, rid.as_str()), (3, RID));
+        assert_eq!(frame.header, relay_reply(3, RID));
+        assert_eq!(frame.body, b"saida");
+        // Em voo: o mesmo `seq` não serve a outro pedido até o `Ok`.
+        assert!(in_flight(&req(relay_reply(3, RID), &known, &pending), 3));
+        assert!(in_flight(&req(spawn(3, ORBIT), &known, &pending), 3));
+        // O portão recusou o `rid`: o `seq` volta.
+        pending.cancel_ack(3);
+        assert!(!pending.busy(3));
+        // `rid` fora do formato do daemon.
+        for (seq, rid) in [
+            (10, String::new()),
+            (11, "a1".into()),
+            (12, RID.to_uppercase()),
+            (13, format!("{RID}00")),
+            (14, "g".repeat(32)),
         ] {
-            assert_eq!(rep(r, &known, &pending).0, None);
+            let v = req(relay_reply(seq, &rid), &known, &pending);
+            assert!(refused_with(&v, seq, OUTSIDE), "{rid:?}: {v:?}");
+            assert!(!pending.busy(seq));
         }
+        // Acima dos tetos do protocolo.
+        let big_err = Request::RelayReply {
+            seq: 20,
+            rid: RID.into(),
+            code: 1,
+            stderr: "e".repeat(MAX_RELAY_STDERR_BYTES + 1),
+        };
+        assert!(refused_with(&req(big_err, &known, &pending), 20, OUTSIDE));
+        let big_out = Frame::with_body(relay_reply(21, RID), vec![0; MAX_RELAY_STDOUT_BYTES + 1]);
+        assert!(refused_with(
+            &request(big_out, &known, &pending),
+            21,
+            OUTSIDE
+        ));
+        assert!(!pending.busy(20) && !pending.busy(21));
+    }
+
+    /// O `RelayAsk` do daemon só sai para id do `Known`, com `rid` e `argv`
+    /// dentro do formato, e sem corpo; o `Relayed` nunca sai.
+    #[test]
+    fn a_relay_ask_only_leaves_for_a_known_id() {
+        let known = known_with(&[S]);
+        let pending = Pending::default();
+        let ask = |id, rid: &str, argv: Vec<String>| Reply::RelayAsk {
+            id,
+            rid: rid.into(),
+            argv,
+        };
+        let ls = || vec!["pane".to_string(), "ls".to_string()];
+        let out = reply(
+            Frame::with_body(ask(S, RID, ls()), b"x".to_vec()),
+            &known,
+            &pending,
+            |p| p,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out.header, ask(S, RID, ls()));
+        assert!(out.body.is_empty());
+        // Sessão que o par não pode tocar, `rid` fora do formato, `argv`
+        // acima dos tetos.
+        assert_eq!(rep(ask(ORBIT, RID, ls()), &known, &pending).0, None);
+        assert_eq!(rep(ask(S, "r1", ls()), &known, &pending).0, None);
+        let many = vec!["a".to_string(); tyba_ptyd::protocol::MAX_RELAY_ARGS + 1];
+        assert_eq!(rep(ask(S, RID, many), &known, &pending).0, None);
+        assert_eq!(
+            rep(ask(S, RID, vec!["a\0b".into()]), &known, &pending).0,
+            None
+        );
+        let relayed = Reply::Relayed {
+            code: 0,
+            stderr: String::new(),
+        };
+        assert_eq!(rep(relayed, &known, &pending).0, None);
     }
 }

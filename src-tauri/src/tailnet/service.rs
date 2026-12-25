@@ -49,9 +49,10 @@ use super::connect::{Dialer, Limits, TailnetDial};
 use super::gate::{self, Gate, PAIR_PREFACE};
 use super::identity::{DeviceKey, PublicKey};
 use super::pairing::flow::{self, Control, Ctx, Failure, Window};
-use super::pairing::{Access, Device, Pairings};
+use super::pairing::{Access, Device, Direction, Pairings};
 use super::state::{NodeState, PeerInfo, Serving};
 use super::{Node, Options, GATE_PORT};
+use crate::cli::relay_policy::RelayMode;
 use crate::remote::link::TAILNET_PREFIX;
 
 /// O que a tela recebe. O nome do evento sai de [`Event::name`].
@@ -227,6 +228,54 @@ pub fn parse_device_id(id: &str) -> Option<PublicKey> {
         .collect::<Result<_, _>>()
         .ok()?;
     PublicKey::from_slice(&bytes)
+}
+
+/// A flag do modo completo da CLI remota, pelo valor de
+/// [`crate::config::schema::KEY_EXPERIMENTAL_REMOTE_CLI_FULL`]. Só `"true"`
+/// liga.
+pub fn relay_full_flag(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
+/// Quanto o `tyba` de uma sessão do host `host_id` pode pedir a ESTE TYBA
+/// (CLI remota, fatia 7). Modo completo só quando TODAS valem, senão o
+/// restrito (nega por padrão):
+/// - a flag `[experimental] remote_cli_full` está ligada (`flag`; desligada
+///   por padrão: no completo qualquer processo da sessão remota, inclusive
+///   um agente com texto injetado, lê e fecha panes daqui);
+/// - `host_id` é de um aparelho do tailnet (`tailnet:<chave>`; todo SSH cai
+///   aqui);
+/// - este TYBA está servindo ([`Serving::Listening`]);
+/// - o aparelho está na lista, sem `needs_repair`;
+/// - e o pareamento dele dá entrada ([`Access::Incoming`] ou
+///   [`Access::Both`]): ele pode abrir sessão aqui agora. Quem só tem
+///   [`Access::Outgoing`] (este acessa o outro, mas não o contrário) fica
+///   no restrito.
+///
+/// `state` lê o tailnet (se serve, e os aparelhos) na hora de cada pedido,
+/// e só é chamado com a flag ligada e o `host_id` no formato: uma sessão
+/// SSH, ou a flag desligada, nunca abre o núcleo do tailnet. `None` (sem
+/// tailnet, erro de leitura): restrito.
+pub fn relay_mode(
+    flag: bool,
+    host_id: &str,
+    state: impl FnOnce() -> Option<(Serving, Vec<DeviceView>)>,
+) -> RelayMode {
+    if !flag || parse_device_id(host_id).is_none() {
+        return RelayMode::Scoped;
+    }
+    let Some((serving, devices)) = state() else {
+        return RelayMode::Scoped;
+    };
+    let trusted = serving == Serving::Listening
+        && devices
+            .iter()
+            .any(|d| d.id == host_id && !d.needs_repair && d.access.allows(Direction::In));
+    if trusted {
+        RelayMode::Full
+    } else {
+        RelayMode::Scoped
+    }
 }
 
 /// `tyba-<6 hex>` derivado da chave do aparelho: estável entre subidas sem
@@ -608,6 +657,20 @@ impl Service {
             .iter()
             .map(|d| view(d, &core.pairings))
             .collect())
+    }
+
+    /// O modo da CLI remota para o host `host_id`, com o estado de agora
+    /// ([`relay_mode`]). `flag` é a `[experimental] remote_cli_full`. O
+    /// núcleo do tailnet só é aberto com a flag ligada e o `host_id` de um
+    /// aparelho.
+    pub fn relay_mode(self: &Arc<Self>, flag: bool, host_id: &str) -> RelayMode {
+        relay_mode(flag, host_id, || {
+            let devices = self.devices().ok()?;
+            let serving = self
+                .running_node()
+                .map_or(Serving::No, |node| node.serving());
+            Some((serving, devices))
+        })
     }
 
     fn key_of(id: &str) -> Result<PublicKey, String> {
