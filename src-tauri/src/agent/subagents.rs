@@ -109,6 +109,10 @@ pub struct SubagentRun {
     /// pai não é fim (ver [`SessionSubagents::waiting_on_children`]). Na tela:
     /// o recuo da árvore de subagentes da lateral.
     pub parent_agent_id: Option<String>,
+    /// O `meta.json` já foi lido atrás do `parentAgentId`. No `SubagentStart`
+    /// ele ainda não existe: enquanto for `false`, os eventos seguintes do
+    /// subagente tentam de novo (ver [`SessionSubagents::refresh_parent`]).
+    pub parent_checked: bool,
 }
 
 /// Ferramenta + argumento curto, já recortados para uma linha.
@@ -521,6 +525,7 @@ impl SessionSubagents {
             recent: Vec::new(),
             stale_end_len: None,
             parent_agent_id: None,
+            parent_checked: false,
         });
     }
 
@@ -597,6 +602,7 @@ impl SessionSubagents {
                     recent: Vec::new(),
                     stale_end_len: None,
                     parent_agent_id: None,
+                    parent_checked: false,
                 });
             }
         }
@@ -694,6 +700,7 @@ impl SessionSubagents {
         now: u64,
     ) -> bool {
         self.refresh_description(&agent_id);
+        self.refresh_parent(&agent_id);
         let summary = last_assistant_message
             .as_deref()
             .and_then(|message| clean_summary(message, SUMMARY_MAX_CHARS));
@@ -741,6 +748,7 @@ impl SessionSubagents {
             recent: Vec::new(),
             stale_end_len: None,
             parent_agent_id: None,
+            parent_checked: false,
         });
         true
     }
@@ -784,7 +792,7 @@ impl SessionSubagents {
     }
 
     fn note_activity(&mut self, agent_id: &str, activity: ToolActivity) -> bool {
-        let renamed = self.refresh_description(agent_id);
+        let renamed = self.refresh_description(agent_id) | self.refresh_parent(agent_id);
         let Some(run) = self.runs.iter_mut().find(|run| {
             run.agent_id.as_deref() == Some(agent_id) && run.status != SubagentStatus::Done
         }) else {
@@ -952,14 +960,41 @@ impl SessionSubagents {
             .collect()
     }
 
-    fn set_parent(&mut self, agent_id: &str, parent_agent_id: String) {
+    /// O `meta.json` foi lido: guarda quem abriu (`None` = o orquestrador) e
+    /// não lê de novo.
+    fn set_parent(&mut self, agent_id: &str, parent_agent_id: Option<String>) {
         if let Some(run) = self
             .runs
             .iter_mut()
             .find(|run| run.agent_id.as_deref() == Some(agent_id))
         {
-            run.parent_agent_id = Some(parent_agent_id);
+            run.parent_checked = true;
+            if parent_agent_id.is_some() {
+                run.parent_agent_id = parent_agent_id;
+            }
         }
+    }
+
+    /// Quem abriu ainda não lido: tenta o `meta.json` de novo (no
+    /// `SubagentStart` ele não existe ainda). `true` se o pai apareceu.
+    fn refresh_parent(&mut self, agent_id: &str) -> bool {
+        let Some(run) = self
+            .runs
+            .iter_mut()
+            .find(|run| run.agent_id.as_deref() == Some(agent_id) && !run.parent_checked)
+        else {
+            return false;
+        };
+        let Some(parent) = run
+            .parent_transcript_path
+            .as_deref()
+            .and_then(|p| meta_parent_lookup(p, agent_id))
+        else {
+            return false;
+        };
+        run.parent_checked = true;
+        run.parent_agent_id = parent;
+        run.parent_agent_id.is_some()
     }
 
     fn running_targets(&self) -> Vec<WatchSpec> {
@@ -1172,7 +1207,7 @@ impl SubagentTracker {
             .or_else(|| parent_transcript_path.and_then(|p| meta_description_by_id(p, &agent_id)));
         let confirmed = real.is_some();
         let description = real.or(description);
-        let opened_by = parent_transcript_path.and_then(|p| meta_parent_agent_id(p, &agent_id));
+        let opened_by = parent_transcript_path.and_then(|p| meta_parent_lookup(p, &agent_id));
         let (payload, targets, coordination) = {
             let mut sessions = self.sessions.lock().expect("subagents lock");
             let entry = sessions.get_mut(&session)?;
@@ -1679,16 +1714,29 @@ fn meta_description_by_id(parent_transcript: &Path, agent_id: &str) -> Option<St
 }
 
 /// O `parentAgentId` do `meta.json`: só existe em subagente aberto por outro
-/// subagente (o filho direto do orquestrador não tem).
-fn meta_parent_agent_id(parent_transcript: &Path, agent_id: &str) -> Option<String> {
+/// subagente (o filho direto do orquestrador não tem). `None` por fora é
+/// "ainda não há meta legível" — vale tentar de novo; `Some(None)` é meta
+/// lido, sem pai.
+fn meta_parent_lookup(parent_transcript: &Path, agent_id: &str) -> Option<Option<String>> {
     let bare = agent_id.strip_prefix("agent-").unwrap_or(agent_id);
     if !is_plausible_subagent_id(bare) {
         return None;
     }
     let meta = sidecar_dir(parent_transcript).join(format!("agent-{bare}.meta.json"));
-    read_meta_field(&meta, "parentAgentId")
-        .map(|parent| strip_agent_prefix(&parent))
-        .filter(|parent| is_plausible_subagent_id(parent) && parent != bare)
+    let body = std::fs::read(meta).ok().filter(|b| b.len() <= 64 * 1024)?;
+    let value: Value = serde_json::from_slice(&body).ok()?;
+    Some(
+        value
+            .get("parentAgentId")
+            .and_then(Value::as_str)
+            .map(|parent| strip_agent_prefix(parent.trim()))
+            .filter(|parent| is_plausible_subagent_id(parent) && parent != bare),
+    )
+}
+
+#[cfg(test)]
+fn meta_parent_agent_id(parent_transcript: &Path, agent_id: &str) -> Option<String> {
+    meta_parent_lookup(parent_transcript, agent_id).flatten()
 }
 
 fn read_meta_description(meta: &Path) -> Option<String> {
@@ -1914,7 +1962,7 @@ mod tests {
         let mut session = SessionSubagents::default();
         session.promote("a1".into(), "general-purpose".into(), None, None, None, 10);
         session.promote("a2".into(), "Explore".into(), None, None, None, 20);
-        session.set_parent("a2", "a1".into());
+        session.set_parent("a2", Some("a1".into()));
         let snapshot = session.to_snapshot();
         let parent_of = |id: &str| {
             snapshot
@@ -1934,6 +1982,97 @@ mod tests {
             .collect();
         assert!(sent.contains(&serde_json::json!("a1")));
         assert!(sent.contains(&serde_json::Value::Null));
+    }
+
+    /// Caminho do hook (Claude Code 2.1.358, medido): no `SubagentStart` o
+    /// `agent-<id>.meta.json` ainda não existe; ele aparece antes do primeiro
+    /// `PreToolUse` do subagente. Quem abriu quem tem de ser relido nos
+    /// eventos seguintes, senão a família nunca chega à tela.
+    #[test]
+    fn parent_is_read_again_when_the_meta_lands_after_the_start_hook() {
+        const CHILD: &str = "a1111111111111111";
+        const BUSY: &str = "a2222222222222222";
+        const QUIET: &str = "a3333333333333333";
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        let dir = TempDir::new().unwrap();
+        let main = dir.path().join("main.jsonl");
+        write(&main, "{}");
+        let sidecar = sidecar_dir(&main);
+        fs::create_dir_all(&sidecar).unwrap();
+
+        tracker.register_session(session);
+        for id in [CHILD, BUSY, QUIET] {
+            tracker.on_subagent_started(
+                &handle,
+                session,
+                id.into(),
+                "general-purpose".into(),
+                None,
+                Some(&main),
+            );
+        }
+        let parent_of = |id: &str| {
+            tracker
+                .snapshot(session)
+                .subagents
+                .into_iter()
+                .find(|run| run.agent_id.as_deref() == Some(id))
+                .and_then(|run| run.parent_agent_id)
+        };
+        assert_eq!(parent_of(BUSY), None);
+
+        // Os metas chegam depois do start.
+        let meta =
+            |id: &str, body: String| write(&sidecar.join(format!("agent-{id}.meta.json")), &body);
+        meta(
+            CHILD,
+            r#"{"agentType":"general-purpose","description":"build","spawnDepth":1}"#.into(),
+        );
+        for id in [BUSY, QUIET] {
+            meta(
+                id,
+                format!(
+                    r#"{{"agentType":"general-purpose","description":"check","parentAgentId":"{CHILD}","spawnDepth":2}}"#
+                ),
+            );
+        }
+
+        // Primeira ferramenta do neto: o pai aparece.
+        let input = serde_json::json!({ "command": "ls" });
+        tracker.on_tool_use(
+            &handle,
+            session,
+            BUSY,
+            tool_activity("Bash", Some(&input), "ls"),
+        );
+        assert_eq!(parent_of(BUSY).as_deref(), Some(CHILD));
+        // Neto que não chamou ferramenta: o pai aparece no stop.
+        tracker.on_subagent_stopped(&handle, session, QUIET.into(), None, Some("ok".into()));
+        assert_eq!(parent_of(QUIET).as_deref(), Some(CHILD));
+        // Filho direto não tem o campo, e o meta dele não é relido a cada
+        // ferramenta depois de lido uma vez.
+        tracker.on_tool_use(
+            &handle,
+            session,
+            CHILD,
+            tool_activity("Bash", Some(&input), "ls"),
+        );
+        assert_eq!(parent_of(CHILD), None);
+        meta(
+            CHILD,
+            format!(r#"{{"agentType":"general-purpose","parentAgentId":"{BUSY}"}}"#),
+        );
+        let other = serde_json::json!({ "command": "pwd" });
+        tracker.on_tool_use(
+            &handle,
+            session,
+            CHILD,
+            tool_activity("Bash", Some(&other), "pwd"),
+        );
+        assert_eq!(parent_of(CHILD), None);
     }
 
     #[test]
