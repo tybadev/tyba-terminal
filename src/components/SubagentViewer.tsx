@@ -402,10 +402,21 @@ function StepBody({
 }
 
 function StepRow({ step, live }: { step: SubagentStep; live: boolean }) {
+  const { t } = useTranslation();
   if (step.kind === "prompt")
     return (
       <div className="whitespace-pre-wrap break-words rounded-[5px] bg-tyba-text/[.02] px-2.5 py-1.5 shadow-[inset_0_0_0_1px_var(--tyba-border)]">
         <span className="text-tyba-text-faint">&gt;</span> {step.text}
+      </div>
+    );
+
+  if (step.kind === "report")
+    return (
+      <div className="whitespace-pre-wrap break-words rounded-[5px] bg-tyba-text/[.02] px-2.5 py-1.5 shadow-[inset_0_0_0_1px_var(--tyba-border)]">
+        <div className="mb-1 text-tyba-text-faint">
+          {step.from ? t("subagentReportFrom", { who: step.from }) : t("subagentReport")}
+        </div>
+        {step.text}
       </div>
     );
 

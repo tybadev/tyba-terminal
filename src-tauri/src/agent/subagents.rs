@@ -1697,7 +1697,7 @@ fn transcript_by_agent_id(sidecar: &Path, agent_id: &str) -> Option<PathBuf> {
 
 /// A descrição gravada pelo Claude no `agent-<id>.meta.json` ao lado do
 /// transcript do subagente. Leitura curta e defensiva: falha vira `None`.
-fn meta_description(transcript: &Path) -> Option<String> {
+pub(crate) fn meta_description(transcript: &Path) -> Option<String> {
     let name = transcript.file_name()?.to_str()?;
     let base = name.strip_suffix(".jsonl")?;
     read_meta_description(&transcript.with_file_name(format!("{base}.meta.json")))

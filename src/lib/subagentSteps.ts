@@ -7,6 +7,8 @@ import type { TestReport, TranscriptEntry } from "./ipc";
  */
 export type SubagentStep =
   | { kind: "prompt"; key: string; text: string }
+  /** Relatório devolvido por um subagente que este abriu. */
+  | { kind: "report"; key: string; text: string; from: string | null }
   | { kind: "say"; key: string; text: string }
   | {
       kind: "tool";
@@ -32,7 +34,9 @@ export function groupSteps(entries: TranscriptEntry[]): SubagentStep[] {
     const key = String(e.seq);
     if (e.kind === "user_text" || e.kind === "assistant_text") {
       const text = stripSystemReminders(e.text);
-      if (text) steps.push({ kind: e.kind === "user_text" ? "prompt" : "say", key, text });
+      if (!text) continue;
+      if (e.kind === "user_text" && e.report) steps.push({ kind: "report", key, text, from: e.report.name });
+      else steps.push({ kind: e.kind === "user_text" ? "prompt" : "say", key, text });
     } else if (e.kind === "tool_use") {
       // O relatório do SubagentHandback é a fala final, não uma ferramenta.
       if (e.tool_name === "SubagentHandback" && e.detail) {

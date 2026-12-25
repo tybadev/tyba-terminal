@@ -103,6 +103,25 @@ test("toolLabel segue o Claude: Edit aparece como Update", () => {
   expect(toolLabel("Bash")).toBe("Bash");
 });
 
+describe("relatório de subagente", () => {
+  test("vira passo próprio, com o nome de quem devolveu, e não prompt", () => {
+    const steps = groupSteps([
+      e("user_text", { text: "build the report" }),
+      e("user_text", {
+        text: "numbers match",
+        report: { agent_id: "a2222222222222222", name: "check the numbers" },
+      }),
+      e("user_text", { text: "done", report: { agent_id: null, name: null } }),
+    ]);
+    expect(steps).toEqual([
+      { kind: "prompt", key: expect.any(String), text: "build the report" },
+      { kind: "report", key: expect.any(String), text: "numbers match", from: "check the numbers" },
+      { kind: "report", key: expect.any(String), text: "done", from: null },
+    ]);
+    expect(stepMatches(steps[1], "commands")).toBe(false);
+  });
+});
+
 describe("system-reminder", () => {
   test("sai do texto do prompt e da fala", () => {
     expect(
