@@ -138,6 +138,10 @@ describe("Loader do primeiro prompt", () => {
     expect(showsBootLoader({ ...base, kind: { type: "shell" } })).toBe(true);
   });
 
+  test("agente rodando no pane: sem Loader, mesmo sem os marcadores do shell", () => {
+    expect(showsBootLoader({ ...base, kind: { type: "shell" }, agentRunning: true })).toBe(false);
+  });
+
   test("SSH integrada esperando o prompt mostra o Loader, como antes", () => {
     expect(
       showsBootLoader({

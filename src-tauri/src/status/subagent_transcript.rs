@@ -599,12 +599,18 @@ fn parse_user(
         return;
     };
     if let Some(text) = content.as_str() {
-        let report = handback_report(v);
-        let text = clean_text(report.as_ref().map_or(text, |(body, _)| body));
-        if !text.is_empty() {
-            let mut entry = TranscriptEntry::new(EntryKind::UserText, text);
-            entry.report = report.map(|(_, from)| from);
-            push_entry(out, line_offset, local, entry, ts);
+        let pieces = match handback_report(v) {
+            Some((body, from)) => vec![(body.to_string(), Some(from))],
+            None if is_task_notification(v, text) => task_notifications(text),
+            None => vec![(text.to_string(), None)],
+        };
+        for (text, report) in pieces {
+            let text = clean_text(&text);
+            if !text.is_empty() {
+                let mut entry = TranscriptEntry::new(EntryKind::UserText, text);
+                entry.report = report;
+                push_entry(out, line_offset, local, entry, ts);
+            }
         }
         return;
     }
@@ -664,6 +670,72 @@ fn handback_report(v: &Value) -> Option<(&str, EntryReport)> {
         name: field("name").map(|n| truncate_chars(&redact(n), REPORT_NAME_MAX)),
     };
     Some((body, report))
+}
+
+const NOTIFICATION_OPEN: &str = "<task-notification>";
+const NOTIFICATION_CLOSE: &str = "</task-notification>";
+/// O `<result>` de quem entregou por `SubagentHandback`: só aponta para o
+/// relatório, que já está na tela.
+const RESULT_POINTER: &str = "This agent's report was delivered to you";
+
+/// A linha é o aviso de fim de um filho em background: o `origin` diz, ou o
+/// texto começa pelo bloco. Bloco citado no meio de um prompt é texto.
+fn is_task_notification(v: &Value, text: &str) -> bool {
+    v.get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+        == Some("task-notification")
+        || text.trim_start().starts_with(NOTIFICATION_OPEN)
+}
+
+fn xml_tag<'a>(block: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = block.find(&open)? + open.len();
+    let len = block[start..].find(&format!("</{name}>"))?;
+    Some(block[start..start + len].trim()).filter(|s| !s.is_empty())
+}
+
+/// Troca cada `<task-notification>` (aviso do Claude Code de que um filho em
+/// background terminou; podem vir vários no mesmo texto) por uma entrada
+/// curta, `<summary> · <status>`, marcada como vinda do filho (`<task-id>`).
+/// O `<result>` vai junto quando é o relatório em si. Bloco sem fecho ou sem
+/// `<summary>` e o texto em volta seguem como texto.
+fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
+    let mut out = Vec::new();
+    let mut plain = 0;
+    let mut at = 0;
+    while let Some(close) = text[at..].find(NOTIFICATION_CLOSE).map(|i| at + i) {
+        let end = close + NOTIFICATION_CLOSE.len();
+        let found = text[at..close].rfind(NOTIFICATION_OPEN).map(|i| at + i);
+        at = end;
+        let Some(start) = found else { continue };
+        let block = &text[start..close];
+        let Some(summary) = xml_tag(block, "summary") else {
+            continue;
+        };
+        if !text[plain..start].trim().is_empty() {
+            out.push((text[plain..start].to_string(), None));
+        }
+        let mut line = summary.to_string();
+        if let Some(status) = xml_tag(block, "status") {
+            line = format!("{line} · {status}");
+        }
+        if let Some(result) = xml_tag(block, "result").filter(|r| !r.starts_with(RESULT_POINTER)) {
+            line = format!("{line}\n\n{result}");
+        }
+        let from = EntryReport {
+            agent_id: xml_tag(block, "task-id")
+                .filter(|id| is_plausible_subagent_id(id))
+                .map(str::to_string),
+            name: None,
+        };
+        out.push((line, Some(from)));
+        plain = end;
+    }
+    if !text[plain..].trim().is_empty() {
+        out.push((text[plain..].to_string(), None));
+    }
+    out
 }
 
 /// Teto do nome mostrado em "relatório de …".
@@ -1445,6 +1517,133 @@ mod tests {
         let from = entries[0].report.as_ref().unwrap();
         assert_eq!(from.agent_id, None);
         assert_eq!(from.name, None);
+    }
+
+    /// Aviso de fim de um filho em background, como o Claude Code o grava no
+    /// transcript de quem o abriu. Forma escrita à mão, a partir do texto
+    /// visto na tela.
+    fn notification(id: &str, name: &str, status: &str, result: &str) -> String {
+        format!(
+            "<task-notification>\n<task-id>{id}</task-id>\n\
+             <tool-use-id>toolu_01SYNTHETIC</tool-use-id>\n\
+             <output-file>/tmp/tasks/{id}.output</output-file>\n\
+             <status>{status}</status>\n<summary>Agent \"{name}\" finished</summary>\n\
+             <note>A task-notification fires each time this agent stops.</note>\n\
+             <result>{result}</result>\n\
+             <usage><subagent_tokens>100</subagent_tokens><tool_uses>0</tool_uses>\
+             <duration_ms>4000</duration_ms></usage>\n</task-notification>"
+        )
+    }
+
+    const DELIVERED: &str = "This agent's report was delivered to you as a message from \
+                             \"a2222222222222222\" (its SubagentHandback call). Read it there; \
+                             it is not repeated here.";
+
+    fn user_line(content: &str, origin: Option<&str>) -> String {
+        let mut v = serde_json::json!({
+            "type": "user", "isSidechain": true,
+            "message": { "role": "user", "content": content },
+        });
+        if let Some(kind) = origin {
+            v["origin"] = serde_json::json!({ "kind": kind });
+        }
+        v.to_string()
+    }
+
+    #[test]
+    fn task_notification_becomes_one_short_entry() {
+        const CHILD: &str = "a2222222222222222";
+        let text = notification(CHILD, "nested check", "completed", DELIVERED);
+        for origin in [Some("task-notification"), None] {
+            let entries = parse_line(&user_line(&text, origin), 0);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].kind, EntryKind::UserText);
+            assert_eq!(
+                entries[0].text,
+                "Agent \"nested check\" finished · completed"
+            );
+            let from = entries[0].report.as_ref().expect("marcada como do filho");
+            assert_eq!(from.agent_id.as_deref(), Some(CHILD));
+            assert_eq!(from.name, None);
+        }
+        // Filho que não entregou por SubagentHandback: o `<result>` é o
+        // relatório e vai junto.
+        let text = notification(CHILD, "nested check", "failed", "totals do not match");
+        let entries = parse_line(&user_line(&text, None), 0);
+        assert_eq!(
+            entries[0].text,
+            "Agent \"nested check\" finished · failed\n\ntotals do not match"
+        );
+    }
+
+    #[test]
+    fn two_task_notifications_in_one_text_become_two_entries() {
+        const A: &str = "a2222222222222222";
+        const B: &str = "a3333333333333333";
+        let text = format!(
+            "{}\n{}",
+            notification(A, "first", "completed", DELIVERED),
+            notification(B, "second", "completed", DELIVERED)
+        );
+        let entries = parse_line(&user_line(&text, None), 500);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "Agent \"first\" finished · completed");
+        assert_eq!(entries[1].text, "Agent \"second\" finished · completed");
+        assert_eq!((entries[0].seq, entries[1].seq), (500, 501));
+        let ids: Vec<_> = entries
+            .iter()
+            .map(|e| e.report.as_ref().unwrap().agent_id.as_deref())
+            .collect();
+        assert_eq!(ids, [Some(A), Some(B)]);
+    }
+
+    #[test]
+    fn text_around_a_task_notification_stays_as_text() {
+        let text = format!(
+            "before the block\n{}\nafter the block",
+            notification("a2222222222222222", "mixed", "completed", DELIVERED)
+        );
+        let entries = parse_line(&user_line(&text, Some("task-notification")), 0);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].text, "before the block");
+        assert!(entries[0].report.is_none());
+        assert_eq!(entries[1].text, "Agent \"mixed\" finished · completed");
+        assert!(entries[1].report.is_some());
+        assert_eq!(entries[2].text, "after the block");
+        assert!(entries[2].report.is_none());
+
+        // Prompt que só cita um bloco no meio (sem `origin`): nada muda.
+        let entries = parse_line(&user_line(&text, None), 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, text);
+        assert!(entries[0].report.is_none());
+    }
+
+    #[test]
+    fn malformed_task_notification_stays_as_text() {
+        let good = notification("a2222222222222222", "good", "completed", DELIVERED);
+        // Sem fecho.
+        let unclosed = "<task-notification>\n<summary>Agent \"x\" finished</summary>";
+        // Sem `<summary>`.
+        let bare = "<task-notification>\n<status>completed</status>\n</task-notification>";
+        for text in [unclosed, bare] {
+            let entries = parse_line(&user_line(text, Some("task-notification")), 0);
+            assert_eq!(entries.len(), 1, "{text}");
+            assert_eq!(entries[0].text, text);
+            assert!(entries[0].report.is_none());
+        }
+        // O bloco quebrado antes de um bom fica como texto; o bom vira entrada.
+        for broken in [unclosed, bare] {
+            let entries = parse_line(&user_line(&format!("{broken}\n{good}"), None), 0);
+            assert_eq!(entries.len(), 2, "{broken}");
+            assert_eq!(entries[0].text, broken);
+            assert!(entries[0].report.is_none());
+            assert_eq!(entries[1].text, "Agent \"good\" finished · completed");
+        }
+        // `<task-id>` que não é id de subagente não vira caminho.
+        let odd = notification("../x", "odd", "completed", DELIVERED);
+        let entries = parse_line(&user_line(&odd, None), 0);
+        assert_eq!(entries[0].report.as_ref().unwrap().agent_id, None);
     }
 
     /// O relatório leva o nome que o dono vê na doca: a descrição do filho,

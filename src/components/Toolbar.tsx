@@ -102,6 +102,8 @@ interface Props {
   } | null;
   /** O elemento do rodapé: a gaveta aberta sobe dele. */
   rootRef: RefObject<HTMLDivElement>;
+  /** Fica por último no contêiner (painel de agentes embaixo, no split). */
+  last?: boolean;
 }
 
 /** gap-4 entre os grupos e px-2.5 dos dois lados. */
@@ -217,6 +219,7 @@ export function Toolbar({
   sessionId,
   pill,
   rootRef,
+  last = false,
 }: Props) {
   const { t } = useTranslation();
   const leftRef = useRef<HTMLDivElement>(null);
@@ -394,7 +397,7 @@ export function Toolbar({
       // Barra de status do quadro Shell (36px): atalhos à esquerda; pasta e
       // branch em pílulas neutras e a hora com o fio. A ordem dos chips segue
       // a preferência do dono (ToolbarChipsEditor).
-      className="flex h-9 min-w-0 shrink-0 items-center justify-between gap-4 bg-[var(--tyba-statusbar-bg)] px-2.5 text-[12px] text-tyba-text-muted shadow-[inset_0_1px_0_var(--tyba-line)] backdrop-blur-[12px]"
+      className={`flex h-9 min-w-0 shrink-0 items-center justify-between gap-4 bg-[var(--tyba-statusbar-bg)] px-2.5 text-[12px] text-tyba-text-muted shadow-[inset_0_1px_0_var(--tyba-line)] backdrop-blur-[12px]${last ? " order-last" : ""}`}
     >
       <div className="flex min-w-0 overflow-hidden">
         <div ref={leftRef} className="flex w-max items-center gap-1">

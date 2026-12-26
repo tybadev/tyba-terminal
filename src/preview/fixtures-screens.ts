@@ -611,6 +611,39 @@ export const TREE_ROUND: SubagentRun[] = [
   leaf("sa-plan", "Plan", "split the rollout", 62),
   leaf("sa-flags", "Explore", "list feature flags", 12),
 ];
+/** A rodada da gaveta (quadro PainelAgentesLista22): cinco subagentes, três
+ *  deles abrindo mais quatro cada (17), em estados misturados. */
+const kid = (id: string, description: string, secs: number, parent: string, detail: string): SubagentRun => ({
+  ...leaf(id, "Explore", description, secs, parent),
+  activity_detail: detail,
+});
+const finished = (run: SubagentRun, ranSecs: number, summary: string): SubagentRun => ({
+  ...run,
+  status: "done",
+  ended_at_ms: run.started_at_ms + ranSecs * 1000,
+  summary,
+  activity_tool: null,
+  activity_detail: null,
+});
+export const GLANCE_ROUND: SubagentRun[] = [
+  { ...leaf("g-bill", "general-purpose", "migrate billing tables", 103), activity_tool: "Agent", activity_detail: "run migration tests", activity_at_ms: NOW - 30_000 },
+  finished(kid("g-bill-1", "read current schema", 97, "g-bill", "db/schema.sql"), 14, "12 tables, 3 with money columns."),
+  finished(kid("g-bill-2", "write up migration", 80, "g-bill", "db/migrations/0043_up.sql"), 31, "0043_up.sql written."),
+  { ...kid("g-bill-3", "write down migration", 46, "g-bill", "db/migrations/0043_down.sql"), activity_at_ms: NOW - 9000 },
+  { ...kid("g-bill-4", "run migration tests", 27, "g-bill", "bun test migrations --bail --timeout 20000"), activity_tool: "Bash", activity_at_ms: NOW - 1000 },
+  { ...leaf("g-auth", "general-purpose", "audit auth module", 101), activity_tool: "Write", activity_detail: "docs/auth-audit.md", activity_at_ms: NOW - 4000 },
+  finished(kid("g-auth-1", "map token flow", 95, "g-auth", "src/auth/token.rs"), 22, "Tokens rotate on refresh only."),
+  finished(kid("g-auth-2", "list session stores", 94, "g-auth", "src/auth/store.rs"), 17, "Two stores: memory and redis."),
+  finished(kid("g-auth-3", "check password hashing", 93, "g-auth", "src/auth/hash.rs"), 41, "argon2id, sane parameters."),
+  finished(kid("g-auth-4", "find unguarded routes", 92, "g-auth", "src/routes"), 58, "No unguarded routes found."),
+  { ...leaf("g-docs", "general-purpose", "update API docs", 99), activity_tool: "Agent", activity_detail: "document webhooks", activity_at_ms: NOW - 15_000 },
+  finished(kid("g-docs-1", "document orders", 90, "g-docs", "docs/api/orders.md"), 36, "orders.md updated."),
+  { ...kid("g-docs-2", "document invoices", 52, "g-docs", "docs/api/invoices.md"), activity_at_ms: NOW - 6000 },
+  { ...kid("g-docs-3", "document refunds", 50, "g-docs", "docs/api/refunds.md"), activity_at_ms: NOW - 7000 },
+  { ...kid("g-docs-4", "document webhooks", 15, "g-docs", "docs/api/webhooks.md"), activity_at_ms: NOW - 3000 },
+  finished(leaf("g-flags", "Explore", "list feature flags", 98), 25, "7 flags, 2 unused."),
+  { ...leaf("g-ci", "Explore", "check CI config", 96), activity_detail: ".github/workflows/ci.yml", activity_at_ms: NOW - 12_000 },
+];
 /** Estados: um parado e um rodando. */
 export const TREE_STUCK_ROUND: SubagentRun[] = [
   {

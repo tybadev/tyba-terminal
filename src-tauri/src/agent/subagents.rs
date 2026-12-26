@@ -51,12 +51,12 @@ pub const PARENT_RETRY_DELAY_MS: u64 = 400;
 /// Agentes, como antes da 2.2).
 pub const SUBAGENTS_VIEW_PREF: &str = "pref.subagents_view";
 
-/// A rodada que começa abre sozinha a gaveta e o detalhe lateral? Só no
-/// modo `window`: com a doca, a rodada já aparece dentro do pane do agente
-/// e abrir os dois repetiria a mesma coisa por cima do split. Valor
-/// desconhecido cai no padrão (doca).
+/// A rodada que começa abre sozinha a gaveta e o detalhe lateral? Sim, a
+/// menos que o dono tenha escolhido a doca: com ela a rodada já aparece
+/// dentro do pane do agente e abrir os dois repetiria a mesma coisa por cima
+/// do split. Valor desconhecido cai no padrão (painel lateral).
 pub fn round_opens_panels(view_pref: Option<&str>) -> bool {
-    view_pref == Some("window")
+    view_pref != Some("dock")
 }
 
 /// Um `agent_id` real de subagente do Claude Code é hexadecimal (17 chars nesta
@@ -512,7 +512,21 @@ impl SessionSubagents {
         }
     }
 
+    #[cfg(test)]
     fn push_pending(&mut self, agent_type: Option<String>, description: Option<String>, now: u64) {
+        self.push_pending_by(agent_type, description, None, now);
+    }
+
+    /// O pedido de subagente, com quem pediu (`None` = o orquestrador). Quem
+    /// pediu já vem no hook: sem isso o neto aparecia solto, como se o agente
+    /// o tivesse aberto, até o `meta.json` dele existir e dizer o pai.
+    fn push_pending_by(
+        &mut self,
+        agent_type: Option<String>,
+        description: Option<String>,
+        requested_by: Option<String>,
+        now: u64,
+    ) {
         self.rearm_for_new_round();
         self.runs.push(SubagentRun {
             agent_id: None,
@@ -532,7 +546,7 @@ impl SessionSubagents {
             description_confirmed: false,
             recent: Vec::new(),
             stale_end_len: None,
-            parent_agent_id: None,
+            parent_agent_id: requested_by,
             parent_checked: false,
             parent_retried: false,
         });
@@ -929,8 +943,10 @@ impl SessionSubagents {
     }
 
     /// O dono escolheu um subagente: o detalhe para de acompanhar e fica
-    /// nele. Escolhido com a rodada rodando, o detalhe é dela e fecha no fim;
-    /// fora de rodada, fica até o dono fechar.
+    /// nele. Escolhido com a rodada rodando, o detalhe é dela e fecha no fim.
+    /// Detalhe que a rodada abriu continua dela mesmo com o clique depois do
+    /// fim (o dono troca de linha na lista e o painel ainda recolhe sozinho);
+    /// aberto pelo dono fora de rodada, fica até ele fechar.
     fn set_focus(&mut self, agent_id: String) {
         if self
             .runs
@@ -939,7 +955,7 @@ impl SessionSubagents {
         {
             self.focused = Some(agent_id);
             self.detail_follow = false;
-            self.detail_round = self.round_running();
+            self.detail_round = self.detail_round || self.round_running();
         }
     }
 
@@ -1170,12 +1186,24 @@ impl SubagentTracker {
         agent_type: Option<String>,
         description: Option<String>,
     ) {
+        self.on_spawn_requested_by(app, session, agent_type, description, None);
+    }
+
+    /// Como [`Self::on_spawn_requested`], dizendo qual subagente pediu.
+    pub fn on_spawn_requested_by<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        session: SessionId,
+        agent_type: Option<String>,
+        description: Option<String>,
+        requested_by: Option<String>,
+    ) {
         let payload = {
             let mut sessions = self.sessions.lock().expect("subagents lock");
             let Some(entry) = sessions.get_mut(&session) else {
                 return;
             };
-            entry.push_pending(agent_type, description, now_ms());
+            entry.push_pending_by(agent_type, description, requested_by, now_ms());
             changed_payload(session, entry)
         };
         let _ = app.emit(EVENT_SUBAGENTS_CHANGED, payload);
@@ -1906,11 +1934,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_window_mode_opens_panels_on_a_new_round() {
-        assert!(!round_opens_panels(None), "padrão é a doca");
+    fn only_the_dock_mode_keeps_panels_closed_on_a_new_round() {
+        assert!(round_opens_panels(None), "padrão é o painel lateral");
         assert!(!round_opens_panels(Some("dock")));
         assert!(
-            !round_opens_panels(Some("lixo")),
+            round_opens_panels(Some("lixo")),
             "desconhecido cai no padrão"
         );
         assert!(round_opens_panels(Some("window")));
@@ -3398,6 +3426,56 @@ mod tests {
         tracker.focus(handle, session, "a2".into());
         settle_all(&tracker, handle, session);
         assert!(!detail_due(&tracker, 0));
+        assert!(detail_due(&tracker, PANEL_AUTO_CLOSE_MS));
+    }
+
+    #[test]
+    fn a_grandchild_is_nested_from_the_request_and_stays_nested_once_it_starts() {
+        let mut session = SessionSubagents::default();
+        session.push_pending(Some("general-purpose".into()), Some("pai".into()), 10);
+        session.promote("a1".into(), "general-purpose".into(), None, None, None, 11);
+        // O pai pede um filho: o pedido já diz quem pediu.
+        session.push_pending_by(
+            Some("general-purpose".into()),
+            Some("filho".into()),
+            Some("a1".into()),
+            20,
+        );
+        let pending = session
+            .runs
+            .iter()
+            .find(|run| run.description == "filho")
+            .unwrap();
+        assert_eq!(pending.status, SubagentStatus::Starting);
+        assert_eq!(pending.parent_agent_id.as_deref(), Some("a1"));
+        // Ao começar de verdade, segue debaixo de quem pediu.
+        session.promote(
+            "b1".into(),
+            "general-purpose".into(),
+            Some("filho".into()),
+            None,
+            None,
+            21,
+        );
+        let child = session
+            .runs
+            .iter()
+            .find(|run| run.agent_id.as_deref() == Some("b1"))
+            .unwrap();
+        assert_eq!(child.status, SubagentStatus::Running);
+        assert_eq!(child.parent_agent_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn detail_the_round_opened_still_closes_after_a_click_past_the_end() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = round_of_three(handle);
+        tracker.mark_detail_auto_open(session);
+        settle_all(&tracker, handle, session);
+        assert!(!detail_due(&tracker, 0));
+        // Rodada assentada, painel ainda aberto: o dono troca de linha.
+        tracker.focus(handle, session, "a1".into());
         assert!(detail_due(&tracker, PANEL_AUTO_CLOSE_MS));
     }
 
