@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +40,24 @@ const MAX_RECENT_ACTIVITY: usize = 2;
 /// Quanto a gaveta aberta sozinha fica na tela depois que a rodada assenta,
 /// antes de o core recolhê-la para a pílula.
 pub const PANEL_AUTO_CLOSE_MS: u64 = 3_000;
+
+/// Quanto depois do `SubagentStart` o tick do core relê o `meta.json` atrás
+/// de quem abriu o subagente. Medido: o meta nasce ~100 ms antes do
+/// transcript do subagente, logo depois do hook.
+pub const PARENT_RETRY_DELAY_MS: u64 = 400;
+
+/// Onde a rodada de subagentes aparece (Configurações › Agentes): `dock`
+/// (padrão, a doca no pé do pane do agente) ou `window` (só a janela
+/// Agentes, como antes da 2.2).
+pub const SUBAGENTS_VIEW_PREF: &str = "pref.subagents_view";
+
+/// A rodada que começa abre sozinha a gaveta e o detalhe lateral? Sim, a
+/// menos que o dono tenha escolhido a doca: com ela a rodada já aparece
+/// dentro do pane do agente e abrir os dois repetiria a mesma coisa por cima
+/// do split. Valor desconhecido cai no padrão (painel lateral).
+pub fn round_opens_panels(view_pref: Option<&str>) -> bool {
+    view_pref != Some("dock")
+}
 
 /// Um `agent_id` real de subagente do Claude Code é hexadecimal (17 chars nesta
 /// máquina). Item de fila / prompt enfileirado não carrega um id assim — o gate
@@ -91,6 +109,18 @@ pub struct SubagentRun {
     /// fim que já estava no arquivo é o da volta anterior: só conta fim por
     /// arquivo depois que ele crescer além disto.
     pub stale_end_len: Option<u64>,
+    /// Quem abriu este subagente, quando foi OUTRO subagente (`parentAgentId`
+    /// do `meta.json`). No core: enquanto o filho roda, o sidecar parado do
+    /// pai não é fim (ver [`SessionSubagents::waiting_on_children`]). Na tela:
+    /// o recuo da árvore de subagentes da lateral.
+    pub parent_agent_id: Option<String>,
+    /// O `meta.json` já foi lido atrás do `parentAgentId`. No `SubagentStart`
+    /// ele ainda não existe: enquanto for `false`, os eventos seguintes do
+    /// subagente tentam de novo (ver [`SessionSubagents::refresh_parents`]).
+    pub parent_checked: bool,
+    /// O tick do core já fez a releitura única dele (ver
+    /// [`SubagentTracker::refresh_late_parents`]).
+    pub parent_retried: bool,
 }
 
 /// Ferramenta + argumento curto, já recortados para uma linha.
@@ -121,6 +151,9 @@ pub struct SubagentRunDto {
     pub activity_at_ms: Option<u64>,
     /// Ações anteriores, mais nova primeiro, redigidas; vazio se terminado.
     pub recent_activity: Vec<RecentActivityDto>,
+    /// Subagente que abriu este, quando não foi o agente principal: a lateral
+    /// desenha a árvore com ele. É só um id, como o `agent_id`.
+    pub parent_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -177,6 +210,7 @@ impl SubagentRunDto {
                     })
                     .collect()
             },
+            parent_agent_id: run.parent_agent_id.clone(),
         }
     }
 }
@@ -478,7 +512,21 @@ impl SessionSubagents {
         }
     }
 
+    #[cfg(test)]
     fn push_pending(&mut self, agent_type: Option<String>, description: Option<String>, now: u64) {
+        self.push_pending_by(agent_type, description, None, now);
+    }
+
+    /// O pedido de subagente, com quem pediu (`None` = o orquestrador). Quem
+    /// pediu já vem no hook: sem isso o neto aparecia solto, como se o agente
+    /// o tivesse aberto, até o `meta.json` dele existir e dizer o pai.
+    fn push_pending_by(
+        &mut self,
+        agent_type: Option<String>,
+        description: Option<String>,
+        requested_by: Option<String>,
+        now: u64,
+    ) {
         self.rearm_for_new_round();
         self.runs.push(SubagentRun {
             agent_id: None,
@@ -498,6 +546,9 @@ impl SessionSubagents {
             description_confirmed: false,
             recent: Vec::new(),
             stale_end_len: None,
+            parent_agent_id: requested_by,
+            parent_checked: false,
+            parent_retried: false,
         });
     }
 
@@ -573,6 +624,9 @@ impl SessionSubagents {
                     description_confirmed: false,
                     recent: Vec::new(),
                     stale_end_len: None,
+                    parent_agent_id: None,
+                    parent_checked: false,
+                    parent_retried: false,
                 });
             }
         }
@@ -670,6 +724,7 @@ impl SessionSubagents {
         now: u64,
     ) -> bool {
         self.refresh_description(&agent_id);
+        self.refresh_parents();
         let summary = last_assistant_message
             .as_deref()
             .and_then(|message| clean_summary(message, SUMMARY_MAX_CHARS));
@@ -716,6 +771,9 @@ impl SessionSubagents {
             description_confirmed: false,
             recent: Vec::new(),
             stale_end_len: None,
+            parent_agent_id: None,
+            parent_checked: false,
+            parent_retried: false,
         });
         true
     }
@@ -759,11 +817,11 @@ impl SessionSubagents {
     }
 
     fn note_activity(&mut self, agent_id: &str, activity: ToolActivity) -> bool {
-        let renamed = self.refresh_description(agent_id);
+        let renamed = self.refresh_description(agent_id) | self.refresh_parents();
         let Some(run) = self.runs.iter_mut().find(|run| {
             run.agent_id.as_deref() == Some(agent_id) && run.status != SubagentStatus::Done
         }) else {
-            return false;
+            return renamed;
         };
         if run.activity.as_ref() == Some(&activity) {
             return renamed;
@@ -885,8 +943,10 @@ impl SessionSubagents {
     }
 
     /// O dono escolheu um subagente: o detalhe para de acompanhar e fica
-    /// nele. Escolhido com a rodada rodando, o detalhe é dela e fecha no fim;
-    /// fora de rodada, fica até o dono fechar.
+    /// nele. Escolhido com a rodada rodando, o detalhe é dela e fecha no fim.
+    /// Detalhe que a rodada abriu continua dela mesmo com o clique depois do
+    /// fim (o dono troca de linha na lista e o painel ainda recolhe sozinho);
+    /// aberto pelo dono fora de rodada, fica até ele fechar.
     fn set_focus(&mut self, agent_id: String) {
         if self
             .runs
@@ -895,7 +955,7 @@ impl SessionSubagents {
         {
             self.focused = Some(agent_id);
             self.detail_follow = false;
-            self.detail_round = self.round_running();
+            self.detail_round = self.detail_round || self.round_running();
         }
     }
 
@@ -914,6 +974,73 @@ impl SessionSubagents {
             following: self.detail_follow,
             subagents: ordered.into_iter().map(SubagentRunDto::redacted).collect(),
         }
+    }
+
+    /// Subagentes que abriram outro subagente ainda `Running`. Quem espera um
+    /// filho em background encerra o turno com uma fala `assistant` e fica
+    /// parado até a notificação dele: no sidecar isso é igual a um fim.
+    fn waiting_on_children(&self) -> HashSet<String> {
+        self.runs
+            .iter()
+            .filter(|run| run.status == SubagentStatus::Running)
+            .filter_map(|run| run.parent_agent_id.clone())
+            .collect()
+    }
+
+    /// O `meta.json` foi lido: guarda quem abriu (`None` = o orquestrador) e
+    /// não lê de novo.
+    fn set_parent(&mut self, agent_id: &str, parent_agent_id: Option<String>) {
+        if let Some(run) = self
+            .runs
+            .iter_mut()
+            .find(|run| run.agent_id.as_deref() == Some(agent_id))
+        {
+            run.parent_checked = true;
+            if parent_agent_id.is_some() {
+                run.parent_agent_id = parent_agent_id;
+            }
+        }
+    }
+
+    /// Quem abriu ainda não lido: tenta o `meta.json` de novo (no
+    /// `SubagentStart` ele não existe ainda), em TODOS os runs da sessão que
+    /// seguem sem leitura — o neto que só responde não gera evento próprio,
+    /// mas o pai que o abriu gera. `true` se algum pai apareceu.
+    fn refresh_parents(&mut self) -> bool {
+        self.read_parents(|_| true)
+    }
+
+    /// A releitura única do tick: só quem começou há
+    /// [`PARENT_RETRY_DELAY_MS`] e ainda não teve a sua vez.
+    fn refresh_late_parents(&mut self, now: u64) -> bool {
+        self.read_parents(|run| {
+            let due = !run.parent_retried
+                && now.saturating_sub(run.started_at_ms) >= PARENT_RETRY_DELAY_MS;
+            run.parent_retried |= due;
+            due
+        })
+    }
+
+    fn read_parents(&mut self, mut wanted: impl FnMut(&mut SubagentRun) -> bool) -> bool {
+        let mut found = false;
+        for run in self.runs.iter_mut().filter(|run| !run.parent_checked) {
+            if !wanted(run) {
+                continue;
+            }
+            let (Some(agent_id), Some(parent_path)) = (
+                run.agent_id.as_deref(),
+                run.parent_transcript_path.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some(parent) = meta_parent_lookup(parent_path, agent_id) else {
+                continue;
+            };
+            run.parent_checked = true;
+            run.parent_agent_id = parent;
+            found |= run.parent_agent_id.is_some();
+        }
+        found
     }
 
     fn running_targets(&self) -> Vec<WatchSpec> {
@@ -1059,12 +1186,24 @@ impl SubagentTracker {
         agent_type: Option<String>,
         description: Option<String>,
     ) {
+        self.on_spawn_requested_by(app, session, agent_type, description, None);
+    }
+
+    /// Como [`Self::on_spawn_requested`], dizendo qual subagente pediu.
+    pub fn on_spawn_requested_by<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        session: SessionId,
+        agent_type: Option<String>,
+        description: Option<String>,
+        requested_by: Option<String>,
+    ) {
         let payload = {
             let mut sessions = self.sessions.lock().expect("subagents lock");
             let Some(entry) = sessions.get_mut(&session) else {
                 return;
             };
-            entry.push_pending(agent_type, description, now_ms());
+            entry.push_pending_by(agent_type, description, requested_by, now_ms());
             changed_payload(session, entry)
         };
         let _ = app.emit(EVENT_SUBAGENTS_CHANGED, payload);
@@ -1126,6 +1265,7 @@ impl SubagentTracker {
             .or_else(|| parent_transcript_path.and_then(|p| meta_description_by_id(p, &agent_id)));
         let confirmed = real.is_some();
         let description = real.or(description);
+        let opened_by = parent_transcript_path.and_then(|p| meta_parent_lookup(p, &agent_id));
         let (payload, targets, coordination) = {
             let mut sessions = self.sessions.lock().expect("subagents lock");
             let entry = sessions.get_mut(&session)?;
@@ -1140,6 +1280,9 @@ impl SubagentTracker {
             if confirmed {
                 entry.confirm_description(&agent_id);
             }
+            if let Some(opened_by) = opened_by {
+                entry.set_parent(&agent_id, opened_by);
+            }
             let coordination = (!entry.coordinated).then_some(Coordination {
                 panel_disarmed: entry.panel_disarmed,
             });
@@ -1152,6 +1295,27 @@ impl SubagentTracker {
         let _ = app.emit(EVENT_SUBAGENTS_CHANGED, payload);
         self.sync_watchers(app, session, targets);
         coordination
+    }
+
+    /// Releitura única de quem abriu, passado [`PARENT_RETRY_DELAY_MS`] do
+    /// start, para o subagente que não gera evento (só responde, sem
+    /// ferramenta) numa sessão em que ninguém mais gera. Chamado pelo tick
+    /// que o core já tem (o do fim da rodada); cada run tenta uma vez.
+    pub fn refresh_late_parents<R: Runtime>(&self, app: &AppHandle<R>, now: u64) {
+        let payloads: Vec<_> = {
+            let mut sessions = self.sessions.lock().expect("subagents lock");
+            sessions
+                .iter_mut()
+                .filter_map(|(id, entry)| {
+                    entry
+                        .refresh_late_parents(now)
+                        .then(|| changed_payload(*id, entry))
+                })
+                .collect()
+        };
+        for payload in payloads {
+            let _ = app.emit(EVENT_SUBAGENTS_CHANGED, payload);
+        }
     }
 
     pub fn mark_coordinated(&self, session: SessionId) {
@@ -1395,6 +1559,42 @@ impl SubagentTracker {
         run.transcript_path.clone()
     }
 
+    /// Os nós da rodada mais nova da sessão, com o transcript resolvido, para
+    /// a ficha do subagente. Nó sem `agent_id` (spawn ainda sem id) fica de
+    /// fora: não há transcript para somar.
+    pub fn latest_round_members(
+        &self,
+        session: SessionId,
+    ) -> Option<(u32, Vec<crate::agent::subagent_brief::RoundMember>)> {
+        let mut sessions = self.sessions.lock().expect("subagents lock");
+        let entry = sessions.get_mut(&session)?;
+        let round = entry.runs.iter().map(|run| run.round).max()?;
+        let mut members = Vec::new();
+        for run in entry.runs.iter_mut().filter(|run| run.round == round) {
+            let Some(agent_id) = run.agent_id.clone() else {
+                continue;
+            };
+            if run.transcript_path.is_none() {
+                let hint = (!run.description.is_empty()).then_some(run.description.as_str());
+                run.transcript_path = resolve_transcript(
+                    run.parent_transcript_path.as_deref(),
+                    &agent_id,
+                    &run.agent_type,
+                    hint,
+                );
+            }
+            members.push(crate::agent::subagent_brief::RoundMember {
+                agent_id,
+                description: redact(&run.description).into_owned(),
+                running: run.status != SubagentStatus::Done,
+                started_at_ms: run.started_at_ms,
+                activity_at_ms: run.activity_at_ms,
+                transcript_path: run.transcript_path.clone(),
+            });
+        }
+        Some((round, members))
+    }
+
     /// O detalhe lateral da sessão tem o que mostrar: o subagente em foco
     /// existe, ou há rodada correndo. Sem isso ele seria só "Nenhum subagente
     /// em foco." (tracker reiniciado, sessão sem subagentes).
@@ -1459,6 +1659,18 @@ pub(crate) fn session_orchestrator_idle(sessions: &SharedSessions, session: Sess
         .ok()
         .and_then(|map| map.get(&session).map(|entry| entry.orchestrator_idle))
         .unwrap_or(false)
+}
+
+/// Ids que não podem fechar pelo sidecar agora: têm filho rodando.
+pub(crate) fn session_waiting_on_children(
+    sessions: &SharedSessions,
+    session: SessionId,
+) -> HashSet<String> {
+    sessions
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&session).map(SessionSubagents::waiting_on_children))
+        .unwrap_or_default()
 }
 
 pub(crate) fn finish_by_file_blocked(
@@ -1564,7 +1776,7 @@ fn transcript_by_agent_id(sidecar: &Path, agent_id: &str) -> Option<PathBuf> {
 
 /// A descrição gravada pelo Claude no `agent-<id>.meta.json` ao lado do
 /// transcript do subagente. Leitura curta e defensiva: falha vira `None`.
-fn meta_description(transcript: &Path) -> Option<String> {
+pub(crate) fn meta_description(transcript: &Path) -> Option<String> {
     let name = transcript.file_name()?.to_str()?;
     let base = name.strip_suffix(".jsonl")?;
     read_meta_description(&transcript.with_file_name(format!("{base}.meta.json")))
@@ -1580,11 +1792,41 @@ fn meta_description_by_id(parent_transcript: &Path, agent_id: &str) -> Option<St
     read_meta_description(&sidecar_dir(parent_transcript).join(format!("agent-{bare}.meta.json")))
 }
 
+/// O `parentAgentId` do `meta.json`: só existe em subagente aberto por outro
+/// subagente (o filho direto do orquestrador não tem). `None` por fora é
+/// "ainda não há meta legível" — vale tentar de novo; `Some(None)` é meta
+/// lido, sem pai.
+fn meta_parent_lookup(parent_transcript: &Path, agent_id: &str) -> Option<Option<String>> {
+    let bare = agent_id.strip_prefix("agent-").unwrap_or(agent_id);
+    if !is_plausible_subagent_id(bare) {
+        return None;
+    }
+    let meta = sidecar_dir(parent_transcript).join(format!("agent-{bare}.meta.json"));
+    let body = std::fs::read(meta).ok().filter(|b| b.len() <= 64 * 1024)?;
+    let value: Value = serde_json::from_slice(&body).ok()?;
+    Some(
+        value
+            .get("parentAgentId")
+            .and_then(Value::as_str)
+            .map(|parent| strip_agent_prefix(parent.trim()))
+            .filter(|parent| is_plausible_subagent_id(parent) && parent != bare),
+    )
+}
+
+#[cfg(test)]
+fn meta_parent_agent_id(parent_transcript: &Path, agent_id: &str) -> Option<String> {
+    meta_parent_lookup(parent_transcript, agent_id).flatten()
+}
+
 fn read_meta_description(meta: &Path) -> Option<String> {
+    read_meta_field(meta, "description")
+}
+
+fn read_meta_field(meta: &Path, key: &str) -> Option<String> {
     let body = std::fs::read(meta).ok().filter(|b| b.len() <= 64 * 1024)?;
     let value: Value = serde_json::from_slice(&body).ok()?;
     value
-        .get("description")
+        .get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|d| !d.is_empty())
@@ -1692,6 +1934,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_dock_mode_keeps_panels_closed_on_a_new_round() {
+        assert!(round_opens_panels(None), "padrão é o painel lateral");
+        assert!(!round_opens_panels(Some("dock")));
+        assert!(
+            round_opens_panels(Some("lixo")),
+            "desconhecido cai no padrão"
+        );
+        assert!(round_opens_panels(Some("window")));
+    }
+
+    #[test]
     fn spawn_request_creates_a_starting_run() {
         let mut session = SessionSubagents::default();
         session.push_pending(Some("reviewer".into()), Some("revisar".into()), 10);
@@ -1779,6 +2032,264 @@ mod tests {
         assert_eq!(run.status, SubagentStatus::Done);
         assert_eq!(run.ended_at_ms, Some(20));
         assert_eq!(run.summary.as_deref(), Some("achei dois bugs"));
+    }
+
+    /// A lateral desenha a árvore pelo pai que vai no payload: sem ele, o
+    /// subagente aberto por outro aparece solto, igual aos demais.
+    #[test]
+    fn snapshot_carries_who_opened_each_subagent() {
+        let mut session = SessionSubagents::default();
+        session.promote("a1".into(), "general-purpose".into(), None, None, None, 10);
+        session.promote("a2".into(), "Explore".into(), None, None, None, 20);
+        session.set_parent("a2", Some("a1".into()));
+        let snapshot = session.to_snapshot();
+        let parent_of = |id: &str| {
+            snapshot
+                .subagents
+                .iter()
+                .find(|run| run.agent_id.as_deref() == Some(id))
+                .and_then(|run| run.parent_agent_id.clone())
+        };
+        assert_eq!(parent_of("a1"), None);
+        assert_eq!(parent_of("a2").as_deref(), Some("a1"));
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let sent: Vec<_> = json["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["parent_agent_id"].clone())
+            .collect();
+        assert!(sent.contains(&serde_json::json!("a1")));
+        assert!(sent.contains(&serde_json::Value::Null));
+    }
+
+    /// Caminho do hook (Claude Code 2.1.358, medido): no `SubagentStart` o
+    /// `agent-<id>.meta.json` ainda não existe; ele aparece antes do primeiro
+    /// `PreToolUse` do subagente. Quem abriu quem tem de ser relido nos
+    /// eventos seguintes, senão a família nunca chega à tela.
+    #[test]
+    fn parent_is_read_again_when_the_meta_lands_after_the_start_hook() {
+        const CHILD: &str = "a1111111111111111";
+        const BUSY: &str = "a2222222222222222";
+        const QUIET: &str = "a3333333333333333";
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        let dir = TempDir::new().unwrap();
+        let main = dir.path().join("main.jsonl");
+        write(&main, "{}");
+        let sidecar = sidecar_dir(&main);
+        fs::create_dir_all(&sidecar).unwrap();
+
+        tracker.register_session(session);
+        for id in [CHILD, BUSY, QUIET] {
+            tracker.on_subagent_started(
+                &handle,
+                session,
+                id.into(),
+                "general-purpose".into(),
+                None,
+                Some(&main),
+            );
+        }
+        let parent_of = |id: &str| {
+            tracker
+                .snapshot(session)
+                .subagents
+                .into_iter()
+                .find(|run| run.agent_id.as_deref() == Some(id))
+                .and_then(|run| run.parent_agent_id)
+        };
+        assert_eq!(parent_of(BUSY), None);
+
+        // Os metas chegam depois do start.
+        let meta =
+            |id: &str, body: String| write(&sidecar.join(format!("agent-{id}.meta.json")), &body);
+        meta(
+            CHILD,
+            r#"{"agentType":"general-purpose","description":"build","spawnDepth":1}"#.into(),
+        );
+        for id in [BUSY, QUIET] {
+            meta(
+                id,
+                format!(
+                    r#"{{"agentType":"general-purpose","description":"check","parentAgentId":"{CHILD}","spawnDepth":2}}"#
+                ),
+            );
+        }
+
+        // Primeira ferramenta do neto: o pai aparece.
+        let input = serde_json::json!({ "command": "ls" });
+        tracker.on_tool_use(
+            &handle,
+            session,
+            BUSY,
+            tool_activity("Bash", Some(&input), "ls"),
+        );
+        assert_eq!(parent_of(BUSY).as_deref(), Some(CHILD));
+        // Neto que não chamou ferramenta: o pai aparece no stop.
+        tracker.on_subagent_stopped(&handle, session, QUIET.into(), None, Some("ok".into()));
+        assert_eq!(parent_of(QUIET).as_deref(), Some(CHILD));
+        // Filho direto não tem o campo, e o meta dele não é relido a cada
+        // ferramenta depois de lido uma vez.
+        tracker.on_tool_use(
+            &handle,
+            session,
+            CHILD,
+            tool_activity("Bash", Some(&input), "ls"),
+        );
+        assert_eq!(parent_of(CHILD), None);
+        meta(
+            CHILD,
+            format!(r#"{{"agentType":"general-purpose","parentAgentId":"{BUSY}"}}"#),
+        );
+        let other = serde_json::json!({ "command": "pwd" });
+        tracker.on_tool_use(
+            &handle,
+            session,
+            CHILD,
+            tool_activity("Bash", Some(&other), "pwd"),
+        );
+        assert_eq!(parent_of(CHILD), None);
+    }
+
+    /// Sessão com hook, um filho e dois netos iniciados antes de os metas
+    /// existirem; os metas são escritos em seguida.
+    fn family_started_before_the_metas(
+        dir: &TempDir,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        SubagentTracker,
+        SessionId,
+    ) {
+        let app = tauri::test::mock_app();
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        let main = dir.path().join("main.jsonl");
+        write(&main, "{}");
+        let sidecar = sidecar_dir(&main);
+        fs::create_dir_all(&sidecar).unwrap();
+        tracker.register_session(session);
+        for id in [FAMILY_CHILD, FAMILY_QUIET_A, FAMILY_QUIET_B] {
+            tracker.on_subagent_started(
+                app.handle(),
+                session,
+                id.into(),
+                "general-purpose".into(),
+                None,
+                Some(&main),
+            );
+        }
+        write(
+            &sidecar.join(format!("agent-{FAMILY_CHILD}.meta.json")),
+            r#"{"agentType":"general-purpose","description":"build","spawnDepth":1}"#,
+        );
+        for id in [FAMILY_QUIET_A, FAMILY_QUIET_B] {
+            write(
+                &sidecar.join(format!("agent-{id}.meta.json")),
+                &format!(
+                    r#"{{"agentType":"general-purpose","description":"reply ok","parentAgentId":"{FAMILY_CHILD}","spawnDepth":2}}"#
+                ),
+            );
+        }
+        (app, tracker, session)
+    }
+
+    const FAMILY_CHILD: &str = "a1111111111111111";
+    const FAMILY_QUIET_A: &str = "a2222222222222222";
+    const FAMILY_QUIET_B: &str = "a3333333333333333";
+
+    fn parent_in(tracker: &SubagentTracker, session: SessionId, id: &str) -> Option<String> {
+        tracker
+            .snapshot(session)
+            .subagents
+            .into_iter()
+            .find(|run| run.agent_id.as_deref() == Some(id))
+            .and_then(|run| run.parent_agent_id)
+    }
+
+    /// Neto que só responde, sem chamar ferramenta (o teste do dono: 12 netos
+    /// assim): o evento de OUTRO subagente da sessão — o pai, que acabou de
+    /// abri-los — também relê quem ainda está sem pai lido.
+    #[test]
+    fn a_siblings_event_reads_the_parent_of_a_grandchild_that_uses_no_tool() {
+        let dir = TempDir::new().unwrap();
+        let (app, tracker, session) = family_started_before_the_metas(&dir);
+        assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_A), None);
+
+        let input = serde_json::json!({ "command": "ls" });
+        tracker.on_tool_use(
+            app.handle(),
+            session,
+            FAMILY_CHILD,
+            tool_activity("Bash", Some(&input), "ls"),
+        );
+        for id in [FAMILY_QUIET_A, FAMILY_QUIET_B] {
+            assert_eq!(
+                parent_in(&tracker, session, id).as_deref(),
+                Some(FAMILY_CHILD)
+            );
+            assert_eq!(
+                tracker
+                    .snapshot(session)
+                    .subagents
+                    .iter()
+                    .find(|r| r.agent_id.as_deref() == Some(id))
+                    .unwrap()
+                    .status,
+                SubagentStatus::Running,
+                "a família aparece com o neto ainda rodando"
+            );
+        }
+    }
+
+    /// O stop de um neto também relê o irmão que segue rodando.
+    #[test]
+    fn a_siblings_stop_reads_the_parent_of_the_one_still_running() {
+        let dir = TempDir::new().unwrap();
+        let (app, tracker, session) = family_started_before_the_metas(&dir);
+        tracker.on_subagent_stopped(
+            app.handle(),
+            session,
+            FAMILY_QUIET_A.into(),
+            None,
+            Some("ok".into()),
+        );
+        assert_eq!(
+            parent_in(&tracker, session, FAMILY_QUIET_B).as_deref(),
+            Some(FAMILY_CHILD)
+        );
+    }
+
+    /// Sem evento nenhum na sessão: o tick do core relê uma vez, passado o
+    /// atraso curto do start. Não repete: quem ficou sem meta espera o
+    /// próximo evento.
+    #[test]
+    fn the_core_tick_reads_the_parent_once_shortly_after_the_start() {
+        let dir = TempDir::new().unwrap();
+        let (app, tracker, session) = family_started_before_the_metas(&dir);
+        let sidecar = sidecar_dir(&dir.path().join("main.jsonl"));
+        let late = sidecar.join(format!("agent-{FAMILY_QUIET_B}.meta.json"));
+        let late_body = fs::read_to_string(&late).unwrap();
+        fs::remove_file(&late).unwrap();
+        let started = now_ms();
+
+        // Cedo demais: ainda não tenta.
+        tracker.refresh_late_parents(app.handle(), started.saturating_sub(1));
+        assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_A), None);
+
+        tracker.refresh_late_parents(app.handle(), started + 10 * PARENT_RETRY_DELAY_MS);
+        assert_eq!(
+            parent_in(&tracker, session, FAMILY_QUIET_A).as_deref(),
+            Some(FAMILY_CHILD)
+        );
+        assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_B), None);
+
+        // O meta que faltava chega depois: o tick não tenta de novo.
+        write(&late, &late_body);
+        tracker.refresh_late_parents(app.handle(), started + 20 * PARENT_RETRY_DELAY_MS);
+        assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_B), None);
     }
 
     #[test]
@@ -1935,6 +2446,45 @@ mod tests {
             Some("Listar arquivos .ts")
         );
         assert_eq!(meta_description(&dir.path().join("agent-zzz.jsonl")), None);
+    }
+
+    /// `parentAgentId` só existe no meta de quem foi aberto por outro
+    /// subagente; valor que não é um id (ou é o próprio) não vale.
+    #[test]
+    fn meta_parent_is_read_only_from_a_grandchild_meta() {
+        const CHILD: &str = "a1111111111111111";
+        const GRANDCHILD: &str = "a2222222222222222";
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("main.jsonl");
+        let sidecar = sidecar_dir(&parent);
+        fs::create_dir_all(&sidecar).unwrap();
+        let meta =
+            |id: &str, body: String| write(&sidecar.join(format!("agent-{id}.meta.json")), &body);
+        meta(
+            CHILD,
+            r#"{"agentType":"general-purpose","toolUseId":"toolu_a","spawnDepth":1}"#.into(),
+        );
+        meta(
+            GRANDCHILD,
+            format!(
+                r#"{{"agentType":"general-purpose","parentAgentId":"{CHILD}","spawnDepth":2}}"#
+            ),
+        );
+        assert_eq!(meta_parent_agent_id(&parent, CHILD), None);
+        assert_eq!(
+            meta_parent_agent_id(&parent, GRANDCHILD).as_deref(),
+            Some(CHILD)
+        );
+        meta(
+            GRANDCHILD,
+            format!(r#"{{"agentType":"general-purpose","parentAgentId":"{GRANDCHILD}"}}"#),
+        );
+        assert_eq!(meta_parent_agent_id(&parent, GRANDCHILD), None);
+        meta(
+            GRANDCHILD,
+            r#"{"agentType":"general-purpose","parentAgentId":"../x"}"#.into(),
+        );
+        assert_eq!(meta_parent_agent_id(&parent, GRANDCHILD), None);
     }
 
     #[test]
@@ -2876,6 +3426,56 @@ mod tests {
         tracker.focus(handle, session, "a2".into());
         settle_all(&tracker, handle, session);
         assert!(!detail_due(&tracker, 0));
+        assert!(detail_due(&tracker, PANEL_AUTO_CLOSE_MS));
+    }
+
+    #[test]
+    fn a_grandchild_is_nested_from_the_request_and_stays_nested_once_it_starts() {
+        let mut session = SessionSubagents::default();
+        session.push_pending(Some("general-purpose".into()), Some("pai".into()), 10);
+        session.promote("a1".into(), "general-purpose".into(), None, None, None, 11);
+        // O pai pede um filho: o pedido já diz quem pediu.
+        session.push_pending_by(
+            Some("general-purpose".into()),
+            Some("filho".into()),
+            Some("a1".into()),
+            20,
+        );
+        let pending = session
+            .runs
+            .iter()
+            .find(|run| run.description == "filho")
+            .unwrap();
+        assert_eq!(pending.status, SubagentStatus::Starting);
+        assert_eq!(pending.parent_agent_id.as_deref(), Some("a1"));
+        // Ao começar de verdade, segue debaixo de quem pediu.
+        session.promote(
+            "b1".into(),
+            "general-purpose".into(),
+            Some("filho".into()),
+            None,
+            None,
+            21,
+        );
+        let child = session
+            .runs
+            .iter()
+            .find(|run| run.agent_id.as_deref() == Some("b1"))
+            .unwrap();
+        assert_eq!(child.status, SubagentStatus::Running);
+        assert_eq!(child.parent_agent_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn detail_the_round_opened_still_closes_after_a_click_past_the_end() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = round_of_three(handle);
+        tracker.mark_detail_auto_open(session);
+        settle_all(&tracker, handle, session);
+        assert!(!detail_due(&tracker, 0));
+        // Rodada assentada, painel ainda aberto: o dono troca de linha.
+        tracker.focus(handle, session, "a1".into());
         assert!(detail_due(&tracker, PANEL_AUTO_CLOSE_MS));
     }
 

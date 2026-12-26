@@ -2657,6 +2657,18 @@ impl PtyPool {
 
         let leader_pid = child.process_id();
         let leader_start = leader_pid.and_then(crate::repo::process_start_time);
+        // D4: o PTY religado tem um job na frente do terminal (o grupo da
+        // frente não é o do shell)? Perguntado uma vez, antes do anel: se ele
+        // chegar sem marcador do shell, é o que diz que há comando em curso
+        // (ver `capture::CaptureMachine::resume_unmarked_command`).
+        #[cfg(unix)]
+        let job_in_front = replay.is_some()
+            && matches!(
+                (master.process_group_leader(), leader_pid),
+                (Some(front), Some(leader)) if u32::try_from(front).ok() != Some(leader)
+            );
+        #[cfg(not(unix))]
+        let job_in_front = false;
         // No daemon quem varre é ele: o app não é o pai do líder.
         let sweep_session = leader_pid
             .filter(|_| ephemeral && !is_in_daemon)
@@ -3097,6 +3109,16 @@ impl PtyPool {
                                     if let Some(at) = unsettled.take() {
                                         sink.settle_checkpoint(&machine, at);
                                     }
+                                    // E acabou sem dizer o que roda: o job
+                                    // da frente é o comando em curso.
+                                    if let Some(resumed) = job_in_front
+                                        .then(|| machine.resume_unmarked_command())
+                                        .flatten()
+                                    {
+                                        let actions = vec![resumed];
+                                        apply_screen(&mut reader_screen.lock(), &[], &actions);
+                                        sink.run_as(actions, cols, rows, mode);
+                                    }
                                 }
                                 if live
                                     && last_checkpoint.elapsed() >= crate::blocks::CHECKPOINT_EVERY
@@ -3423,6 +3445,11 @@ impl PtyPool {
     }
 
     /// O shell que está subindo nesta sessão, para a linha dizer a etapa.
+    ///
+    /// `None` também é resposta: aqui nenhum shell está subindo. É o caso do
+    /// PTY religado do daemon (D4), que nasceu antes desta execução do app e
+    /// por isso nunca recebe [`Self::set_shell_boot`] — o front não o mostra
+    /// como "abrindo", mesmo que o anel volte sem os marcadores do shell.
     pub fn shell_boot(&self, id: PtyId) -> Option<ShellBoot> {
         let ptys = self.ptys.lock();
         let boot = ptys.get(&id)?.screen.lock().boot.clone();
@@ -3947,6 +3974,77 @@ impl PtyPool {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
         let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
         signal_process_group(pid, sig)
+    }
+
+    /// Para (`stop`) ou retoma a sessão POSIX inteira do pane — o shell e o
+    /// job na frente dele (o `claude` digitado), cada um no próprio grupo: o
+    /// "Desfazer" do fechamento. Só o líder confirmado: não colhido (o lock
+    /// de `reaped`, como no [`kill_handle`]) e com o mesmo início do spawn.
+    /// Sem dar para confirmar (sem pid ou início, sessão de host), recusa e
+    /// quem fecha fecha como sempre.
+    #[cfg(unix)]
+    pub fn hold(&self, id: PtyId, stop: bool) -> std::io::Result<()> {
+        self.with_confirmed_leader(id, |pid| match session_kill::session_of_leader(pid) {
+            Some(sid) => {
+                session_kill::signal_session(sid, stop);
+                Ok(())
+            }
+            None => signal_process_group(pid, if stop { libc::SIGSTOP } else { libc::SIGCONT }),
+        })
+    }
+
+    /// `SIGKILL` direto na sessão POSIX do pane, sem tirar o handle do pool:
+    /// o descarte do guardado falhou no meio e ele não pode ficar retomado e
+    /// vivo. Sem líder confirmado, nada.
+    #[cfg(unix)]
+    pub fn kill_session_now(&self, id: PtyId) {
+        let _ = self.with_confirmed_leader(id, |pid| {
+            match session_kill::session_of_leader(pid) {
+                Some(sid) => session_kill::kill_session(sid),
+                None => {
+                    let _ = kill_process_group(pid);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Roda `f` com o pid do líder segurando o lock de `reaped`: enquanto
+    /// ele está preso e falso, ninguém colhe o líder aqui. O início do
+    /// processo tem de bater com o do spawn (no daemon local, quem colhe é
+    /// ele: o início é o que garante que o pid não voltou para outro).
+    #[cfg(unix)]
+    fn with_confirmed_leader(
+        &self,
+        id: PtyId,
+        f: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let (reaped, pid, start) = {
+            let ptys = self.ptys.lock();
+            let handle = ptys.get(&id).ok_or_else(gone)?;
+            if handle.on_host.is_some() {
+                return Err(gone());
+            }
+            (
+                Arc::clone(&handle.reaped),
+                handle.leader_pid.ok_or_else(gone)?,
+                handle.leader_start.ok_or_else(gone)?,
+            )
+        };
+        let reaped = reaped.lock();
+        if *reaped || crate::repo::process_start_time(pid) != Some(start) {
+            return Err(gone());
+        }
+        f(pid)
+    }
+
+    /// O PTY mora no daemon local (não no app nem num host): o processo
+    /// guardado sobrevive a uma queda do app e o boot o encerra.
+    pub fn in_local_daemon(&self, id: PtyId) -> bool {
+        self.ptys.lock().get(&id).is_some_and(|h| {
+            h.in_daemon && h.on_host.is_none() && matches!(h.transport, Transport::Raw)
+        })
     }
 }
 
@@ -6727,6 +6825,162 @@ mod daemon_pool_tests {
             .expect("o on_exit roda quando o daemon avisa a saída");
     }
 
+    /// Desfazer fechamento: `hold` para a sessão inteira do pane (o shell e
+    /// o job em grupo próprio, como o `claude` digitado), com o PTY no app e
+    /// no daemon local; retomar solta; o kill de sempre derruba o parado.
+    fn hold_stops_the_whole_session(daemon: Option<&Daemon>) {
+        let pool = PtyPool::new();
+        if let Some(daemon) = daemon {
+            pool.set_daemon(Arc::clone(&daemon.client));
+        }
+        let id = PtyId::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("set -m; sleep 300 & printf 'pronto\\n'; sleep 300");
+        let app = tauri::test::mock_app();
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        assert_eq!(pool.ptys.lock()[&id].in_daemon, daemon.is_some());
+        // Só o do daemon local é guardado; o do app fecha como sempre.
+        assert_eq!(pool.in_local_daemon(id), daemon.is_some());
+        wait_screen(&pool, id, "pronto");
+        let leader = pool.leader_pid(id).expect("líder vivo");
+        let stat = |pid: libc::pid_t| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let all = |stopped: bool| {
+            let pids = session_kill::pids_in_session(leader);
+            pids.len() >= 3 && pids.iter().all(|p| stat(*p).starts_with('T') == stopped)
+        };
+        let until = |what: &str, ok: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("o shell e os dois sleeps rodando", &|| all(false));
+
+        pool.hold(id, true).expect("para");
+        until("todos parados (T)", &|| all(true));
+        pool.hold(id, false).expect("retoma");
+        until("todos rodando de novo", &|| all(false));
+
+        pool.hold(id, true).expect("para de novo");
+        until("parados antes do kill", &|| all(true));
+        let group = unsafe { libc::getpgid(leader as libc::pid_t) };
+        pool.kill(id).expect("kill");
+        until("o grupo do shell parado morre no kill", &|| unsafe {
+            libc::killpg(group, 0) != 0
+        });
+    }
+
+    /// Shell interativo de verdade com um job em primeiro plano (`sleep`,
+    /// como o `claude` digitado): parar e retomar na ordem do `hold` deixa o
+    /// job na frente do terminal, e o shell não anuncia "Stopped" nem
+    /// "suspended" (ele nunca viu o job parar).
+    #[test]
+    fn hold_deixa_o_job_na_frente_sem_o_shell_anunciar_parada() {
+        let shells: Vec<Vec<&str>> = [
+            vec!["/bin/sh", "-i"],
+            vec!["/bin/bash", "--norc", "--noprofile", "-i"],
+            vec!["/bin/zsh", "-f", "-i"],
+        ]
+        .into_iter()
+        .filter(|argv| std::path::Path::new(argv[0]).exists())
+        .collect();
+        assert!(!shells.is_empty());
+        for argv in shells {
+            let pool = PtyPool::new();
+            let id = PtyId::new_v4();
+            let mut cmd = CommandBuilder::new(argv[0]);
+            cmd.args(&argv[1..]);
+            let app = tauri::test::mock_app();
+            pool.spawn(
+                app.handle().clone(),
+                id,
+                cmd,
+                None,
+                None,
+                80,
+                24,
+                &SessionKind::Shell,
+                Box::new(|| {}),
+            )
+            .expect("spawn");
+            pool.write(id, b"printf 'pron''to\\n'\n").unwrap();
+            wait_screen(&pool, id, "pronto");
+            let leader = pool.leader_pid(id).expect("líder vivo");
+            pool.write(id, b"sleep 300\n").unwrap();
+            let until = |what: &str, ok: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !ok() {
+                    assert!(Instant::now() < deadline, "{}: {what}", argv[0]);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            until("o sleep na frente", &|| {
+                pool.foreground_group(id).is_some_and(|g| g != leader)
+            });
+            let job = pool.foreground_group(id).unwrap();
+            let stopped = |want: bool| {
+                session_kill::pids_in_session(leader).iter().all(|p| {
+                    let out = std::process::Command::new("ps")
+                        .args(["-o", "stat=", "-p", &p.to_string()])
+                        .output()
+                        .unwrap();
+                    String::from_utf8_lossy(&out.stdout).trim().starts_with('T') == want
+                })
+            };
+
+            pool.hold(id, true).expect("para");
+            until("parados", &|| stopped(true));
+            pool.hold(id, false).expect("retoma");
+            until("rodando", &|| stopped(false));
+            std::thread::sleep(Duration::from_millis(500));
+
+            assert_eq!(
+                pool.foreground_group(id),
+                Some(job),
+                "{}: o job segue na frente",
+                argv[0]
+            );
+            let screen = pool.screen_lines(id, 24).unwrap_or_default().join("\n");
+            let lower = screen.to_lowercase();
+            assert!(
+                !lower.contains("stopped") && !lower.contains("suspended"),
+                "{}: o shell anunciou a parada: {screen:?}",
+                argv[0]
+            );
+            pool.kill(id).expect("kill");
+        }
+    }
+
+    #[test]
+    fn hold_para_a_sessao_do_pane_no_app() {
+        hold_stops_the_whole_session(None);
+    }
+
+    #[test]
+    fn hold_para_a_sessao_do_pane_no_daemon_local() {
+        let daemon = daemon();
+        hold_stops_the_whole_session(Some(&daemon));
+    }
+
     /// Um "daemon" que demora a responder o `spawn` além do teto do cliente
     /// e depois diz que criou. Devolve o id de cada `Kill` que receber.
     fn slow_daemon(socket: &std::path::Path, delay: Duration) -> std::sync::mpsc::Receiver<Uuid> {
@@ -7340,6 +7594,86 @@ mod daemon_pool_tests {
         assert!(
             !rows.iter().any(|(k, ..)| *k == "checkpoint-clear"),
             "{rows:?}"
+        );
+        pool.kill(id).expect("kill");
+    }
+
+    /// O `tail -f` deixado aberto: com o app ABERTO o programa escreve mais que
+    /// o anel, e no religar o anel aparado chega sem o `633;P` nem o `133;C`.
+    /// A sessão voltava sem estado nenhum (nem modo prompt, nem comando), e o
+    /// front a mostrava como shell abrindo, por cima do terminal funcionando.
+    /// O job na frente do terminal diz que há comando em curso; nada diz que
+    /// há shell subindo; e o fim do comando devolve a sessão ao ocioso.
+    #[test]
+    fn o_anel_aparado_religa_como_comando_em_curso_e_nunca_como_shell_abrindo() {
+        let daemon = daemon();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let job = daemon.dir.join("job.sh");
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        // O shell integrado, à mão, como um job do shell interativo: é o
+        // grupo dele, e não o do líder, que fica na frente do terminal.
+        std::fs::write(
+            &job,
+            format!(
+                "printf '\\033]633;P;tyba-prompt=1\\007antes\\n\\033]633;E;{}\\007\\033]133;C\\007'\n\
+                 awk 'BEGIN {{ for (i = 0; i < 60000; i++) printf \"saida %06d ..........\\n\", i }}'\n\
+                 : > '{}'\n\
+                 while [ ! -e '{}' ]; do sleep 0.05; done\n\
+                 printf 'fim\\n\\033]133;D;0\\007\\033]133;A\\007'\n",
+                b64(COMMAND),
+                done.display(),
+                go.display(),
+            ),
+        )
+        .unwrap();
+        let id = PtyId::new_v4();
+        let first = tauri::test::mock_app();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-i");
+        pool.spawn(
+            first.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        pool.write(id, format!("/bin/sh '{}'\n", job.display()).as_bytes())
+            .expect("write");
+        wait_file(&done);
+        let leader = pool.leader_pid(id).expect("líder vivo");
+        assert_ne!(pool.foreground_group(id), Some(leader), "o job na frente");
+        pool.detach_daemon(Duration::from_secs(5));
+
+        let (pool, _app, states) = boot(&daemon, id, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pool.command_state(id).is_some_and(|c| c.running) {
+            assert!(Instant::now() < deadline, "o comando em curso não voltou");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            pool.command_state(id),
+            Some(SessionCommandPayload {
+                running: true,
+                ..Default::default()
+            }),
+            "sem texto nem hora: ficaram fora do anel"
+        );
+        assert_eq!(pool.prompt_mode(id), Some(false), "o `633;P` saiu do anel");
+        assert!(pool.shell_boot(id).is_none(), "nenhum shell subindo");
+
+        std::fs::write(&go, b"").unwrap();
+        wait_command_end(&states);
+        assert_eq!(
+            pool.command_state(id),
+            Some(SessionCommandPayload::default())
         );
         pool.kill(id).expect("kill");
     }

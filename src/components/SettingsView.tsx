@@ -23,6 +23,7 @@ import {
   Plug,
   Plus,
   ShieldCheck,
+  TerminalWindow,
   Trash,
   User,
   Users,
@@ -61,6 +62,7 @@ import { SshSection } from "./settings/SshSection";
 import { TailnetSection } from "./settings/TailnetSection";
 import { ProfilesSection, type ProfileActions } from "./settings/ProfilesSection";
 import { PermissionsSection } from "./settings/PermissionsSection";
+import { CliSection } from "./settings/CliSection";
 import { AppIconPicker } from "./AppIconPicker";
 import { LANGUAGES, setLanguage, type LanguageCode } from "../i18n";
 import {
@@ -149,6 +151,7 @@ import {
 } from "./TerminalView";
 import { ShellSettings } from "./ShellSettings";
 import { ToolbarChipsEditor } from "./ToolbarChipsEditor";
+import type { SubagentsView } from "./PaneDock";
 import {
   agentCommandsFromRegex,
   agentRegexFromCommands,
@@ -171,6 +174,7 @@ type Section =
   | "permissions"
   | "notifications"
   | "integrations"
+  | "cli"
   | "security"
   | "shortcuts"
   | "about";
@@ -191,6 +195,8 @@ const SECTIONS: { id: Section; label: string; sub: string; icon: React.ReactNode
     : []),
   { id: "notifications", label: "settingsNotifications", sub: "cfgSubNotifications", icon: <Bell size={16} /> },
   { id: "integrations", label: "settingsIntegrations", sub: "cfgSubIntegrations", icon: <Plug size={16} /> },
+  // Quadro "Configurações › CLI · 2.2": seção própria logo depois de Integrações.
+  { id: "cli", label: "settingsCli", sub: "cfgSubCli", icon: <TerminalWindow size={16} /> },
   { id: "security", label: "settingsSecurity", sub: "cfgSubSecurity", icon: <ShieldCheck size={16} /> },
   { id: "shortcuts", label: "settingsShortcuts", sub: "shortcutsHint", icon: <Keyboard size={16} /> },
   { id: "about", label: "settingsAbout", sub: "cfgSubAbout", icon: <Globe size={16} /> },
@@ -361,6 +367,7 @@ const searchKeys = (): Record<Section, string[]> => ({
   ],
   notifications: [...NOTIFY_KINDS.map((k) => NOTIFY_LABELS[k.id] ?? k.label), "cfgSoundWhen", "cfgSoundWhich", "cfgMacos"],
   integrations: ["cfgClaudeCode", "cfgDocker", "cfgGroupSsh", "sshTypedDetect", "sshTypedWhen", "cfgEditor", "cfgFileLinks"],
+  cli: ["cliCommandName", "cliSkill", "cliTry", "cliDocs", "cliCmdSee", "cliCmdRead", "cliCmdRun", "cliCmdSend", "cliCmdLayout"],
   security: [...SECURITY_RULES, "cfgRuleFree", "cfgRepoConfig", "cfgGitJail"],
   shortcuts: Object.values(ACTION_LABEL_KEYS),
   about: ["version", "aboutDiagnostics", "aboutDocs", "aboutWhatChanged"],
@@ -499,6 +506,8 @@ interface Props {
   onWorktreeDefaultChange: (value: boolean) => void;
   focusHud: boolean;
   onFocusHudChange: (value: boolean) => void;
+  subagentsView: SubagentsView;
+  onSubagentsViewChange: (value: SubagentsView) => void;
   onShowGitStatusChange: (value: boolean) => void;
   shellIntegration: boolean;
   onShellIntegrationChange: (value: boolean) => void;
@@ -957,6 +966,8 @@ export function SettingsView({
   onWorktreeDefaultChange,
   focusHud,
   onFocusHudChange,
+  subagentsView,
+  onSubagentsViewChange,
   onShowGitStatusChange,
   shellIntegration,
   onShellIntegrationChange,
@@ -1491,6 +1502,17 @@ export function SettingsView({
                     aria-label={t("cfgFocusHud")}
                   />
                 </SettingLine>
+                <SettingLine label={t("cfgSubagentsView")} hint={t("cfgSubagentsViewHint")}>
+                  <SettingSegment<SubagentsView>
+                    label={t("cfgSubagentsView")}
+                    options={[
+                      { value: "dock", label: t("cfgSubagentsViewDock") },
+                      { value: "window", label: t("cfgSubagentsViewWindow") },
+                    ]}
+                    value={subagentsView}
+                    onChange={onSubagentsViewChange}
+                  />
+                </SettingLine>
               </SettingGroup>
               <SettingGroup title={t("cfgGroupReview")}>
                 <SettingLine label={t("cfgReviewer")} hint={t("cfgReviewerHint")}>
@@ -1598,6 +1620,8 @@ export function SettingsView({
               </SettingGroup>
             </>
           )}
+
+          {!searching && section === "cli" && <CliSection />}
 
           {!searching && section === "security" && <SecuritySection />}
 

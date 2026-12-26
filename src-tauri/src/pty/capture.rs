@@ -574,6 +574,24 @@ impl CaptureMachine {
         self.capturing.then(|| self.tracker.started_at()).flatten()
     }
 
+    /// D4, no fim do anel de um PTY religado com um job na frente do terminal:
+    /// se o anel não trouxe marcador nenhum do shell (o programa escreveu mais
+    /// que o anel desde o `133;C`), anuncia o comando em curso. Sem texto nem
+    /// hora — ficaram fora do anel. O `133;D` ou o prompt seguinte o fecha
+    /// como a qualquer comando ([`Self::finish`]).
+    ///
+    /// `None` quando o anel disse alguma coisa (prompt, modo prompt, comando):
+    /// ali o estado refeito é o do shell, e ele manda.
+    pub(super) fn resume_unmarked_command(&mut self) -> Option<Action> {
+        if self.prompt_mode.is_some() || self.prompt_drawn || self.command != Default::default() {
+            return None;
+        }
+        Some(self.announce(SessionCommandPayload {
+            running: true,
+            ..Default::default()
+        }))
+    }
+
     /// Fotografia do que já saiu, quando há bloco em voo. Não consome: o
     /// comando segue.
     pub(super) fn checkpoint(&self, now_ms: i64) -> Option<Snapshot> {
@@ -702,6 +720,59 @@ mod tests {
     }
 
     const MAIN: &[u8] = b"\x1b]633;P;tyba-keymap=main\x07";
+
+    /// D4: o anel aparado de um PTY religado chega sem marcador do shell. Com
+    /// um job na frente do terminal, o comando em curso é anunciado sem texto,
+    /// e o fim dele (`133;D`) devolve a sessão ao ocioso.
+    #[test]
+    fn o_anel_sem_marcador_retoma_o_comando_em_curso_e_o_fim_o_fecha() {
+        let mut machine = CaptureMachine::new("s1".into());
+        machine.on_chunk(b"saida 000001\r\nsaida 000002\r\n", 1_000, false);
+        let resumed = machine.resume_unmarked_command();
+        assert!(matches!(
+            &resumed,
+            Some(Action::CommandState(state))
+                if state.running && state.command.is_none() && state.started_at_ms.is_none()
+        ));
+        assert!(!machine.ready_at_prompt());
+        assert!(
+            machine.resume_unmarked_command().is_none(),
+            "já anunciado: não repete"
+        );
+        let end = machine.on_chunk(b"\x1b]133;D;0\x07\x1b]133;A\x07", 2_000, false);
+        assert!(end
+            .iter()
+            .any(|a| matches!(a, Action::CommandState(state) if !state.running)));
+        assert!(
+            !end.iter().any(|a| matches!(a, Action::Finalize(_))),
+            "sem o começo do comando não há bloco"
+        );
+    }
+
+    /// O anel que disse alguma coisa manda: shell no prompt (um job de fundo
+    /// não é comando em curso) e comando já refeito ficam como estão.
+    #[test]
+    fn o_anel_com_marcador_nao_inventa_comando_em_curso() {
+        let mut at_prompt = CaptureMachine::new("s1".into());
+        at_prompt.on_chunk(
+            b"\x1b]133;A\x07\x1b]633;P;tyba-prompt=1\x07~ \x1b]133;B\x07",
+            1_000,
+            false,
+        );
+        assert!(at_prompt.resume_unmarked_command().is_none());
+
+        let mut classic = CaptureMachine::new("s1".into());
+        classic.on_chunk(b"\x1b]633;P;tyba-prompt=0\x07", 1_000, false);
+        assert!(classic.resume_unmarked_command().is_none());
+
+        let mut running = in_prompt_mode();
+        running.on_chunk(
+            format!("\x1b]633;E;{}\x07\x1b]133;C\x07", b64("tail -f log")).as_bytes(),
+            2_000,
+            false,
+        );
+        assert!(running.resume_unmarked_command().is_none());
+    }
 
     #[test]
     fn ready_at_prompt_follows_the_prompt_and_the_command_cycle() {

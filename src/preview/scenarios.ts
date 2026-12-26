@@ -8,7 +8,7 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { NotificationEntry, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
-import { PERMISSIONS, PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
+import { CLI_INSTALL, PERMISSIONS, PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
@@ -277,11 +277,70 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     },
   },
   "shell-split": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  // A doca do subagente (o main.tsx semeia a rodada, a altura e o foco).
+  "dock-strip": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-cards": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-focus": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-stuck": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-done": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
+  "dock-wide": { workspace: "ws-api", tab: "tab-api-claude", branch: "main" },
   agents: {
     branch: "main",
     workspace: "ws-api",
     tab: "tab-api-claude",
     drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  // O painel lateral de agentes com a lista (quadro PainelAgentesLista22).
+  "agents-side": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  "agents-side-many": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  // O aviso de fim de filho no detalhe (quadro CartaoFimDeFilho22).
+  "child-end": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  // A rodada na gaveta como linha do tempo (o main.tsx semeia a rodada).
+  "agents-waterfall": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-waterfall-ask": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-waterfall-done": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  // A gaveta com oito rodadas antigas atrás da atual.
+  "agents-rounds": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-side-split": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
   },
   handoff: { workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
@@ -435,6 +494,15 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
       },
     ],
   },
+  "files-markdown": {
+    workspace: "ws-tyba-terminal",
+    files: {
+      section: "files",
+      tabs: [{ view: `editor:${ID.tyba}:CLAUDE.md`, preview: true }],
+      active: `editor:${ID.tyba}:CLAUDE.md`,
+      recent: [],
+    },
+  },
 };
 
 /** O turno do claude em api do quadro Main ("01:12", "handoff da aba
@@ -556,6 +624,12 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   sidebar: () => {},
   header: () => {},
   "shell-split": () => {},
+  "dock-strip": () => {},
+  "dock-cards": () => {},
+  "dock-focus": () => {},
+  "dock-stuck": () => {},
+  "dock-done": () => {},
+  "dock-wide": () => {},
   agents: () => {},
   "git-prs": () => openGitScreen(ID.claudeApi, "prs"),
   "git-pr-detail": () => openGitScreen(ID.claudeApi, "prs", 437),
@@ -584,6 +658,12 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
       effects: EditorView.scrollIntoView(l40.from, { y: "start", yMargin: 9 }),
     });
   },
+  // O preview de um `.md` com blocos mermaid (dois desenhados, um inválido).
+  "files-markdown": async () => {
+    await openFilesPanel(ID.tyba);
+    (await waitFor(() => byText("button", /^Visualizar$/))).click();
+    await waitFor(() => document.querySelector(".files-md-mermaid svg"), 8000);
+  },
   docker: async () => {
     await openDockerPanel(ID.claudeApi);
     await dockerScreenSelect("ws-api", "c-postgres18");
@@ -608,6 +688,16 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     remove.click();
   },
   "new-session-remote": () => menu("newSession"),
+  // Quadro "Configurações › CLI · 2.2": S1, S2 e S3 (S4 é o S3 no tema escuro).
+  "settings-cli": () => settingsPage("CLI"),
+  "settings-cli-installed": () => {
+    Object.assign(CLI_INSTALL, { command: { kind: "installed" }, on_path: true, skill: "installed" });
+    return settingsPage("CLI");
+  },
+  "settings-cli-path": () => {
+    Object.assign(CLI_INSTALL, { command: { kind: "installed" }, on_path: false, skill: "installed" });
+    return settingsPage("CLI");
+  },
   "settings-profiles": async () => {
     await settingsPage("Perfis");
     (await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Abrir o detalhe do perfil"]'))).click();

@@ -186,8 +186,7 @@ impl Drop for Daemon {
 /// `tyba-ptyd` falso e um socket qualquer (o guarda-corpo por texto é do T5).
 fn fake_agent(base: &Path) -> LocalAgent {
     let bin = base.join("tyba-ptyd");
-    std::fs::write(&bin, "#!/bin/sh\necho \"PTYD $*\"\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_exec::write_exec(&bin, 0o700, "#!/bin/sh\necho \"PTYD $*\"\n");
     LocalAgent {
         bin,
         wrapper_dir: ensure_agent_dir(base).unwrap(),
@@ -281,8 +280,22 @@ impl Rig {
         pairings: &Pairings,
         pid_salt: [u8; 16],
     ) -> Arc<Gate> {
-        let hooks_dir = base.join("git-hooks");
         let agent = fake_agent(base);
+        Self::gate_with(daemon, base, home, key, pairings, pid_salt, agent)
+    }
+
+    /// [`Rig::gate`] com o agente da sessão dado (o `tyba-ptyd` de verdade
+    /// na CLI remota).
+    fn gate_with(
+        daemon: gate::DaemonDial,
+        base: &Path,
+        home: &Path,
+        key: &Arc<DeviceKey>,
+        pairings: &Pairings,
+        pid_salt: [u8; 16],
+        agent: LocalAgent,
+    ) -> Arc<Gate> {
+        let hooks_dir = base.join("git-hooks");
         let gate = Gate::new(
             true,
             Config {
@@ -646,6 +659,52 @@ fn an_unpaired_device_does_not_connect() {
         .to_string();
     assert!(err.contains("not_paired"), "{err}");
     assert_eq!(r.node.dials.load(Ordering::SeqCst), dials);
+}
+
+/// Mão única: com o cliente `Outgoing` (pediu) e o portão `Incoming`
+/// (deixou), a ponte sobe. Com o cliente só `Incoming` (este deixou o outro
+/// acessar), o cliente daqui nem disca o outro.
+#[test]
+fn a_one_way_pairing_only_dials_from_the_side_that_asked() {
+    use super::super::pairing::Access;
+    let r = Rig::new();
+    let as_seen = |me: &str, peer: &str| check_peer(&self_info(me), &whois(peer)).unwrap();
+    let (ck, sk) = (r.client_key.public(), r.server_key.public());
+    r.server_pairings.revoke(&ck).unwrap();
+    r.server_pairings
+        .pair_labeled(
+            &ck,
+            &as_seen(SERVER_NODE, CLIENT_NODE),
+            None,
+            Access::Incoming,
+        )
+        .unwrap();
+    r.client_pairings.revoke(&sk).unwrap();
+    r.client_pairings
+        .pair_labeled(
+            &sk,
+            &as_seen(CLIENT_NODE, SERVER_NODE),
+            None,
+            Access::Outgoing,
+        )
+        .unwrap();
+    let _link = r.connect().unwrap();
+    _link.client().list().unwrap();
+
+    r.client_pairings.revoke(&sk).unwrap();
+    r.wait_state(LinkState::Down);
+    r.client_pairings
+        .pair_labeled(
+            &sk,
+            &as_seen(CLIENT_NODE, SERVER_NODE),
+            None,
+            Access::Incoming,
+        )
+        .unwrap();
+    let dials = r.node.dials.load(Ordering::SeqCst);
+    let err = r.connect().unwrap_err();
+    assert!(err.contains("not_paired"), "{err}");
+    assert_eq!(r.node.dials.load(Ordering::SeqCst), dials, "nem disca");
 }
 
 /// O "último uso" do aparelho, dos dois lados.
@@ -1077,7 +1136,15 @@ fn observing_through_the_tailnet_never_moves_what_the_daemon_counts_as_seen() {
         let mut input = std::io::BufReader::new(conn);
         let v = tyba_ptyd::protocol::PROTOCOL_VERSION;
         write_frame(&mut out, &Frame::new(Request::Hello { v })).unwrap();
-        write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id: grid })).unwrap();
+        write_frame(
+            &mut out,
+            &Frame::new(Request::Attach {
+                seq: 1,
+                id: grid,
+                relay: false,
+            }),
+        )
+        .unwrap();
         let mut seen = None;
         while seen.is_none() {
             if let Reply::Attached { seen: s, .. } =
@@ -1135,4 +1202,178 @@ fn observing_through_the_tailnet_never_moves_what_the_daemon_counts_as_seen() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(seen_here(), 0, "a queda do observe");
     let _ = local.kill(grid);
+}
+
+// --- CLI remota (fatia 7) -----------------------------------------------------
+
+/// O app falso atrás da CLI remota do lado que mostra a sessão: a sessão de
+/// quem chama (do aparelho) e um pane daqui; o modo é o que o teste puser.
+struct RelayApp {
+    caller: Uuid,
+    local: Uuid,
+    mode: Mutex<crate::cli::relay_policy::RelayMode>,
+    dispatched: Mutex<Vec<(String, Option<String>, String)>>,
+}
+
+impl crate::remote::relay::Backend for RelayApp {
+    fn snapshot(&self) -> (Vec<crate::session::Session>, crate::cli::Listing) {
+        use crate::cli::{Listing, PaneEntry, TabEntry, WorkspaceEntry};
+        use crate::session::{SessionKind, SessionStatus};
+        let mut sessions = Vec::new();
+        let remote = SessionKind::Remote {
+            host_id: HOST_ID.into(),
+        };
+        for (id, kind, title) in [
+            (self.local, SessionKind::Shell, "local-editor"),
+            (self.caller, remote, "server"),
+        ] {
+            let mut s = crate::session::tests::make(kind, SessionStatus::Running);
+            s.id = id;
+            s.title = title.into();
+            sessions.push(s);
+        }
+        let pane = |id: Uuid, label: &str, position| PaneEntry {
+            id: id.to_string(),
+            position,
+            tab: "t-1".into(),
+            label: label.into(),
+            kind: "shell".into(),
+            agent: None,
+        };
+        let listing = Listing {
+            workspaces: vec![WorkspaceEntry {
+                id: "aaaaaaaa-0000-4000-8000-000000000001".into(),
+                label: "work".into(),
+                name: "work".into(),
+                short_id: "aaaaaa1".into(),
+                tabs: vec![TabEntry {
+                    id: "t-1".into(),
+                    short_id: "t1".into(),
+                    position: 1,
+                    label: "work".into(),
+                    active: true,
+                    panes: vec![self.local.to_string(), self.caller.to_string()],
+                    titled: true,
+                }],
+                panes: vec![
+                    pane(self.local, "local-editor", 1),
+                    pane(self.caller, "server", 2),
+                ],
+                ..Default::default()
+            }],
+        };
+        (sessions, listing)
+    }
+
+    fn mode(&self, _host_id: &str) -> crate::cli::relay_policy::RelayMode {
+        *self.mode.lock().unwrap()
+    }
+
+    fn dispatch(
+        &self,
+        request: &crate::cli::ControlRequest,
+        origin: crate::cli::idempotency::Origin<'_>,
+        _connected: &dyn Fn() -> bool,
+    ) -> crate::cli::ControlResponse {
+        self.dispatched.lock().unwrap().push((
+            request.op.clone(),
+            request.target.clone(),
+            format!("{origin:?}"),
+        ));
+        crate::cli::ControlResponse::error(7, "dispatched by the test app")
+    }
+}
+
+/// Fatia 7, ponta a ponta com dois "aparelhos" no mesmo processo: a sessão
+/// aberta pelo portão (com o `tyba-ptyd` de verdade como agente) leva o
+/// token; o `tyba` da pasta do agente → `tyba-ptyd _cli` → `Relay` no
+/// daemon → `RelayAsk` pela ponte do portão (Noise) → o cliente (anexado
+/// com relay) → `remote::relay` → `RelayReply` de volta pelo portão. No
+/// modo restrito, o `ls` só mostra a sessão do aparelho e um pane daqui
+/// sai como um que não existe; no completo, o mesmo pedido chega ao app,
+/// com a origem do relay.
+#[test]
+fn the_remote_cli_crosses_the_gate_and_follows_the_mode() {
+    use crate::cli::relay_policy::RelayMode;
+    let mut r = Rig::new();
+    let tools = tmp();
+    let agent = LocalAgent {
+        bin: crate::remote::link::tests::real_ptyd(tools.path()),
+        wrapper_dir: ensure_agent_dir(r.server_base.path()).unwrap(),
+        socket: r.daemon.socket.clone(),
+    };
+    let salt = gate::salt::pid_salt(true, r.server_base.path()).unwrap();
+    r.node.cut();
+    r.gate = Rig::gate_with(
+        r.daemon.dial(),
+        r.server_base.path(),
+        r.home.path(),
+        &r.server_key,
+        &r.server_pairings,
+        salt,
+        agent,
+    );
+    r.node.swap(r.gate.clone());
+
+    let link = r.connect().unwrap();
+    let caller = Uuid::new_v4();
+    let app = Arc::new(RelayApp {
+        caller,
+        local: Uuid::new_v4(),
+        mode: Mutex::new(RelayMode::Scoped),
+        dispatched: Mutex::default(),
+    });
+    let backend: Arc<dyn crate::remote::relay::Backend> = app.clone();
+    link.client().set_relay_sink(crate::remote::relay::sink(
+        backend,
+        HOST_ID.into(),
+        Arc::downgrade(link.client()),
+    ));
+    let (master, _child) = link
+        .client()
+        .spawn_tailnet(caller, size(24, 200), Some("aba".into()))
+        .unwrap();
+    let rx = pump(&*master);
+    let mut writer = master.take_writer().unwrap();
+    let mut seen = Vec::new();
+    let tyba = "\"$TYBA_WRAPPER_DIR/tyba\"";
+
+    // Restrito: só a sessão do aparelho aparece; o pane daqui "não existe".
+    let line = format!(
+        "{tyba} pane ls --json; echo \"[l\"\"s:$?]\"; \
+         {tyba} capture {local} 2>/dev/null; echo \"[ca\"\"p:$?]\"\n",
+        local = app.local
+    );
+    writer.write_all(line.as_bytes()).unwrap();
+    wait_for(&rx, &mut seen, "[cap:");
+    let screen = String::from_utf8_lossy(&seen).into_owned();
+    assert!(screen.contains("[ls:0]"), "{screen}");
+    assert!(screen.contains(&format!("\"{caller}\"")), "{screen}");
+    assert!(!screen.contains("local-editor"), "{screen}");
+    assert!(screen.contains("[cap:3]"), "{screen}");
+    assert!(app.dispatched.lock().unwrap().is_empty(), "{screen}");
+
+    // Completo (o app diz, a cada pedido): o mesmo `capture` chega ao app.
+    *app.mode.lock().unwrap() = RelayMode::Full;
+    let line = format!(
+        "{tyba} capture {local} 2>/dev/null; echo \"[fu\"\"ll:$?]\"; \
+         {tyba} hosts 2>/dev/null; echo \"[ho\"\"sts:$?]\"\n",
+        local = app.local
+    );
+    writer.write_all(line.as_bytes()).unwrap();
+    wait_for(&rx, &mut seen, "[hosts:");
+    let screen = String::from_utf8_lossy(&seen).into_owned();
+    assert!(screen.contains("[full:7]"), "{screen}");
+    // O que nunca atravessa segue recusado no completo, sem despacho.
+    assert!(screen.contains("[hosts:1]"), "{screen}");
+    assert_eq!(
+        *app.dispatched.lock().unwrap(),
+        vec![(
+            "capture".to_string(),
+            Some(app.local.to_string()),
+            format!("Relay {{ host_id: {HOST_ID:?} }}"),
+        )]
+    );
+    link.client().kill(caller).unwrap();
+    wait_eof(&rx);
 }

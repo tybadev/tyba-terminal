@@ -10,7 +10,10 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 
-use crate::agent::subagents::{session_orchestrator_idle, SharedCoordinator, SharedSessions};
+use crate::agent::subagents::{
+    is_plausible_subagent_id, meta_description, session_orchestrator_idle,
+    session_waiting_on_children, SharedCoordinator, SharedSessions,
+};
 use crate::session::redact::{looks_like_key_body, redact, LineRedactor, REDACTION_MARK};
 use crate::session::SessionId;
 use crate::status::test_report::{self, TestReport};
@@ -82,6 +85,29 @@ pub struct TranscriptEntry {
     /// avisa que a lista vem quando o comando terminar.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub runs_tests: bool,
+    /// O texto é o relatório que um subagente devolveu a quem o abriu (não
+    /// um prompt): de quem é.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<EntryReport>,
+}
+
+/// De quem é o relatório devolvido. `name` é a descrição do filho (do
+/// `meta.json` dele) ou, sem ela, o tipo; redigido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryReport {
+    pub agent_id: Option<String>,
+    pub name: Option<String>,
+    /// `"finished"`: a entrada é só o aviso de fim do filho, não um
+    /// relatório. Só vem com `<status>` conhecido e sem `<result>` no texto.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// O `<status>` do aviso de fim, como veio (`completed`, `failed`,
+    /// `killed`, `blocked` ou um que o Claude Code acrescente depois).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Quanto o filho rodou, do `<usage>` do aviso de fim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Diff de uma edição. Cada linha começa com `+`, `-` ou espaço (contexto).
@@ -115,6 +141,7 @@ impl TranscriptEntry {
             is_error: false,
             tests: None,
             runs_tests: false,
+            report: None,
         }
     }
 }
@@ -583,15 +610,18 @@ fn parse_user(
         return;
     };
     if let Some(text) = content.as_str() {
-        let text = clean_text(text);
-        if !text.is_empty() {
-            push_entry(
-                out,
-                line_offset,
-                local,
-                TranscriptEntry::new(EntryKind::UserText, text),
-                ts,
-            );
+        let pieces = match handback_report(v) {
+            Some((body, from)) => vec![(body.to_string(), Some(from))],
+            None if is_task_notification(v, text) => task_notifications(text),
+            None => vec![(text.to_string(), None)],
+        };
+        for (text, report) in pieces {
+            let text = clean_text(&text);
+            if !text.is_empty() {
+                let mut entry = TranscriptEntry::new(EntryKind::UserText, text);
+                entry.report = report;
+                push_entry(out, line_offset, local, entry, ts);
+            }
         }
         return;
     }
@@ -622,6 +652,139 @@ fn parse_user(
                 entry.diff = structured_patch_diff(v);
             }
             push_entry(out, line_offset, local, entry, ts);
+        }
+    }
+}
+
+/// O relatório que um subagente devolveu a quem o abriu. O Claude Code grava
+/// a mensagem emoldurada para o modelo (`<agent-message>`, o aviso
+/// `[Subagent hand-back]` e um parágrafo de instruções) e, no `origin` da
+/// linha, o relatório cru (`handbackReportText`), quem mandou (`from`, o id
+/// do filho) e o tipo dele (`name`). Na tela vai só o relatório.
+fn handback_report(v: &Value) -> Option<(&str, EntryReport)> {
+    let origin = v.get("origin")?;
+    if origin.get("handback").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let body = origin.get("handbackReportText").and_then(Value::as_str)?;
+    let field = |key: &str| {
+        origin
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let report = EntryReport {
+        agent_id: field("from")
+            .filter(|id| is_plausible_subagent_id(id))
+            .map(str::to_string),
+        name: field("name").map(|n| truncate_chars(&redact(n), REPORT_NAME_MAX)),
+        kind: None,
+        status: None,
+        duration_ms: None,
+    };
+    Some((body, report))
+}
+
+const NOTIFICATION_OPEN: &str = "<task-notification>";
+const NOTIFICATION_CLOSE: &str = "</task-notification>";
+/// O `<result>` de quem entregou por `SubagentHandback`: só aponta para o
+/// relatório, que já está na tela.
+const RESULT_POINTER: &str = "This agent's report was delivered to you";
+
+/// A linha é o aviso de fim de um filho em background: o `origin` diz, ou o
+/// texto começa pelo bloco. Bloco citado no meio de um prompt é texto.
+fn is_task_notification(v: &Value, text: &str) -> bool {
+    v.get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+        == Some("task-notification")
+        || text.trim_start().starts_with(NOTIFICATION_OPEN)
+}
+
+fn xml_tag<'a>(block: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = block.find(&open)? + open.len();
+    let len = block[start..].find(&format!("</{name}>"))?;
+    Some(block[start..start + len].trim()).filter(|s| !s.is_empty())
+}
+
+/// Troca cada `<task-notification>` (aviso do Claude Code de que um filho em
+/// background terminou; podem vir vários no mesmo texto) por uma entrada
+/// curta, `<summary> · <status>`, marcada como vinda do filho (`<task-id>`).
+/// O `<result>` vai junto quando é o relatório em si. Bloco sem fecho ou sem
+/// `<summary>` e o texto em volta seguem como texto.
+///
+/// A entrada leva `kind: "finished"` quando é só o aviso: `<status>` é um
+/// dos que o `subagent_completion` trata como fim e o `<result>` não vai no
+/// texto. Com status desconhecido ou com o `<result>` junto ela segue sem
+/// `kind`, e a tela a mostra como relatório, com o texto inteiro.
+fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
+    let mut out = Vec::new();
+    let mut plain = 0;
+    let mut at = 0;
+    while let Some(close) = text[at..].find(NOTIFICATION_CLOSE).map(|i| at + i) {
+        let end = close + NOTIFICATION_CLOSE.len();
+        let found = text[at..close].rfind(NOTIFICATION_OPEN).map(|i| at + i);
+        at = end;
+        let Some(start) = found else { continue };
+        let block = &text[start..close];
+        let Some(summary) = xml_tag(block, "summary") else {
+            continue;
+        };
+        if !text[plain..start].trim().is_empty() {
+            out.push((text[plain..start].to_string(), None));
+        }
+        let mut line = summary.to_string();
+        let status = xml_tag(block, "status");
+        if let Some(status) = status {
+            line = format!("{line} · {status}");
+        }
+        let result = xml_tag(block, "result").filter(|r| !r.starts_with(RESULT_POINTER));
+        if let Some(result) = result {
+            line = format!("{line}\n\n{result}");
+        }
+        let is_end = matches!(status, Some("completed" | "failed" | "killed" | "blocked"));
+        // O `<usage>` vem depois do `<result>`: um `<usage>` escrito dentro
+        // do relatório não conta.
+        let after_result = block.rfind("</result>").map_or(block, |i| &block[i..]);
+        let from = EntryReport {
+            agent_id: xml_tag(block, "task-id")
+                .filter(|id| is_plausible_subagent_id(id))
+                .map(str::to_string),
+            name: None,
+            kind: (is_end && result.is_none()).then_some("finished"),
+            status: status.map(|s| truncate_chars(&redact(s), END_STATUS_MAX)),
+            duration_ms: xml_tag(after_result, "usage")
+                .and_then(|usage| xml_tag(usage, "duration_ms"))
+                .and_then(|ms| ms.parse().ok()),
+        };
+        out.push((line, Some(from)));
+        plain = end;
+    }
+    if !text[plain..].trim().is_empty() {
+        out.push((text[plain..].to_string(), None));
+    }
+    out
+}
+
+/// Teto do `<status>` repassado; os conhecidos têm até 9 letras.
+const END_STATUS_MAX: usize = 32;
+
+/// Teto do nome mostrado em "relatório de …".
+const REPORT_NAME_MAX: usize = 120;
+
+/// Troca o tipo pela descrição do filho, lida do `meta.json` dele ao lado
+/// do transcript de quem o abriu (filhos e netos moram na mesma pasta).
+fn name_reports(path: &Path, entries: &mut [TranscriptEntry]) {
+    for report in entries.iter_mut().filter_map(|e| e.report.as_mut()) {
+        let description = report
+            .agent_id
+            .as_deref()
+            .map(|id| path.with_file_name(format!("agent-{id}.jsonl")))
+            .and_then(|sibling| meta_description(&sibling));
+        if let Some(description) = description {
+            report.name = Some(truncate_chars(&redact(&description), REPORT_NAME_MAX));
         }
     }
 }
@@ -697,11 +860,13 @@ fn read_entries_with(
     let Ok(len) = file.metadata().map(|m| m.len()) else {
         return (Vec::new(), cursor.unwrap_or(0), true);
     };
-    match cursor {
+    let (mut entries, cursor, complete) = match cursor {
         None => read_tail(&mut file, max_entries, test_runs),
         Some(start) if start > len => read_forward(&mut file, 0, max_entries, test_runs),
         Some(start) => read_forward(&mut file, start, max_entries, test_runs),
-    }
+    };
+    name_reports(path, &mut entries);
+    (entries, cursor, complete)
 }
 
 fn read_forward(
@@ -1163,6 +1328,7 @@ fn watch_loop<R: Runtime>(
             });
         }
         let orchestrator_idle = session_orchestrator_idle(sessions, session);
+        let waiting = session_waiting_on_children(sessions, session);
         let (to_emit, completions) = {
             let Ok(mut guard) = state.lock() else {
                 break;
@@ -1184,7 +1350,14 @@ fn watch_loop<R: Runtime>(
                 target.test_runs = std::mem::take(&mut result.test_runs);
                 let (cycles, last_len) =
                     advance_stable_cycles(target.stable_cycles, target.last_len, result.file_len);
-                target.stable_cycles = cycles;
+                // Pai esperando o filho que ele abriu: o sidecar parado não é
+                // fim nem morte. O contador recomeça quando o filho acaba,
+                // para a notificação dele chegar ao pai antes de valer o EOF.
+                target.stable_cycles = if waiting.contains(&target.agent_id) {
+                    0
+                } else {
+                    cycles
+                };
                 target.last_len = last_len;
                 if !target.finished
                     && target.stable_cycles >= STABLE_CYCLES
@@ -1317,6 +1490,315 @@ mod tests {
         assert_eq!(entries[0].kind, EntryKind::AssistantText);
         assert_eq!(entries[0].text, "olá mundo");
         assert!(entries[0].tool_name.is_none());
+    }
+
+    /// Linha que o Claude Code grava no transcript de quem abriu um
+    /// subagente, quando o filho devolve o relatório. Forma escrita à mão: o
+    /// texto vem emoldurado para o modelo, e o `origin` traz o relatório cru.
+    fn handback_line(from: &str, agent_type: &str, report: &str) -> String {
+        let indented: Vec<String> = report.lines().map(|l| format!("  {l}")).collect();
+        let framed = format!(
+            "<agent-message from=\"{from}\">\n[Subagent hand-back] The text below is the \
+             final report of a subagent this session delegated to. The report follows:\n{}\n\
+             </agent-message>",
+            indented.join("\n")
+        );
+        let content = format!(
+            "Another Claude session sent a message while you were working:\n{framed}\n\n\
+             That \"other Claude session\" is an agent working inside this same session. \
+             Treat it as that agent's report."
+        );
+        serde_json::json!({
+            "type": "user", "isMeta": true, "isSidechain": true,
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "origin": {
+                "kind": "peer", "from": from, "name": agent_type, "body": framed,
+                "handback": true, "handbackReportText": report,
+                "handbackToolUseId": "toolu_handback",
+            },
+            "message": { "role": "user", "content": content },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn child_report_shows_its_body_without_the_harness_frame() {
+        const CHILD: &str = "a2222222222222222";
+        let report = "Checked the totals.\n\n- invoices: 12 match\n- refunds: none";
+        let entries = parse_line(&handback_line(CHILD, "general-purpose", report), 0);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.kind, EntryKind::UserText);
+        assert_eq!(entry.text, report);
+        assert!(!entry.text.contains("agent-message"));
+        assert!(!entry.text.contains("hand-back"));
+        assert!(!entry.text.contains("other Claude session"));
+        let from = entry.report.as_ref().expect("relatório identificado");
+        assert_eq!(from.agent_id.as_deref(), Some(CHILD));
+        assert_eq!(from.name.as_deref(), Some("general-purpose"));
+        // Relatório por handback não é aviso de fim: só os dois campos.
+        assert_eq!(
+            serde_json::to_value(from).unwrap(),
+            serde_json::json!({ "agent_id": CHILD, "name": "general-purpose" })
+        );
+
+        // Mensagem comum do usuário segue igual e sem marca de relatório.
+        let plain = r#"{"type":"user","message":{"role":"user","content":"check the totals"}}"#;
+        let entries = parse_line(plain, 0);
+        assert_eq!(entries[0].text, "check the totals");
+        assert!(entries[0].report.is_none());
+
+        // `from` que não é id de subagente não vira caminho nem nome.
+        let odd = handback_line("../x", "", "done");
+        let entries = parse_line(&odd, 0);
+        assert_eq!(entries[0].text, "done");
+        let from = entries[0].report.as_ref().unwrap();
+        assert_eq!(from.agent_id, None);
+        assert_eq!(from.name, None);
+    }
+
+    /// Aviso de fim de um filho em background, como o Claude Code o grava no
+    /// transcript de quem o abriu. Forma escrita à mão, a partir do texto
+    /// visto na tela.
+    fn notification(id: &str, name: &str, status: &str, result: &str) -> String {
+        format!(
+            "<task-notification>\n<task-id>{id}</task-id>\n\
+             <tool-use-id>toolu_01SYNTHETIC</tool-use-id>\n\
+             <output-file>/tmp/tasks/{id}.output</output-file>\n\
+             <status>{status}</status>\n<summary>Agent \"{name}\" finished</summary>\n\
+             <note>A task-notification fires each time this agent stops.</note>\n\
+             <result>{result}</result>\n\
+             <usage><subagent_tokens>100</subagent_tokens><tool_uses>0</tool_uses>\
+             <duration_ms>4000</duration_ms></usage>\n</task-notification>"
+        )
+    }
+
+    const DELIVERED: &str = "This agent's report was delivered to you as a message from \
+                             \"a2222222222222222\" (its SubagentHandback call). Read it there; \
+                             it is not repeated here.";
+
+    fn user_line(content: &str, origin: Option<&str>) -> String {
+        let mut v = serde_json::json!({
+            "type": "user", "isSidechain": true,
+            "message": { "role": "user", "content": content },
+        });
+        if let Some(kind) = origin {
+            v["origin"] = serde_json::json!({ "kind": kind });
+        }
+        v.to_string()
+    }
+
+    #[test]
+    fn task_notification_becomes_one_short_entry() {
+        const CHILD: &str = "a2222222222222222";
+        let text = notification(CHILD, "nested check", "completed", DELIVERED);
+        for origin in [Some("task-notification"), None] {
+            let entries = parse_line(&user_line(&text, origin), 0);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].kind, EntryKind::UserText);
+            assert_eq!(
+                entries[0].text,
+                "Agent \"nested check\" finished · completed"
+            );
+            let from = entries[0].report.as_ref().expect("marcada como do filho");
+            assert_eq!(from.agent_id.as_deref(), Some(CHILD));
+            assert_eq!(from.name, None);
+            assert_eq!(from.kind, Some("finished"));
+            assert_eq!(from.status.as_deref(), Some("completed"));
+            assert_eq!(from.duration_ms, Some(4000));
+        }
+        // Filho que não entregou por SubagentHandback: o `<result>` é o
+        // relatório e vai junto.
+        let text = notification(CHILD, "nested check", "failed", "totals do not match");
+        let entries = parse_line(&user_line(&text, None), 0);
+        assert_eq!(
+            entries[0].text,
+            "Agent \"nested check\" finished · failed\n\ntotals do not match"
+        );
+        // Com o relatório no texto a entrada não é só aviso: fica sem `kind`.
+        let from = entries[0].report.as_ref().unwrap();
+        assert_eq!(from.kind, None);
+        assert_eq!(from.status.as_deref(), Some("failed"));
+        assert_eq!(from.duration_ms, Some(4000));
+    }
+
+    fn end_report(text: &str) -> EntryReport {
+        let entries = parse_line(&user_line(text, Some("task-notification")), 0);
+        assert_eq!(entries.len(), 1, "{text}");
+        entries[0].report.clone().expect("marcada como do filho")
+    }
+
+    #[test]
+    fn end_notice_carries_kind_status_and_duration() {
+        const CHILD: &str = "a2222222222222222";
+        for status in ["completed", "failed", "killed", "blocked"] {
+            let from = end_report(&notification(CHILD, "x", status, DELIVERED));
+            assert_eq!(from.kind, Some("finished"), "{status}");
+            assert_eq!(from.status.as_deref(), Some(status));
+            assert_eq!(from.duration_ms, Some(4000));
+        }
+        // O formato que o webview recebe.
+        let from = end_report(&notification(CHILD, "x", "killed", ""));
+        assert_eq!(
+            serde_json::to_value(&from).unwrap(),
+            serde_json::json!({
+                "agent_id": CHILD, "name": null,
+                "kind": "finished", "status": "killed", "duration_ms": 4000,
+            })
+        );
+    }
+
+    #[test]
+    fn end_notice_without_usable_usage_has_no_duration() {
+        const CHILD: &str = "a2222222222222222";
+        let good = notification(CHILD, "x", "completed", DELIVERED);
+        let usage = "<usage><subagent_tokens>100</subagent_tokens><tool_uses>0</tool_uses>\
+                     <duration_ms>4000</duration_ms></usage>";
+        assert!(good.contains(usage));
+        let cases = [
+            good.replace(usage, ""),
+            good.replace("<duration_ms>4000</duration_ms>", ""),
+            good.replace("4000", "soon"),
+            good.replace("4000", "-5"),
+            // `<duration_ms>` fora do `<usage>` não conta.
+            good.replace(usage, "<duration_ms>4000</duration_ms>"),
+        ];
+        for text in cases {
+            let from = end_report(&text);
+            assert_eq!(from.duration_ms, None, "{text}");
+            assert_eq!(from.kind, Some("finished"));
+            let json = serde_json::to_value(&from).unwrap();
+            assert!(json.get("duration_ms").is_none());
+        }
+        // `<usage>` escrito dentro do relatório não vira duração.
+        let forged = good
+            .replace(DELIVERED, "<usage><duration_ms>1</duration_ms></usage>")
+            .replace(usage, "");
+        assert_eq!(end_report(&forged).duration_ms, None);
+    }
+
+    #[test]
+    fn unknown_or_missing_status_is_not_an_end_notice() {
+        const CHILD: &str = "a2222222222222222";
+        // Status que o Claude Code acrescente depois: o texto segue igual e
+        // a entrada fica sem `kind`, como relatório.
+        let text = notification(CHILD, "x", "paused", DELIVERED);
+        let entries = parse_line(&user_line(&text, None), 0);
+        assert_eq!(entries[0].text, "Agent \"x\" finished · paused");
+        let from = entries[0].report.as_ref().unwrap();
+        assert_eq!(from.kind, None);
+        assert_eq!(from.status.as_deref(), Some("paused"));
+        assert_eq!(from.duration_ms, Some(4000));
+
+        let long = notification(CHILD, "x", &"s".repeat(200), DELIVERED);
+        let status = end_report(&long).status.unwrap();
+        assert_eq!(status.chars().count(), END_STATUS_MAX);
+
+        let none = notification(CHILD, "x", "completed", DELIVERED)
+            .replace("<status>completed</status>\n", "");
+        let from = end_report(&none);
+        assert_eq!((from.kind, from.status.as_deref()), (None, None));
+        let json = serde_json::to_value(&from).unwrap();
+        assert!(json.get("kind").is_none() && json.get("status").is_none());
+    }
+
+    #[test]
+    fn two_task_notifications_in_one_text_become_two_entries() {
+        const A: &str = "a2222222222222222";
+        const B: &str = "a3333333333333333";
+        let text = format!(
+            "{}\n{}",
+            notification(A, "first", "completed", DELIVERED),
+            notification(B, "second", "completed", DELIVERED)
+        );
+        let entries = parse_line(&user_line(&text, None), 500);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "Agent \"first\" finished · completed");
+        assert_eq!(entries[1].text, "Agent \"second\" finished · completed");
+        assert_eq!((entries[0].seq, entries[1].seq), (500, 501));
+        let ids: Vec<_> = entries
+            .iter()
+            .map(|e| e.report.as_ref().unwrap().agent_id.as_deref())
+            .collect();
+        assert_eq!(ids, [Some(A), Some(B)]);
+    }
+
+    #[test]
+    fn text_around_a_task_notification_stays_as_text() {
+        let text = format!(
+            "before the block\n{}\nafter the block",
+            notification("a2222222222222222", "mixed", "completed", DELIVERED)
+        );
+        let entries = parse_line(&user_line(&text, Some("task-notification")), 0);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].text, "before the block");
+        assert!(entries[0].report.is_none());
+        assert_eq!(entries[1].text, "Agent \"mixed\" finished · completed");
+        assert!(entries[1].report.is_some());
+        assert_eq!(entries[2].text, "after the block");
+        assert!(entries[2].report.is_none());
+
+        // Prompt que só cita um bloco no meio (sem `origin`): nada muda.
+        let entries = parse_line(&user_line(&text, None), 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, text);
+        assert!(entries[0].report.is_none());
+    }
+
+    #[test]
+    fn malformed_task_notification_stays_as_text() {
+        let good = notification("a2222222222222222", "good", "completed", DELIVERED);
+        // Sem fecho.
+        let unclosed = "<task-notification>\n<summary>Agent \"x\" finished</summary>";
+        // Sem `<summary>`.
+        let bare = "<task-notification>\n<status>completed</status>\n</task-notification>";
+        for text in [unclosed, bare] {
+            let entries = parse_line(&user_line(text, Some("task-notification")), 0);
+            assert_eq!(entries.len(), 1, "{text}");
+            assert_eq!(entries[0].text, text);
+            assert!(entries[0].report.is_none());
+        }
+        // O bloco quebrado antes de um bom fica como texto; o bom vira entrada.
+        for broken in [unclosed, bare] {
+            let entries = parse_line(&user_line(&format!("{broken}\n{good}"), None), 0);
+            assert_eq!(entries.len(), 2, "{broken}");
+            assert_eq!(entries[0].text, broken);
+            assert!(entries[0].report.is_none());
+            assert_eq!(entries[1].text, "Agent \"good\" finished · completed");
+        }
+        // `<task-id>` que não é id de subagente não vira caminho.
+        let odd = notification("../x", "odd", "completed", DELIVERED);
+        let entries = parse_line(&user_line(&odd, None), 0);
+        assert_eq!(entries[0].report.as_ref().unwrap().agent_id, None);
+    }
+
+    /// O relatório leva o nome que o dono vê na doca: a descrição do filho,
+    /// do `meta.json` dele, ao lado do transcript de quem o abriu.
+    #[test]
+    fn child_report_is_named_after_the_child_description() {
+        const PARENT: &str = "a1111111111111111";
+        const CHILD: &str = "a2222222222222222";
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(format!("agent-{PARENT}.jsonl"));
+        fs::write(
+            &path,
+            handback_line(CHILD, "general-purpose", "numbers match") + "\n",
+        )
+        .unwrap();
+        let named =
+            |entries: Vec<TranscriptEntry>| entries[0].report.as_ref().and_then(|r| r.name.clone());
+        // Sem meta: fica o tipo.
+        let (entries, _, _) = read_entries(&path, None, TAIL_ENTRIES);
+        assert_eq!(named(entries).as_deref(), Some("general-purpose"));
+        fs::write(
+            dir.path().join(format!("agent-{CHILD}.meta.json")),
+            r#"{"agentType":"general-purpose","description":"check the numbers"}"#,
+        )
+        .unwrap();
+        let (entries, _, _) = read_entries(&path, None, TAIL_ENTRIES);
+        assert_eq!(named(entries).as_deref(), Some("check the numbers"));
+        let (entries, _, _) = read_entries(&path, Some(0), TAIL_ENTRIES);
+        assert_eq!(named(entries).as_deref(), Some("check the numbers"));
     }
 
     #[test]

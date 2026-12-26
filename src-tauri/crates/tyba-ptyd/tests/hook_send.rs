@@ -157,11 +157,19 @@ fn a_hook_inside_a_hosted_pty_reaches_the_attached_app() {
             meta: None,
             sweep: Sweep::Never,
             label: None,
+            relay: false,
         },
         b"",
     );
     assert!(matches!(next(), Reply::Spawned { .. }));
-    send(Request::Attach { seq: 2, id }, b"");
+    send(
+        Request::Attach {
+            seq: 2,
+            id,
+            relay: false,
+        },
+        b"",
+    );
     assert!(matches!(next(), Reply::Attached { .. }));
     send(Request::Write { seq: 3, id }, b"\n");
 

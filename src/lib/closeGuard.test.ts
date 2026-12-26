@@ -13,6 +13,7 @@ import {
   isRunningAgent,
   paneRunningAgent,
   tabRunningAgent,
+  windowCloseConfirms,
   workspaceRunningAgent,
 } from "./closeGuard";
 
@@ -162,5 +163,32 @@ describe("workspaceRunningAgent", () => {
       tab("t2", { type: "leaf", id: "p2", session_id: "a" }),
     ]);
     expect(workspaceRunningAgent(ws, mapOf(shellRunning("b"), agentIdle("a")))).toBeNull();
+  });
+});
+
+describe("windowCloseConfirms: ⌘W que fecha a janela", () => {
+  const running = agentRunning("a");
+  const last = { last: true, sessions: ["w1"] };
+  const other = { last: false, sessions: ["w1"] };
+
+  test("sem agente rodando não pergunta", () => {
+    expect(windowCloseConfirms(null, last, true)).toBe(false);
+    expect(windowCloseConfirms(null, other, true)).toBe(false);
+  });
+
+  test("agente rodando na última janela pergunta", () => {
+    expect(windowCloseConfirms(running, last, true)).toBe(true);
+  });
+
+  test("com outra janela para onde ir, quem pergunta é o core (Mover / Encerrar)", () => {
+    expect(windowCloseConfirms(running, other, true)).toBe(false);
+  });
+
+  test("janela separada desligada: o core não pergunta, então pergunta aqui", () => {
+    expect(windowCloseConfirms(running, other, false)).toBe(true);
+  });
+
+  test("sem plano (o core não respondeu) pergunta", () => {
+    expect(windowCloseConfirms(running, null, true)).toBe(true);
   });
 });

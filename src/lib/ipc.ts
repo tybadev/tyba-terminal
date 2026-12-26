@@ -1311,6 +1311,8 @@ export interface PermissionsReport {
   items: { id: PermissionId; state: PermissionState }[];
   /** Build com assinatura local: a liberação de Dados de outros apps some no próximo. */
   local_signature: boolean;
+  /** O 1Password está instalado: a linha de Dados de outros apps explica o `op`. */
+  onepassword: boolean;
   /** Panes abertos antes do acesso total ao disco, que ainda rodam sem. */
   stale_panes: SessionId[];
 }
@@ -1328,6 +1330,34 @@ export interface ReopenReport {
   skipped_agents: number;
 }
 export const permissionsReopenStale = () => invoke<ReopenReport>("permissions_reopen_stale");
+
+/** Espelha `cli_install::CommandState`: o `~/.local/bin/tyba` visto por este app. */
+export type CliCommandState =
+  | { kind: "unsupported" }
+  | { kind: "not_installed" }
+  | { kind: "installed" }
+  | { kind: "other_app"; target: string }
+  | { kind: "broken"; target: string }
+  | { kind: "foreign" }
+  | { kind: "move_app_first" };
+export type CliSkillState = "no_agent" | "not_installed" | "installed";
+export interface CliInstallReport {
+  command: CliCommandState;
+  /** `~/.local/bin` está no PATH do shell de login. */
+  on_path: boolean;
+  path_hint: { shell: string | null; line: string; rc_file: string | null };
+  skill: CliSkillState;
+}
+/** Configurações › CLI: o comando, o PATH e a skill (lê o shell de login, até
+ *  3 s, uma leitura por vez). `fresh` depois de uma ação; por foco, no máximo
+ *  uma releitura a cada 10 s (o core decide). */
+export const cliInstallStatus = (fresh = false) => invoke<CliInstallReport>("cli_install_status", { fresh });
+/** Grava `~/.local/bin/tyba`; recusa por cima de um `tyba` de outro. */
+export const cliInstallCommand = () => invoke<void>("cli_install_command");
+/** Apaga `~/.local/bin/tyba` só se foi o TYBA que pôs. */
+export const cliUninstallCommand = () => invoke<void>("cli_uninstall_command");
+/** O mesmo que `tyba skill install`. */
+export const cliInstallSkill = () => invoke<void>("cli_install_skill");
 /** Convite da primeira abertura no Mac: o relatório se ele aparece agora,
  * `null` nas outras vezes (o core decide e grava que já apareceu). */
 export const permissionsInvite = () => invoke<PermissionsReport | null>("permissions_invite");
@@ -1703,7 +1733,16 @@ export interface TailnetDevice {
   needsRepair: boolean;
   /** Conexões que ele tem abertas neste aparelho agora. */
   connectedHere: number;
+  /**
+   * Para que lado o pareamento vale, daqui: `outgoing` ("este acessa": este
+   * pediu e abre sessões nele), `incoming` ("acessa este": este deixou e ele
+   * abre sessões aqui) ou `both` ("os dois"). `tailnetRevoke` tira o
+   * pareamento em qualquer direção ("Revogar"/"Remover").
+   */
+  access: TailnetAccess;
 }
+/** Espelho de `tailnet::pairing::Access`. */
+export type TailnetAccess = "outgoing" | "incoming" | "both";
 /**
  * Espelho de `tailnet::service::HereView`: uma sessão deste aparelho e um
  * aparelho de fora nela — aberta por ele (`opened`, morre na revogação), com
@@ -2744,7 +2783,86 @@ export interface RepoStatus {
   deletions: number;
 }
 
-export const newWindow = () => invoke<void>("new_window");
+/** ⌘⇧N. Devolve o id (label) da janela nova. */
+export const newWindow = () => invoke<string>("new_window");
+
+/** Janela separada (item 21 da 2.2). Uma janela na lista. */
+export interface WindowSummary {
+  id: string;
+  name: string;
+  /** Quantas sessões ela tem. */
+  sessions: number;
+}
+
+/** As janelas como esta janela as vê (evento `windows://changed`). */
+export interface WindowsView {
+  /** O id (label) desta janela. */
+  id: string;
+  /** `null`: janela fora da conta (o splash). */
+  name: string | null;
+  /** O nome vai no cabeçalho: só com 2+ janelas. */
+  show_name: boolean;
+  /** As sessões que a lateral desta janela lista, na ordem da lateral.
+   * Com a janela separada desligada, todas. */
+  sessions: WorkspaceId[];
+  windows: WindowSummary[];
+  /** O id da janela dona de cada sessão (a seção Agentes mostra o nome). */
+  owners: Record<WorkspaceId, string>;
+  /** A janela separada está ligada no core. */
+  separate: boolean;
+}
+
+/** O que fechar a janela pede (evento `windows://close-asked`). */
+export interface WindowClosePlan {
+  id: string;
+  sessions: WorkspaceId[];
+  /** É a última janela: fecha sem perguntar. */
+  last: boolean;
+  /** Para onde as sessões podem ir; a primeira é a sugerida. */
+  targets: { id: string; name: string; number: number }[];
+}
+
+export type WindowCloseResolution =
+  | { kind: "move"; to: string }
+  | { kind: "kill" };
+
+export const windowsState = () => invoke<WindowsView>("windows_state");
+
+export const windowOfWorkspace = (id: WorkspaceId) =>
+  invoke<string | null>("window_of_workspace", { id });
+
+/** Nome em branco volta ao "Janela N". */
+export const renameWindow = (id: string, name: string) =>
+  invoke<void>("rename_window", { id, name });
+
+/** "Mover para janela"; `to` nulo = "Nova janela" (abre sem tirar o foco).
+ * Devolve o id da janela de destino (o "Ir" do toast). */
+export const moveWorkspaceToWindow = (id: WorkspaceId, to: string | null) =>
+  invoke<string>("move_workspace_to_window", { id, to });
+
+export const closeWindowPlan = (id: string) =>
+  invoke<WindowClosePlan>("close_window_plan", { id });
+
+/** A resposta do diálogo de fechar janela ("Cancelar" não chama nada). */
+export const closeWindow = (id: string, resolution: WindowCloseResolution) =>
+  invoke<void>("close_window", { id, resolution });
+
+/** Só a vista desta janela: o core manda a cada janela a dela. */
+export const onWindowsChanged = (
+  handler: (view: WindowsView) => void,
+): Promise<UnlistenFn> =>
+  getCurrentWebviewWindow().listen<WindowsView>("windows://changed", (e) =>
+    handler(e.payload),
+  );
+
+/** Fechar esta janela pede a resposta do dono (só com a janela separada). */
+export const onWindowCloseAsked = (
+  handler: (plan: WindowClosePlan) => void,
+): Promise<UnlistenFn> =>
+  getCurrentWebviewWindow().listen<WindowClosePlan>(
+    "windows://close-asked",
+    (e) => handler(e.payload),
+  );
 
 export const createTab = (sessionId: SessionId, workspaceId?: WorkspaceId) =>
   invoke<TabId>("create_tab", {
@@ -2782,6 +2900,11 @@ export const activateTab = (id: TabId) => invoke<void>("activate_tab", { id });
 export const moveTab = (id: TabId, to: number) =>
   invoke<void>("move_tab", { id, to });
 
+/** A ordem da lista lateral: `id` vai para antes de `anchor` (depois, com
+ * `after`), só no mesmo grupo. */
+export const moveWorkspace = (id: WorkspaceId, anchor: WorkspaceId, after: boolean) =>
+  invoke<void>("move_workspace", { id, anchor, after });
+
 export const openSessionInTab = (sessionId: SessionId) =>
   invoke<void>("open_session_in_tab", { sessionId });
 
@@ -2793,6 +2916,32 @@ export const splitPane = (
 
 export const closePane = (paneId: PaneId) =>
   invoke<void>("close_pane", { paneId });
+
+/** Pane ou aba fechada que o core guarda (parada) à espera do "Desfazer". */
+export interface ParkedNotice {
+  id: string;
+  what: "pane" | "tab";
+  /** O pane fechado, que volta com o mesmo id (fechamento de pane). */
+  pane: string | null;
+  hold_ms: number;
+}
+
+/** "Desfazer" do toast: o core retoma o processo e recoloca no lugar. */
+export const undoClose = (id: string) => invoke<void>("undo_close", { id });
+
+/** Só o desta janela: com a janela separada o core manda à dona do pane. */
+export const onParked = (
+  handler: (notice: ParkedNotice) => void,
+): Promise<UnlistenFn> =>
+  getCurrentWebviewWindow().listen<ParkedNotice>("layout://parked", (e) =>
+    handler(e.payload),
+  );
+
+/** O guardado saiu da espera (desfeito, prazo vencido, processo morto). */
+export const onUnparked = (
+  handler: (id: string) => void,
+): Promise<UnlistenFn> =>
+  listen<string>("layout://unparked", (e) => handler(e.payload));
 
 export const focusPane = (paneId: PaneId) =>
   invoke<void>("focus_pane", { paneId });
@@ -2889,6 +3038,8 @@ export interface SubagentRun {
   activity_at_ms?: number | null;
   /** Ações anteriores, mais nova primeiro (até 2), redigidas pelo core. */
   recent_activity?: { tool: string; detail: string | null; at_ms: number }[];
+  /** Subagente que abriu este; ausente quando foi o agente principal. */
+  parent_agent_id?: string | null;
 }
 
 export interface SubagentSnapshot {
@@ -2935,6 +3086,22 @@ export interface TranscriptEntry {
   tests?: TestReport | null;
   /** O Bash roda um executor de testes conhecido (a lista vem no fim). */
   runs_tests?: boolean;
+  /** O texto é o relatório que um subagente devolveu a quem o abriu; `name`
+   * é a descrição dele (ou o tipo), já escolhida pelo core. */
+  report?: EntryReport | null;
+}
+
+export interface EntryReport {
+  agent_id: string | null;
+  name: string | null;
+  /** `"finished"`: a entrada é só o aviso de fim do filho, não um relatório.
+   * O core só manda com `status` conhecido e sem relatório no texto. */
+  kind?: "finished";
+  /** O `<status>` do aviso de fim: `completed`, `failed`, `killed`, `blocked`
+   * ou um que o Claude Code acrescente depois (esse vem sem `kind`). */
+  status?: string;
+  /** Quanto o filho rodou; ausente quando o aviso não traz. */
+  duration_ms?: number;
 }
 
 export interface TestReport {
@@ -3057,6 +3224,49 @@ export const subagentTranscript = (
     agentId,
     cursor,
   });
+
+/** Espelho de `agent::subagent_brief::StepKind`: o traço de cada passo. */
+export type BriefStep = "read" | "search" | "edit" | "run" | "fail" | "now";
+
+export interface BriefFile {
+  path: string;
+  /** Relativo à pasta da sessão quando está dentro dela. */
+  display: string;
+  added: number;
+  removed: number;
+}
+
+export interface BriefOverlap {
+  path: string;
+  display: string;
+  with_agent_id: string;
+  with_description: string;
+}
+
+/** A ficha de um subagente, montada pelo core (quadro SubagenteNoPane22). */
+export interface SubagentBrief {
+  agent_id: string;
+  files: BriefFile[];
+  added: number;
+  removed: number;
+  tests: TestReport | null;
+  errors: number;
+  steps: BriefStep[];
+  last_text: string | null;
+  last_activity_ms: number;
+  /** Rodando sem ação nova há mais de 90 s: há quanto (ms). */
+  stuck_ms: number | null;
+  overlaps: BriefOverlap[];
+}
+
+export interface RoundBrief {
+  round: number;
+  at_ms: number;
+  briefs: SubagentBrief[];
+}
+
+export const subagentRoundBrief = (sessionId: SessionId) =>
+  invoke<RoundBrief | null>("subagent_round_brief", { sessionId });
 
 export const onSubagentsChanged = (
   handler: (p: SubagentsChanged) => void,
@@ -3753,10 +3963,11 @@ export const renderSnippet = (
   values: [string, string][],
 ) => invoke<string>("render_snippet", { id, command, values });
 
+/** Só a desta janela: o core manda a ação do menu à janela em foco. */
 export const onMenuAction = (
   handler: (action: string) => void,
 ): Promise<UnlistenFn> =>
-  listen<string>("tyba:menu", (e) => handler(e.payload));
+  getCurrentWebviewWindow().listen<string>("tyba:menu", (e) => handler(e.payload));
 
 export const onPtyOutput = (
   id: SessionId,
@@ -3859,7 +4070,7 @@ export interface UpdateInfo {
 export type UpdateInstall = { seq: number } & (
   | { state: "none" }
   | { state: "downloading"; version: string }
-  | { state: "ready"; version: string; terminals: "closed" | "not_restored" }
+  | { state: "ready"; version: string; terminals: "closed" | "not_restored"; admin_password: boolean }
   | { state: "error"; version: string; message: string }
 );
 

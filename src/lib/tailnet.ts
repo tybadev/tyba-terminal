@@ -6,6 +6,7 @@ import type {
   RemoteSession,
   Session,
   SessionId,
+  SessionKind,
   TailnetDevice,
   TailnetHere,
   TailnetPairingEvent,
@@ -100,6 +101,29 @@ export const TAILNET_PREFIX = "tailnet:";
 
 export function isTailnetHost(hostId: string | null | undefined): boolean {
   return !!hostId && hostId.startsWith(TAILNET_PREFIX);
+}
+
+/**
+ * O aparelho do tailnet que um workspace usa: o `host_id` da primeira sessão
+ * `remote` com `tailnet:` entre as dele. É o contexto que o grupo da lateral
+ * mostra e que split, aba nova e "+" herdam. `remote` de host SSH (R2) não
+ * entra: esse segue pelo caminho do SSH.
+ */
+export function tailnetHostOf(kinds: Iterable<SessionKind | null | undefined>): string | null {
+  for (const kind of kinds) {
+    if (kind?.type === "remote" && isTailnetHost(kind.host_id)) return kind.host_id;
+  }
+  return null;
+}
+
+/** O rótulo do grupo do aparelho na lateral: o mesmo nome do card de Conexões. */
+export function tailnetDeviceLabel(
+  hostId: string,
+  devices: readonly TailnetDevice[],
+  fallback: string,
+): string {
+  const d = devices.find((x) => x.id === hostId);
+  return d ? deviceName(d) : fallback;
 }
 
 /** As sessões que a revogação de `device` fecha: as que ele abriu aqui (T2b). */
@@ -318,15 +342,16 @@ export function pairReducer(state: PairState, action: PairAction): PairState {
  * Para onde vai um evento de pareamento que chega: `buffer` enquanto o
  * `invoke` que abre a tentativa não voltou (o `waiting` da nova chega antes
  * do id, inclusive na segunda janela, quando ainda há um id velho);
- * `apply` com uma tentativa de pé; `drop` de outro lado.
+ * `apply` com uma tentativa de pé; `drop` de outro lado ou com a direção
+ * ainda por escolher (`null`, a pergunta do diálogo único).
  */
 export function routePairEvent(
   opening: boolean,
   attempt: number | null,
   event: TailnetPairingEvent,
-  side: PairSide,
+  side: PairSide | null,
 ): "buffer" | "apply" | "drop" {
-  if (event.side !== side) return "drop";
+  if (side === null || event.side !== side) return "drop";
   if (opening || attempt === null) return "buffer";
   return "apply";
 }

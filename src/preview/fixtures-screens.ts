@@ -14,9 +14,11 @@ import type {
   PrListItem,
   PrPage,
   RemoteHostDaemon,
+  RoundBrief,
   RunLog,
   Session,
   SubagentRun,
+  TranscriptEntry,
   WorkflowJob,
   WorkflowRun,
 } from "../lib/ipc";
@@ -363,6 +365,49 @@ export const DECORATIONS: FileDecoration[] = [
  * cenário apaga (aba com alteração não salva, como no quadro). Sem quebra de
  * linha no fim: o quadro termina na 55.
  */
+/** Um `.md` com diagramas, para o preview de Markdown (`files-markdown`). */
+export const MARKDOWN_SRC = [
+  "# Request flow",
+  "",
+  "How a request moves through `tyba-service`.",
+  "",
+  "```mermaid",
+  "flowchart TD",
+  "  A[Client request] --> B{Cached?}",
+  "  B -- yes --> C[Return cached response]",
+  "  B -- no --> D[Call the service]",
+  "  D --> E[(Database)]",
+  "  E --> F[Store in cache]",
+  "  F --> C",
+  "```",
+  "",
+  "## Handshake",
+  "",
+  "```mermaid",
+  "sequenceDiagram",
+  "  participant Client",
+  "  participant Gateway",
+  "  participant Service",
+  "  Client->>Gateway: GET /health",
+  "  Gateway->>Service: forward",
+  "  Service-->>Gateway: 200 OK",
+  "  Gateway-->>Client: 200 OK",
+  "  Note over Gateway,Service: retried once on 503",
+  "```",
+  "",
+  "Any other block stays as code:",
+  "",
+  "```ts",
+  "export const retries = 1;",
+  "```",
+  "",
+  "```mermaid",
+  "flowchart TD",
+  "  A --> --> B",
+  "```",
+  "",
+].join("\n");
+
 export const TURN_PANEL_SRC = `import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -527,6 +572,22 @@ const sub = (id: string, description: string, tool: string, detail: string, secs
   recent_activity: [],
 });
 
+/** A rodada da doca (quadro SubagenteNoPane22): um com teste falhando, dois
+ *  no mesmo arquivo, um parado e um concluído. */
+export const DOCK_ROUND: SubagentRun[] = [
+  { ...sub("sa-fix", "Fix discount order", "Bash", "bun test billing", 192), activity_at_ms: NOW - 4000 },
+  { ...sub("sa-tests", "Update invoice tests", "Read", "src/billing/invoice.ts", 125), activity_at_ms: NOW - 2000 },
+  { ...sub("sa-find", "Find tax call sites", "Bash", "rg -n tax --type ts ../", 230), agent_type: "Explore", activity_at_ms: NOW - 160_000 },
+  {
+    ...sub("sa-sec", "Security review of PR 42", "Grep", "console.log", 98),
+    status: "done",
+    ended_at_ms: NOW - 30_000,
+    summary: "Two findings: discount.ts:14 accepts a negative rate; invoice.ts:52 logs the customer's tax id.",
+    activity_tool: null,
+    activity_detail: null,
+  },
+];
+
 export const SUBAGENTS: Record<string, SubagentRun[]> = {
   [ID.claudeApi]: [
     sub("sa-sleep", "Run sleep 2", "Bash", 'sleep 2 && echo "sleep 2 concluído"', 6),
@@ -535,6 +596,357 @@ export const SUBAGENTS: Record<string, SubagentRun[]> = {
   ],
   [ID.tyba]: [{ ...sub("sa-explore", "achar o TurnPanel", "Grep", "TurnPanel", 40), agent_type: "Explore" }],
 };
+
+/** A árvore do cartão da lateral (quadro AgentesLateral22): subagente que
+ *  abre subagente, três níveis, e mais linhas do que cabem. */
+const leaf = (id: string, agent_type: string, description: string, secs: number, parent?: string): SubagentRun => ({
+  ...sub(id, description, "Read", "src/auth/mod.rs", secs),
+  agent_type,
+  parent_agent_id: parent ?? null,
+});
+export const TREE_ROUND: SubagentRun[] = [
+  leaf("sa-auth", "Explore", "map the auth module", 48),
+  leaf("sa-migr", "general-purpose", "write migration tests", 70),
+  leaf("sa-fixt", "Explore", "find test fixtures", 21, "sa-migr"),
+  leaf("sa-seed", "Explore", "read seed files", 6, "sa-fixt"),
+  leaf("sa-plan", "Plan", "split the rollout", 62),
+  leaf("sa-flags", "Explore", "list feature flags", 12),
+];
+/** A rodada da gaveta (quadro PainelAgentesLista22): cinco subagentes, três
+ *  deles abrindo mais quatro cada (17), em estados misturados. */
+const kid = (id: string, description: string, secs: number, parent: string, detail: string): SubagentRun => ({
+  ...leaf(id, "Explore", description, secs, parent),
+  activity_detail: detail,
+});
+const finished = (run: SubagentRun, ranSecs: number, summary: string): SubagentRun => ({
+  ...run,
+  status: "done",
+  ended_at_ms: run.started_at_ms + ranSecs * 1000,
+  summary,
+  activity_tool: null,
+  activity_detail: null,
+});
+export const GLANCE_ROUND: SubagentRun[] = [
+  { ...leaf("g-bill", "general-purpose", "migrate billing tables", 103), activity_tool: "Agent", activity_detail: "run migration tests", activity_at_ms: NOW - 30_000 },
+  finished(kid("g-bill-1", "read current schema", 97, "g-bill", "db/schema.sql"), 14, "12 tables, 3 with money columns."),
+  finished(kid("g-bill-2", "write up migration", 80, "g-bill", "db/migrations/0043_up.sql"), 31, "0043_up.sql written."),
+  { ...kid("g-bill-3", "write down migration", 46, "g-bill", "db/migrations/0043_down.sql"), activity_at_ms: NOW - 9000 },
+  { ...kid("g-bill-4", "run migration tests", 27, "g-bill", "bun test migrations --bail --timeout 20000"), activity_tool: "Bash", activity_at_ms: NOW - 1000 },
+  { ...leaf("g-auth", "general-purpose", "audit auth module", 101), activity_tool: "Write", activity_detail: "docs/auth-audit.md", activity_at_ms: NOW - 4000 },
+  finished(kid("g-auth-1", "map token flow", 95, "g-auth", "src/auth/token.rs"), 22, "Tokens rotate on refresh only."),
+  finished(kid("g-auth-2", "list session stores", 94, "g-auth", "src/auth/store.rs"), 17, "Two stores: memory and redis."),
+  finished(kid("g-auth-3", "check password hashing", 93, "g-auth", "src/auth/hash.rs"), 41, "argon2id, sane parameters."),
+  finished(kid("g-auth-4", "find unguarded routes", 92, "g-auth", "src/routes"), 58, "No unguarded routes found."),
+  { ...leaf("g-docs", "general-purpose", "update API docs", 99), activity_tool: "Agent", activity_detail: "document webhooks", activity_at_ms: NOW - 15_000 },
+  finished(kid("g-docs-1", "document orders", 90, "g-docs", "docs/api/orders.md"), 36, "orders.md updated."),
+  { ...kid("g-docs-2", "document invoices", 52, "g-docs", "docs/api/invoices.md"), activity_at_ms: NOW - 6000 },
+  { ...kid("g-docs-3", "document refunds", 50, "g-docs", "docs/api/refunds.md"), activity_at_ms: NOW - 7000 },
+  { ...kid("g-docs-4", "document webhooks", 15, "g-docs", "docs/api/webhooks.md"), activity_at_ms: NOW - 3000 },
+  finished(leaf("g-flags", "Explore", "list feature flags", 98), 25, "7 flags, 2 unused."),
+  { ...leaf("g-ci", "Explore", "check CI config", 96), activity_detail: ".github/workflows/ci.yml", activity_at_ms: NOW - 12_000 },
+];
+/** Estados: um parado e um rodando. */
+export const TREE_STUCK_ROUND: SubagentRun[] = [
+  {
+    ...leaf("sa-ledger", "general-purpose", "reconcile ledger", 300),
+    status: "done",
+    blocked: true,
+    ended_at_ms: NOW - 60_000,
+    activity_tool: null,
+    activity_detail: null,
+  },
+  leaf("sa-hooks", "Explore", "trace webhook retries", 33),
+];
+
+/** Transcripts sintéticos da rodada da doca, por subagente (escritos à mão). */
+const diff = (added: number, removed: number, lines: string[]) => ({ lines, total: lines.length, added, removed });
+export const SUBAGENT_TRANSCRIPTS: Record<string, unknown[]> = {
+  "sa-migr": [
+    { seq: 1, kind: "user_text", text: "Write migration tests for the users table: up, down and a rollback after a partial backfill." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "m1", text: "db/migrations/0042_users_email.sql", detail: "db/migrations/0042_users_email.sql" },
+    { seq: 3, kind: "tool_result", tool_use_id: "m1", text: "31 lines", output_total: 31 },
+    { seq: 4, kind: "tool_use", tool_name: "Edit", tool_use_id: "m2", text: "tests/migrations/users.test.ts", detail: "tests/migrations/users.test.ts",
+      diff: diff(34, 0, ["+describe(\"0042 users email\", () => {", "+  it(\"migrates up\", async () => {", "+    await migrate(\"0042\");"]) },
+    { seq: 5, kind: "tool_result", tool_use_id: "m2", text: "ok" },
+    { seq: 6, kind: "assistant_text", text: "I need the fixtures the old suite used before writing the rollback test." },
+    { seq: 7, kind: "tool_use", tool_name: "Agent", tool_use_id: "m3", text: "find test fixtures", detail: "find test fixtures" },
+  ],
+  "sa-fixt": [
+    { seq: 1, kind: "user_text", text: "Find the fixtures the old migration suite used and where they are loaded." },
+    { seq: 2, kind: "tool_use", tool_name: "Grep", tool_use_id: "x1", text: "loadFixture", detail: "loadFixture" },
+    { seq: 3, kind: "tool_result", tool_use_id: "x1", text: "3 matches", output_lines: ["tests/helpers/db.ts:12", "tests/fixtures/index.ts:4", "tests/legacy/users.test.ts:9"], output_total: 3 },
+    { seq: 4, kind: "tool_use", tool_name: "Read", tool_use_id: "x2", text: "tests/fixtures/index.ts", detail: "tests/fixtures/index.ts" },
+    { seq: 5, kind: "tool_result", tool_use_id: "x2", text: "22 lines", output_total: 22 },
+    { seq: 6, kind: "assistant_text", text: "Fixtures live in tests/fixtures; the seeds are loaded from db/seeds." },
+    { seq: 7, kind: "tool_use", tool_name: "Read", tool_use_id: "x3", text: "src/auth/mod.rs", detail: "src/auth/mod.rs" },
+  ],
+  "sa-seed": [
+    { seq: 1, kind: "user_text", text: "Read the seed files and list the tables each one fills." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "e1", text: "db/seeds/users.sql", detail: "db/seeds/users.sql" },
+  ],
+  "sa-fix": [
+    { seq: 1, kind: "user_text", text: "Fix the discount order in billing: apply the discount before tax, keep the invoice totals." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "f1", text: "src/billing/discount.ts", detail: "src/billing/discount.ts" },
+    { seq: 3, kind: "tool_result", tool_use_id: "f1", text: "120 lines", output_lines: ["export function applyDiscount(total: Money, rule: Rule) {"], output_total: 120 },
+    { seq: 4, kind: "tool_use", tool_name: "Edit", tool_use_id: "f2", text: "src/billing/discount.ts", detail: "src/billing/discount.ts",
+      diff: diff(12, 4, ["-  const base = total.gross;", "+  const base = total.net;", "+  if (rule.rate < 0) throw new RangeError(\"rate\");"]) },
+    { seq: 5, kind: "tool_result", tool_use_id: "f2", text: "ok" },
+    { seq: 6, kind: "tool_use", tool_name: "Edit", tool_use_id: "f3", text: "src/billing/billing.service.ts", detail: "src/billing/billing.service.ts",
+      diff: diff(6, 2, ["-    const taxed = applyTax(total);", "-    return applyDiscount(taxed, rule);", "+    const discounted = applyDiscount(total, rule);", "+    return applyTax(discounted);"]) },
+    { seq: 7, kind: "tool_result", tool_use_id: "f3", text: "ok" },
+    { seq: 8, kind: "tool_use", tool_name: "Bash", tool_use_id: "f4", text: "bun test billing", detail: "bun test billing", runs_tests: true },
+    { seq: 9, kind: "tool_result", tool_use_id: "f4", text: "11 pass, 1 fail", is_error: true,
+      output_lines: ["✗ invoice > applies discount before tax", "  expected 90.00, received 99.00", "11 pass", "1 fail"], output_total: 40,
+      tests: { runner: "bun", total: 12, passed: 11, failed: 1, duration: "1.8s", groups_total: 3,
+        groups: [{ name: "src/billing/invoice.test.ts", passed: 3, total: 4, failed: 1, failures: [{ name: "applies discount before tax", error: "expected 90.00, received 99.00" }] }] } },
+    { seq: 10, kind: "assistant_text", text: "One invoice test still expects the old order. Checking whether the test or the code is wrong." },
+    { seq: 11, kind: "tool_use", tool_name: "Read", tool_use_id: "f5", text: "src/billing/invoice.test.ts", detail: "src/billing/invoice.test.ts" },
+    { seq: 12, kind: "tool_result", tool_use_id: "f5", text: "88 lines", output_total: 88 },
+    { seq: 13, kind: "tool_use", tool_name: "Bash", tool_use_id: "f6", text: "bun test billing", detail: "bun test billing", runs_tests: true },
+  ],
+  "sa-tests": [
+    { seq: 1, kind: "user_text", text: "Update the invoice tests for the new discount order." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "u1", text: "src/billing/invoice.test.ts", detail: "src/billing/invoice.test.ts" },
+    { seq: 3, kind: "tool_result", tool_use_id: "u1", text: "88 lines", output_total: 88 },
+    { seq: 4, kind: "tool_use", tool_name: "Edit", tool_use_id: "u2", text: "src/billing/invoice.test.ts", detail: "src/billing/invoice.test.ts",
+      diff: diff(28, 3, ["+  it(\"applies discount before tax\", () => {", "+    expect(total(order)).toEqual(money(90));", "+  });"]) },
+    { seq: 5, kind: "tool_result", tool_use_id: "u2", text: "ok" },
+    { seq: 6, kind: "tool_use", tool_name: "Edit", tool_use_id: "u3", text: "src/billing/billing.service.ts", detail: "src/billing/billing.service.ts",
+      diff: diff(2, 1, ["-export function total(order: Order) {", "+export function total(order: Order): Money {"]) },
+    { seq: 7, kind: "tool_result", tool_use_id: "u3", text: "ok" },
+    { seq: 8, kind: "tool_use", tool_name: "Bash", tool_use_id: "u4", text: "bun test invoice", detail: "bun test invoice", runs_tests: true },
+    { seq: 9, kind: "tool_result", tool_use_id: "u4", text: "4 pass", output_lines: ["4 pass", "0 fail"], output_total: 6,
+      tests: { runner: "bun", total: 4, passed: 4, failed: 0, duration: "0.6s", groups_total: 1, groups: [{ name: "src/billing/invoice.test.ts", passed: 4, total: 4, failed: 0, failures: [] }] } },
+  ],
+  "sa-find": [
+    { seq: 1, kind: "user_text", text: "Find every place that calls applyTax or computes tax by hand." },
+    { seq: 2, kind: "tool_use", tool_name: "Grep", tool_use_id: "g1", text: "applyTax", detail: "applyTax" },
+    { seq: 3, kind: "tool_result", tool_use_id: "g1", text: "4 matches", output_lines: ["src/billing/billing.service.ts:41", "src/billing/invoice.ts:18", "src/billing/tax.ts:7", "src/billing/tax.test.ts:12"], output_total: 4 },
+    { seq: 4, kind: "tool_use", tool_name: "Grep", tool_use_id: "g2", text: "\\* 0\\.(1|2)", detail: "\\* 0\\.(1|2)" },
+    { seq: 5, kind: "tool_result", tool_use_id: "g2", text: "0 matches", output_total: 0 },
+    { seq: 6, kind: "tool_use", tool_name: "Bash", tool_use_id: "g3", text: "rg -n tax --type ts ../", detail: "rg -n tax --type ts ../" },
+  ],
+  "sa-sec": [
+    { seq: 1, kind: "user_text", text: "Security review of PR 42: read-only, report findings with file:line." },
+    { seq: 2, kind: "tool_use", tool_name: "Bash", tool_use_id: "s1", text: "git diff main...fix/discount-order --stat", detail: "git diff main...fix/discount-order --stat" },
+    { seq: 3, kind: "tool_result", tool_use_id: "s1", text: "3 files changed", output_lines: [" src/billing/discount.ts | 18 +++++---", " src/billing/billing.service.ts | 8 ++--", " src/billing/invoice.test.ts | 41 ++++++++++"], output_total: 3 },
+    { seq: 4, kind: "tool_use", tool_name: "Read", tool_use_id: "s2", text: "src/billing/discount.ts", detail: "src/billing/discount.ts" },
+    { seq: 5, kind: "tool_result", tool_use_id: "s2", text: "120 lines", output_total: 120 },
+    { seq: 6, kind: "tool_use", tool_name: "Read", tool_use_id: "s3", text: "src/billing/invoice.ts", detail: "src/billing/invoice.ts" },
+    { seq: 7, kind: "tool_result", tool_use_id: "s3", text: "64 lines", output_total: 64 },
+    { seq: 8, kind: "tool_use", tool_name: "Grep", tool_use_id: "s4", text: "console.log", detail: "console.log" },
+    { seq: 9, kind: "tool_result", tool_use_id: "s4", text: "1 match", output_lines: ["src/billing/invoice.ts:52"], output_total: 1 },
+    { seq: 10, kind: "assistant_text", text: "Two findings. 1) discount.ts:14 accepts a negative rate, so a discount can raise the price. 2) invoice.ts:52 logs the customer's tax id in plain text. Nothing else blocks the PR." },
+  ],
+};
+
+/** A ficha que o core montaria desses transcripts (`subagent_round_brief`),
+ *  escrita à mão na forma do core. */
+const touch = (path: string, added: number, removed: number) => ({ path, display: path, added, removed });
+export const DOCK_ROUND_BRIEF: RoundBrief = {
+  round: 1,
+  at_ms: NOW,
+  briefs: [
+    {
+      agent_id: "sa-fix",
+      files: [touch("src/billing/discount.ts", 12, 4), touch("src/billing/billing.service.ts", 6, 2)],
+      added: 18,
+      removed: 6,
+      tests: {
+        runner: "bun", total: 12, passed: 11, failed: 1, duration: "1.8s", groups_total: 3,
+        groups: [{ name: "src/billing/invoice.test.ts", passed: 3, total: 4, failed: 1, failures: [{ name: "applies discount before tax", error: "expected 90.00, received 99.00" }] }],
+      },
+      errors: 1,
+      steps: ["read", "edit", "edit", "fail", "read", "now"],
+      last_text: "One invoice test still expects the old order. Checking whether the test or the code is wrong.",
+      last_activity_ms: NOW - 4000,
+      stuck_ms: null,
+      overlaps: [{ path: "src/billing/billing.service.ts", display: "src/billing/billing.service.ts", with_agent_id: "sa-tests", with_description: "Update invoice tests" }],
+    },
+    {
+      agent_id: "sa-tests",
+      files: [touch("src/billing/invoice.test.ts", 28, 3), touch("src/billing/billing.service.ts", 2, 1)],
+      added: 30,
+      removed: 4,
+      tests: { runner: "bun", total: 4, passed: 4, failed: 0, duration: "0.6s", groups_total: 1, groups: [{ name: "src/billing/invoice.test.ts", passed: 4, total: 4, failed: 0, failures: [] }] },
+      errors: 0,
+      steps: ["read", "edit", "edit", "run"],
+      last_text: null,
+      last_activity_ms: NOW - 2000,
+      stuck_ms: null,
+      overlaps: [{ path: "src/billing/billing.service.ts", display: "src/billing/billing.service.ts", with_agent_id: "sa-fix", with_description: "Fix discount order" }],
+    },
+    {
+      agent_id: "sa-find",
+      files: [],
+      added: 0,
+      removed: 0,
+      tests: null,
+      errors: 0,
+      steps: ["search", "search", "now"],
+      last_text: null,
+      last_activity_ms: NOW - 160_000,
+      stuck_ms: 160_000,
+      overlaps: [],
+    },
+    {
+      agent_id: "sa-sec",
+      files: [],
+      added: 0,
+      removed: 0,
+      tests: null,
+      errors: 0,
+      steps: ["run", "read", "read", "search"],
+      last_text: "Two findings. 1) discount.ts:14 accepts a negative rate, so a discount can raise the price. 2) invoice.ts:52 logs the customer's tax id in plain text. Nothing else blocks the PR.",
+      last_activity_ms: NOW - 30_000,
+      stuck_ms: null,
+      overlaps: [],
+    },
+  ],
+};
+
+// --- Doca com sub do sub (quadro DocaSubDoSub22) -----------------------------
+// Rodadas sintéticas, escritas à mão: um subagente que abre outro, três
+// níveis, e uma rodada cheia para a faixa.
+const nestDone: SubagentRun = {
+  ...leaf("sa-plan", "Plan", "split the rollout", 95),
+  status: "done",
+  ended_at_ms: NOW - 40_000,
+  summary: "Three steps: ship the schema behind a flag, backfill in batches, then flip the read path.",
+  activity_tool: null,
+  activity_detail: null,
+};
+const nestParent: SubagentRun = {
+  ...leaf("sa-migr", "general-purpose", "write migration tests", 70),
+  activity_tool: "Agent",
+  activity_detail: "find test fixtures",
+  activity_at_ms: NOW - 21_000,
+};
+const nestChild = leaf("sa-fixt", "Explore", "find test fixtures", 21, "sa-migr");
+/** Um filho: `write migration tests` abriu `find test fixtures`. */
+export const NEST_ROUND_1: SubagentRun[] = [
+  leaf("sa-auth", "Explore", "map the auth module", 48),
+  nestParent,
+  nestChild,
+  nestDone,
+];
+/** Filho de filho: `find test fixtures` abriu `read seed files`. */
+export const NEST_ROUND_2: SubagentRun[] = [
+  leaf("sa-auth", "Explore", "map the auth module", 48),
+  nestParent,
+  { ...nestChild, activity_tool: "Agent", activity_detail: "read seed files", activity_at_ms: NOW - 6000 },
+  { ...leaf("sa-seed", "Explore", "read seed files", 6, "sa-fixt"), activity_detail: "db/seeds/users.sql" },
+  nestDone,
+];
+/** Rodada cheia: treze subagentes, duas famílias, um filho parado. */
+export const NEST_ROUND_MANY: SubagentRun[] = [
+  ...NEST_ROUND_2,
+  leaf("sa-flags", "Explore", "list feature flags", 80),
+  { ...leaf("sa-lint", "general-purpose", "fix lint warnings", 210), activity_tool: "Agent", activity_detail: "read eslint rules" },
+  { ...leaf("sa-rules", "Explore", "read eslint rules", 190, "sa-lint"), activity_tool: "Bash", activity_detail: "rg -n no-floating ../", activity_at_ms: NOW - 150_000 },
+  leaf("sa-docs", "general-purpose", "update the changelog", 90),
+  leaf("sa-bench", "general-purpose", "run the benchmarks", 120),
+  leaf("sa-types", "Explore", "check the public types", 100),
+  leaf("sa-deps", "Explore", "audit the dependencies", 110),
+  leaf("sa-ci", "Explore", "read the CI config", 75),
+];
+
+// --- Aviso de fim de filho (quadro CartaoFimDeFilho22) -----------------------
+// Um subagente com quatro filhos: dois entregaram relatório e depois veio o
+// aviso de fim, um só o aviso, um foi interrompido. Escrito à mão.
+export const CHILD_END_ROUND: SubagentRun[] = [
+  { ...leaf("ce-docs", "general-purpose", "document the webhook API", 228), activity_tool: "Write", activity_detail: "docs/webhooks.md", activity_at_ms: NOW - 3000 },
+  finished(leaf("ce-ep", "Explore", "list webhook endpoints", 214, "ce-docs"), 92, "Two endpoints."),
+  finished(leaf("ce-retry", "Explore", "map retry policy", 212, "ce-docs"), 48, "Five attempts."),
+  finished(leaf("ce-keys", "general-purpose", "warm the docs cache", 210, "ce-docs"), 31, ""),
+  { ...finished(leaf("ce-rate", "Explore", "audit rate limits", 208, "ce-docs"), 125, ""), interrupted: true },
+];
+/** O aviso de fim como o core manda (`task_notifications`). */
+const childEnd = (
+  seq: number,
+  agent_id: string,
+  name: string,
+  status: string,
+  duration_ms: number,
+  verb = "finished",
+): TranscriptEntry => ({
+  seq,
+  kind: "user_text",
+  text: `Agent "${name}" ${verb} · ${status}`,
+  report: { agent_id, name, kind: "finished", status, duration_ms },
+});
+export const CHILD_END_TRANSCRIPT: TranscriptEntry[] = [
+  { seq: 1, kind: "user_text", text: "Document the webhook API in docs/webhooks.md: endpoints, retry policy and rate limits." },
+  { seq: 2, kind: "tool_use", tool_name: "Agent", tool_use_id: "c1", text: "list webhook endpoints", detail: "list webhook endpoints" },
+  { seq: 3, kind: "tool_use", tool_name: "Agent", tool_use_id: "c2", text: "map retry policy", detail: "map retry policy" },
+  { seq: 4, kind: "tool_use", tool_name: "Agent", tool_use_id: "c3", text: "warm the docs cache", detail: "warm the docs cache" },
+  { seq: 5, kind: "tool_use", tool_name: "Agent", tool_use_id: "c4", text: "audit rate limits", detail: "audit rate limits" },
+  { seq: 6, kind: "tool_result", tool_use_id: "c1", text: "Launched in the background." },
+  { seq: 7, kind: "tool_result", tool_use_id: "c2", text: "Launched in the background." },
+  { seq: 8, kind: "tool_result", tool_use_id: "c3", text: "Launched in the background." },
+  { seq: 9, kind: "tool_result", tool_use_id: "c4", text: "Launched in the background." },
+  childEnd(10, "ce-keys", "warm the docs cache", "completed", 31_000),
+  { seq: 11, kind: "user_text", report: { agent_id: "ce-retry", name: "map retry policy" },
+    text: "Five attempts with exponential backoff (1s, 5s, 30s, 5m, 1h), then the delivery is marked failed. Source: src/webhooks/retry.ts:18." },
+  childEnd(12, "ce-retry", "map retry policy", "completed", 48_000),
+  { seq: 13, kind: "user_text", report: { agent_id: "ce-ep", name: "list webhook endpoints" },
+    text: "Two endpoints: POST /webhooks (register) and POST /webhooks/:id/test (send a sample event). Both require the X-Signature header." },
+  childEnd(14, "ce-ep", "list webhook endpoints", "completed", 92_000),
+  childEnd(15, "ce-rate", "audit rate limits", "killed", 125_000, "was stopped"),
+  { seq: 16, kind: "assistant_text", text: "Endpoints and retries are covered. The rate-limit audit was stopped, so I will leave that section as a TODO." },
+  { seq: 17, kind: "tool_use", tool_name: "Write", tool_use_id: "c5", text: "docs/webhooks.md", detail: "docs/webhooks.md",
+    diff: diff(41, 0, ["+# Webhooks", "+", "+## Endpoints", "+- `POST /webhooks` registers a URL."]) },
+];
+
+const nestBrief = (
+  agent_id: string,
+  steps: RoundBrief["briefs"][number]["steps"],
+  extra: Partial<RoundBrief["briefs"][number]> = {},
+): RoundBrief["briefs"][number] => ({
+  agent_id,
+  files: [],
+  added: 0,
+  removed: 0,
+  tests: null,
+  errors: 0,
+  steps,
+  last_text: null,
+  last_activity_ms: NOW - 3000,
+  stuck_ms: null,
+  overlaps: [],
+  ...extra,
+});
+export const NEST_ROUND_BRIEF: RoundBrief = {
+  round: 1,
+  at_ms: NOW,
+  briefs: [
+    nestBrief("sa-auth", ["search", "read", "read", "now"]),
+    nestBrief("sa-migr", ["read", "read", "edit", "now"], {
+      files: [touch("tests/migrations/users.test.ts", 34, 0)],
+      added: 34,
+      last_text: "I need the fixtures the old suite used before writing the rollback test.",
+      last_activity_ms: NOW - 21_000,
+    }),
+    nestBrief("sa-fixt", ["search", "read", "now"], {
+      last_text: "Fixtures live in tests/fixtures; the seeds are loaded from db/seeds.",
+    }),
+    nestBrief("sa-seed", ["read", "now"]),
+    nestBrief("sa-plan", ["read", "read", "search", "read"], {
+      last_text: "Three steps: ship the schema behind a flag, backfill in batches, then flip the read path.",
+    }),
+    nestBrief("sa-flags", ["search", "now"]),
+    nestBrief("sa-lint", ["run", "edit", "edit", "now"], { files: [touch("src/jobs/retry.ts", 6, 4)], added: 6, removed: 4 }),
+    nestBrief("sa-rules", ["read", "search", "now"], { stuck_ms: 150_000, last_activity_ms: NOW - 150_000 }),
+    nestBrief("sa-docs", ["read", "edit", "now"], { files: [touch("CHANGELOG.md", 9, 0)], added: 9 }),
+    nestBrief("sa-bench", ["run", "now"]),
+    nestBrief("sa-types", ["read", "read", "now"]),
+    nestBrief("sa-deps", ["read", "now"]),
+    nestBrief("sa-ci", ["read", "now"]),
+  ],
+};
+
+/** O subagente em foco por sessão (o `focused` do core), semeado pela tela. */
+export const SUBAGENT_FOCUS: Record<string, string> = {};
 
 export const HANDOFF_TARGETS: HandoffTarget[] = [
   { agent: "codex", label: "Codex", available: true, reason: null },

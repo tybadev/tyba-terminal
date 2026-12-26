@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use super::host::{Host, Outbox, SpawnError, SpawnSpec};
+use super::host::{Host, Outbox, RelayAnswer, SpawnError, SpawnSpec};
 use super::protocol::{
-    read_frame, read_frame_within, write_frame, Frame, Reply, Request, MAX_AGENT_EVENT_BYTES,
-    PROTOCOL_VERSION,
+    read_frame, read_frame_sized, write_frame, Frame, Reply, Request, MAX_AGENT_EVENT_BYTES,
+    MAX_RELAY_HEADER_BYTES, PROTOCOL_VERSION,
 };
 use super::registry_host::{RegistryHost, RegistrySetup};
 
@@ -234,19 +234,51 @@ impl Server {
             return;
         };
         let mut input = std::io::BufReader::new(stream);
-        // O primeiro quadro é o `Hello` ou o `AgentEvent`: os dois pequenos,
-        // e o teto vale antes de ler (o `AgentEvent` grande é recusado).
-        let first = read_frame_within::<Request>(
+        // O primeiro quadro é o `Hello`, o `AgentEvent` ou o `Relay`: todos
+        // pequenos, e o teto vale antes de ler — o do maior (`Relay`) na
+        // leitura, e o de cada um logo depois (o `AgentEvent` acima do dele
+        // fecha sem resposta, como antes do `Relay`).
+        let first = read_frame_sized::<Request>(
             &mut Deadline {
                 inner: &mut input,
                 stream: &timer,
                 until: Instant::now() + HELLO_TIMEOUT,
             },
-            MAX_AGENT_EVENT_BYTES,
+            MAX_RELAY_HEADER_BYTES,
             0,
         );
         drop(timer);
+        let first = match first {
+            Ok(Some((frame, len)))
+                if len > MAX_AGENT_EVENT_BYTES
+                    && !matches!(frame.header, Request::Relay { .. }) =>
+            {
+                return
+            }
+            Ok(Some((frame, _))) => Ok(Some(frame)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
         match first {
+            Ok(Some(Frame {
+                header: Request::Relay { v, token, argv },
+                ..
+            })) if v == PROTOCOL_VERSION => {
+                // O pid é o do kernel no `connect`; o PTY sai do token.
+                let peer = crate::peercred::peer_cred(input.get_ref()).map(|cred| cred.pid);
+                let caller = input.get_ref();
+                let alive = || !hung_up(caller);
+                let frame = match self.host.relay(peer, &token.0, argv, &alive) {
+                    Ok(RelayAnswer {
+                        code,
+                        stderr,
+                        stdout,
+                    }) => Frame::with_body(Reply::Relayed { code, stderr }, stdout),
+                    Err(message) => Frame::new(Reply::Error { seq: 0, message }),
+                };
+                let _ = outbox.send(frame);
+                return;
+            }
             Ok(Some(Frame {
                 header: Request::AgentEvent { v, event },
                 ..
@@ -305,6 +337,27 @@ impl Server {
                 seq: 0,
                 message: "agent_event só como primeiro quadro, numa conexão própria".into(),
             }),
+            Request::Relay { .. } => Frame::new(Reply::Error {
+                seq: 0,
+                message: "relay só como primeiro quadro, numa conexão própria".into(),
+            }),
+            Request::RelayReply {
+                seq,
+                rid,
+                code,
+                stderr,
+            } => done(
+                seq,
+                self.host.relay_reply(
+                    conn,
+                    &rid,
+                    RelayAnswer {
+                        code,
+                        stderr,
+                        stdout: frame.body,
+                    },
+                ),
+            ),
             Request::Spawn {
                 seq,
                 id,
@@ -316,6 +369,7 @@ impl Server {
                 meta,
                 sweep,
                 label,
+                relay,
             } => Frame::new(
                 match self.host.spawn(SpawnSpec {
                     id,
@@ -327,6 +381,7 @@ impl Server {
                     meta,
                     sweep,
                     label,
+                    relay,
                 }) {
                     Ok(pid) => Reply::Spawned { seq, pid },
                     Err(SpawnError::Refused(message)) => Reply::Error { seq, message },
@@ -348,10 +403,17 @@ impl Server {
             }),
             // A resposta do `attach` entra na fila pelo próprio host, junto
             // com o registro: nada a mandar daqui quando deu certo.
-            Request::Attach { seq, id } => match self.host.attach(id, seq, conn, outbox, false) {
-                Ok(()) => return None,
-                Err(message) => Frame::new(Reply::Error { seq, message }),
-            },
+            Request::Attach { seq, id, relay } => {
+                let attached = if relay {
+                    self.host.attach_relay(id, seq, conn, outbox)
+                } else {
+                    self.host.attach(id, seq, conn, outbox, false)
+                };
+                match attached {
+                    Ok(()) => return None,
+                    Err(message) => Frame::new(Reply::Error { seq, message }),
+                }
+            }
             Request::Observe { seq, id } => match self.host.attach(id, seq, conn, outbox, true) {
                 Ok(()) => return None,
                 Err(message) => Frame::new(Reply::Error { seq, message }),
@@ -436,6 +498,36 @@ fn readable(listener: &UnixListener, wait: Duration) -> bool {
     let ms = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
     // SAFETY: um `pollfd` válido, do listener vivo durante a chamada.
     unsafe { libc::poll(&mut fd, 1, ms) > 0 }
+}
+
+/// O outro lado fechou (ou o socket deu erro): `poll` sem esperar e, se há
+/// o que ler, uma espiada de um byte — 0 é o fim do fluxo. Byte de verdade
+/// (quem manda mais que o `Relay`) não conta como queda.
+fn hung_up(stream: &UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: um `pollfd` válido, do socket vivo durante a chamada.
+    if unsafe { libc::poll(&mut fd, 1, 0) } <= 0 {
+        return false;
+    }
+    if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    let mut byte = 0u8;
+    // SAFETY: um byte de buffer válido; `MSG_PEEK` não consome.
+    let n = unsafe {
+        libc::recv(
+            fd.fd,
+            &mut byte as *mut u8 as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n == 0
 }
 
 fn trusted(stream: &UnixStream) -> bool {

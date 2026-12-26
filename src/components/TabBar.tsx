@@ -284,6 +284,9 @@ export function tabLabel(
     return cwd ? `${i18n.t("tabSessionDiff")} · ${compactPath(cwd)}` : i18n.t("tabSessionDiff");
   }
   if (tab.view) return i18n.t(tab.view);
+  // Título dado à aba (`tyba rename -t`, config de lançamento): vence a
+  // pasta e o pane, senão o nome nunca aparece numa aba de shell.
+  if (tab.title) return tab.title;
   const container = containerSession(tab, sessions);
   if (container?.kind.type === "container") {
     const id = container.kind.container_id;
@@ -300,7 +303,6 @@ export function tabLabel(
   if (login) return i18n.t("profileLoginTab", { account: i18n.t(loginAccountKey(login)) });
   const cwd = tabCwd(tab, cwds);
   if (cwd) return dirLabel(cwd);
-  if (tab.title) return tab.title;
   if (!tab.root) return "shell";
   const bound = leafSessions(tab.root)
     .map((id) => sessions.get(id)?.title)

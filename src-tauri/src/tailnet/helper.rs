@@ -177,7 +177,7 @@ impl Me {
 /// O gid primário de `uid` se for o grupo privado dele: mesmo nome do
 /// usuário e nenhum membro listado. Qualquer falha de leitura é `None` (o
 /// lado seguro: escrita de grupo recusa).
-fn private_group(uid: u32) -> Option<u32> {
+pub(super) fn private_group(uid: u32) -> Option<u32> {
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut pbuf = vec![0 as libc::c_char; 16 * 1024];
     let mut found: *mut libc::passwd = std::ptr::null_mut();
@@ -674,8 +674,7 @@ mod tests {
     fn linux_execs_the_verified_fd() {
         let d = private_dir();
         let bin = d.path().join(BINARY);
-        std::fs::copy("/bin/true", &bin).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::copy_exec(Path::new("/bin/true"), &bin, 0o755);
         let sha: [u8; 32] = Sha256::digest(std::fs::read(&bin).unwrap()).into();
         let verified = verify(&bin, Some(sha)).unwrap();
         assert!(verified.program().starts_with("/proc/self/fd/"));

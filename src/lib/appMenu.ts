@@ -26,6 +26,7 @@ export const MENU_EXTRA_IDS = [
   "menu:changelog",
   "menu:issues",
   "menu:services",
+  "menu:renameWindow",
 ] as const;
 
 export type MenuExtraId = (typeof MENU_EXTRA_IDS)[number];
@@ -101,7 +102,12 @@ function extra(id: MenuExtraId, label: string): MenuItemSpec {
  * O core decide quais ids podem carregar acelerador (`menu::sanitize_accelerator`):
  * aqui pode-se propor, lá é que se aceita.
  */
-export function buildMenuSpec(t: Translate, bindings: Bindings): MenuSpec {
+export function buildMenuSpec(
+  t: Translate,
+  bindings: Bindings,
+  /** Janela separada (item 21, Q3): "Renomear janela…" no menu Janela. */
+  opts: { renameWindow?: boolean } = {},
+): MenuSpec {
   return {
     submenus: [
       {
@@ -203,6 +209,12 @@ export function buildMenuSpec(t: Translate, bindings: Bindings): MenuSpec {
             name: "fullscreen",
             label: t("menuFullscreen"),
           },
+          ...(opts.renameWindow
+            ? [
+                { kind: "separator" } as const,
+                extra("menu:renameWindow", t("menuRenameWindow")),
+              ]
+            : []),
           { kind: "separator" },
           {
             kind: "predefined",

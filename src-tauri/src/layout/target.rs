@@ -1198,6 +1198,8 @@ mod tests {
     fn a_session_closed_by_another_client_moves_the_window_to_the_neighbor() {
         let daemon = Daemon::start(true);
         let (_store, mut valid, mgr) = booted(&daemon);
+        // Decisão 5 (janela separada desligada).
+        mgr.windows.lock().separate = false;
         let first = mgr.state().workspaces[0].id;
         let (b, c) = (Uuid::new_v4(), Uuid::new_v4());
         let second = mgr.create_workspace("b", None, b).unwrap();

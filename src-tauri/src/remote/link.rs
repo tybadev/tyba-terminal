@@ -1000,7 +1000,7 @@ impl Links {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::daemon::client::PtyPair;
     use crate::remote::hello_list::tests::{
@@ -1229,6 +1229,9 @@ mod tests {
         open_with(home, login, &Agent::default())
     }
 
+    /// O que se faz com o cliente do link antes do spawn.
+    type OnLink = Arc<dyn Fn(&Arc<DaemonClient>) + Send + Sync>;
+
     /// O que muda na sessão do SSH fase 2 (bloco 8): o shell do passwd de
     /// lá, o `tyba-ptyd` de verdade por trás do binário instalado e quem
     /// recebe o `Agent` dos PTYs (o `sink` do `connect_link`).
@@ -1238,6 +1241,9 @@ mod tests {
         real_ptyd: Option<PathBuf>,
         sink: Option<crate::daemon::client::AgentSink>,
         id: Option<Uuid>,
+        /// Chamado com o cliente do link antes do spawn (a CLI remota liga
+        /// o sink dela aqui, como o `connect_link`).
+        on_link: Option<OnLink>,
     }
 
     fn open_with(home: &std::path::Path, login: Option<&std::path::Path>, agent: &Agent) -> Opened {
@@ -1263,6 +1269,9 @@ mod tests {
         let link = links.connect("h1", "host-de-teste").unwrap();
         if let Some(sink) = &agent.sink {
             link.client().set_agent_sink(Arc::clone(sink));
+        }
+        if let Some(on_link) = &agent.on_link {
+            on_link(link.client());
         }
         let id = agent.id.unwrap_or_else(Uuid::new_v4);
         let spawn = crate::remote::spawn::remote_spawn(
@@ -1434,15 +1443,14 @@ mod tests {
         // O `pre-push` do usuário: anota o que recebeu.
         let marker = home.join("hook-do-usuario");
         let user_hook = work.join(".git/hooks/pre-push");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &user_hook,
+            0o755,
             format!(
                 "#!/bin/sh\n{{ echo \"$1\"; cat; }} > '{}'\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        chmod(&user_hook, 0o755);
+        );
 
         let (pool, id, _, _, _daemon, _host, _hooks) = open_on_daemon(&home, None);
         let cd = format!("cd '{}'\n", work.display());
@@ -1479,7 +1487,7 @@ mod tests {
     /// fazer quando o `cargo test --workspace` já o compilou; o `cargo test
     /// --lib` do app sozinho não o compila) e copiado para `dir`: a cópia
     /// não muda no meio do teste se outro build relinkar o original.
-    fn real_ptyd(dir: &Path) -> PathBuf {
+    pub(crate) fn real_ptyd(dir: &Path) -> PathBuf {
         static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let built = BUILT.get_or_init(|| {
             // `target/debug/deps/<teste>` ou, no layout novo do cargo,
@@ -1518,8 +1526,7 @@ mod tests {
             bin
         });
         let copy = dir.join("tyba-ptyd");
-        std::fs::copy(built, &copy).unwrap();
-        chmod(&copy, 0o755);
+        crate::test_exec::copy_exec(built, &copy, 0o755);
         copy
     }
 
@@ -1663,6 +1670,7 @@ print("[notification:%d]" % code)
                 real_ptyd: Some(real),
                 sink: Some(sink),
                 id: Some(id),
+                on_link: None,
             },
         );
         assert_eq!(opened, id);
@@ -1713,6 +1721,263 @@ print("[notification:%d]" % code)
             assert!(notices.lock().is_empty());
         }
         pool.kill(id).unwrap();
+    }
+
+    /// O app falso atrás da CLI remota: as sessões e a lista da tela (o
+    /// chamador e um irmão do host "h1", um pane daqui e um de outro host) e
+    /// o despacho, que anota o pedido e a origem. O `split` abre a sessão
+    /// nova pelo MESMO link (como o `create_host_session`): nada sobe aqui.
+    struct RelayApp {
+        caller: Uuid,
+        sibling: Uuid,
+        local: Uuid,
+        other: Uuid,
+        client: Mutex<Option<Arc<DaemonClient>>>,
+        dispatched: Mutex<Vec<(crate::cli::ControlRequest, String)>>,
+        opened: Mutex<Vec<(Uuid, crate::session::SessionKind)>>,
+        pairs: Mutex<Vec<PtyPair>>,
+    }
+
+    impl crate::remote::relay::Backend for RelayApp {
+        fn mode(&self, _host_id: &str) -> crate::cli::relay_policy::RelayMode {
+            crate::cli::relay_policy::RelayMode::Scoped
+        }
+        fn snapshot(&self) -> (Vec<crate::session::Session>, crate::cli::Listing) {
+            use crate::cli::{Listing, PaneEntry, TabEntry, WorkspaceEntry};
+            use crate::session::{SessionKind, SessionStatus};
+            let host = |h: &str| SessionKind::Remote { host_id: h.into() };
+            let mut sessions = Vec::new();
+            for (id, kind, title) in [
+                (self.local, SessionKind::Shell, "editor-daqui"),
+                (self.caller, host("h1"), "server"),
+                (self.sibling, host("h1"), "logs"),
+                (self.other, host("h2"), "outro-host"),
+            ] {
+                let mut s = crate::session::tests::make(kind, SessionStatus::Running);
+                s.id = id;
+                s.title = title.into();
+                sessions.push(s);
+            }
+            for (id, kind) in self.opened.lock().iter() {
+                let mut s = crate::session::tests::make(kind.clone(), SessionStatus::Running);
+                s.id = *id;
+                sessions.push(s);
+            }
+            let pane = |id: Uuid, tab: &str, label: &str, position| PaneEntry {
+                id: id.to_string(),
+                position,
+                tab: tab.into(),
+                label: label.into(),
+                kind: "shell".into(),
+                agent: None,
+            };
+            let listing = Listing {
+                workspaces: vec![WorkspaceEntry {
+                    id: "aaaaaaaa-0000-4000-8000-000000000001".into(),
+                    short_id: "aaaaaa".into(),
+                    label: "work".into(),
+                    name: "work".into(),
+                    tabs: vec![
+                        TabEntry {
+                            id: "t1".into(),
+                            short_id: "t1".into(),
+                            position: 1,
+                            label: "editor-daqui".into(),
+                            active: true,
+                            panes: vec![self.local.to_string(), self.caller.to_string()],
+                            titled: false,
+                        },
+                        TabEntry {
+                            id: "t2".into(),
+                            short_id: "t2".into(),
+                            position: 2,
+                            label: "logs".into(),
+                            active: false,
+                            panes: vec![self.sibling.to_string(), self.other.to_string()],
+                            titled: false,
+                        },
+                    ],
+                    panes: vec![
+                        pane(self.local, "t1", "editor-daqui", 1),
+                        pane(self.caller, "t1", "server", 2),
+                        pane(self.sibling, "t2", "logs", 3),
+                        pane(self.other, "t2", "outro-host", 4),
+                    ],
+                    ..Default::default()
+                }],
+            };
+            (sessions, listing)
+        }
+
+        fn dispatch(
+            &self,
+            request: &crate::cli::ControlRequest,
+            origin: crate::cli::idempotency::Origin<'_>,
+            _connected: &dyn Fn() -> bool,
+        ) -> crate::cli::ControlResponse {
+            self.dispatched
+                .lock()
+                .push((request.clone(), format!("{origin:?}")));
+            let crate::cli::idempotency::Origin::Relay { host_id } = origin else {
+                return crate::cli::ControlResponse::error(1, "origem local no relay");
+            };
+            if request.op != "split" {
+                return crate::cli::ControlResponse::error(1, "não esperado no teste");
+            }
+            // O pane novo nasce no daemon DO HOST, pelo link (o mesmo que o
+            // `create_host_session` faz), com a CLI remota ligada.
+            let client = self.client.lock().clone().expect("o link");
+            let id = Uuid::new_v4();
+            let pair = client
+                .spawn_remote(
+                    id,
+                    crate::daemon::client::RemoteSpawn {
+                        relay: true,
+                        ..remote_spawn("printf novo-pane; sleep 30")
+                    },
+                    PtySize::default(),
+                    Sweep::Never,
+                )
+                .expect("spawn no host");
+            self.pairs.lock().push(pair);
+            self.opened.lock().push((
+                id,
+                crate::session::SessionKind::Remote {
+                    host_id: host_id.to_string(),
+                },
+            ));
+            crate::cli::ControlResponse::ok(serde_json::json!({
+                "pane": id.to_string(),
+                "exit_code": null,
+                "lines": null,
+            }))
+        }
+    }
+
+    /// Fatias 5 e 6, ponta a ponta no host falso com o `tyba-ptyd` de
+    /// verdade: numa sessão do daemon de lá (bash com o rc integrado), o
+    /// `tyba` digitado é o shim da pasta do agente → `tyba-ptyd _cli` →
+    /// `Relay` no daemon → `RelayAsk` na conexão de dados deste app (anexada
+    /// com relay) → `remote::relay` → `RelayReply`. `pane ls` só lista o
+    /// host; `capture` de um pane daqui sai 3 com o texto de um que não
+    /// existe; `split` abre um pane `Remote` do mesmo host ao lado de quem
+    /// chamou (o alvo é o atestado, a origem é o host); `run` é recusado.
+    #[test]
+    fn a_cli_remota_do_ssh_age_so_no_proprio_host() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        std::fs::create_dir(home.join(".tyba")).unwrap();
+        chmod(&home.join(".tyba"), 0o700);
+        let tools = tempfile::tempdir().unwrap();
+        let real = real_ptyd(tools.path());
+        let caller = Uuid::new_v4();
+        let app = Arc::new(RelayApp {
+            caller,
+            sibling: Uuid::new_v4(),
+            local: Uuid::new_v4(),
+            other: Uuid::new_v4(),
+            client: Mutex::new(None),
+            dispatched: Mutex::default(),
+            opened: Mutex::default(),
+            pairs: Mutex::default(),
+        });
+        let on_link: OnLink = {
+            let app = Arc::clone(&app);
+            Arc::new(move |client: &Arc<DaemonClient>| {
+                *app.client.lock() = Some(Arc::clone(client));
+                let backend: Arc<dyn crate::remote::relay::Backend> = app.clone();
+                client.set_relay_sink(crate::remote::relay::sink(
+                    backend,
+                    "h1".into(),
+                    Arc::downgrade(client),
+                ));
+            })
+        };
+        let (pool, opened, _, _, _daemon, _host, _hooks) = open_with(
+            &home,
+            None,
+            &Agent {
+                shell: Some("/bin/bash"),
+                real_ptyd: Some(real),
+                sink: None,
+                id: Some(caller),
+                on_link: Some(on_link),
+            },
+        );
+        assert_eq!(opened, caller);
+        let out = home.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let missing = "0000000d-0000-4000-8000-00000000ddd1";
+        let line = format!(
+            "cd '{out}'; command -v tyba > which; \
+             tyba pane ls --json > ls 2> ls.err; echo \"[ls:$?]\"; \
+             tyba capture {local} > cap 2> cap.err; echo \"[cap:$?]\"; \
+             tyba capture {missing} 2> miss.err; echo \"[miss:$?]\"; \
+             tyba run -- echo oi 2> run.err; echo \"[run:$?]\"; \
+             tyba split > split 2> split.err; echo \"[sp\"\"lit:$?]\"\n",
+            out = out.display(),
+            local = app.local,
+        );
+        pool.write(caller, line.as_bytes()).unwrap();
+        let screen = wait_screen(&pool, caller, "[split:");
+        let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
+
+        // O `tyba` do pane é o shim da pasta do agente, não outro.
+        assert!(
+            read("which")
+                .trim()
+                .ends_with(&format!("{}/tyba", HookSet::agent().dir_name())),
+            "{}",
+            read("which")
+        );
+        assert!(screen.contains("[ls:0]"), "{screen} / {}", read("ls.err"));
+        let ls = read("ls");
+        for visible in [app.caller, app.sibling] {
+            assert!(ls.contains(&visible.to_string()), "{ls}");
+        }
+        for hidden in [app.local, app.other] {
+            assert!(!ls.contains(&hidden.to_string()), "{ls}");
+        }
+        assert!(
+            !ls.contains("editor-daqui") && !ls.contains("outro-host"),
+            "{ls}"
+        );
+
+        assert!(screen.contains("[cap:3]"), "{screen}");
+        assert!(screen.contains("[miss:3]"), "{screen}");
+        assert!(read("cap").is_empty());
+        assert_eq!(
+            read("cap.err").replace(&app.local.to_string(), "X"),
+            read("miss.err").replace(missing, "X"),
+        );
+        assert!(!read("cap.err").is_empty());
+
+        assert!(!screen.contains("[run:0]"), "{screen}");
+        assert!(read("run.err").contains("not available from a remote session"));
+
+        assert!(
+            screen.contains("[split:0]"),
+            "{screen} / {}",
+            read("split.err")
+        );
+        let dispatched = app.dispatched.lock().clone();
+        assert_eq!(
+            dispatched.len(),
+            1,
+            "só o split chega ao app: {dispatched:?}"
+        );
+        let (split, origin) = &dispatched[0];
+        assert_eq!(split.op, "split");
+        assert_eq!(split.target.as_deref(), Some(caller.to_string().as_str()));
+        assert_eq!(origin, "Relay { host_id: \"h1\" }");
+        let opened = app.opened.lock().clone();
+        assert_eq!(opened.len(), 1);
+        assert!(matches!(
+            &opened[0].1,
+            crate::session::SessionKind::Remote { host_id } if host_id == "h1"
+        ));
+        assert_eq!(read("split").trim(), opened[0].0.to_string());
+        pool.kill(caller).unwrap();
     }
 
     /// Gate do 3b-3: o `core.hooksPath` aponta para onde não há `pre-push`

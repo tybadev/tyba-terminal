@@ -124,9 +124,11 @@ export const folderFilterLabels = (paths: readonly string[]): Map<string, string
 };
 
 /**
- * A busca por texto da lateral: nome ou repositório contém o texto (sem
- * maiúscula). Grupo que fica sem linha some. Só a lista aberta usa: o trilho
- * lista todas.
+ * A busca por texto da lateral: nome, repositório ou a pasta viva contém o
+ * texto (sem maiúscula). A pasta viva (`liveDir`) é a que o card mostra: a
+ * sessão aberta em `~` que fez `cd` para o projeto aparece com o nome do
+ * projeto, e o nome/repositório de quando abriu não o contêm. Grupo que fica
+ * sem linha some. Só a lista aberta usa: o trilho lista todas.
  */
 export const searchSidebarGroups = <
   W extends { name: string; repo_root?: string | null },
@@ -134,13 +136,16 @@ export const searchSidebarGroups = <
 >(
   groups: readonly G[],
   query: string,
+  liveDir?: (w: G["list"][number]) => string | null,
 ): G[] => {
   const q = query.trim().toLowerCase();
   if (!q) return [...groups];
   return groups
     .map((g) => ({
       ...g,
-      list: g.list.filter((w) => `${w.name} ${w.repo_root ?? ""}`.toLowerCase().includes(q)),
+      list: g.list.filter((w) =>
+        `${w.name} ${w.repo_root ?? ""} ${liveDir?.(w) ?? ""}`.toLowerCase().includes(q),
+      ),
     }))
     .filter((g) => g.list.length > 0);
 };

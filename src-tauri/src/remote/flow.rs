@@ -946,6 +946,13 @@ pub fn connect_link(
     // qualquer `attach` pelo link.
     link.client()
         .set_agent_sink(super::agent_events::sink(app.clone(), host_id.to_string()));
+    // A CLI remota dos PTYs deste host (fatia 5): também antes de qualquer
+    // `attach`, que vai com `relay: true` a partir daqui.
+    link.client().set_relay_sink(super::relay::sink(
+        crate::relay_backend(app),
+        host_id.to_string(),
+        Arc::downgrade(link.client()),
+    ));
     Ok(link)
 }
 

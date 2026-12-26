@@ -158,16 +158,21 @@ struct HandlerCtx {
     orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
 }
 
-fn main_window_focused(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .and_then(|w| w.is_focused().ok())
-        .unwrap_or(false)
+/// A janela de layout em foco, se alguma. Item 21 (janela separada): toda
+/// janela conta, não só a `main` — o aviso de uma sessão vista na Janela 2
+/// em foco também se cala.
+fn focused_layout_window(app: &AppHandle) -> Option<String> {
+    app.webview_windows()
+        .into_iter()
+        .find(|(label, w)| crate::is_layout_window(label) && w.is_focused().unwrap_or(false))
+        .map(|(label, _)| label)
 }
 
-/// A sessão que o dono está olhando agora: o painel em foco do workspace ativo.
-fn viewed_session(app: &AppHandle) -> Option<SessionId> {
+/// A sessão que o dono está olhando agora na janela `window`: o painel em
+/// foco da sessão que ela mostra.
+fn viewed_session(app: &AppHandle, window: &str) -> Option<SessionId> {
     app.try_state::<crate::AppState>()
-        .and_then(|state| state.layout.active_session())
+        .and_then(|state| state.layout.focused_session_in(window))
 }
 
 /// O aviso só se cala quando o dono já está vendo a sessão. Com o TYBA em
@@ -405,8 +410,13 @@ pub(crate) fn notify_native_shown(
     headline: Option<&str>,
     body: &str,
 ) -> bool {
-    let focused = main_window_focused(app);
-    let viewed = viewed_session(app);
+    let window = focused_layout_window(app);
+    let focused = window.is_some();
+    let viewed = window.as_deref().and_then(|w| viewed_session(app, w));
+    // Fechado e guardado para o "Desfazer": parado, não precisa de ninguém.
+    if crate::parked::holds(id) {
+        return false;
+    }
     if notify_suppressed(focused, viewed, id) {
         eprintln!("[tyba] aviso {kind:?} de {id} calado: a sessão está na tela");
         return false;
@@ -795,11 +805,12 @@ fn on_pre_tool_use(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
         description,
     } = &normalized.action
     {
-        ctx.subagents.on_spawn_requested(
+        ctx.subagents.on_spawn_requested_by(
             &ctx.app,
             ctx.session_id,
             agent_type.clone(),
             description.clone(),
+            event.agent_id.clone(),
         );
         Some((agent_type.clone(), description.clone()))
     } else {
@@ -1167,11 +1178,12 @@ fn on_observed_tool_use(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
         description,
     } = &normalized.action
     {
-        ctx.subagents.on_spawn_requested(
+        ctx.subagents.on_spawn_requested_by(
             &ctx.app,
             ctx.session_id,
             agent_type.clone(),
             description.clone(),
+            event.agent_id.clone(),
         );
     }
     if let Some(agent_id) = event.agent_id.as_deref() {
@@ -2341,6 +2353,9 @@ fn hosted_plan_from(
 /// `runner`: `Codex` só chega aqui com `orbit_tools` (o `codex` digitado no
 /// nó Terminal, [`build_hosted_codex_command`]); o resto é o `claude`.
 ///
+/// `claude_config_dir`: o `CLAUDE_CONFIG_DIR` do env do `_jail` (o do shell
+/// do pane, perfil incluso) — só para achar o tema que a pessoa escolheu.
+///
 /// Devolve o caminho do plano escrito (0600 via [`crate::session::write_private_bytes`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn prepare_hosted_agent(
@@ -2350,6 +2365,7 @@ pub fn prepare_hosted_agent(
     args: &[String],
     runner: AgentRunnerKind,
     orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
+    claude_config_dir: Option<&str>,
 ) -> Result<PathBuf, String> {
     let runtime = runtime_dir(id)?;
     let socket_path = runtime.join(HOOK_SOCKET_FILE);
@@ -2379,9 +2395,14 @@ pub fn prepare_hosted_agent(
         _ => {
             let claude = build_runner(&AgentRunnerKind::ClaudeCode)?;
             let hook_cmd = observer_hook_command(&exe);
-            let settings = observer_session_settings(
-                &hook_cmd,
-                session_statusline(&exe, &user_env, &[&cwd, &main_repo_root(&cwd)]),
+            let settings = with_tyba_theme(
+                &ctx.app,
+                observer_session_settings(
+                    &hook_cmd,
+                    session_statusline(&exe, &user_env, &[&cwd, &main_repo_root(&cwd)]),
+                ),
+                claude_config_dir,
+                agent_home(&user_env),
             );
             let settings_body = serde_json::to_string_pretty(&settings)
                 .map_err(|e| format!("settings de hooks: {e}"))?;
@@ -2981,9 +3002,14 @@ pub fn spawn_free_agent(
         }
     }
     if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
-        let settings = observer_session_settings(
-            &hook_cmd,
-            session_statusline(&exe, &env, &[&spec.cwd, &main_repo_root(&spec.cwd)]),
+        let settings = with_tyba_theme(
+            &ctx.app,
+            observer_session_settings(
+                &hook_cmd,
+                session_statusline(&exe, &env, &[&spec.cwd, &main_repo_root(&spec.cwd)]),
+            ),
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            agent_home(&env),
         );
         let settings_body = serde_json::to_string_pretty(&settings)
             .map_err(|e| format!("settings de hooks: {e}"))?;
@@ -3282,6 +3308,26 @@ fn session_statusline(
     crate::agent::statusline::statusline_settings(exe, user.as_ref())
 }
 
+/// O `--settings` do claude com o tema efetivo do TYBA, quando a pessoa não
+/// escolheu um no Claude Code ([`crate::agent::hooks_settings::claude_theme`]).
+/// Os hooks ficam exatamente os mesmos: o tema é só uma chave a mais.
+fn with_tyba_theme(
+    app: &AppHandle,
+    settings: serde_json::Value,
+    config_dir: Option<&str>,
+    home: Option<PathBuf>,
+) -> serde_json::Value {
+    let Some(home) = home.or_else(crate::ssh::home_dir) else {
+        return settings;
+    };
+    // Relativo ou vazio: o claude não usaria contra o cwd do core; vale `~`
+    // (o mesmo filtro de `credentials::claude_config_dir`).
+    let config_dir = config_dir.map(Path::new).filter(|p| p.is_absolute());
+    let light = crate::theme::tyba_is_light(app);
+    let theme = crate::agent::hooks_settings::claude_theme(config_dir, &home, light);
+    crate::agent::hooks_settings::with_claude_theme(settings, theme)
+}
+
 fn agent_home(env: &HashMap<String, String>) -> Option<PathBuf> {
     env.get("HOME")
         .map(PathBuf::from)
@@ -3520,19 +3566,6 @@ fn spawn_prepared(
     } else {
         hook_command(&exe)
     };
-    if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
-        let status_line =
-            session_statusline(&exe, &std::env::vars().collect(), &[&worktree.path, &root]);
-        let settings = if free {
-            observer_session_settings(&hook_cmd, status_line)
-        } else {
-            claude_session_settings(&hook_cmd, status_line)
-        };
-        let settings_body = serde_json::to_string_pretty(&settings)
-            .map_err(|e| format!("settings de hooks: {e}"))?;
-        crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
-            .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
-    }
     let hook_setup = HookSetup {
         settings_path: runtime.join(HOOK_SETTINGS_FILE),
         hook_command: hook_cmd,
@@ -3581,6 +3614,27 @@ fn spawn_prepared(
         apply_git_overrides(&mut env);
         env
     };
+    // O `--settings` vem depois do env: o tema do TYBA olha o
+    // `CLAUDE_CONFIG_DIR` que o claude vai receber (o do perfil, se houver).
+    if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
+        let status_line =
+            session_statusline(&exe, &std::env::vars().collect(), &[&worktree.path, &root]);
+        let settings = if free {
+            observer_session_settings(&hook_setup.hook_command, status_line)
+        } else {
+            claude_session_settings(&hook_setup.hook_command, status_line)
+        };
+        let settings = with_tyba_theme(
+            &ctx.app,
+            settings,
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            agent_home(&env),
+        );
+        let settings_body = serde_json::to_string_pretty(&settings)
+            .map_err(|e| format!("settings de hooks: {e}"))?;
+        crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
+            .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
+    }
     if matches!(runner.kind(), AgentRunnerKind::Opencode) {
         crate::agent::opencode_hooks::prepare(&mut env, &exe)?;
     }

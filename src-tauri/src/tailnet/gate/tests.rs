@@ -67,6 +67,11 @@ struct FakeDaemon {
 
 const GRID: Uuid = Uuid::from_u128(0x11);
 const ORBIT: Uuid = Uuid::from_u128(0x22);
+// Os `rid` que o daemon falso manda a quem se liga com `relay`
+// (sintéticos, no formato do daemon: 128 bits em hex).
+const RID_ORBIT: &str = "000000000000000000000000000000f0";
+const RID_1: &str = "000000000000000000000000000000a1";
+const RID_2: &str = "000000000000000000000000000000a2";
 
 fn listed() -> Vec<PtyInfo> {
     let info = |id, sweep| PtyInfo {
@@ -186,7 +191,41 @@ fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>, alive: &Mutex<Vec<Uui
                 line_echo: Some(true),
             },
             Request::Write { seq, .. } => Reply::Ok { seq },
-            Request::Attach { seq, id } => Reply::Attached {
+            // Ligado com `relay`: depois do `Attached`, três pedidos da CLI
+            // remota — um de uma sessão que o par não pode tocar e dois
+            // desta.
+            Request::Attach {
+                seq,
+                id,
+                relay: true,
+            } => {
+                let attached = Reply::Attached {
+                    seq,
+                    id,
+                    exited: None,
+                    seen: 0,
+                    lost: 0,
+                    start: None,
+                };
+                let ask = |id, rid: &str| Reply::RelayAsk {
+                    id,
+                    rid: rid.into(),
+                    argv: vec!["pane".into(), "ls".into()],
+                };
+                let frames = [
+                    attached,
+                    ask(ORBIT, RID_ORBIT),
+                    ask(id, RID_1),
+                    ask(id, RID_2),
+                ];
+                for frame in frames {
+                    if write_frame(&mut out, &Frame::new(frame)).is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
+            Request::Attach { seq, id, .. } => Reply::Attached {
                 seq,
                 id,
                 exited: None,
@@ -194,6 +233,7 @@ fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>, alive: &Mutex<Vec<Uui
                 lost: 0,
                 start: None,
             },
+            Request::RelayReply { seq, .. } => Reply::Ok { seq },
             Request::Detach { seq, .. } => Reply::Ok { seq },
             Request::RegistryGet { seq } => {
                 let body = serde_json::to_vec(&fake_registry()).unwrap();
@@ -286,8 +326,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
 /// um `tyba-ptyd` falso que só ecoa o que recebe e um socket qualquer.
 fn fake_agent(base: &Path) -> LocalAgent {
     let bin = base.join("tyba-ptyd");
-    std::fs::write(&bin, "#!/bin/sh\necho \"PTYD $*\"\n").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_exec::write_exec(&bin, 0o700, "#!/bin/sh\necho \"PTYD $*\"\n");
     LocalAgent {
         bin,
         wrapper_dir: ensure_agent_dir(base).unwrap(),
@@ -365,6 +404,7 @@ fn spawn(
         meta: None,
         sweep: Sweep::Never,
         label: Some("aba".into()),
+        relay: false,
     }
 }
 
@@ -374,11 +414,21 @@ fn dial_as(
     key: &DeviceKey,
     peer: PeerInfo,
 ) -> Result<(Option<Peer>, JoinHandle<End>), Refused> {
+    dial_from(r, key, peer, PEER_NODE)
+}
+
+/// [`dial_as`] a partir do nó `node` (um segundo aparelho pareado).
+fn dial_from(
+    r: &Rig,
+    key: &DeviceKey,
+    peer: PeerInfo,
+    node: &str,
+) -> Result<(Option<Peer>, JoinHandle<End>), Refused> {
     let (mut ours, theirs) = UnixStream::pair().unwrap();
     let handle = r.gate.incoming(peer, OwnedFd::from(theirs))?;
     ours.set_read_timeout(Some(WAIT)).unwrap();
     let b = Binding {
-        initiator: PEER_NODE,
+        initiator: node,
         responder: SELF_NODE,
     };
     let Ok(t) = noise::connect(key, &r.server, &b, &mut ours) else {
@@ -444,6 +494,7 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
             meta: Some(Opaque("token".into())),
             sweep: Sweep::Never,
             label: None,
+            relay: false,
         },
         Request::Spawn {
             seq: 5,
@@ -456,6 +507,7 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
             meta: None,
             sweep: Sweep::OnKillAndExit,
             label: None,
+            relay: false,
         },
     ];
     for (i, req) in cases.into_iter().enumerate() {
@@ -489,6 +541,7 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
         sweep,
         label,
         id: got,
+        relay,
         ..
     }) = seen.iter().find(|r| matches!(r, Request::Spawn { .. }))
     else {
@@ -501,6 +554,7 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
     assert_eq!(meta, &None);
     assert_eq!(*sweep, Sweep::Never);
     assert_eq!(label.as_deref(), Some("aba"));
+    assert!(*relay, "a sessão do portão nasce ligada à CLI remota");
     let home = r.home.path().to_str().unwrap();
     assert_eq!(cwd.as_deref(), Some(home));
     let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
@@ -604,7 +658,11 @@ fn push_to_main_is_refused_in_a_session_opened_through_the_tailnet() {
     let id = Uuid::new_v4();
     assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
     let seq = p.seq();
-    p.send(Request::Attach { seq, id });
+    p.send(Request::Attach {
+        seq,
+        id,
+        relay: false,
+    });
     let mut screen = Vec::new();
     match p.recv_frame() {
         Some(Frame {
@@ -707,6 +765,41 @@ fn unpaired_or_revoked_peer_is_refused_without_side_effects() {
     );
 }
 
+/// Mão única: o aparelho que este pediu (este acessa, `Outgoing`) não
+/// entra pelo portão daqui; o que este deixou (`Incoming`) entra.
+#[test]
+fn an_outgoing_only_pairing_is_refused_at_the_gate() {
+    use super::super::pairing::Access;
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let verified = check_peer(&me(), &whois(PEER_NODE, OWNER)).unwrap();
+    let k = r.peer_key.public();
+    r.pairings.revoke(&k).unwrap();
+    r.pairings
+        .pair_labeled(&k, &verified, None, Access::Outgoing)
+        .unwrap();
+    let before = file_bytes(&r);
+    let (p, h) = dial_as(&r, &r.peer_key, whois(PEER_NODE, OWNER)).unwrap();
+    assert!(p.is_none(), "o handshake não fecha");
+    assert_eq!(join(h), End::Handshake(noise::Error::Unauthorized));
+    assert_eq!(
+        d.dials.load(Ordering::SeqCst),
+        0,
+        "o daemon nunca foi aberto"
+    );
+    assert_eq!(r.pairings.live_count(&k), 0);
+    assert_eq!(file_bytes(&r), before, "recusa não grava nada");
+
+    // Só quem deixou: entra.
+    r.pairings.revoke(&k).unwrap();
+    r.pairings
+        .pair_labeled(&k, &verified, None, Access::Incoming)
+        .unwrap();
+    let (mut p, _h) = dial(&r);
+    p.hello();
+    assert_eq!(r.pairings.live_count(&k), 1);
+}
+
 #[test]
 fn not_serving_until_running_and_a_new_node_requires_repairing() {
     let d = FakeDaemon::start();
@@ -793,7 +886,14 @@ fn list_hides_the_orbit_pids_and_meta_and_only_listed_ids_pass() {
     assert_eq!(p.recv(), Some(Reply::Ok { seq: 3 }));
     for (seq, req) in [
         (4, Request::Kill { seq: 4, id: ORBIT }),
-        (5, Request::Attach { seq: 5, id: ORBIT }),
+        (
+            5,
+            Request::Attach {
+                seq: 5,
+                id: ORBIT,
+                relay: false,
+            },
+        ),
         (6, Request::Query { seq: 6, id: ORBIT }),
     ] {
         p.send(req);
@@ -1600,7 +1700,11 @@ fn presence_follows_attach_detach_and_the_end_of_the_bridge() {
     assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
     assert!(r.gate.presence().is_empty());
 
-    p.send(Request::Attach { seq: 2, id: GRID });
+    p.send(Request::Attach {
+        seq: 2,
+        id: GRID,
+        relay: false,
+    });
     assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
     let here = r.gate.presence();
     assert_eq!(here.len(), 1);
@@ -1618,7 +1722,11 @@ fn presence_follows_attach_detach_and_the_end_of_the_bridge() {
     q.hello();
     q.send(Request::List { seq: 1 });
     assert!(matches!(q.recv(), Some(Reply::Ptys { .. })));
-    q.send(Request::Attach { seq: 2, id: GRID });
+    q.send(Request::Attach {
+        seq: 2,
+        id: GRID,
+        relay: false,
+    });
     assert!(matches!(q.recv(), Some(Reply::Attached { .. })));
     assert_eq!(r.gate.presence().len(), 1);
     assert_eq!(lock(&entered).len(), 1);
@@ -1647,7 +1755,11 @@ fn drop_device_disconnects_and_keeps_the_sessions() {
     p.hello();
     let id = Uuid::new_v4();
     assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
-    p.send(Request::Attach { seq: 9, id });
+    p.send(Request::Attach {
+        seq: 9,
+        id,
+        relay: false,
+    });
     assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
     assert_eq!(r.gate.presence().len(), 1);
     r.gate.drop_device(&r.peer_key.public());
@@ -1930,7 +2042,11 @@ fn an_attach_detach_loop_gives_one_enter_notice() {
     assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
     let cycle = |p: &mut Peer| {
         let seq = p.seq();
-        p.send(Request::Attach { seq, id: GRID });
+        p.send(Request::Attach {
+            seq,
+            id: GRID,
+            relay: false,
+        });
         assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
         let seq = p.seq();
         p.send(Request::Detach {
@@ -1989,7 +2105,7 @@ fn flooding_daemon() -> (
                             seq,
                             ptys: listed(),
                         },
-                        Request::Attach { seq, id } => {
+                        Request::Attach { seq, id, .. } => {
                             let attached = Reply::Attached {
                                 seq,
                                 id,
@@ -2042,14 +2158,21 @@ fn a_slow_peer_is_cut_instead_of_holding_the_daemon() {
     p.hello();
     p.send(Request::List { seq: 1 });
     assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
-    p.send(Request::Attach { seq: 2, id: GRID });
+    p.send(Request::Attach {
+        seq: 2,
+        id: GRID,
+        relay: false,
+    });
     // O par para de ler: a ponte cai sozinha, e a conexão com o daemon
     // fecha (o falso para de mandar e diz quanto foi).
     assert_eq!(join(h), End::Dropped);
     let bytes = sent
         .recv_timeout(WAIT)
         .expect("o daemon ficou preso no par");
-    assert!(bytes > 256 << 10, "{bytes}");
+    // `>=`: a fila conta o cabeçalho de cada quadro, então o 16.º bloco de
+    // 16 KiB já passa do teto, e o 17.º `write` do falso pode perder a
+    // corrida com o fechamento.
+    assert!(bytes >= 256 << 10, "{bytes}");
     assert!(r.gate.presence().is_empty());
     drop(p);
 }
@@ -2094,4 +2217,310 @@ fn the_peer_queue_counts_headers_and_caps_frames() {
         assert!(q.push(Frame::new(Reply::Ok { seq: 1 }), vec![]).is_ok());
     }
     assert!(q.push(Frame::new(Reply::Ok { seq: 1 }), vec![]).is_err());
+}
+
+// --- CLI remota (fatia 7) -----------------------------------------------------
+
+fn relay_reply(seq: u64, rid: &str) -> Request {
+    Request::RelayReply {
+        seq,
+        rid: rid.into(),
+        code: 0,
+        stderr: String::new(),
+    }
+}
+
+fn relay_replies(d: &FakeDaemon) -> Vec<String> {
+    d.seen()
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::RelayReply { rid, .. } => Some(rid),
+            _ => None,
+        })
+        .collect()
+}
+
+/// O `relay` de cada `Attach` da sessão `id` que chegou ao daemon, na ordem.
+fn attach_relays(d: &FakeDaemon, id: Uuid) -> Vec<bool> {
+    d.seen()
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::Attach { id: got, relay, .. } if got == id => Some(relay),
+            _ => None,
+        })
+        .collect()
+}
+
+fn refused_rid(reply: Option<Reply>, seq: u64) -> bool {
+    matches!(reply, Some(Reply::Error { seq: s, message })
+        if s == seq && message == filter::RELAY_UNKNOWN)
+}
+
+/// O par pede `Attach` da sessão `id` com `relay`.
+fn attach_relay(p: &mut Peer, id: Uuid) {
+    let seq = p.seq();
+    p.send(Request::Attach {
+        seq,
+        id,
+        relay: true,
+    });
+    assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
+}
+
+/// O par abre uma sessão pelo portão (é o dono dela) e se liga com `relay`.
+fn open_with_relay(p: &mut Peer) -> Uuid {
+    p.hello();
+    let id = Uuid::new_v4();
+    assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
+    attach_relay(p, id);
+    id
+}
+
+/// O `rid` do `RelayAsk` da sessão `session` que chegou ao par.
+fn ask_rid(reply: Option<Reply>, session: Uuid) -> String {
+    match reply {
+        Some(Reply::RelayAsk { id, rid, argv }) if id == session => {
+            assert_eq!(argv, ["pane", "ls"]);
+            rid
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Nada mais na fila do par: o próximo quadro já é a resposta deste `List`.
+fn nothing_queued(p: &mut Peer) {
+    let seq = p.seq();
+    p.send(Request::List { seq });
+    match p.recv() {
+        Some(Reply::Ptys { seq: got, .. }) => assert_eq!(got, seq),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Um segundo aparelho pareado, de outro nó, já com o `Hello` e a grade.
+fn second_device(r: &Rig) -> (Peer, JoinHandle<End>) {
+    const OTHER_NODE: &str = "nOTHER";
+    let key = DeviceKey::generate().unwrap();
+    let other = whois(OTHER_NODE, OWNER);
+    let verified = check_peer(&me(), &other).unwrap();
+    r.pairings.pair(&key.public(), &verified).unwrap();
+    let (p, h) = dial_from(r, &key, other, OTHER_NODE).unwrap();
+    let mut p = p.expect("handshake");
+    p.hello();
+    nothing_queued(&mut p);
+    (p, h)
+}
+
+/// A sessão que o portão abre nasce ligada à CLI remota: o spawn vai com
+/// `relay` (o par não decide isso), a pasta do agente tem o shim `tyba`, e
+/// o `Attach` de quem a abriu leva ao daemon o `relay` que ele pediu.
+#[test]
+fn a_session_opened_through_the_gate_is_linked_to_the_remote_cli() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    p.hello();
+    let id = Uuid::new_v4();
+    // O `spawn` do teste vai com `relay: false`: quem manda é o portão.
+    assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
+    let relay = d.seen().into_iter().find_map(|r| match r {
+        Request::Spawn { id: got, relay, .. } if got == id => Some(relay),
+        _ => None,
+    });
+    assert_eq!(relay, Some(true));
+    let env = spawned_env(&d, id);
+    assert!(
+        !env.iter().any(|(k, _)| k == "TYBA_RELAY_TOKEN"),
+        "o token é do daemon, nunca do env montado aqui"
+    );
+    assert!(fake_agent(r._base.path())
+        .wrapper_dir
+        .join("tyba")
+        .is_file());
+    attach_relay(&mut p, id);
+    // Os dois pedidos que o daemon falso manda a quem responde.
+    ask_rid(p.recv(), id);
+    ask_rid(p.recv(), id);
+    p.send(Request::Attach {
+        seq: 50,
+        id,
+        relay: false,
+    });
+    assert!(matches!(p.recv(), Some(Reply::Attached { .. })));
+    assert_eq!(attach_relays(&d, id), [true, false]);
+    drop(p);
+    assert_eq!(join(h), End::Dropped);
+}
+
+/// Revisão do #744 (segurança): o `Known` é do portão inteiro, então outro
+/// aparelho pareado enxerga a sessão que o primeiro abriu. Ele pode se
+/// ligar a ela, mas o `relay` dele não chega ao daemon: não vira o último
+/// assinante com relay e não recebe (nem responde) os pedidos do `tyba` de
+/// lá. Quem abriu continua recebendo. Sessão da grade (não nasceu pelo
+/// portão) não tem dono: ninguém se liga a ela com relay.
+#[test]
+fn only_the_device_that_opened_a_session_answers_its_remote_cli() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut a, ha) = dial(&r);
+    let id = open_with_relay(&mut a);
+    let first = [ask_rid(a.recv(), id), ask_rid(a.recv(), id)];
+    assert_eq!(first, [RID_1, RID_2]);
+    for (rid, seq) in first.iter().zip([20, 21]) {
+        a.send(relay_reply(seq, rid));
+        assert_eq!(a.recv(), Some(Reply::Ok { seq }));
+    }
+
+    // O segundo aparelho, na MESMA sessão, pedindo relay.
+    let (mut c, hc) = second_device(&r);
+    attach_relay(&mut c, id);
+    assert_eq!(
+        attach_relays(&d, id),
+        [true, false],
+        "o relay do segundo aparelho não chega ao daemon"
+    );
+    nothing_queued(&mut c);
+    assert_eq!(r.gate.relays.open(), 0, "nenhum rid saiu para ele");
+    // Ele também não responde por um rid da sessão.
+    c.send(relay_reply(30, RID_1));
+    assert!(refused_rid(c.recv(), 30));
+
+    // Quem abriu segue recebendo (o daemon falso manda a cada attach com
+    // relay que chega a ele).
+    attach_relay(&mut a, id);
+    assert_eq!(ask_rid(a.recv(), id), RID_1);
+    assert_eq!(ask_rid(a.recv(), id), RID_2);
+    assert_eq!(attach_relays(&d, id), [true, false, true]);
+
+    // Sessão da grade: nem quem abre sessões pelo portão se liga com relay.
+    nothing_queued(&mut a);
+    attach_relay(&mut a, GRID);
+    assert_eq!(attach_relays(&d, GRID), [false]);
+    nothing_queued(&mut a);
+    for (p, h) in [(a, ha), (c, hc)] {
+        p.sock.shutdown(Shutdown::Both).unwrap();
+        assert_eq!(join(h), End::Dropped);
+    }
+}
+
+/// O `RelayAsk` de uma sessão que o par pode tocar chega a ele; o de uma
+/// sessão de fora (do Orbit), nunca. Só a resposta com o `rid` repassado
+/// vai ao daemon, uma vez: `rid` desconhecido e `rid` repetido são
+/// recusados aqui. O fim da ponte esquece os que sobraram.
+#[test]
+fn a_relay_ask_reaches_the_peer_and_only_its_single_answer_reaches_the_daemon() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    let id = open_with_relay(&mut p);
+    // O do ORBIT não saiu: o primeiro que chega já é o da sessão dele.
+    assert_eq!(ask_rid(p.recv(), id), RID_1);
+    assert_eq!(ask_rid(p.recv(), id), RID_2);
+    assert_eq!(r.gate.relays.open(), 2);
+
+    // `rid` que o portão nunca repassou (o do ORBIT, e um inventado).
+    for (seq, rid) in [(30, RID_ORBIT), (31, "000000000000000000000000000000ee")] {
+        p.send(relay_reply(seq, rid));
+        assert!(refused_rid(p.recv(), seq), "{rid}");
+    }
+    assert!(relay_replies(&d).is_empty());
+
+    // A resposta de verdade, com o stdout no corpo.
+    p.send_body(relay_reply(32, RID_1), b"saida".to_vec());
+    assert_eq!(p.recv(), Some(Reply::Ok { seq: 32 }));
+    assert_eq!(relay_replies(&d), [RID_1]);
+
+    // Repetida: uso único.
+    p.send(relay_reply(33, RID_1));
+    assert!(refused_rid(p.recv(), 33));
+    assert_eq!(relay_replies(&d), [RID_1]);
+    // O `seq` recusado não ficou em voo.
+    p.send(Request::List { seq: 33 });
+    assert!(matches!(p.recv(), Some(Reply::Ptys { seq: 33, .. })));
+
+    assert_eq!(r.gate.relays.open(), 1, "o RID_2 segue em aberto");
+    p.sock.shutdown(Shutdown::Both).unwrap();
+    assert_eq!(join(h), End::Dropped);
+    assert_eq!(r.gate.relays.open(), 0, "a ponte acabou");
+}
+
+/// O `rid` só responde pela PONTE que recebeu o `RelayAsk`. Aqui a recusa
+/// é pela ponte nos dois casos: a de outro aparelho pareado e uma segunda
+/// ponte do mesmo aparelho. A recusa só por aparelho (mesma ponte, outra
+/// chave) não acontece numa ponte de verdade e fica no teste de unidade
+/// (`limit::a_rid_only_answers_for_the_device_and_bridge_it_went_to`).
+#[test]
+fn a_relay_answer_on_another_bridge_never_reaches_the_daemon() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut a, ha) = dial(&r);
+    let id = open_with_relay(&mut a);
+    assert_eq!(ask_rid(a.recv(), id), RID_1);
+    assert_eq!(ask_rid(a.recv(), id), RID_2);
+
+    let (mut b, hb) = second_device(&r);
+    b.send(relay_reply(40, RID_1));
+    assert!(refused_rid(b.recv(), 40), "ponte de outro aparelho");
+
+    let (mut a2, ha2) = dial(&r);
+    a2.hello();
+    a2.send(relay_reply(1, RID_1));
+    assert!(refused_rid(a2.recv(), 1), "outra ponte do mesmo aparelho");
+    assert!(relay_replies(&d).is_empty());
+
+    // A tentativa alheia não gastou o rid: quem recebeu ainda responde.
+    a.send(relay_reply(41, RID_1));
+    assert_eq!(a.recv(), Some(Reply::Ok { seq: 41 }));
+    assert_eq!(relay_replies(&d), [RID_1]);
+    for (p, h) in [(a, ha), (b, hb), (a2, ha2)] {
+        p.sock.shutdown(Shutdown::Both).unwrap();
+        assert_eq!(join(h), End::Dropped);
+    }
+}
+
+/// Limite por aparelho: com o teto de pedidos em aberto cheio, o `RelayAsk`
+/// seguinte não sai para o par (recusa sem fila), e o `rid` dele nunca
+/// responde.
+#[test]
+fn relay_asks_above_the_device_cap_are_not_forwarded() {
+    let d = FakeDaemon::start();
+    let limits = Limits {
+        max_relays_per_device: 1,
+        ..Limits::default()
+    };
+    let r = rig_with(d.dial(), limits);
+    let (mut p, h) = dial(&r);
+    let id = open_with_relay(&mut p);
+    assert_eq!(ask_rid(p.recv(), id), RID_1);
+    // O segundo não veio.
+    nothing_queued(&mut p);
+    assert_eq!(r.gate.relays.open(), 1);
+    p.send(relay_reply(40, RID_2));
+    assert!(refused_rid(p.recv(), 40), "nunca foi repassado");
+    p.send(relay_reply(41, RID_1));
+    assert_eq!(p.recv(), Some(Reply::Ok { seq: 41 }));
+    assert_eq!(relay_replies(&d), [RID_1]);
+    p.sock.shutdown(Shutdown::Both).unwrap();
+    assert_eq!(join(h), End::Dropped);
+}
+
+/// Revogar o aparelho derruba a ponte e o portão esquece os `rid` que ele
+/// tinha em aberto; uma ponte nova dele nem passa do handshake, então não
+/// há por onde responder.
+#[test]
+fn revoking_a_device_forgets_its_open_relay_asks_and_refuses_a_new_bridge() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    let id = open_with_relay(&mut p);
+    assert_eq!(ask_rid(p.recv(), id), RID_1);
+    assert_eq!(ask_rid(p.recv(), id), RID_2);
+    assert_eq!(r.gate.relays.open(), 2);
+    assert_eq!(r.gate.revoke(&r.peer_key.public()), Ok(true));
+    assert_eq!(join(h), End::Revoked);
+    assert_eq!(r.gate.relays.open(), 0);
+    let (again, h2) = dial_as(&r, &r.peer_key, whois(PEER_NODE, OWNER)).unwrap();
+    assert!(again.is_none(), "o handshake do revogado falha");
+    assert_eq!(join(h2), End::Handshake(noise::Error::Unauthorized));
+    assert!(relay_replies(&d).is_empty());
 }

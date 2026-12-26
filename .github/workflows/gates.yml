@@ -56,10 +56,11 @@ jobs:
       - id: diff
         env:
           EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.pull_request.base.sha }}
+          # Na merge queue a base é o commit sobre o qual a fila empilhou o PR.
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" != "pull_request" ]; then
+          if [ "$EVENT" != "pull_request" ] && [ "$EVENT" != "merge_group" ]; then
             printf '%s\n' rust=true lsp=true tailnet=true >> "$GITHUB_OUTPUT"; exit 0
           fi
           files=$(git diff --name-only "$BASE" HEAD)
@@ -108,11 +109,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS fora do PR: o gate roda no Mac local antes do push (decisão do
+        # macOS fora do PR e da merge queue: o gate roda no Mac local antes do push (decisão do
         # dono, 2026-12-08). No push da integração e no agendado os 3 SOs rodam.
         # No release, só quando ele publica macOS (input `macos`; dono,
         # 2026-12-15).
-        os: ${{ (github.event_name == 'pull_request' || !inputs.macos) && fromJSON('["ubuntu-latest","windows-latest"]') || fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') }}
+        os: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || !inputs.macos) && fromJSON('["ubuntu-latest","windows-latest"]') || fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable

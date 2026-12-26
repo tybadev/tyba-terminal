@@ -66,6 +66,22 @@ pub fn resolve(panes: &[Candidate<'_>], target: &str) -> Result<usize, TargetErr
     Err(TargetError::NotFound)
 }
 
+/// `text` casaria, no [`resolve`], com um id inteiro ou com o fim de um id
+/// de `ids` — o mesmo critério dos passos 1 e 4. Um rótulo assim tomaria o
+/// lugar de outro item no passo 2, antes da posição e do sufixo.
+pub fn shadows_id<'a>(ids: impl IntoIterator<Item = &'a str>, text: &str) -> bool {
+    let text = text.trim();
+    let lower = simple(text);
+    if lower.is_empty() {
+        return false;
+    }
+    let hex = lower.chars().all(|c| c.is_ascii_hexdigit());
+    ids.into_iter().any(|id| {
+        let id_simple = simple(id);
+        id.eq_ignore_ascii_case(text) || id_simple == lower || (hex && id_simple.ends_with(&lower))
+    })
+}
+
 fn simple(id: &str) -> String {
     id.chars()
         .filter(|c| *c != '-')

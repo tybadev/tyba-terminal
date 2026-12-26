@@ -50,6 +50,7 @@ notes_dir = ".tyba/notas"
 codex_app_server = false
 tailnet = false
 sessions_in_daemon = false
+remote_cli_full = false
 ```
 
 | Campo | O que faz |
@@ -68,6 +69,7 @@ sessions_in_daemon = false
 | `experimental.codex_app_server` | Experimental, desligado por padrão. Ver a seção própria, mais abaixo. |
 | `experimental.tailnet` | Experimental, desligado por padrão. Liga o Tailscale embutido para abrir sessões entre aparelhos seus; sem ele, nada do tailnet roda. Lido sem reiniciar. Ver [Seus aparelhos pelo Tailscale](/pt-br/tailnet/aparelhos). |
 | `experimental.sessions_in_daemon` | Experimental, desligado por padrão. A lista de sessões passa a morar no processo que segura os terminais, para a CLI responder com o app fechado e para o `-S` de outro aparelho. Lido só ao abrir o TYBA; macOS e Linux. Ver [Sessões que continuam](/pt-br/terminal/sessoes-que-continuam). |
+| `experimental.remote_cli_full` | Experimental, desligado por padrão. Deixa o `tyba` de uma sessão aberta num aparelho pareado pelo tailnet ler, focar e fechar panes **deste** computador e mandar uma linha a um agente parado daqui; vale para qualquer processo daquela sessão. Sem ele, a sessão remota só alcança os panes da própria máquina. Lido a cada comando, sem reiniciar. Ver "De dentro de uma sessão remota" em [CLI do TYBA](/pt-br/agente/cli). |
 
 ## Quando o arquivo está errado
 

@@ -4,7 +4,7 @@
 
 import { emit } from "@tauri-apps/api/event";
 
-import type { DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
+import type { CliInstallReport, DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
 import type { Graph, Run } from "../lib/orbit";
 import type { AccountProfileView, AccountStatus } from "../lib/accountProfile";
 import type { Template } from "../lib/orbitTemplate";
@@ -52,8 +52,14 @@ import {
   PR_DETAIL,
   PR_PAGE,
   RUN_LOG,
+  DOCK_ROUND,
+  DOCK_ROUND_BRIEF,
+  NEST_ROUND_BRIEF,
   SUBAGENTS,
+  SUBAGENT_FOCUS,
+  SUBAGENT_TRANSCRIPTS,
   TURN_PANEL_GUTTER,
+  MARKDOWN_SRC,
   TURN_PANEL_SRC,
   WORKFLOW_JOBS,
   WORKFLOW_RUNS,
@@ -188,6 +194,8 @@ const themeState = () => ({
 });
 
 // O quadro mostra o Docker no header (o dono liga o ícone nas Configurações).
+/** Pedidos de aprovação pendentes: a tela semeia. */
+export const APPROVALS: unknown[] = [];
 export const PREFS: Record<string, string> = { "pref.code.show_containers": "on" };
 
 /** Quadro Permissões do Mac 2.2, P1: o estado lido do sistema. O cenário da M4 troca
@@ -203,7 +211,15 @@ export const PERMISSIONS = {
     { id: "developer_tools", state: "unknown" },
   ],
   local_signature: true,
+  onepassword: true,
   stale_panes: [] as string[],
+};
+/** Quadro "Configurações › CLI · 2.2": S1 de partida; os cenários S2 e S3 trocam. */
+export const CLI_INSTALL: CliInstallReport = {
+  command: { kind: "not_installed" },
+  on_path: false,
+  path_hint: { shell: "zsh", line: 'export PATH="$HOME/.local/bin:$PATH"', rc_file: "~/.zshrc" },
+  skill: "not_installed",
 };
 const LSP_READY = { state: "ready", server: "typescript", diagnostics: 0, truncated: false };
 
@@ -424,6 +440,19 @@ const handlers: Record<string, Handler> = {
   // Quadro SettingsSpecimen: "Permitidos." e "Dois aprovados."
   notification_permission: () => "granted",
   permissions_status: () => structuredClone(PERMISSIONS),
+  cli_install_status: () => structuredClone(CLI_INSTALL),
+  cli_install_command: () => {
+    CLI_INSTALL.command = { kind: "installed" };
+    return null;
+  },
+  cli_uninstall_command: () => {
+    CLI_INSTALL.command = { kind: "not_installed" };
+    return null;
+  },
+  cli_install_skill: () => {
+    CLI_INSTALL.skill = "installed";
+    return null;
+  },
   permissions_open: () => null,
   permissions_request: () => "granted",
   list_approved_configs: () => [
@@ -473,7 +502,7 @@ const handlers: Record<string, Handler> = {
   },
   list_host_groups: () => HOST_GROUPS,
   list_recent_folders: () => [],
-  list_approvals: () => [],
+  list_approvals: () => APPROVALS,
   notifications_list: () => NOTIFICATIONS,
   // O pedido do codex aparece pelo status da sessão; o toast de "pedindo
   // algo" não está em nenhum quadro.
@@ -523,7 +552,29 @@ const handlers: Record<string, Handler> = {
     const branch = id === ID.claudeApi || id === ID.tyba ? BRANCH : "main";
     return { root: s.repo_root, branch, dirty: id !== ID.site };
   },
-  list_subagents: ({ sessionId }) => ({ focused: null, following: false, subagents: SUBAGENTS[String(sessionId)] ?? [] }),
+  subagent_transcript: ({ agentId }) => {
+    const entries = SUBAGENT_TRANSCRIPTS[String(agentId)] ?? [];
+    return { entries, cursor: entries.length, complete: true };
+  },
+  subagent_context: () => ({ model: "opus 5.5", cwd: "~/tyba-service", folder: "tyba-service", is_worktree: false, branch: "fix/discount-order", changed_files: null }),
+  focus_subagent: ({ sessionId, agentId }) => {
+    SUBAGENT_FOCUS[String(sessionId)] = String(agentId);
+    const snapshot = { focused: String(agentId), following: false, subagents: SUBAGENTS[String(sessionId)] ?? [] };
+    // Como o core: o foco novo chega pelo evento, não pela resposta.
+    void emit("subagents://changed", { session_id: String(sessionId), ...snapshot });
+    return snapshot;
+  },
+  subagent_round_brief: ({ sessionId }) =>
+    SUBAGENTS[String(sessionId)] === DOCK_ROUND
+      ? DOCK_ROUND_BRIEF
+      : SUBAGENTS[String(sessionId)]?.some((r) => r.agent_id === "sa-migr")
+        ? NEST_ROUND_BRIEF
+        : null,
+  list_subagents: ({ sessionId }) => ({
+    focused: SUBAGENT_FOCUS[String(sessionId)] ?? null,
+    following: false,
+    subagents: SUBAGENTS[String(sessionId)] ?? [],
+  }),
   handoff_targets: () => HANDOFF_TARGETS,
   session_handoff_preview: ({ note }) => {
     const body = [
@@ -564,7 +615,10 @@ const handlers: Record<string, Handler> = {
   files_unwatch_dir: () => null,
   files_decorations: () => DECORATIONS,
   files_gutter: ({ path }) => (String(path).endsWith("TurnPanel.tsx") ? TURN_PANEL_GUTTER : []),
-  files_edit_begin: ({ path }) => ({ text: String(path).endsWith(".tsx") ? TURN_PANEL_SRC : "", hash: "preview" }),
+  files_edit_begin: ({ path }) => ({
+    text: String(path).endsWith(".tsx") ? TURN_PANEL_SRC : String(path).endsWith(".md") ? MARKDOWN_SRC : "",
+    hash: "preview",
+  }),
   lsp_status: () => LSP_READY,
   lsp_open: () => LSP_READY,
   lsp_symbol_path: ({ line }) => (Number(line) >= 39 ? ["TurnPanel"] : []),
@@ -573,14 +627,10 @@ const handlers: Record<string, Handler> = {
   lsp_close_doc: () => null,
   lsp_did_change: () => null,
   lsp_change: () => null,
-  files_read: () => ({
-    kind: "text",
-    text: TURN_PANEL_SRC,
-    offset: 0,
-    next_offset: TURN_PANEL_SRC.length,
-    total: TURN_PANEL_SRC.length,
-    truncated: false,
-  }),
+  files_read: ({ path }) => {
+    const text = String(path).endsWith(".md") ? MARKDOWN_SRC : TURN_PANEL_SRC;
+    return { kind: "text", text, offset: 0, next_offset: text.length, total: text.length, truncated: false };
+  },
 
   // Docker
   docker_available: () => true,
@@ -806,6 +856,8 @@ export function setup(opts: {
   workspace?: string;
   tab?: string;
   drawer?: DrawerState;
+  /** `side_view` do workspace ativo (ex.: `agents:<sessão>`). */
+  side?: string;
   files?: Workspace["screens"]["files"];
   branch?: string;
   booting?: string[];
@@ -844,6 +896,7 @@ export function setup(opts: {
   if (opts.tab) activeWorkspace().active_tab = opts.tab;
   if (opts.files) activeWorkspace().screens.files = opts.files;
   if (opts.drawer) state.drawers = [opts.drawer];
+  if (opts.side) activeWorkspace().side_view = opts.side;
 }
 
 export function handle(cmd: string, args: Args = {}): unknown {

@@ -26,7 +26,7 @@ pub mod tree;
 
 use uuid::Uuid;
 
-pub use layout::{Layout, Session, SessionKind, Side, Tab, Tag};
+pub use layout::{Hole, Layout, Session, SessionKind, Side, Spot, Tab, Tag};
 pub use ops::{Change, Outcome};
 pub use registry::{Redact, Registry};
 pub use shared::{ReplaceGuard, SharedRegistry};
@@ -65,6 +65,8 @@ pub enum RegistryError {
     LastPaneOfSession(PaneId),
     #[error("proporção inválida: {0}")]
     InvalidRatio(f64),
+    #[error("a sessão é de outro grupo: {0}")]
+    OtherGroup(SessionId),
     #[error("o registro mudou (geração {current}, esperada {expected})")]
     Stale { expected: u64, current: u64 },
     #[error("árvore de panes com {0} níveis, o teto é {max}", max = tree::MAX_PANE_DEPTH)]

@@ -19,6 +19,8 @@ import { usageSummary } from "@/lib/agentUsage";
 import { decideApproval } from "@/lib/notifications";
 import { RobotIcon } from "./AgentsSidebar";
 import { withSubagentsReason } from "@/lib/sessionStatus";
+import { nestRows } from "@/lib/subagentList";
+import { RoundWaterfall } from "./RoundWaterfall";
 import {
   LIGHT_CLASS,
   buildAgentTree,
@@ -110,8 +112,22 @@ export function AgentsPanel({
   }, [ticking]);
 
   const rounds = useMemo(() => groupByRound(tree.rows), [tree.rows]);
-  // Só o que o usuário mexeu; o resto segue o padrão (a mais nova aberta).
+  // Rodadas antigas: uma linha só ("Rodadas anteriores"), fechada por padrão;
+  // dentro dela, cada rodada abre à parte.
   const [roundOpen, setRoundOpen] = useState<Record<number, boolean>>({});
+  const [olderOpen, setOlderOpen] = useState(false);
+  const older = rounds.slice(1);
+  const olderLive = older.flatMap(collapsedRows);
+  const rowOf = (row: AgentTreeRow, depth: number) => (
+    <SubagentRow
+      key={row.key}
+      row={row}
+      depth={depth}
+      approval={row.run.agent_id ? (inline.get(row.run.agent_id) ?? null) : null}
+      selected={row.run.agent_id != null && row.run.agent_id === selectedId}
+      onSelect={onSelect}
+    />
+  );
 
   const visual = withSubagentsReason(
     orchestratorVisual(session.status, session.attention, subagents),
@@ -173,49 +189,75 @@ export function AgentsPanel({
         })()}
       </div>
 
-      <div className="max-h-[45vh] min-h-0 overflow-y-auto overflow-x-hidden px-3 pb-2.5">
+      <div className="max-h-[52vh] min-h-0 overflow-y-auto overflow-x-hidden px-3 pb-2.5">
         {rounds.length === 0 ? (
           <p className="pt-2 text-[12px] leading-relaxed text-tyba-text-faint">
             {t("agentsEmpty")}
           </p>
         ) : (
-          <div className="flex flex-col gap-3">
-            {rounds.map((round) => {
-              const expanded = roundOpen[round.round] ?? round.latest;
-              const visible = expanded ? round.rows : collapsedRows(round);
-              return (
-                <section key={round.round} className="min-w-0">
-                  {rounds.length > 1 && (
-                    <RoundHeader
-                      round={round}
-                      now={now}
-                      expanded={expanded}
-                      onToggle={() =>
-                        setRoundOpen((prev) => ({
-                          ...prev,
-                          [round.round]: !expanded,
-                        }))
-                      }
-                    />
-                  )}
+          <div className="flex flex-col gap-2">
+            {/* A rodada atual como linha do tempo. */}
+            <RoundWaterfall
+              rows={rounds[0].rows}
+              now={now}
+              inline={inline}
+              selectedId={selectedId}
+              onSelect={onSelect}
+              renderApproval={(approval) => <InlineApproval approval={approval} />}
+            />
+            {older.length > 0 && (
+              <section className="min-w-0">
+                {/* Quem ainda roda numa rodada antiga nunca some atrás da dobra. */}
+                {!olderOpen && olderLive.length > 0 && (
                   <ul className="flex min-w-0 flex-col">
-                    {visible.map((row) => (
-                      <SubagentRow
-                        key={row.key}
-                        row={row}
-                        approval={
-                          row.run.agent_id
-                            ? (inline.get(row.run.agent_id) ?? null)
-                            : null
-                        }
-                        selected={row.run.agent_id != null && row.run.agent_id === selectedId}
-                        onSelect={onSelect}
-                      />
-                    ))}
+                    {olderLive.map((row) => rowOf(row, 0))}
                   </ul>
-                </section>
-              );
-            })}
+                )}
+                <button
+                  type="button"
+                  aria-expanded={olderOpen}
+                  onClick={() => setOlderOpen((open) => !open)}
+                  className="flex w-full min-w-0 items-center gap-1.5 py-1.5 text-left text-[11px] text-tyba-text-faint hover:text-tyba-text-muted"
+                >
+                  {olderOpen ? (
+                    <CaretDown size={9} className="shrink-0" />
+                  ) : (
+                    <CaretRight size={9} className="shrink-0" />
+                  )}
+                  <span>{t("agentsOlderRounds")}</span>
+                  <span className="flex-1" />
+                  <span className="tabular-nums">{older.length}</span>
+                </button>
+                {olderOpen && (
+                  <div className="flex flex-col gap-2">
+                    {older.map((round) => {
+                      const expanded = roundOpen[round.round] ?? false;
+                      return (
+                        <section key={round.round} className="min-w-0">
+                          <RoundHeader
+                            round={round}
+                            now={now}
+                            expanded={expanded}
+                            onToggle={() =>
+                              setRoundOpen((prev) => ({
+                                ...prev,
+                                [round.round]: !expanded,
+                              }))
+                            }
+                          />
+                          <ul className="flex min-w-0 flex-col">
+                            {(expanded
+                              ? nestRows(round.rows)
+                              : collapsedRows(round).map((row) => ({ row, depth: 0 as const }))
+                            ).map(({ row, depth }) => rowOf(row, depth))}
+                          </ul>
+                        </section>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
           </div>
         )}
       </div>
@@ -275,11 +317,14 @@ function RoundHeader({
 
 function SubagentRow({
   row,
+  depth,
   approval,
   selected,
   onSelect,
 }: {
   row: AgentTreeRow;
+  /** Recuo na família: 0 quem o agente abriu, 1 e 2 os filhos. */
+  depth: number;
   /** O pedido pendente mais antigo deste subagente, se houver. */
   approval: ApprovalRequest | null;
   selected: boolean;
@@ -293,6 +338,7 @@ function SubagentRow({
     <li
       // Quadro Agentes (g5-sub): linha solta; marcada = a placa do item ativo
       // da lateral; pedindo você = a mesma placa com o contorno amarelo.
+      style={depth > 0 ? { marginLeft: depth * 14 } : undefined}
       className={`min-w-0 rounded-[12px] pt-3 pb-0.5 ${
         awaiting
           ? "tyba-pill-on -mx-2 mt-1 px-2 pb-2 shadow-[var(--tyba-pill-on),inset_0_0_0_1.5px_var(--tyba-amber-fill)]!"

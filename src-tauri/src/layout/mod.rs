@@ -4,20 +4,37 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tyba_registry::{Layout, Registry, RegistryError};
+use tyba_registry::{Hole, Layout, Registry, RegistryError};
 use uuid::Uuid;
 
 use crate::session::store::Store;
 use crate::session::SessionId;
 
 pub mod arrange;
+mod owners;
 pub mod screens;
+#[cfg(test)]
+mod separate_tests;
 mod sqlite;
 mod target;
 mod view;
 mod windows;
 
+pub use owners::{ClosePlan, CloseResolution, WindowEntry, FIRST_WINDOW};
 pub use windows::{in_window, InWindow};
+
+/// Janela separada (item 21 da 2.2): cada janela mostra só as suas sessões,
+/// a ⌘⇧N nasce vazia, as janelas voltam com as suas e a ação de fora foca a
+/// janela dona. Ligada com a fatia 2 (a UI). Desligada, vale a decisão 5
+/// (todas as sessões em todas as janelas) e o core só conta o dono de cada
+/// sessão — os testes da decisão 5 a desligam à mão.
+pub const SEPARATE_WINDOWS: bool = true;
+
+/// O evento com a [`WindowsView`] de cada janela (`emit_to` a janela).
+pub const EVENT_WINDOWS_CHANGED: &str = "windows://changed";
+/// Fechar a janela com sessões pede a resposta do dono (Q5): vai à janela
+/// que fecha, com o [`ClosePlan`]. Só com [`SEPARATE_WINDOWS`].
+pub const EVENT_WINDOW_CLOSE_ASKED: &str = "windows://close-asked";
 
 pub use tyba_registry::SplitKind;
 
@@ -38,6 +55,9 @@ const KEY_FILE_SCREENS: &str = "layout.file_screens";
 const KEY_ZOOMED_PANES: &str = "layout.zoomed_panes";
 /// Marca de que o layout deste banco já foi para o registro do daemon (S2b).
 const KEY_IN_DAEMON_REGISTRY: &str = "layout.in_daemon_registry";
+/// JSON [`owners::Saved`]: as janelas e o dono de cada sessão (item 21).
+/// Posição e tamanho ficam com o `tauri-plugin-window-state`, pelo label.
+const KEY_WINDOWS: &str = "layout.windows";
 const MIN_RATIO: f64 = 0.1;
 const MAX_RATIO: f64 = 0.9;
 
@@ -79,6 +99,8 @@ pub enum LayoutError {
     Store(#[from] crate::session::store::StoreError),
     #[error("{0}")]
     Registry(String),
+    #[error(transparent)]
+    Window(owners::OwnersError),
 }
 
 /// As recusas do registro com o nome que o app (e a tela) já usam.
@@ -100,6 +122,7 @@ impl From<RegistryError> for LayoutError {
             // Só do `replace`/`update_at`/`apply` e do registro no arquivo;
             // pelo daemon (S2b) chegam como texto, em `Storage`.
             e @ (RegistryError::Stale { .. }
+            | RegistryError::OtherGroup(_)
             | RegistryError::TreeTooDeep(_)
             | RegistryError::FieldTooLong { .. }
             | RegistryError::DuplicateId(_)
@@ -480,10 +503,49 @@ pub struct Workspace {
     pub created_at: DateTime<Utc>,
 }
 
+/// Onde [`LayoutManager::place_unfocused`] põe a sessão: ao lado de um
+/// pane, ou numa aba nova (da sessão dada, ou da ativa).
+#[derive(Debug, Clone, Copy)]
+pub enum Placement {
+    Split(PaneId, SplitKind),
+    Tab(Option<WorkspaceId>),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LayoutState {
     pub workspaces: Vec<Workspace>,
     pub active_workspace: Option<WorkspaceId>,
+}
+
+/// Uma janela na lista ("Mover para janela", o diálogo de fechar).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowSummary {
+    pub id: String,
+    pub name: String,
+    /// Quantas sessões ela tem.
+    pub sessions: usize,
+}
+
+/// As janelas como a janela `id` as vê (item 21): o evento
+/// [`EVENT_WINDOWS_CHANGED`] e o `windows_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowsView {
+    /// O label desta janela.
+    pub id: String,
+    /// O nome desta janela; `None` se ela não está na conta (o splash).
+    pub name: Option<String>,
+    /// O nome vai no cabeçalho: só com 2+ janelas (Q2).
+    pub show_name: bool,
+    /// As sessões que a lateral desta janela lista, na ordem da lateral.
+    /// Com [`SEPARATE_WINDOWS`] desligada, todas.
+    pub sessions: Vec<WorkspaceId>,
+    /// Todas as janelas, na ordem em que abriram.
+    pub windows: Vec<WindowSummary>,
+    /// O label da janela dona de cada sessão (a seção Agentes, global,
+    /// mostra o nome).
+    pub owners: std::collections::BTreeMap<WorkspaceId, String>,
+    /// [`SEPARATE_WINDOWS`].
+    pub separate: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -679,6 +741,57 @@ fn settle_windows<R>(
         &session_ids(layout),
     );
     Ok(out)
+}
+
+/// A [`WindowsView`] da janela `label`.
+fn windows_view_of(windows: &windows::Windows, label: &str, ids: &[WorkspaceId]) -> WindowsView {
+    let list: Vec<WindowSummary> = windows
+        .owners
+        .windows()
+        .iter()
+        .map(|w| WindowSummary {
+            id: w.id.clone(),
+            name: w.name.clone(),
+            sessions: windows.owners.sessions_of(&w.id, ids).len(),
+        })
+        .collect();
+    let name = windows.owners.window(label).map(|w| w.name.clone());
+    let sessions = if windows.separate && name.is_some() {
+        windows.owners.sessions_of(label, ids)
+    } else {
+        ids.to_vec()
+    };
+    WindowsView {
+        id: label.to_string(),
+        show_name: list.len() > 1,
+        name,
+        sessions,
+        windows: list,
+        owners: windows
+            .owners
+            .owners()
+            .iter()
+            .map(|(s, w)| (*s, w.clone()))
+            .collect(),
+        separate: windows.separate,
+    }
+}
+
+/// Depois de o dono de uma sessão mudar (movida, janela fechada): a janela
+/// da vez só mostra sessão dela. Devolve se o layout mudou.
+fn confine_current(windows: &windows::Windows, layout: &mut Layout) -> bool {
+    if !windows.separate {
+        return false;
+    }
+    let Some(current) = windows.current() else {
+        return false;
+    };
+    let want = windows.active_of(current, layout.active_session);
+    if want == layout.active_session {
+        return false;
+    }
+    layout.active_session = want;
+    true
 }
 
 /// A releitura do registro nunca muda o foco desta janela (gate da
@@ -2131,9 +2244,14 @@ impl LayoutManager {
             },
             |layout, _, windows| {
                 windows.sync(&session_ids(layout));
-                match windows.focus(label, layout.active_session) {
-                    Some(id) => {
+                match windows.focus_to(label, layout.active_session) {
+                    Some(Some(id)) => {
                         layout.activate_session(id)?;
+                        Ok(true)
+                    }
+                    // A janela vazia (item 21): sem sessão ativa.
+                    Some(None) => {
+                        layout.active_session = None;
                         Ok(true)
                     }
                     None => Ok(false),
@@ -2150,6 +2268,24 @@ impl LayoutManager {
             |_| Some(tyba_registry::Change::ActivateSession { session: id }),
             |layout, _, windows| {
                 windows.sync(&session_ids(layout));
+                if layout.session(id).is_none() {
+                    return Err(RegistryError::SessionNotFound(id).into());
+                }
+                // Item 21: a sessão de outra janela (a busca do ⌘P, a seção
+                // Agentes) vai para a janela dona, que ganha foco; esta não
+                // muda.
+                if windows.route(Some(label), id) {
+                    return Ok(());
+                }
+                if windows.separate {
+                    if let Some(owner) = windows.owners.owner_of(id).map(str::to_string) {
+                        if owner != label && windows.current() == Some(owner.as_str()) {
+                            layout.activate_session(id)?;
+                            windows.request_focus(&owner);
+                            return Ok(());
+                        }
+                    }
+                }
                 let before = layout.active_session;
                 layout.activate_session(id)?;
                 windows.focus(label, before);
@@ -2160,9 +2296,281 @@ impl LayoutManager {
     }
 
     /// A janela `label` fechou (S3). Um foco dela que chegue depois é
-    /// ignorado.
+    /// ignorado. O dono das sessões dela não muda aqui: no `Destroyed` do
+    /// fim do app a janela volta com as suas (Q6). Quem fecha de propósito
+    /// passa antes por [`Self::close_window`].
     pub fn window_closed(&self, label: &str) {
         self.windows.lock().closed(label);
+    }
+
+    /// Janela separada ligada ([`SEPARATE_WINDOWS`]).
+    pub fn separate_windows(&self) -> bool {
+        self.windows.lock().separate
+    }
+
+    /// A janela `label` está na conta (item 21).
+    pub fn window_is_open(&self, label: &str) -> bool {
+        self.windows.lock().owners.is_open(label)
+    }
+
+    /// As janelas na conta, na ordem em que abriram.
+    pub fn open_windows(&self) -> Vec<String> {
+        self.windows
+            .lock()
+            .owners
+            .windows()
+            .iter()
+            .map(|w| w.id.clone())
+            .collect()
+    }
+
+    /// O boot (item 21): as janelas salvas e o dono de cada sessão, com as
+    /// sessões que o layout acabou de ler. Sem nada salvo (o upgrade), tudo
+    /// na Janela 1. Devolve os labels das janelas a reabrir além da `main`
+    /// — nenhum com a janela separada desligada, que junta tudo na `main`.
+    /// Chamar depois do `load_remapped_from`.
+    pub fn restore_windows(&self) -> Vec<String> {
+        let saved: Option<owners::Saved> = self
+            .store
+            .get_setting(KEY_WINDOWS)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok());
+        let reopen = {
+            let ids = self.read(session_ids);
+            let mut windows = self.windows.lock();
+            let saved = if windows.separate { saved } else { None };
+            windows.owners = owners::Owners::restore(saved, &ids);
+            windows
+                .owners
+                .windows()
+                .iter()
+                .map(|w| w.id.clone())
+                .filter(|id| id != FIRST_WINDOW)
+                .collect()
+        };
+        self.save_windows_if_changed();
+        reopen
+    }
+
+    /// A janela `label` abriu (a `main` no boot, a ⌘⇧N, a reaberta): entra
+    /// na conta com "Janela N".
+    pub fn window_opened(&self, label: &str) -> WindowEntry {
+        let entry = {
+            let mut windows = self.windows.lock();
+            // A `main` do macOS volta com o mesmo label depois de fechada:
+            // o foco dela deixa de ser ignorado.
+            windows.reopened(label);
+            let entry = windows.owners.open(label).clone();
+            let ids = self.read(session_ids);
+            windows.sync(&ids);
+            entry
+        };
+        self.save_windows_if_changed();
+        entry
+    }
+
+    /// Grava as janelas, se mudaram. Fora do lock das janelas; o nome vai
+    /// redigido (princípio 10), como o da sessão.
+    pub fn save_windows_if_changed(&self) {
+        let saved = {
+            let mut windows = self.windows.lock();
+            if !windows.owners.take_dirty() {
+                return;
+            }
+            windows.owners.saved()
+        };
+        let mut saved = saved;
+        for w in saved.windows.iter_mut() {
+            w.name = crate::session::redact::redact(&w.name).into_owned();
+        }
+        match serde_json::to_string(&saved) {
+            Ok(json) => {
+                if let Err(e) = self.store.set_setting(KEY_WINDOWS, &json) {
+                    eprintln!("[tyba] janelas não gravadas: {e}");
+                }
+            }
+            Err(e) => eprintln!("[tyba] janelas não gravadas: {e}"),
+        }
+    }
+
+    /// As janelas como a janela `label` as vê.
+    pub fn windows_view(&self, label: &str) -> WindowsView {
+        let ids = self.read(session_ids);
+        let mut windows = self.windows.lock();
+        windows.sync(&ids);
+        windows_view_of(&windows, label, &ids)
+    }
+
+    /// [`Self::windows_view`] de cada janela de `labels`, com um retrato só.
+    pub fn windows_views(
+        &self,
+        labels: impl IntoIterator<Item = String>,
+    ) -> Vec<(String, WindowsView)> {
+        let ids = self.read(session_ids);
+        let mut windows = self.windows.lock();
+        windows.sync(&ids);
+        labels
+            .into_iter()
+            .map(|label| {
+                let view = windows_view_of(&windows, &label, &ids);
+                (label, view)
+            })
+            .collect()
+    }
+
+    /// A janela dona da sessão `id`.
+    pub fn window_of(&self, id: WorkspaceId) -> Option<String> {
+        let ids = self.read(session_ids);
+        let mut windows = self.windows.lock();
+        windows.sync(&ids);
+        windows.owners.owner_of(id).map(str::to_string)
+    }
+
+    /// A janela dona do pane (sessão de PTY) `session`: a do workspace
+    /// onde ele está.
+    pub fn window_of_session(&self, session: SessionId) -> Option<String> {
+        self.window_of(self.workspace_of_session(session)?)
+    }
+
+    /// A janela que recebe o toast "Desfazer" do pane `session` que vai
+    /// fechar (item 21): a dona dele, com a janela separada ligada. Ler
+    /// antes de fechar — o último pane leva a sessão junto. `None` (flag
+    /// desligada, todas as janelas mostram todas as sessões): o toast vai a
+    /// todas, como antes.
+    pub fn undo_window_of_session(&self, session: SessionId) -> Option<String> {
+        if !self.separate_windows() {
+            return None;
+        }
+        self.window_of_session(session)
+    }
+
+    /// A janela da vez (S3): a última que ganhou foco ou agiu.
+    pub fn current_window(&self) -> Option<String> {
+        self.windows.lock().current().map(str::to_string)
+    }
+
+    /// A sessão que a janela `label` mostra agora.
+    pub fn active_workspace_in(&self, label: &str) -> Option<WorkspaceId> {
+        self.state_for_window(label).active_workspace
+    }
+
+    /// O pane em foco da sessão que a janela `label` mostra: o que o dono
+    /// vê nela (o aviso do sistema se cala para ele).
+    pub fn focused_session_in(&self, label: &str) -> Option<SessionId> {
+        let ws = self.active_workspace_in(label)?;
+        self.read(|layout| layout.session(ws).and_then(focused_session))
+    }
+
+    /// A janela que tem de ganhar foco (Q7), uma vez.
+    pub fn take_focus_request(&self) -> Option<String> {
+        self.windows.lock().take_focus_request()
+    }
+
+    /// Renomeia a janela (Q3). Nome em branco volta ao "Janela N".
+    pub fn rename_window(&self, label: &str, name: &str) -> Result<(), LayoutError> {
+        {
+            let mut windows = self.windows.lock();
+            if name.trim().is_empty() {
+                windows.owners.reset_name(label)
+            } else {
+                windows.owners.rename(label, name)
+            }
+            .map_err(LayoutError::Window)?;
+        }
+        self.save_windows_if_changed();
+        Ok(())
+    }
+
+    /// "Mover para janela" (Q4): a sessão `id` passa a ser da janela `to`,
+    /// sem tirar o foco de ninguém. A janela de onde saiu vai à vizinha
+    /// entre as suas; a de destino vazia passa a mostrá-la.
+    pub fn move_session_to_window(&self, id: WorkspaceId, to: &str) -> Result<(), LayoutError> {
+        self.mutate_in_windows(
+            |layout| {
+                layout
+                    .active_session
+                    .map(|session| tyba_registry::Change::ActivateSession { session })
+            },
+            |layout, _, windows| {
+                let ids = session_ids(layout);
+                windows.sync(&ids);
+                windows
+                    .owners
+                    .move_session(id, to)
+                    .map_err(LayoutError::Window)?;
+                windows.sync(&ids);
+                Ok(confine_current(windows, layout))
+            },
+            |changed| *changed,
+        )?;
+        self.save_windows_if_changed();
+        Ok(())
+    }
+
+    /// O que fechar a janela `label` pede (Q5). O destino sugerido (o
+    /// primeiro) é a última janela usada.
+    pub fn close_window_plan(&self, label: &str) -> Result<ClosePlan, LayoutError> {
+        let ids = self.read(session_ids);
+        let mut windows = self.windows.lock();
+        windows.sync(&ids);
+        let mut plan = windows
+            .owners
+            .close_plan(label, &ids)
+            .map_err(LayoutError::Window)?;
+        windows.by_recent(&mut plan.targets, |t| t.id.as_str());
+        Ok(plan)
+    }
+
+    /// A janela `label` fecha de propósito: sai da conta, e as sessões que
+    /// ainda tem vão para `to` ou, sem ele, para a primeira janela que
+    /// sobrou. "Encerrar" fecha as sessões antes (quem chama, pelo caminho
+    /// de fechar sessão de sempre). A última janela não passa por aqui:
+    /// ela volta com as suas (Q6).
+    pub fn close_window(&self, label: &str, to: Option<&str>) -> Result<(), LayoutError> {
+        self.mutate_in_windows(
+            |layout| {
+                layout
+                    .active_session
+                    .map(|session| tyba_registry::Change::ActivateSession { session })
+            },
+            |layout, _, windows| {
+                let ids = session_ids(layout);
+                windows.sync(&ids);
+                windows
+                    .owners
+                    .close(label, to)
+                    .map_err(LayoutError::Window)?;
+                windows.closed(label);
+                windows.sync(&ids);
+                Ok(confine_current(windows, layout))
+            },
+            |changed| *changed,
+        )?;
+        self.save_windows_if_changed();
+        Ok(())
+    }
+
+    /// O aviso do sistema clicado trouxe a janela `label` para a frente
+    /// (item 21, Q7): se a sessão do aviso é de outra janela, aquela ganha
+    /// foco. Devolve se pediu foco.
+    pub fn reveal_owner_of(&self, label: &str, session: SessionId) -> bool {
+        let Some(ws) = self.workspace_of_session(session) else {
+            return false;
+        };
+        let ids = self.read(session_ids);
+        let mut windows = self.windows.lock();
+        if !windows.separate {
+            return false;
+        }
+        windows.sync(&ids);
+        match windows.owners.owner_of(ws).map(str::to_string) {
+            Some(owner) if owner != label => {
+                windows.request_focus(&owner);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// O layout como cada janela de `labels` o vê: o de todas, com a sessão
@@ -2224,6 +2632,33 @@ impl LayoutManager {
         )
     }
 
+    /// O título de uma aba (`tyba rename -t`): vence o rótulo que a barra
+    /// deduz da pasta ou do pane. Vazio limpa o título: a aba volta ao rótulo
+    /// automático (pasta, container, conta).
+    pub fn rename_tab(&self, tab: TabId, title: &str) -> Result<(), LayoutError> {
+        let title = title.trim();
+        if title.len() > tyba_registry::layout::MAX_LABEL_BYTES {
+            return Err(LayoutError::NameTooLong(
+                tyba_registry::layout::MAX_LABEL_BYTES,
+            ));
+        }
+        self.mutate(|layout, _| {
+            let found = layout
+                .sessions
+                .iter_mut()
+                .flat_map(|s| s.tabs.iter_mut())
+                .find(|t| t.id == tab)
+                .ok_or(LayoutError::TabNotFound(tab))?;
+            found.title = (!title.is_empty()).then(|| title.to_string());
+            Ok(())
+        })
+    }
+
+    /// O pane com o foco na tela (sessão ativa → aba ativa → pane ativo).
+    pub fn focused_pane(&self) -> Option<PaneId> {
+        self.read(|layout| layout.focused_pane())
+    }
+
     pub fn set_workspace_color(
         &self,
         id: WorkspaceId,
@@ -2266,6 +2701,48 @@ impl LayoutManager {
         })
     }
 
+    /// Põe a sessão `session` no layout sem mudar o que o dono olha: a sessão
+    /// ativa, a aba ativa (e o histórico) de cada sessão e o pane em foco de
+    /// cada aba ficam como estavam, numa mutação só. É o pane que a CLI
+    /// remota abre (revisão do ede81d94, B1): vale também com o foco numa
+    /// aba de tela (diff, git, CI), que não tem pane para voltar.
+    pub fn place_unfocused(&self, session: SessionId, place: Placement) -> Result<(), LayoutError> {
+        self.mutate(|layout, _| {
+            let active = layout.active_session;
+            let views: Vec<_> = layout
+                .sessions
+                .iter()
+                .map(|s| {
+                    let panes: Vec<_> = s.tabs.iter().map(|t| (t.id, t.active_pane)).collect();
+                    (s.id, s.active_tab, s.history.clone(), panes)
+                })
+                .collect();
+            match place {
+                Placement::Split(pane, kind) => {
+                    layout.split_pane(pane, kind, session)?;
+                }
+                Placement::Tab(workspace) => {
+                    layout.create_tab(session, workspace)?;
+                }
+            }
+            layout.active_session = active;
+            for (id, active_tab, history, panes) in views {
+                let Some(s) = layout.sessions.iter_mut().find(|s| s.id == id) else {
+                    continue;
+                };
+                s.active_tab = active_tab;
+                s.history = history;
+                for (tab, pane) in panes {
+                    if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.active_pane = pane;
+                    }
+                }
+            }
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
+    }
+
     pub fn close_tab(&self, tab: TabId) -> Result<Vec<SessionId>, LayoutError> {
         self.mutate_as(
             |_| Some(tyba_registry::Change::CloseTab { tab }),
@@ -2292,6 +2769,26 @@ impl LayoutManager {
         self.mutate_as(
             |_| Some(tyba_registry::Change::MoveTab { tab, to }),
             |layout, _| Ok(layout.move_tab(tab, to)?),
+        )
+    }
+
+    /// A ordem da lista lateral: `id` vai para antes de `anchor` (depois,
+    /// com `after`), só no mesmo grupo.
+    pub fn move_workspace(
+        &self,
+        id: WorkspaceId,
+        anchor: WorkspaceId,
+        after: bool,
+    ) -> Result<(), LayoutError> {
+        self.mutate_as(
+            |_| {
+                Some(tyba_registry::Change::MoveSession {
+                    session: id,
+                    anchor,
+                    after,
+                })
+            },
+            |layout, _| Ok(layout.move_session(id, anchor, after)?),
         )
     }
 
@@ -2356,6 +2853,39 @@ impl LayoutManager {
                 Ok(bound)
             },
         )
+    }
+
+    /// [`Self::close_pane`] que guarda o lugar para o "Desfazer".
+    pub fn park_pane(&self, pane: PaneId) -> Result<(Vec<SessionId>, Hole), LayoutError> {
+        self.mutate_as(
+            |_| Some(tyba_registry::Change::ClosePane { pane }),
+            |layout, _| {
+                let out = layout.take_pane(pane)?;
+                drop_stale_diff_views(layout);
+                Ok(out)
+            },
+        )
+    }
+
+    /// [`Self::close_tab`] que guarda o lugar para o "Desfazer".
+    pub fn park_tab(&self, tab: TabId) -> Result<(Vec<SessionId>, Hole), LayoutError> {
+        self.mutate_as(
+            |_| Some(tyba_registry::Change::CloseTab { tab }),
+            |layout, _| {
+                let out = layout.take_tab(tab)?;
+                drop_stale_diff_views(layout);
+                Ok(out)
+            },
+        )
+    }
+
+    /// O "Desfazer": recoloca o pane ou a aba ([`Layout::put_back`]).
+    pub fn put_back(&self, hole: Hole) -> Result<(), LayoutError> {
+        self.mutate(|layout, _| {
+            layout.put_back(hole)?;
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
     }
 
     pub fn focus_pane(&self, pane: PaneId) -> Result<(), LayoutError> {
@@ -3196,6 +3726,8 @@ mod tests {
     #[test]
     fn closing_the_active_session_of_another_window_moves_it_to_the_neighbor() {
         let mgr = manager();
+        // Decisão 5 (janela separada desligada).
+        mgr.windows.lock().separate = false;
         let a = mgr.create_workspace("a", None, sid()).unwrap();
         let b = mgr.create_workspace("b", None, sid()).unwrap();
         let c = mgr.create_workspace("c", None, sid()).unwrap();
@@ -3245,6 +3777,8 @@ mod tests {
     #[test]
     fn a_command_from_outside_never_takes_the_current_window() {
         let mgr = manager();
+        // Decisão 5 (janela separada desligada).
+        mgr.windows.lock().separate = false;
         let (sa, sb, _, pb) = two_windows(&mgr);
         let pane = mgr.pane_of_session(pb).unwrap();
         mgr.split_pane(pane, SplitKind::V, sid()).unwrap();
@@ -3591,6 +4125,39 @@ mod tests {
         assert_eq!(state.workspaces[0].tabs[0].active_pane, Some(first_pane));
     }
 
+    /// Revisão do ede81d94 (B1): o pane que a CLI remota abre não muda a
+    /// tela, nem com o foco numa aba sem pane (uma tela, como diff/git/CI).
+    #[test]
+    fn place_unfocused_never_changes_what_the_owner_looks_at() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        mgr.create_workspace("b", None, sid()).unwrap();
+        mgr.open_view_tab("settings").unwrap();
+        let before = mgr.state();
+        assert_eq!(mgr.focused_pane(), None, "o dono olha uma tela sem pane");
+        let ws_a = |state: &LayoutState| {
+            state
+                .workspaces
+                .iter()
+                .find(|w| w.id == a)
+                .cloned()
+                .unwrap()
+        };
+        let pane_a = ws_a(&before).tabs[0].active_pane.unwrap();
+
+        mgr.place_unfocused(sid(), Placement::Split(pane_a, SplitKind::H))
+            .unwrap();
+        mgr.place_unfocused(sid(), Placement::Tab(Some(a))).unwrap();
+
+        let after = mgr.state();
+        assert_eq!(after.active_workspace, before.active_workspace);
+        assert_eq!(mgr.focused_pane(), None);
+        let (was, now) = (ws_a(&before), ws_a(&after));
+        assert_eq!(now.tabs.len(), 2, "a aba nova entrou");
+        assert_eq!(now.active_tab, was.active_tab);
+        assert_eq!(now.tabs[0].active_pane, Some(pane_a), "o foco da aba ficou");
+    }
+
     #[test]
     fn session_disposed_removes_bindings_everywhere() {
         let mgr = manager();
@@ -3664,6 +4231,24 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(ids, vec![t3, t1, t2]);
+    }
+
+    #[test]
+    fn move_workspace_reorders_and_survives_reload() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (s1, s2, s3) = (sid(), sid(), sid());
+        let (a, b, c) = {
+            let mgr = LayoutManager::new(Arc::clone(&store));
+            let a = mgr.create_workspace("a", None, s1).unwrap();
+            let b = mgr.create_workspace("b", None, s2).unwrap();
+            let c = mgr.create_workspace("c", None, s3).unwrap();
+            mgr.move_workspace(c, a, false).unwrap();
+            (a, b, c)
+        };
+        let mgr = LayoutManager::new(Arc::clone(&store));
+        mgr.load(&HashSet::from([s1, s2, s3]));
+        let ids: Vec<WorkspaceId> = mgr.state().workspaces.iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![c, a, b]);
     }
 
     #[test]

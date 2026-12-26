@@ -105,6 +105,33 @@ impl PaneNode {
         }
     }
 
+    /// A mesma árvore sem olhar os ratios: os mesmos panes, PTYs e
+    /// direções. Arrastar um divisor não muda a forma.
+    pub fn same_shape(&self, other: &PaneNode) -> bool {
+        match (self, other) {
+            (PaneNode::Leaf { id: a, pty: p }, PaneNode::Leaf { id: b, pty: q }) => {
+                a == b && p == q
+            }
+            (
+                PaneNode::Split {
+                    id: a,
+                    split: k,
+                    first: f1,
+                    second: s1,
+                    ..
+                },
+                PaneNode::Split {
+                    id: b,
+                    split: l,
+                    first: f2,
+                    second: s2,
+                    ..
+                },
+            ) => a == b && k == l && f1.same_shape(f2) && s1.same_shape(s2),
+            _ => false,
+        }
+    }
+
     pub fn is_leaf(&self, pane: PaneId) -> bool {
         self.leaf_pty(pane).is_some()
     }
