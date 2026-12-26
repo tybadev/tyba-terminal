@@ -27,7 +27,7 @@ export type ChildEnd = {
 };
 
 function childEnd(notice: EntryReport): ChildEnd {
-  // O core só marca `kind: "finished"` com um dos quatro `<status>` que
+  // O core só marca `kind` com um dos quatro `<status>` que
   // conhece; `killed` (e o que escapar disso) conta como interrompido.
   const state =
     notice.status === "completed"
@@ -52,8 +52,13 @@ export function groupSteps(entries: TranscriptEntry[]): SubagentStep[] {
   const steps: SubagentStep[] = [];
   const open = new Map<string, Extract<SubagentStep, { kind: "tool" }>>();
   const handbacks = new Set<string>();
-  const reports = new Map<string, Extract<SubagentStep, { kind: "report" }>>();
-  const ends = new Map<string, string>();
+  type Report = Extract<SubagentStep, { kind: "report" }>;
+  type Line = Extract<SubagentStep, { kind: "child_end" }>;
+  // Por filho (`agent_id`): o último cartão de relatório, se ele veio do
+  // próprio aviso de fim (filho sem handback), e a linha de fim à espera.
+  const reports = new Map<string, Report>();
+  const fromNotice = new Set<Report>();
+  const lines = new Map<string, Line>();
   let lastOpen: Extract<SubagentStep, { kind: "tool" }> | null = null;
   for (const e of entries) {
     const key = String(e.seq);
@@ -61,23 +66,34 @@ export function groupSteps(entries: TranscriptEntry[]): SubagentStep[] {
       const text = stripSystemReminders(e.text);
       if (!text) continue;
       if (e.kind === "user_text" && e.report) {
-        const id = e.report.agent_id;
-        if (e.report.kind === "finished") {
-          const end = childEnd(e.report);
-          const report = id ? reports.get(id) : undefined;
+        const { agent_id: id, kind, name } = e.report;
+        const end = kind ? childEnd(e.report) : undefined;
+        const report = id ? reports.get(id) : undefined;
+        const line = id ? lines.get(id) : undefined;
+        if (kind === "finished") {
+          // Aviso repetido do mesmo filho: um selo, uma linha; o último vence.
           if (report) report.end = end;
+          else if (line) line.end = end!;
           else {
-            steps.push({ kind: "child_end", key, from: e.report.name, end });
-            if (id) ends.set(id, key);
+            const step: Line = { kind: "child_end", key, from: name, end: end! };
+            steps.push(step);
+            if (id) lines.set(id, step);
           }
+        } else if (kind && report && fromNotice.has(report)) {
+          // Outro aviso com relatório do mesmo filho: o cartão é um só.
+          report.text = text;
+          report.end = end;
         } else {
-          const step: Extract<SubagentStep, { kind: "report" }> = { kind: "report", key, text, from: e.report.name };
+          const step: Report = { kind: "report", key, text, from: name };
+          if (end) {
+            step.end = end;
+            fromNotice.add(step);
+          }
           // O aviso de fim chegou antes do relatório: a linha vira o selo.
-          const endKey = id ? ends.get(id) : undefined;
-          const at = endKey ? steps.findIndex((s) => s.key === endKey) : -1;
-          if (at >= 0) {
-            step.end = (steps[at] as Extract<SubagentStep, { kind: "child_end" }>).end;
-            steps.splice(at, 1);
+          if (id && line) {
+            step.end ??= line.end;
+            steps.splice(steps.indexOf(line), 1);
+            lines.delete(id);
           }
           steps.push(step);
           if (id) reports.set(id, step);

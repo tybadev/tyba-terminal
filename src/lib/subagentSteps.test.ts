@@ -157,20 +157,85 @@ describe("relatório de subagente", () => {
     expect(stepMatches(steps[0], "edits")).toBe(false);
   });
 
-  test("aviso sem `kind` (status que o core não conhece, ou com o relatório no texto) segue como relatório", () => {
+  // O aviso de fim de quem não entregou por handback: o texto é o relatório.
+  const endReport = (agent_id: string | null, name: string, status: string, text: string, duration_ms?: number) =>
+    e("user_text", {
+      text,
+      report: { agent_id, name, kind: "finished_report", status, ...(duration_ms != null && { duration_ms }) },
+    });
+
+  test("filho sem handback: o aviso com o relatório vira um cartão com selo", () => {
+    const steps = groupSteps([
+      endReport("b1", "check totals", "failed", "totals do not match", 17_000),
+      endReport(null, "count rows", "completed", "42 rows"),
+    ]);
+    expect(steps).toEqual([
+      { kind: "report", key: expect.any(String), text: "totals do not match", from: "check totals", end: { state: "failed", durationMs: 17_000 } },
+      { kind: "report", key: expect.any(String), text: "42 rows", from: "count rows", end: { state: "done", durationMs: null } },
+    ]);
+  });
+
+  test("avisos repetidos do mesmo filho: uma linha só, o último vence", () => {
+    const steps = groupSteps([
+      end("c1", "warm the cache", "completed", 31_000),
+      end("c2", "audit rate limits", "completed", 12_000),
+      end("c1", "warm the cache", "killed", 44_000),
+    ]);
+    expect(steps).toEqual([
+      { kind: "child_end", key: expect.any(String), from: "warm the cache", end: { state: "stopped", durationMs: 44_000 } },
+      { kind: "child_end", key: expect.any(String), from: "audit rate limits", end: { state: "done", durationMs: 12_000 } },
+    ]);
+  });
+
+  test("avisos repetidos do mesmo filho, com relatório: um cartão só", () => {
+    const steps = groupSteps([
+      // Dois avisos com relatório: fica o último.
+      endReport("d1", "check totals", "completed", "first pass", 10_000),
+      endReport("d1", "check totals", "completed", "second pass", 25_000),
+      // Aviso seco antes e depois do aviso com relatório.
+      end("d2", "count rows", "completed", 5_000),
+      endReport("d2", "count rows", "completed", "42 rows", 8_000),
+      end("d2", "count rows", "failed", 9_000),
+      // Handback e dois avisos secos.
+      e("user_text", { text: "two endpoints", report: { agent_id: "d3", name: "list endpoints" } }),
+      end("d3", "list endpoints", "completed", 60_000),
+      end("d3", "list endpoints", "completed", 61_000),
+      // Filho diferente, mesmo nome: não se funde.
+      end("d4", "count rows", "completed", 3_000),
+    ]);
+    expect(steps).toEqual([
+      { kind: "report", key: expect.any(String), text: "second pass", from: "check totals", end: { state: "done", durationMs: 25_000 } },
+      { kind: "report", key: expect.any(String), text: "42 rows", from: "count rows", end: { state: "failed", durationMs: 9_000 } },
+      { kind: "report", key: expect.any(String), text: "two endpoints", from: "list endpoints", end: { state: "done", durationMs: 61_000 } },
+      { kind: "child_end", key: expect.any(String), from: "count rows", end: { state: "done", durationMs: 3_000 } },
+    ]);
+  });
+
+  test("relatório por handback não é trocado por aviso posterior com outro relatório", () => {
+    const steps = groupSteps([
+      e("user_text", { text: "two endpoints", report: { agent_id: "f1", name: "list endpoints" } }),
+      endReport("f1", "list endpoints", "completed", "also a third one", 70_000),
+    ]);
+    expect(steps.map((s) => s.kind === "report" && [s.text, s.end?.state])).toEqual([
+      ["two endpoints", undefined],
+      ["also a third one", "done"],
+    ]);
+  });
+
+  test("aviso sem `kind` (status que o core não conhece) segue como relatório, com o texto inteiro", () => {
     const steps = groupSteps([
       e("user_text", {
         text: 'Agent "sync fixtures" finished · paused',
         report: { agent_id: "a6", name: "sync fixtures", status: "paused", duration_ms: 9_000 },
       }),
       e("user_text", {
-        text: 'Agent "check totals" finished · failed\n\ntotals do not match',
-        report: { agent_id: "a7", name: "check totals", status: "failed" },
+        text: 'Agent "check totals" finished · paused\n\ntotals do not match',
+        report: { agent_id: "a7", name: "check totals", status: "paused" },
       }),
     ]);
     expect(steps).toEqual([
       { kind: "report", key: expect.any(String), text: 'Agent "sync fixtures" finished · paused', from: "sync fixtures" },
-      { kind: "report", key: expect.any(String), text: 'Agent "check totals" finished · failed\n\ntotals do not match', from: "check totals" },
+      { kind: "report", key: expect.any(String), text: 'Agent "check totals" finished · paused\n\ntotals do not match', from: "check totals" },
     ]);
   });
 });

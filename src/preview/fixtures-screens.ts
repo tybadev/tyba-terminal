@@ -852,14 +852,16 @@ export const NEST_ROUND_MANY: SubagentRun[] = [
 ];
 
 // --- Aviso de fim de filho (quadro CartaoFimDeFilho22) -----------------------
-// Um subagente com quatro filhos: dois entregaram relatório e depois veio o
-// aviso de fim, um só o aviso, um foi interrompido. Escrito à mão.
+// Um subagente com cinco filhos: dois entregaram relatório e depois veio o
+// aviso de fim, um terminou sem handback (o relatório vem no próprio aviso),
+// um só o aviso, um foi interrompido. Escrito à mão.
 export const CHILD_END_ROUND: SubagentRun[] = [
   { ...leaf("ce-docs", "general-purpose", "document the webhook API", 228), activity_tool: "Write", activity_detail: "docs/webhooks.md", activity_at_ms: NOW - 3000 },
   finished(leaf("ce-ep", "Explore", "list webhook endpoints", 214, "ce-docs"), 92, "Two endpoints."),
   finished(leaf("ce-retry", "Explore", "map retry policy", 212, "ce-docs"), 48, "Five attempts."),
   finished(leaf("ce-keys", "general-purpose", "warm the docs cache", 210, "ce-docs"), 31, ""),
   { ...finished(leaf("ce-rate", "Explore", "audit rate limits", 208, "ce-docs"), 125, ""), interrupted: true },
+  finished(leaf("ce-sig", "Explore", "check signature header", 206, "ce-docs"), 17, "HMAC-SHA256."),
 ];
 /** O aviso de fim como o core manda (`task_notifications`). */
 const childEnd = (
@@ -892,9 +894,13 @@ export const CHILD_END_TRANSCRIPT: TranscriptEntry[] = [
   { seq: 13, kind: "user_text", report: { agent_id: "ce-ep", name: "list webhook endpoints" },
     text: "Two endpoints: POST /webhooks (register) and POST /webhooks/:id/test (send a sample event). Both require the X-Signature header." },
   childEnd(14, "ce-ep", "list webhook endpoints", "completed", 92_000),
-  childEnd(15, "ce-rate", "audit rate limits", "killed", 125_000, "was stopped"),
-  { seq: 16, kind: "assistant_text", text: "Endpoints and retries are covered. The rate-limit audit was stopped, so I will leave that section as a TODO." },
-  { seq: 17, kind: "tool_use", tool_name: "Write", tool_use_id: "c5", text: "docs/webhooks.md", detail: "docs/webhooks.md",
+  // Terminou sem handback: o relatório vem no `<result>` do aviso.
+  { seq: 15, kind: "user_text",
+    report: { agent_id: "ce-sig", name: "check signature header", kind: "finished_report", status: "completed", duration_ms: 17_000 },
+    text: "X-Signature is an HMAC-SHA256 of the raw body, hex encoded, keyed by the endpoint secret. Verified in ~/tyba-service/src/webhooks/verify.ts:9." },
+  childEnd(16, "ce-rate", "audit rate limits", "killed", 125_000, "was stopped"),
+  { seq: 17, kind: "assistant_text", text: "Endpoints and retries are covered. The rate-limit audit was stopped, so I will leave that section as a TODO." },
+  { seq: 18, kind: "tool_use", tool_name: "Write", tool_use_id: "c5", text: "docs/webhooks.md", detail: "docs/webhooks.md",
     diff: diff(41, 0, ["+# Webhooks", "+", "+## Endpoints", "+- `POST /webhooks` registers a URL."]) },
 ];
 
