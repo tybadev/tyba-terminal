@@ -609,13 +609,10 @@ export function SubagentTranscript({
   sessionId,
   run,
   scrollClassName,
-  showSummary = true,
 }: {
   sessionId: SessionId;
   run: SubagentRun | null;
   scrollClassName: string;
-  /** A doca mostra o resultado na ficha, em cima: o passo a passo não repete. */
-  showSummary?: boolean;
 }) {
   const loaded = useSubagentEntries(sessionId, run);
   const steps = useMemo(() => groupSteps(loaded.entries), [loaded.entries]);
@@ -625,7 +622,7 @@ export function SubagentTranscript({
       loaded={loaded}
       steps={steps}
       filter="all"
-      showSummary={showSummary}
+      showSummary
       scrollClassName={scrollClassName}
     />
   );

@@ -52,9 +52,6 @@ import {
   PR_DETAIL,
   PR_PAGE,
   RUN_LOG,
-  DOCK_ROUND,
-  DOCK_ROUND_BRIEF,
-  NEST_ROUND_BRIEF,
   SUBAGENTS,
   SUBAGENT_FOCUS,
   SUBAGENT_TRANSCRIPTS,
@@ -564,12 +561,6 @@ const handlers: Record<string, Handler> = {
     void emit("subagents://changed", { session_id: String(sessionId), ...snapshot });
     return snapshot;
   },
-  subagent_round_brief: ({ sessionId }) =>
-    SUBAGENTS[String(sessionId)] === DOCK_ROUND
-      ? DOCK_ROUND_BRIEF
-      : SUBAGENTS[String(sessionId)]?.some((r) => r.agent_id === "sa-migr")
-        ? NEST_ROUND_BRIEF
-        : null,
   list_subagents: ({ sessionId }) => ({
     focused: SUBAGENT_FOCUS[String(sessionId)] ?? null,
     following: false,

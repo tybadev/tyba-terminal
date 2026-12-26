@@ -1772,7 +1772,7 @@ mod tests {
         assert_eq!(entries[0].report.as_ref().unwrap().agent_id, None);
     }
 
-    /// O relatório leva o nome que o dono vê na doca: a descrição do filho,
+    /// O relatório leva o nome que o dono vê na gaveta: a descrição do filho,
     /// do `meta.json` dele, ao lado do transcript de quem o abriu.
     #[test]
     fn child_report_is_named_after_the_child_description() {
