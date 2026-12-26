@@ -174,6 +174,26 @@ export function shellBootStep(boot: ShellBoot | null, host: string | null): Boot
 }
 
 /**
+ * Há um shell subindo nesta sessão?
+ *
+ * Quem responde é o core, por `session_shell_boot`. No shell local a resposta
+ * `null` é definitiva: nenhum shell está subindo — é a sessão religada ao
+ * daemon depois de o app reabrir, cujo processo nasceu antes desta execução.
+ * Ela pode voltar sem os marcadores do shell (o anel do daemon já os perdeu),
+ * e sem isto ficaria como "abrindo o terminal…" por cima de um terminal que
+ * funciona. `undefined` é "o core ainda não respondeu" e vale subindo.
+ *
+ * Remoto não passa por aqui: o core não sabe o shell de lá, e `null` é a
+ * resposta de sempre.
+ */
+export function shellIsBooting(
+  kind: SessionKind,
+  boot: ShellBoot | null | undefined,
+): boolean {
+  return kind.type !== "shell" || boot !== null;
+}
+
+/**
  * O Loader "esperando o primeiro prompt" cobre este pane?
  *
  * Só onde o primeiro prompt integrado (`633;P`) pode chegar — o mesmo critério
@@ -183,6 +203,9 @@ export function shellBootStep(boot: ShellBoot | null, host: string | null): Boot
  * Com um agente rodando no pane também não: sessão religada depois de o app
  * reabrir pode voltar sem os marcadores do shell (o anel do daemon já os
  * perdeu), e o Loader aparecia por cima da conversa do agente.
+ *
+ * E nunca na sessão religada, com ou sem agente: ali nenhum shell está
+ * subindo (`boot: null`).
  */
 export function showsBootLoader(input: {
   kind: SessionKind;
@@ -192,9 +215,12 @@ export function showsBootLoader(input: {
   finished: boolean;
   blockCount: number;
   agentRunning?: boolean;
+  /** A resposta do core sobre o shell que sobe — ver {@link shellIsBooting}. */
+  boot?: ShellBoot | null;
 }): boolean {
   return (
     !input.agentRunning &&
+    shellIsBooting(input.kind, input.boot) &&
     isIntegratedSession({ kind: input.kind, integration: input.integration }) &&
     input.lineState === "waiting" &&
     input.promptMode !== true &&

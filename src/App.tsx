@@ -790,7 +790,7 @@ import {
 } from "./lib/termRegistry";
 import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
-import { shellBootStep, showsBootLoader, type ShellBoot } from "./lib/loading";
+import { shellBootStep, shellIsBooting, showsBootLoader, type ShellBoot } from "./lib/loading";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_WIDTH_KEY,
@@ -8233,6 +8233,7 @@ export default function App() {
               finished: isFinishedStatus(s.status),
               blockCount: blocks[s.id]?.length ?? 0,
               agentRunning: detectedBySession.has(s.id),
+              boot: shellBoots[s.id],
             }) && (
               <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center">
                 {(() => {
@@ -8703,7 +8704,8 @@ export default function App() {
               boot={shellBoots[s.id] ?? null}
               booting={
                 promptModes[s.id] !== true &&
-                !isFinishedStatus(s.status)
+                !isFinishedStatus(s.status) &&
+                shellIsBooting(s.kind, shellBoots[s.id])
               }
               broadcasting={
                 broadcastOn &&
