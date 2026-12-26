@@ -1236,6 +1236,11 @@ impl SessionManager {
         );
         if result.is_ok() {
             pty_pool.set_hook_expected(id, hook_expected);
+            // Para o religar do daemon (D4), que não tem como saber de outro
+            // jeito. Depois do `spawn_session`: a linha da sessão já existe.
+            if let Err(e) = self.store.set_shell_spawned(id, hook_expected) {
+                eprintln!("sessão {id}: hook do spawn não gravado ({e})");
+            }
             let rc = if hook_expected {
                 crate::pty::ShellBoot::rc_label(
                     &label,
@@ -1714,16 +1719,26 @@ impl SessionManager {
             .checkpoint_started_at(&id.to_string())
             .ok()
             .flatten();
+        // O que o anel de 1 MiB pode não trazer: se o hook foi injetado no
+        // spawn e o último modo prompt que o shell reportou. Só do shell local
+        // — o SSH repõe o dele no marco de login.
+        let shell = if matches!(old.kind, SessionKind::Shell) {
+            self.store.shell_memory(id).unwrap_or_default()
+        } else {
+            Default::default()
+        };
         pty_pool.reattach(
             app.clone(),
             info,
             &old.kind,
             started_at_ms,
+            shell,
             Box::new(move || on_exit(id)),
         )?;
-        // O shell subiu com a integração se a preferência estava ligada (bash
-        // e zsh, o caso comum): sem isto a linha do TYBA nunca espera o `633;P`.
-        if matches!(old.kind, SessionKind::Shell) {
+        // Sessão de antes de o hook do spawn ser guardado: vale o palpite de
+        // sempre — o shell subiu com a integração se a preferência estava
+        // ligada (bash e zsh, o caso comum).
+        if matches!(old.kind, SessionKind::Shell) && shell.hook_expected.is_none() {
             pty_pool.set_hook_expected(id, self.shell_integration_enabled());
         }
         if let Some(token) = &info.meta {
