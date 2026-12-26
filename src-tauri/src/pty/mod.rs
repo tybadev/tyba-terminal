@@ -2657,6 +2657,18 @@ impl PtyPool {
 
         let leader_pid = child.process_id();
         let leader_start = leader_pid.and_then(crate::repo::process_start_time);
+        // D4: o PTY religado tem um job na frente do terminal (o grupo da
+        // frente não é o do shell)? Perguntado uma vez, antes do anel: se ele
+        // chegar sem marcador do shell, é o que diz que há comando em curso
+        // (ver `capture::CaptureMachine::resume_unmarked_command`).
+        #[cfg(unix)]
+        let job_in_front = replay.is_some()
+            && matches!(
+                (master.process_group_leader(), leader_pid),
+                (Some(front), Some(leader)) if u32::try_from(front).ok() != Some(leader)
+            );
+        #[cfg(not(unix))]
+        let job_in_front = false;
         // No daemon quem varre é ele: o app não é o pai do líder.
         let sweep_session = leader_pid
             .filter(|_| ephemeral && !is_in_daemon)
@@ -3097,6 +3109,16 @@ impl PtyPool {
                                     if let Some(at) = unsettled.take() {
                                         sink.settle_checkpoint(&machine, at);
                                     }
+                                    // E acabou sem dizer o que roda: o job
+                                    // da frente é o comando em curso.
+                                    if let Some(resumed) = job_in_front
+                                        .then(|| machine.resume_unmarked_command())
+                                        .flatten()
+                                    {
+                                        let actions = vec![resumed];
+                                        apply_screen(&mut reader_screen.lock(), &[], &actions);
+                                        sink.run_as(actions, cols, rows, mode);
+                                    }
                                 }
                                 if live
                                     && last_checkpoint.elapsed() >= crate::blocks::CHECKPOINT_EVERY
@@ -3423,6 +3445,11 @@ impl PtyPool {
     }
 
     /// O shell que está subindo nesta sessão, para a linha dizer a etapa.
+    ///
+    /// `None` também é resposta: aqui nenhum shell está subindo. É o caso do
+    /// PTY religado do daemon (D4), que nasceu antes desta execução do app e
+    /// por isso nunca recebe [`Self::set_shell_boot`] — o front não o mostra
+    /// como "abrindo", mesmo que o anel volte sem os marcadores do shell.
     pub fn shell_boot(&self, id: PtyId) -> Option<ShellBoot> {
         let ptys = self.ptys.lock();
         let boot = ptys.get(&id)?.screen.lock().boot.clone();
@@ -7567,6 +7594,86 @@ mod daemon_pool_tests {
         assert!(
             !rows.iter().any(|(k, ..)| *k == "checkpoint-clear"),
             "{rows:?}"
+        );
+        pool.kill(id).expect("kill");
+    }
+
+    /// O `tail -f` deixado aberto: com o app ABERTO o programa escreve mais que
+    /// o anel, e no religar o anel aparado chega sem o `633;P` nem o `133;C`.
+    /// A sessão voltava sem estado nenhum (nem modo prompt, nem comando), e o
+    /// front a mostrava como shell abrindo, por cima do terminal funcionando.
+    /// O job na frente do terminal diz que há comando em curso; nada diz que
+    /// há shell subindo; e o fim do comando devolve a sessão ao ocioso.
+    #[test]
+    fn o_anel_aparado_religa_como_comando_em_curso_e_nunca_como_shell_abrindo() {
+        let daemon = daemon();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let job = daemon.dir.join("job.sh");
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        // O shell integrado, à mão, como um job do shell interativo: é o
+        // grupo dele, e não o do líder, que fica na frente do terminal.
+        std::fs::write(
+            &job,
+            format!(
+                "printf '\\033]633;P;tyba-prompt=1\\007antes\\n\\033]633;E;{}\\007\\033]133;C\\007'\n\
+                 awk 'BEGIN {{ for (i = 0; i < 60000; i++) printf \"saida %06d ..........\\n\", i }}'\n\
+                 : > '{}'\n\
+                 while [ ! -e '{}' ]; do sleep 0.05; done\n\
+                 printf 'fim\\n\\033]133;D;0\\007\\033]133;A\\007'\n",
+                b64(COMMAND),
+                done.display(),
+                go.display(),
+            ),
+        )
+        .unwrap();
+        let id = PtyId::new_v4();
+        let first = tauri::test::mock_app();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-i");
+        pool.spawn(
+            first.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        pool.write(id, format!("/bin/sh '{}'\n", job.display()).as_bytes())
+            .expect("write");
+        wait_file(&done);
+        let leader = pool.leader_pid(id).expect("líder vivo");
+        assert_ne!(pool.foreground_group(id), Some(leader), "o job na frente");
+        pool.detach_daemon(Duration::from_secs(5));
+
+        let (pool, _app, states) = boot(&daemon, id, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pool.command_state(id).is_some_and(|c| c.running) {
+            assert!(Instant::now() < deadline, "o comando em curso não voltou");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            pool.command_state(id),
+            Some(SessionCommandPayload {
+                running: true,
+                ..Default::default()
+            }),
+            "sem texto nem hora: ficaram fora do anel"
+        );
+        assert_eq!(pool.prompt_mode(id), Some(false), "o `633;P` saiu do anel");
+        assert!(pool.shell_boot(id).is_none(), "nenhum shell subindo");
+
+        std::fs::write(&go, b"").unwrap();
+        wait_command_end(&states);
+        assert_eq!(
+            pool.command_state(id),
+            Some(SessionCommandPayload::default())
         );
         pool.kill(id).expect("kill");
     }
