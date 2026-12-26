@@ -46,19 +46,6 @@ pub const PANEL_AUTO_CLOSE_MS: u64 = 3_000;
 /// transcript do subagente, logo depois do hook.
 pub const PARENT_RETRY_DELAY_MS: u64 = 400;
 
-/// Onde a rodada de subagentes aparece (Configurações › Agentes): `dock`
-/// (padrão, a doca no pé do pane do agente) ou `window` (só a janela
-/// Agentes, como antes da 2.2).
-pub const SUBAGENTS_VIEW_PREF: &str = "pref.subagents_view";
-
-/// A rodada que começa abre sozinha a gaveta e o detalhe lateral? Sim, a
-/// menos que o dono tenha escolhido a doca: com ela a rodada já aparece
-/// dentro do pane do agente e abrir os dois repetiria a mesma coisa por cima
-/// do split. Valor desconhecido cai no padrão (painel lateral).
-pub fn round_opens_panels(view_pref: Option<&str>) -> bool {
-    view_pref != Some("dock")
-}
-
 /// Um `agent_id` real de subagente do Claude Code é hexadecimal (17 chars nesta
 /// máquina). Item de fila / prompt enfileirado não carrega um id assim — o gate
 /// evita transformar stop espúrio em entrada fantasma no painel.
@@ -1559,42 +1546,6 @@ impl SubagentTracker {
         run.transcript_path.clone()
     }
 
-    /// Os nós da rodada mais nova da sessão, com o transcript resolvido, para
-    /// a ficha do subagente. Nó sem `agent_id` (spawn ainda sem id) fica de
-    /// fora: não há transcript para somar.
-    pub fn latest_round_members(
-        &self,
-        session: SessionId,
-    ) -> Option<(u32, Vec<crate::agent::subagent_brief::RoundMember>)> {
-        let mut sessions = self.sessions.lock().expect("subagents lock");
-        let entry = sessions.get_mut(&session)?;
-        let round = entry.runs.iter().map(|run| run.round).max()?;
-        let mut members = Vec::new();
-        for run in entry.runs.iter_mut().filter(|run| run.round == round) {
-            let Some(agent_id) = run.agent_id.clone() else {
-                continue;
-            };
-            if run.transcript_path.is_none() {
-                let hint = (!run.description.is_empty()).then_some(run.description.as_str());
-                run.transcript_path = resolve_transcript(
-                    run.parent_transcript_path.as_deref(),
-                    &agent_id,
-                    &run.agent_type,
-                    hint,
-                );
-            }
-            members.push(crate::agent::subagent_brief::RoundMember {
-                agent_id,
-                description: redact(&run.description).into_owned(),
-                running: run.status != SubagentStatus::Done,
-                started_at_ms: run.started_at_ms,
-                activity_at_ms: run.activity_at_ms,
-                transcript_path: run.transcript_path.clone(),
-            });
-        }
-        Some((round, members))
-    }
-
     /// O detalhe lateral da sessão tem o que mostrar: o subagente em foco
     /// existe, ou há rodada correndo. Sem isso ele seria só "Nenhum subagente
     /// em foco." (tracker reiniciado, sessão sem subagentes).
@@ -1931,17 +1882,6 @@ mod tests {
             .iter()
             .find(|run| run.agent_id.as_deref() == Some(agent_id))
             .map(|run| run.status)
-    }
-
-    #[test]
-    fn only_the_dock_mode_keeps_panels_closed_on_a_new_round() {
-        assert!(round_opens_panels(None), "padrão é o painel lateral");
-        assert!(!round_opens_panels(Some("dock")));
-        assert!(
-            round_opens_panels(Some("lixo")),
-            "desconhecido cai no padrão"
-        );
-        assert!(round_opens_panels(Some("window")));
     }
 
     #[test]

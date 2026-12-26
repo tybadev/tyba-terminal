@@ -976,17 +976,6 @@ pub(crate) fn coordinate_subagent_viewer(
     if coordination.panel_disarmed {
         return;
     }
-    // Com a doca (padrão), a rodada já está no pé do pane do agente: abrir
-    // a gaveta e o detalhe lateral repetiria a mesma coisa por cima do
-    // split. Só o modo "só a janela Agentes" mantém a abertura sozinha.
-    let view = state
-        .store
-        .get_setting(agent::subagents::SUBAGENTS_VIEW_PREF)
-        .ok()
-        .flatten();
-    if !agent::subagents::round_opens_panels(view.as_deref()) {
-        return;
-    }
     if state.subagents.auto_open_drawer(session) {
         let _ = app.emit(
             agent::subagents::EVENT_DRAWER_CHANGED,
@@ -12409,41 +12398,6 @@ async fn subagent_transcript(
     .await?
 }
 
-/// As fichas da rodada mais nova da sessão (quadro `SubagenteNoPane22`):
-/// arquivos com +/−, testes, erros, passos, parado e cruzamento da rodada,
-/// montados aqui para o webview só desenhar. `None` sem subagente.
-#[tauri::command]
-async fn subagent_round_brief(
-    app: AppHandle,
-    session_id: SessionId,
-) -> Result<Option<agent::subagent_brief::RoundBrief>, String> {
-    off_main(app, move |_app, state| {
-        let (round, members) = state.subagents.latest_round_members(session_id)?;
-        let base = state.sessions.get(session_id).and_then(|s| {
-            s.worktree
-                .as_ref()
-                .map(|w| w.path.clone())
-                .or(s.cwd.clone())
-        });
-        let facts: Vec<_> = members
-            .iter()
-            .map(|m| {
-                m.transcript_path
-                    .as_deref()
-                    .and_then(agent::subagent_brief::facts_for)
-            })
-            .collect();
-        Some(agent::subagent_brief::build_round(
-            round,
-            &members,
-            &facts,
-            base.as_deref(),
-            approvals::now_ms(),
-        ))
-    })
-    .await
-}
-
 #[derive(serde::Serialize)]
 struct AgentConfigInfo {
     hash: String,
@@ -18431,7 +18385,6 @@ pub fn run() {
             list_subagents,
             focus_subagent,
             subagent_transcript,
-            subagent_round_brief,
             subagent_context,
             open_agents_panel,
             toggle_agent_queue,
