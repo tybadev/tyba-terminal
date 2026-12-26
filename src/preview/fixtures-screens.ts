@@ -18,6 +18,7 @@ import type {
   RunLog,
   Session,
   SubagentRun,
+  TranscriptEntry,
   WorkflowJob,
   WorkflowRun,
 } from "../lib/ipc";
@@ -848,6 +849,53 @@ export const NEST_ROUND_MANY: SubagentRun[] = [
   leaf("sa-types", "Explore", "check the public types", 100),
   leaf("sa-deps", "Explore", "audit the dependencies", 110),
   leaf("sa-ci", "Explore", "read the CI config", 75),
+];
+
+// --- Aviso de fim de filho (quadro CartaoFimDeFilho22) -----------------------
+// Um subagente com quatro filhos: dois entregaram relatório e depois veio o
+// aviso de fim, um só o aviso, um foi interrompido. Escrito à mão.
+export const CHILD_END_ROUND: SubagentRun[] = [
+  { ...leaf("ce-docs", "general-purpose", "document the webhook API", 228), activity_tool: "Write", activity_detail: "docs/webhooks.md", activity_at_ms: NOW - 3000 },
+  finished(leaf("ce-ep", "Explore", "list webhook endpoints", 214, "ce-docs"), 92, "Two endpoints."),
+  finished(leaf("ce-retry", "Explore", "map retry policy", 212, "ce-docs"), 48, "Five attempts."),
+  finished(leaf("ce-keys", "general-purpose", "warm the docs cache", 210, "ce-docs"), 31, ""),
+  { ...finished(leaf("ce-rate", "Explore", "audit rate limits", 208, "ce-docs"), 125, ""), interrupted: true },
+];
+/** O aviso de fim como o core manda (`task_notifications`). */
+const childEnd = (
+  seq: number,
+  agent_id: string,
+  name: string,
+  status: string,
+  duration_ms: number,
+  verb = "finished",
+): TranscriptEntry => ({
+  seq,
+  kind: "user_text",
+  text: `Agent "${name}" ${verb} · ${status}`,
+  report: { agent_id, name, kind: "finished", status, duration_ms },
+});
+export const CHILD_END_TRANSCRIPT: TranscriptEntry[] = [
+  { seq: 1, kind: "user_text", text: "Document the webhook API in docs/webhooks.md: endpoints, retry policy and rate limits." },
+  { seq: 2, kind: "tool_use", tool_name: "Agent", tool_use_id: "c1", text: "list webhook endpoints", detail: "list webhook endpoints" },
+  { seq: 3, kind: "tool_use", tool_name: "Agent", tool_use_id: "c2", text: "map retry policy", detail: "map retry policy" },
+  { seq: 4, kind: "tool_use", tool_name: "Agent", tool_use_id: "c3", text: "warm the docs cache", detail: "warm the docs cache" },
+  { seq: 5, kind: "tool_use", tool_name: "Agent", tool_use_id: "c4", text: "audit rate limits", detail: "audit rate limits" },
+  { seq: 6, kind: "tool_result", tool_use_id: "c1", text: "Launched in the background." },
+  { seq: 7, kind: "tool_result", tool_use_id: "c2", text: "Launched in the background." },
+  { seq: 8, kind: "tool_result", tool_use_id: "c3", text: "Launched in the background." },
+  { seq: 9, kind: "tool_result", tool_use_id: "c4", text: "Launched in the background." },
+  childEnd(10, "ce-keys", "warm the docs cache", "completed", 31_000),
+  { seq: 11, kind: "user_text", report: { agent_id: "ce-retry", name: "map retry policy" },
+    text: "Five attempts with exponential backoff (1s, 5s, 30s, 5m, 1h), then the delivery is marked failed. Source: src/webhooks/retry.ts:18." },
+  childEnd(12, "ce-retry", "map retry policy", "completed", 48_000),
+  { seq: 13, kind: "user_text", report: { agent_id: "ce-ep", name: "list webhook endpoints" },
+    text: "Two endpoints: POST /webhooks (register) and POST /webhooks/:id/test (send a sample event). Both require the X-Signature header." },
+  childEnd(14, "ce-ep", "list webhook endpoints", "completed", 92_000),
+  childEnd(15, "ce-rate", "audit rate limits", "killed", 125_000, "was stopped"),
+  { seq: 16, kind: "assistant_text", text: "Endpoints and retries are covered. The rate-limit audit was stopped, so I will leave that section as a TODO." },
+  { seq: 17, kind: "tool_use", tool_name: "Write", tool_use_id: "c5", text: "docs/webhooks.md", detail: "docs/webhooks.md",
+    diff: diff(41, 0, ["+# Webhooks", "+", "+## Endpoints", "+- `POST /webhooks` registers a URL."]) },
 ];
 
 const nestBrief = (

@@ -8,6 +8,8 @@ import { APPROVALS, PREFS, handle, setup, state } from "./core";
 import { SCENARIO_SETUP, runScenario } from "./scenarios";
 import { ID } from "./fixtures";
 import {
+  CHILD_END_ROUND,
+  CHILD_END_TRANSCRIPT,
   DOCK_ROUND,
   NEST_ROUND_1,
   GLANCE_ROUND,
@@ -15,6 +17,7 @@ import {
   NEST_ROUND_MANY,
   SUBAGENTS,
   SUBAGENT_FOCUS,
+  SUBAGENT_TRANSCRIPTS,
   TREE_ROUND,
   TREE_STUCK_ROUND,
 } from "./fixtures-screens";
@@ -122,6 +125,12 @@ if (screen.startsWith("agents-side")) {
   const sid = screen === "agents-side-split" ? ID.claudeSplit : ID.claudeApi;
   SUBAGENTS[sid] = screen === "agents-side-many" ? NEST_ROUND_MANY : NEST_ROUND_2;
   SUBAGENT_FOCUS[sid] = params.get("focus") ?? "sa-migr";
+}
+// O aviso de fim de filho no detalhe (quadro CartaoFimDeFilho22).
+if (screen === "child-end") {
+  SUBAGENTS[ID.claudeApi] = CHILD_END_ROUND;
+  SUBAGENT_FOCUS[ID.claudeApi] = "ce-docs";
+  SUBAGENT_TRANSCRIPTS["ce-docs"] = CHILD_END_TRANSCRIPT;
 }
 // A árvore de subagentes no cartão da lateral (quadro AgentesLateral22).
 if (screen.startsWith("agents-tree")) {

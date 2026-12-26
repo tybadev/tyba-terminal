@@ -97,6 +97,17 @@ pub struct TranscriptEntry {
 pub struct EntryReport {
     pub agent_id: Option<String>,
     pub name: Option<String>,
+    /// `"finished"`: a entrada é só o aviso de fim do filho, não um
+    /// relatório. Só vem com `<status>` conhecido e sem `<result>` no texto.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// O `<status>` do aviso de fim, como veio (`completed`, `failed`,
+    /// `killed`, `blocked` ou um que o Claude Code acrescente depois).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Quanto o filho rodou, do `<usage>` do aviso de fim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Diff de uma edição. Cada linha começa com `+`, `-` ou espaço (contexto).
@@ -668,6 +679,9 @@ fn handback_report(v: &Value) -> Option<(&str, EntryReport)> {
             .filter(|id| is_plausible_subagent_id(id))
             .map(str::to_string),
         name: field("name").map(|n| truncate_chars(&redact(n), REPORT_NAME_MAX)),
+        kind: None,
+        status: None,
+        duration_ms: None,
     };
     Some((body, report))
 }
@@ -700,6 +714,11 @@ fn xml_tag<'a>(block: &'a str, name: &str) -> Option<&'a str> {
 /// curta, `<summary> · <status>`, marcada como vinda do filho (`<task-id>`).
 /// O `<result>` vai junto quando é o relatório em si. Bloco sem fecho ou sem
 /// `<summary>` e o texto em volta seguem como texto.
+///
+/// A entrada leva `kind: "finished"` quando é só o aviso: `<status>` é um
+/// dos que o `subagent_completion` trata como fim e o `<result>` não vai no
+/// texto. Com status desconhecido ou com o `<result>` junto ela segue sem
+/// `kind`, e a tela a mostra como relatório, com o texto inteiro.
 fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
     let mut out = Vec::new();
     let mut plain = 0;
@@ -717,17 +736,28 @@ fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
             out.push((text[plain..start].to_string(), None));
         }
         let mut line = summary.to_string();
-        if let Some(status) = xml_tag(block, "status") {
+        let status = xml_tag(block, "status");
+        if let Some(status) = status {
             line = format!("{line} · {status}");
         }
-        if let Some(result) = xml_tag(block, "result").filter(|r| !r.starts_with(RESULT_POINTER)) {
+        let result = xml_tag(block, "result").filter(|r| !r.starts_with(RESULT_POINTER));
+        if let Some(result) = result {
             line = format!("{line}\n\n{result}");
         }
+        let is_end = matches!(status, Some("completed" | "failed" | "killed" | "blocked"));
+        // O `<usage>` vem depois do `<result>`: um `<usage>` escrito dentro
+        // do relatório não conta.
+        let after_result = block.rfind("</result>").map_or(block, |i| &block[i..]);
         let from = EntryReport {
             agent_id: xml_tag(block, "task-id")
                 .filter(|id| is_plausible_subagent_id(id))
                 .map(str::to_string),
             name: None,
+            kind: (is_end && result.is_none()).then_some("finished"),
+            status: status.map(|s| truncate_chars(&redact(s), END_STATUS_MAX)),
+            duration_ms: xml_tag(after_result, "usage")
+                .and_then(|usage| xml_tag(usage, "duration_ms"))
+                .and_then(|ms| ms.parse().ok()),
         };
         out.push((line, Some(from)));
         plain = end;
@@ -737,6 +767,9 @@ fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
     }
     out
 }
+
+/// Teto do `<status>` repassado; os conhecidos têm até 9 letras.
+const END_STATUS_MAX: usize = 32;
 
 /// Teto do nome mostrado em "relatório de …".
 const REPORT_NAME_MAX: usize = 120;
@@ -1503,6 +1536,11 @@ mod tests {
         let from = entry.report.as_ref().expect("relatório identificado");
         assert_eq!(from.agent_id.as_deref(), Some(CHILD));
         assert_eq!(from.name.as_deref(), Some("general-purpose"));
+        // Relatório por handback não é aviso de fim: só os dois campos.
+        assert_eq!(
+            serde_json::to_value(from).unwrap(),
+            serde_json::json!({ "agent_id": CHILD, "name": "general-purpose" })
+        );
 
         // Mensagem comum do usuário segue igual e sem marca de relatório.
         let plain = r#"{"type":"user","message":{"role":"user","content":"check the totals"}}"#;
@@ -1565,6 +1603,9 @@ mod tests {
             let from = entries[0].report.as_ref().expect("marcada como do filho");
             assert_eq!(from.agent_id.as_deref(), Some(CHILD));
             assert_eq!(from.name, None);
+            assert_eq!(from.kind, Some("finished"));
+            assert_eq!(from.status.as_deref(), Some("completed"));
+            assert_eq!(from.duration_ms, Some(4000));
         }
         // Filho que não entregou por SubagentHandback: o `<result>` é o
         // relatório e vai junto.
@@ -1574,6 +1615,91 @@ mod tests {
             entries[0].text,
             "Agent \"nested check\" finished · failed\n\ntotals do not match"
         );
+        // Com o relatório no texto a entrada não é só aviso: fica sem `kind`.
+        let from = entries[0].report.as_ref().unwrap();
+        assert_eq!(from.kind, None);
+        assert_eq!(from.status.as_deref(), Some("failed"));
+        assert_eq!(from.duration_ms, Some(4000));
+    }
+
+    fn end_report(text: &str) -> EntryReport {
+        let entries = parse_line(&user_line(text, Some("task-notification")), 0);
+        assert_eq!(entries.len(), 1, "{text}");
+        entries[0].report.clone().expect("marcada como do filho")
+    }
+
+    #[test]
+    fn end_notice_carries_kind_status_and_duration() {
+        const CHILD: &str = "a2222222222222222";
+        for status in ["completed", "failed", "killed", "blocked"] {
+            let from = end_report(&notification(CHILD, "x", status, DELIVERED));
+            assert_eq!(from.kind, Some("finished"), "{status}");
+            assert_eq!(from.status.as_deref(), Some(status));
+            assert_eq!(from.duration_ms, Some(4000));
+        }
+        // O formato que o webview recebe.
+        let from = end_report(&notification(CHILD, "x", "killed", ""));
+        assert_eq!(
+            serde_json::to_value(&from).unwrap(),
+            serde_json::json!({
+                "agent_id": CHILD, "name": null,
+                "kind": "finished", "status": "killed", "duration_ms": 4000,
+            })
+        );
+    }
+
+    #[test]
+    fn end_notice_without_usable_usage_has_no_duration() {
+        const CHILD: &str = "a2222222222222222";
+        let good = notification(CHILD, "x", "completed", DELIVERED);
+        let usage = "<usage><subagent_tokens>100</subagent_tokens><tool_uses>0</tool_uses>\
+                     <duration_ms>4000</duration_ms></usage>";
+        assert!(good.contains(usage));
+        let cases = [
+            good.replace(usage, ""),
+            good.replace("<duration_ms>4000</duration_ms>", ""),
+            good.replace("4000", "soon"),
+            good.replace("4000", "-5"),
+            // `<duration_ms>` fora do `<usage>` não conta.
+            good.replace(usage, "<duration_ms>4000</duration_ms>"),
+        ];
+        for text in cases {
+            let from = end_report(&text);
+            assert_eq!(from.duration_ms, None, "{text}");
+            assert_eq!(from.kind, Some("finished"));
+            let json = serde_json::to_value(&from).unwrap();
+            assert!(json.get("duration_ms").is_none());
+        }
+        // `<usage>` escrito dentro do relatório não vira duração.
+        let forged = good
+            .replace(DELIVERED, "<usage><duration_ms>1</duration_ms></usage>")
+            .replace(usage, "");
+        assert_eq!(end_report(&forged).duration_ms, None);
+    }
+
+    #[test]
+    fn unknown_or_missing_status_is_not_an_end_notice() {
+        const CHILD: &str = "a2222222222222222";
+        // Status que o Claude Code acrescente depois: o texto segue igual e
+        // a entrada fica sem `kind`, como relatório.
+        let text = notification(CHILD, "x", "paused", DELIVERED);
+        let entries = parse_line(&user_line(&text, None), 0);
+        assert_eq!(entries[0].text, "Agent \"x\" finished · paused");
+        let from = entries[0].report.as_ref().unwrap();
+        assert_eq!(from.kind, None);
+        assert_eq!(from.status.as_deref(), Some("paused"));
+        assert_eq!(from.duration_ms, Some(4000));
+
+        let long = notification(CHILD, "x", &"s".repeat(200), DELIVERED);
+        let status = end_report(&long).status.unwrap();
+        assert_eq!(status.chars().count(), END_STATUS_MAX);
+
+        let none = notification(CHILD, "x", "completed", DELIVERED)
+            .replace("<status>completed</status>\n", "");
+        let from = end_report(&none);
+        assert_eq!((from.kind, from.status.as_deref()), (None, None));
+        let json = serde_json::to_value(&from).unwrap();
+        assert!(json.get("kind").is_none() && json.get("status").is_none());
     }
 
     #[test]

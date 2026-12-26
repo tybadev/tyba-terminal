@@ -120,6 +120,59 @@ describe("relatório de subagente", () => {
     ]);
     expect(stepMatches(steps[1], "commands")).toBe(false);
   });
+
+  // O aviso de fim como o core manda: sem duração, o campo não vem.
+  const end = (agent_id: string | null, name: string, status: string, duration_ms?: number) =>
+    e("user_text", {
+      text: `Agent "${name}" finished · ${status}`,
+      report: { agent_id, name, kind: "finished", status, ...(duration_ms != null && { duration_ms }) },
+    });
+
+  test("aviso de fim de quem entregou relatório vira selo no cartão, nas duas ordens", () => {
+    const steps = groupSteps([
+      e("user_text", { text: "two endpoints", report: { agent_id: "a1", name: "document webhooks" } }),
+      end("a1", "document webhooks", "completed", 92_000),
+      end("a2", "map retry policy", "completed", 48_000),
+      e("user_text", { text: "three retries", report: { agent_id: "a2", name: "map retry policy" } }),
+    ]);
+    expect(steps).toEqual([
+      { kind: "report", key: expect.any(String), text: "two endpoints", from: "document webhooks", end: { state: "done", durationMs: 92_000 } },
+      { kind: "report", key: expect.any(String), text: "three retries", from: "map retry policy", end: { state: "done", durationMs: 48_000 } },
+    ]);
+  });
+
+  test("aviso de fim sem relatório vira uma linha, com o estado", () => {
+    const steps = groupSteps([
+      end("a3", "list signing keys", "completed", 31_000),
+      end("a4", "audit rate limits", "killed"),
+      end(null, "check headers", "failed"),
+      end("a5", "wait for approval", "blocked"),
+    ]);
+    expect(steps).toEqual([
+      { kind: "child_end", key: expect.any(String), from: "list signing keys", end: { state: "done", durationMs: 31_000 } },
+      { kind: "child_end", key: expect.any(String), from: "audit rate limits", end: { state: "stopped", durationMs: null } },
+      { kind: "child_end", key: expect.any(String), from: "check headers", end: { state: "failed", durationMs: null } },
+      { kind: "child_end", key: expect.any(String), from: "wait for approval", end: { state: "blocked", durationMs: null } },
+    ]);
+    expect(stepMatches(steps[0], "edits")).toBe(false);
+  });
+
+  test("aviso sem `kind` (status que o core não conhece, ou com o relatório no texto) segue como relatório", () => {
+    const steps = groupSteps([
+      e("user_text", {
+        text: 'Agent "sync fixtures" finished · paused',
+        report: { agent_id: "a6", name: "sync fixtures", status: "paused", duration_ms: 9_000 },
+      }),
+      e("user_text", {
+        text: 'Agent "check totals" finished · failed\n\ntotals do not match',
+        report: { agent_id: "a7", name: "check totals", status: "failed" },
+      }),
+    ]);
+    expect(steps).toEqual([
+      { kind: "report", key: expect.any(String), text: 'Agent "sync fixtures" finished · paused', from: "sync fixtures" },
+      { kind: "report", key: expect.any(String), text: 'Agent "check totals" finished · failed\n\ntotals do not match', from: "check totals" },
+    ]);
+  });
 });
 
 describe("system-reminder", () => {
