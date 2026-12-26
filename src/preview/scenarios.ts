@@ -303,6 +303,13 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     tab: "tab-api-claude",
     side: `agents:${ID.claudeApi}`,
   },
+  // O aviso de fim de filho no detalhe (quadro CartaoFimDeFilho22).
+  "child-end": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
   // A rodada na gaveta como linha do tempo (o main.tsx semeia a rodada).
   "agents-waterfall": {
     branch: "main",

@@ -3088,7 +3088,20 @@ export interface TranscriptEntry {
   runs_tests?: boolean;
   /** O texto é o relatório que um subagente devolveu a quem o abriu; `name`
    * é a descrição dele (ou o tipo), já escolhida pelo core. */
-  report?: { agent_id: string | null; name: string | null } | null;
+  report?: EntryReport | null;
+}
+
+export interface EntryReport {
+  agent_id: string | null;
+  name: string | null;
+  /** `"finished"`: a entrada é só o aviso de fim do filho, não um relatório.
+   * O core só manda com `status` conhecido e sem relatório no texto. */
+  kind?: "finished";
+  /** O `<status>` do aviso de fim: `completed`, `failed`, `killed`, `blocked`
+   * ou um que o Claude Code acrescente depois (esse vem sem `kind`). */
+  status?: string;
+  /** Quanto o filho rodou; ausente quando o aviso não traz. */
+  duration_ms?: number;
 }
 
 export interface TestReport {

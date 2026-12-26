@@ -18,6 +18,7 @@ import {
   Copy,
   FolderSimple,
   GitBranch,
+  Stop,
   X,
 } from "@phosphor-icons/react";
 
@@ -56,6 +57,7 @@ import {
   testTone,
   visibleLines,
   visibleOutput,
+  type ChildEnd,
   type StepFilter,
   type SubagentStep,
 } from "@/lib/subagentSteps";
@@ -404,6 +406,38 @@ function StepBody({
   );
 }
 
+const CHILD_END_LINE = {
+  done: "subagentChildDone",
+  failed: "subagentChildFailed",
+  stopped: "subagentChildStopped",
+  blocked: "subagentChildBlocked",
+} as const;
+const CHILD_END_SEAL = {
+  done: "subagentSealDone",
+  failed: "subagentSealFailed",
+  stopped: "subagentSealStopped",
+  blocked: "subagentSealBlocked",
+} as const;
+
+function ChildEndIcon({ state }: { state: ChildEnd["state"] }) {
+  const cls = "relative top-[1.5px] shrink-0";
+  if (state === "done") return <Check size={11} weight="bold" className={`${cls} text-tyba-green`} />;
+  if (state === "failed") return <X size={11} weight="bold" className={`${cls} text-tyba-red`} />;
+  return <Stop size={9} weight="fill" className={`${cls} mx-px text-tyba-amber`} />;
+}
+
+/** O aviso de fim do filho, no cabeçalho do cartão do relatório dele. */
+function ChildEndSeal({ end }: { end: ChildEnd }) {
+  const { t } = useTranslation();
+  return (
+    <span className="flex shrink-0 items-baseline gap-1">
+      <ChildEndIcon state={end.state} />
+      {t(CHILD_END_SEAL[end.state])}
+      {end.durationMs != null && ` · ${formatElapsed(end.durationMs)}`}
+    </span>
+  );
+}
+
 function StepRow({ step, live }: { step: SubagentStep; live: boolean }) {
   const { t } = useTranslation();
   if (step.kind === "prompt")
@@ -416,10 +450,25 @@ function StepRow({ step, live }: { step: SubagentStep; live: boolean }) {
   if (step.kind === "report")
     return (
       <div className="whitespace-pre-wrap break-words rounded-[5px] bg-tyba-text/[.02] px-2.5 py-1.5 shadow-[inset_0_0_0_1px_var(--tyba-border)]">
-        <div className="mb-1 text-tyba-text-faint">
-          {step.from ? t("subagentReportFrom", { who: step.from }) : t("subagentReport")}
+        <div className="mb-1 flex items-baseline justify-between gap-3 text-tyba-text-faint">
+          <span className="min-w-0">
+            {step.from ? t("subagentReportFrom", { who: step.from }) : t("subagentReport")}
+          </span>
+          {step.end && <ChildEndSeal end={step.end} />}
         </div>
         {step.text}
+      </div>
+    );
+
+  if (step.kind === "child_end")
+    return (
+      <div className="flex items-baseline gap-1.5 break-words text-tyba-text-faint">
+        <ChildEndIcon state={step.end.state} />
+        <span className="min-w-0">
+          <span className="text-tyba-text-muted">{step.from ?? t("subagentChildUnnamed")}</span>{" "}
+          {t(CHILD_END_LINE[step.end.state])}
+          {step.end.durationMs != null && ` · ${formatElapsed(step.end.durationMs)}`}
+        </span>
       </div>
     );
 
