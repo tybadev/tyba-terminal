@@ -290,6 +290,51 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     tab: "tab-api-claude",
     drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
   },
+  // O painel lateral de agentes com a lista (quadro PainelAgentesLista22).
+  "agents-side": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  "agents-side-many": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  // A rodada na gaveta como linha do tempo (o main.tsx semeia a rodada).
+  "agents-waterfall": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-waterfall-ask": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-waterfall-done": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  // A gaveta com oito rodadas antigas atrás da atual.
+  "agents-rounds": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-side-split": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
   handoff: { workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud-paused": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },

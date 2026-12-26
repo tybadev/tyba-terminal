@@ -12,6 +12,8 @@ import {
   ArrowLeft,
   ArrowsInSimple,
   ArrowsOutSimple,
+  CaretDown,
+  CaretUp,
   Check,
   Copy,
   FolderSimple,
@@ -19,6 +21,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 
+import { nestRows } from "@/lib/subagentList";
 import { AgentIcon } from "./icons/AgentIcon";
 import { Button } from "./ui/button";
 import { LoadingState } from "./ui/loading";
@@ -741,9 +744,12 @@ export function SubagentDetail({
   expanded,
   onToggleExpand,
   onClose,
+  onStep,
 }: {
   sessionId: SessionId;
   snapshot: SubagentSnapshot | null;
+  /** Troca o subagente em foco (as setas do cabeçalho). */
+  onStep?: (agentId: string) => void;
   expanded: boolean;
   onToggleExpand: () => void;
   onClose: () => void;
@@ -755,6 +761,19 @@ export function SubagentDetail({
     () => snapshot?.subagents.find((s) => s.agent_id === focusedId) ?? null,
     [snapshot, focusedId],
   );
+  // Os vizinhos na rodada, na ordem da cascata da gaveta: quem navega pelas
+  // setas vê a mesma sequência que vê lá.
+  const [prevId, nextId] = useMemo(() => {
+    if (!run) return [null, null] as const;
+    const order = nestRows(
+      (snapshot?.subagents ?? [])
+        .filter((s) => s.round === run.round && s.agent_id != null)
+        .sort((a, b) => a.started_at_ms - b.started_at_ms)
+        .map((s) => ({ run: s })),
+    ).map((entry) => entry.row.run.agent_id as string);
+    const at = order.indexOf(run.agent_id as string);
+    return [order[at - 1] ?? null, order[at + 1] ?? null] as const;
+  }, [snapshot, run]);
   const live = run != null && run.status !== "done";
   const now = useLiveClock(live);
   const loaded = useSubagentEntries(sessionId, run);
@@ -775,7 +794,15 @@ export function SubagentDetail({
     "inline-flex size-6 shrink-0 items-center justify-center rounded-[5px] text-tyba-text-faint hover:text-tyba-text";
 
   const detail = (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col" {...(expanded ? {} : presence)}>
+    // A presença do dono fica na caixa de fora, que não é recriada: o detalhe
+    // de dentro troca de chave a cada subagente e perderia o `pointerleave`.
+    // A lista (`aside`) conta como "em cima" junto com o detalhe.
+    <div className="flex min-h-0 min-w-0 flex-1" {...(expanded ? {} : presence)}>
+    <div
+      // Chave pelo subagente: trocar de linha na lista toca a entrada de novo.
+      key={focusedId ?? "none"}
+      className="flex min-h-0 min-w-0 flex-1 flex-col motion-safe:animate-tyba-detail-swap"
+    >
       <header className="flex h-10 shrink-0 items-center gap-2 pl-4 pr-3 text-[12px] shadow-[inset_0_-1px_0_var(--tyba-line)]">
         {expanded && (
           <button
@@ -815,6 +842,30 @@ export function SubagentDetail({
           <span className="shrink-0 font-mono text-[11px] text-tyba-text-faint">
             {formatElapsed((run.ended_at_ms ?? now) - run.started_at_ms)}
           </span>
+        )}
+        {onStep && (prevId || nextId) && (
+          <>
+            <button
+              type="button"
+              disabled={!prevId}
+              onClick={() => prevId && onStep(prevId)}
+              aria-label={t("subagentPrev")}
+              title={t("subagentPrev")}
+              className={`${iconBtn} disabled:opacity-35 disabled:hover:text-tyba-text-faint`}
+            >
+              <CaretUp size={13} />
+            </button>
+            <button
+              type="button"
+              disabled={!nextId}
+              onClick={() => nextId && onStep(nextId)}
+              aria-label={t("subagentNext")}
+              title={t("subagentNext")}
+              className={`${iconBtn} disabled:opacity-35 disabled:hover:text-tyba-text-faint`}
+            >
+              <CaretDown size={13} />
+            </button>
+          </>
         )}
         <button
           type="button"
@@ -890,6 +941,7 @@ export function SubagentDetail({
           )}
         </footer>
       )}
+    </div>
     </div>
   );
 

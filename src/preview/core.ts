@@ -194,6 +194,8 @@ const themeState = () => ({
 });
 
 // O quadro mostra o Docker no header (o dono liga o ícone nas Configurações).
+/** Pedidos de aprovação pendentes: a tela semeia. */
+export const APPROVALS: unknown[] = [];
 export const PREFS: Record<string, string> = { "pref.code.show_containers": "on" };
 
 /** Quadro Permissões do Mac 2.2, P1: o estado lido do sistema. O cenário da M4 troca
@@ -500,7 +502,7 @@ const handlers: Record<string, Handler> = {
   },
   list_host_groups: () => HOST_GROUPS,
   list_recent_folders: () => [],
-  list_approvals: () => [],
+  list_approvals: () => APPROVALS,
   notifications_list: () => NOTIFICATIONS,
   // O pedido do codex aparece pelo status da sessão; o toast de "pedindo
   // algo" não está em nenhum quadro.
@@ -854,6 +856,8 @@ export function setup(opts: {
   workspace?: string;
   tab?: string;
   drawer?: DrawerState;
+  /** `side_view` do workspace ativo (ex.: `agents:<sessão>`). */
+  side?: string;
   files?: Workspace["screens"]["files"];
   branch?: string;
   booting?: string[];
@@ -892,6 +896,7 @@ export function setup(opts: {
   if (opts.tab) activeWorkspace().active_tab = opts.tab;
   if (opts.files) activeWorkspace().screens.files = opts.files;
   if (opts.drawer) state.drawers = [opts.drawer];
+  if (opts.side) activeWorkspace().side_view = opts.side;
 }
 
 export function handle(cmd: string, args: Args = {}): unknown {

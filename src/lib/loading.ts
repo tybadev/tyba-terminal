@@ -179,6 +179,10 @@ export function shellBootStep(boot: ShellBoot | null, host: string | null): Boot
  * Só onde o primeiro prompt integrado (`633;P`) pode chegar — o mesmo critério
  * de `lineVisible`. Sessão comum (SSH `plain`, container, agente) nunca o manda:
  * ali o Loader ficaria para sempre por cima de um terminal que já funciona.
+ *
+ * Com um agente rodando no pane também não: sessão religada depois de o app
+ * reabrir pode voltar sem os marcadores do shell (o anel do daemon já os
+ * perdeu), e o Loader aparecia por cima da conversa do agente.
  */
 export function showsBootLoader(input: {
   kind: SessionKind;
@@ -187,8 +191,10 @@ export function showsBootLoader(input: {
   promptMode: boolean | undefined;
   finished: boolean;
   blockCount: number;
+  agentRunning?: boolean;
 }): boolean {
   return (
+    !input.agentRunning &&
     isIntegratedSession({ kind: input.kind, integration: input.integration }) &&
     input.lineState === "waiting" &&
     input.promptMode !== true &&

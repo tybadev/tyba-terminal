@@ -4,12 +4,13 @@
 
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
-import { PREFS, handle, setup, state } from "./core";
+import { APPROVALS, PREFS, handle, setup, state } from "./core";
 import { SCENARIO_SETUP, runScenario } from "./scenarios";
 import { ID } from "./fixtures";
 import {
   DOCK_ROUND,
   NEST_ROUND_1,
+  GLANCE_ROUND,
   NEST_ROUND_2,
   NEST_ROUND_MANY,
   SUBAGENTS,
@@ -63,6 +64,64 @@ if (screen.startsWith("dock-")) {
   };
 } else if (!screen.startsWith("settings-")) {
   PREFS["pref.subagents_view"] = "window";
+}
+// A rodada na gaveta como linha do tempo (quadro PainelAgentesLista22).
+if (screen === "agents-waterfall") SUBAGENTS[ID.claudeApi] = GLANCE_ROUND;
+// Um filho pede aprovação e outro foi interrompido.
+if (screen === "agents-waterfall-ask") {
+  SUBAGENTS[ID.claudeApi] = GLANCE_ROUND.map((run) =>
+    run.agent_id === "g-docs-3"
+      ? { ...run, status: "done" as const, interrupted: true, ended_at_ms: Date.now() - 20_000, activity_tool: null, activity_detail: null }
+      : run,
+  );
+  APPROVALS.push({
+    id: 7001,
+    session_id: ID.claudeApi,
+    command: "bun run db:migrate --env staging",
+    cwd: null,
+    risk: "yellow",
+    risk_reason: null,
+    context: null,
+    requested_at_ms: Date.now() - 8000,
+    agent_id: "g-bill-4",
+  });
+}
+// A rodada assentada: todos concluídos.
+if (screen === "agents-waterfall-done") {
+  SUBAGENTS[ID.claudeApi] = GLANCE_ROUND.map((run, i) =>
+    run.status === "done"
+      ? run
+      : {
+          ...run,
+          status: "done" as const,
+          ended_at_ms: Date.now() - 2000 - (i % 4) * 1500,
+          summary: "Done. Changes are in the working tree.",
+          activity_tool: null,
+          activity_detail: null,
+        },
+  );
+}
+// A gaveta com rodadas antigas (quadro PainelAgentesLista22): a rodada
+// aninhada como a atual e oito rodadas concluídas atrás dela.
+if (screen === "agents-rounds") {
+  const n = 9;
+  const old = Array.from({ length: Math.max(0, n - 1) }, (_, i) => ({
+    ...NEST_ROUND_2[4],
+    agent_id: `sa-old-${i + 1}`,
+    description: ["audit the queue worker", "draft the changelog", "review PR 42", "profile the importer"][i % 4],
+    round: i + 1,
+    started_at_ms: Date.now() - (n - i) * 3_600_000,
+    ended_at_ms: Date.now() - (n - i) * 3_600_000 + 95_000,
+    summary: "## Delivery\n**Done.** Three files changed, tests green.",
+  }));
+  SUBAGENTS[ID.claudeApi] = [...NEST_ROUND_2.map((run) => ({ ...run, round: n })), ...old];
+}
+// O painel lateral com a lista (quadro PainelAgentesLista22): a rodada em que
+// um subagente abre outro; `agents-side-many` é a rodada cheia.
+if (screen.startsWith("agents-side")) {
+  const sid = screen === "agents-side-split" ? ID.claudeSplit : ID.claudeApi;
+  SUBAGENTS[sid] = screen === "agents-side-many" ? NEST_ROUND_MANY : NEST_ROUND_2;
+  SUBAGENT_FOCUS[sid] = params.get("focus") ?? "sa-migr";
 }
 // A árvore de subagentes no cartão da lateral (quadro AgentesLateral22).
 if (screen.startsWith("agents-tree")) {

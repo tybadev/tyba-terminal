@@ -805,11 +805,12 @@ fn on_pre_tool_use(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
         description,
     } = &normalized.action
     {
-        ctx.subagents.on_spawn_requested(
+        ctx.subagents.on_spawn_requested_by(
             &ctx.app,
             ctx.session_id,
             agent_type.clone(),
             description.clone(),
+            event.agent_id.clone(),
         );
         Some((agent_type.clone(), description.clone()))
     } else {
@@ -1177,11 +1178,12 @@ fn on_observed_tool_use(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
         description,
     } = &normalized.action
     {
-        ctx.subagents.on_spawn_requested(
+        ctx.subagents.on_spawn_requested_by(
             &ctx.app,
             ctx.session_id,
             agent_type.clone(),
             description.clone(),
+            event.agent_id.clone(),
         );
     }
     if let Some(agent_id) = event.agent_id.as_deref() {

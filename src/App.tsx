@@ -250,6 +250,16 @@ import { activeFile, allScreenEditors, closeTarget, screenOf, sideSlotView, sshT
 import { openGitScreen } from "./lib/gitScreen";
 import { PrDetailView } from "./components/PrDetailView";
 import { SubagentDetail } from "./components/SubagentViewer";
+import {
+  AGENTS_BELOW_DEFAULT_HEIGHT,
+  AGENTS_BELOW_HEIGHT_KEY,
+  AGENTS_SIDE_DEFAULT_WIDTH,
+  AGENTS_SIDE_WIDTH_KEY,
+  agentsBelowHeight,
+  agentsSideWidth,
+  parseAgentsBelowHeight,
+  parseAgentsSideWidth,
+} from "./lib/subagentList";
 import { PaneDock, type DockMode, type SubagentsView } from "./components/PaneDock";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
@@ -647,14 +657,13 @@ const LINE_ECHO_POLL_MS = 200;
 const SIDE_MIN_PX = 360;
 /** Largura dos painéis estreitos (git, docker, túneis). */
 const AGENTS_PANEL_WIDTH_PX = 380;
-/** O detalhe do subagente é mais largo (quadro S1 da 2.1): cabe o comando
- *  inteiro e o diff sem quebrar tudo. */
-const SUBAGENT_DETAIL_WIDTH_PX = 520;
-const narrowPanelWidth = (view: string | null) =>
-  view?.startsWith("agents:") ? SUBAGENT_DETAIL_WIDTH_PX : AGENTS_PANEL_WIDTH_PX;
+const narrowPanelWidth = (view: string | null, agentsWidth: number) =>
+  view?.startsWith("agents:") ? agentsWidth : AGENTS_PANEL_WIDTH_PX;
 /** Piso do terminal. Sem ele o arrasto para o outro lado engole a área de
  *  trabalho, que é o problema simétrico e igualmente fácil de provocar. */
 const MAIN_MIN_PX = 320;
+/** Piso de altura dos panes com o painel de agentes embaixo (split). */
+const MAIN_MIN_HEIGHT_PX = 240;
 /**
  * A área de conteúdo de um painel, nas coordenadas DELA: o painel inteiro.
  *
@@ -1232,6 +1241,8 @@ export default function App() {
   const [sidebar, setSidebar] = useState<SidebarMode>("open");
   // Largura da barra aberta; sobrevive ao ⌘B e ao arrasto que oculta.
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT_WIDTH);
+  const [agentsWidth, setAgentsWidth] = useState(AGENTS_SIDE_DEFAULT_WIDTH);
+  const [agentsHeight, setAgentsHeight] = useState(AGENTS_BELOW_DEFAULT_HEIGHT);
   const [detailsPref, setDetailsPref] = useState<DetailsPref>("on");
   const [detailOverrides, setDetailOverrides] = useState<
     Record<string, DetailsPref>
@@ -1251,7 +1262,7 @@ export default function App() {
   const [worktreeDefault, setWorktreeDefault] = useState(false);
   const [focusHud, setFocusHud] = useState(false);
   // Subagentes no pane: a doca (padrão) ou só a janela Agentes.
-  const [subagentsView, setSubagentsView] = useState<SubagentsView>("dock");
+  const [subagentsView, setSubagentsView] = useState<SubagentsView>("window");
   const [launchConfigs, setLaunchConfigs] = useState<LaunchConfig[]>([]);
   const [launchDraft, setLaunchDraft] =
     useState<LaunchConfigDraftState | null>(null);
@@ -1874,6 +1885,8 @@ export default function App() {
     const reviewAgentRaw = pref(REVIEW_AGENT_KEY);
     const promptModeRaw = pref(PROMPT_MODE_PREF_KEY);
     setSidebarWidth(parseSidebarWidth(pref(SIDEBAR_WIDTH_KEY)));
+    setAgentsWidth(parseAgentsSideWidth(pref(AGENTS_SIDE_WIDTH_KEY)));
+    setAgentsHeight(parseAgentsBelowHeight(pref(AGENTS_BELOW_HEIGHT_KEY)));
     setPromptModePref(promptModeEnabled(promptModeRaw));
     if (detailsRaw === "on" || detailsRaw === "off") setDetailsPref(detailsRaw);
     if (overridesRaw) {
@@ -1895,7 +1908,7 @@ export default function App() {
     if (editorRaw) setEditorPref(editorRaw);
     setWorktreeDefault(worktreeDefaultRaw === "on");
     setFocusHud(focusHudRaw === "on");
-    setSubagentsView(subagentsViewRaw === "window" ? "window" : "dock");
+    setSubagentsView(subagentsViewRaw === "dock" ? "dock" : "window");
     if (reviewAgentRaw) setReviewAgent(reviewAgentRaw);
     const richInput = parseRichInputPref(richInputRaw);
     setRichInputPref(richInput);
@@ -2352,6 +2365,14 @@ export default function App() {
       sideExpanded,
       sideRatio,
     );
+  // Aba dividida: o painel de agentes desce para baixo dos panes, na
+  // horizontal, em vez de espremer os dois de lado.
+  const agentsBelow =
+    agentsSideNarrow &&
+    Boolean(renderSideView?.startsWith("agents:")) &&
+    fullPaneLayout != null &&
+    paneCount(fullPaneLayout) >= 2 &&
+    !activeTab?.zoomed;
   const agentsTarget = useMemo(() => {
     const sid = renderSideView?.startsWith("agents:")
       ? renderSideView.slice(7)
@@ -2385,7 +2406,7 @@ export default function App() {
   // sozinho não bastou para pegar essa volta à largura cheia.
   useEffect(() => {
     requestTerminalRelayout();
-  }, [sideView, sideRatio, sideExpanded, mainSlot]);
+  }, [sideView, sideRatio, sideExpanded, mainSlot, agentsBelow]);
 
   const mainAreaRef = useRef<HTMLDivElement>(null);
   const sideDragThrottle = useRef(0);
@@ -2428,6 +2449,57 @@ export default function App() {
     },
     [activeWorkspace],
   );
+
+  // No split, a altura do painel de agentes, arrastada pela borda de cima.
+  const startAgentsBelowDrag = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    const bounds = mainAreaRef.current?.getBoundingClientRect();
+    if (!bounds || bounds.height === 0) return;
+    const heightAt = (ev: PointerEvent) =>
+      agentsBelowHeight(bounds.bottom - ev.clientY, bounds.height, MAIN_MIN_HEIGHT_PX);
+    const up = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setAgentsHeight(heightAt(ev));
+      requestTerminalRelayout();
+      void setPref(AGENTS_BELOW_HEIGHT_KEY, String(heightAt(ev))).catch(() => {});
+    };
+    function move(ev: PointerEvent) {
+      if (ev.buttons === 0) {
+        up(ev);
+        return;
+      }
+      setAgentsHeight(heightAt(ev));
+    }
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }, []);
+
+  // Largura do painel de agentes, arrastada pela borda esquerda dele. Como a
+  // barra lateral: relayout do terminal e gravação da pref só no fim.
+  const startAgentsSideDrag = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    const bounds = mainAreaRef.current?.getBoundingClientRect();
+    if (!bounds || bounds.width === 0) return;
+    const widthAt = (ev: PointerEvent) =>
+      agentsSideWidth(bounds.right - ev.clientX, bounds.width, MAIN_MIN_PX);
+    const up = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setAgentsWidth(widthAt(ev));
+      requestTerminalRelayout();
+      void setPref(AGENTS_SIDE_WIDTH_KEY, String(widthAt(ev))).catch(() => {});
+    };
+    function move(ev: PointerEvent) {
+      if (ev.buttons === 0) {
+        up(ev);
+        return;
+      }
+      setAgentsWidth(widthAt(ev));
+    }
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }, []);
 
   const sessionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -8160,6 +8232,7 @@ export default function App() {
               promptMode: promptModes[s.id],
               finished: isFinishedStatus(s.status),
               blockCount: blocks[s.id]?.length ?? 0,
+              agentRunning: detectedBySession.has(s.id),
             }) && (
               <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center">
                 {(() => {
@@ -8789,7 +8862,9 @@ export default function App() {
           agentReadyWarnings={agentReadyWarnings}
           hiddenApprovalIds={approvalHiddenIds}
           viewportRightPx={
-            agentsSideNarrow ? narrowPanelWidth(renderSideView) + 16 : undefined
+            agentsSideNarrow && !agentsBelow
+              ? narrowPanelWidth(renderSideView, agentsWidth) + 16
+              : undefined
           }
           onDismissAgentReady={(sessionId) =>
             setAgentReadyWarnings((prev) => {
@@ -9639,7 +9714,12 @@ export default function App() {
               </>
               )}
 
-              <main ref={mainAreaRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+              <main
+                ref={mainAreaRef}
+                className={`relative flex min-h-0 min-w-0 flex-1 overflow-hidden${
+                  agentsBelow ? " flex-col" : ""
+                }`}
+              >
                 {gitScreenSession && activeWorkspace && (
                   <GitScreen
                     // Key com o tipo: Git, Docker e Serviços são irmãos aqui e
@@ -9746,8 +9826,13 @@ export default function App() {
                   // vazamento, não uma margem.
                   // O respiro dos cartões continua existindo: ele é do
                   // `BlockList`, que tem o seu próprio `px-2` por dentro.
+                  // Painel de agentes embaixo (split): a coluna some como caixa
+                  // (`contents`) e os filhos dela viram filhos do `<main>`, para
+                  // o painel entrar entre os panes e a barra de status.
                   className={`min-h-0 min-w-0 flex-col ${
-                    sideVisible
+                    agentsBelow
+                      ? "contents"
+                      : sideVisible
                       ? sideExpanded
                         ? "hidden"
                         : agentsSideNarrow
@@ -10248,6 +10333,7 @@ export default function App() {
                     sessionId={activeId ?? null}
                     pill={footerPill}
                     rootRef={footerRef}
+                    last={agentsBelow}
                   />
                 )}
                 </div>
@@ -10270,6 +10356,24 @@ export default function App() {
                         <span className="w-px bg-transparent transition-colors hover:bg-tyba-green/70" />
                       </div>
                     )}
+                    {agentsBelow ? (
+                      <div
+                        onPointerDown={startAgentsBelowDrag}
+                        className="z-10 -mb-[7px] flex h-[7px] shrink-0 cursor-row-resize flex-col justify-start"
+                      >
+                        <span className="h-px bg-[var(--tyba-line)] transition-colors hover:bg-tyba-green/70" />
+                      </div>
+                    ) : (
+                      agentsSideNarrow &&
+                      renderSideView?.startsWith("agents:") && (
+                        <div
+                          onPointerDown={startAgentsSideDrag}
+                          className="z-10 -mr-[7px] flex w-[7px] shrink-0 cursor-col-resize items-stretch justify-center"
+                        >
+                          <span className="w-px bg-transparent transition-colors hover:bg-tyba-green/70" />
+                        </div>
+                      )
+                    )}
                     <div
                       // `bg-tyba-surface` explícito é o que faz a separação
                       // existir: sem ele o degrau para o terminal só aparecia
@@ -10281,8 +10385,16 @@ export default function App() {
                       style={
                         sideExpanded
                           ? undefined
+                          : agentsBelow
+                            ? {
+                                height: agentsHeight,
+                                maxHeight: `calc(100% - ${MAIN_MIN_HEIGHT_PX}px)`,
+                              }
                           : agentsSideNarrow
-                            ? { width: narrowPanelWidth(renderSideView) }
+                            ? {
+                                width: narrowPanelWidth(renderSideView, agentsWidth),
+                                maxWidth: `calc(100% - ${MAIN_MIN_PX}px)`,
+                              }
                             : { minWidth: SIDE_MIN_PX }
                       }
                       className={`flex min-h-0 min-w-0 ${
@@ -10293,7 +10405,9 @@ export default function App() {
                         renderSideView?.startsWith("agents:")
                           ? agentsMotion.exiting
                             ? " tyba-panel-exit"
-                            : " motion-safe:animate-tyba-panel-in"
+                            : agentsBelow
+                              ? " motion-safe:animate-tyba-panel-up"
+                              : " motion-safe:animate-tyba-panel-in"
                           : ""
                       }`}
                       role="complementary"
@@ -10378,6 +10492,11 @@ export default function App() {
                             }
                             onClose={() =>
                               void closeSideView(activeWorkspace.id).catch(
+                                () => {},
+                              )
+                            }
+                            onStep={(agentId) =>
+                              void focusSubagent(agentsTarget.id, agentId).catch(
                                 () => {},
                               )
                             }
