@@ -413,6 +413,16 @@ fn install_auth_watchers(
     }));
 }
 
+/// O modo prompt que o shell reporta vai ao banco a cada troca: é o que o
+/// religar do daemon repõe quando o `633;P` já saiu do anel.
+fn install_prompt_mode_recorder(app: &AppHandle, pty_pool: &SharedPtyPool) {
+    let app = app.clone();
+    pty_pool.set_prompt_mode_recorder(Arc::new(move |id, on| {
+        app.try_state::<AppState>()
+            .is_some_and(|state| state.store.set_shell_prompt_mode(id, on).unwrap_or(false))
+    }));
+}
+
 /// O `ssh` digitado num shell local: a sessão de shell ganha a detecção, e o
 /// login confirmado vira o aviso `ssh-typed://detected`. Só informa — nada é
 /// injetado no PTY, e nada da saída do servidor é guardado.
@@ -17768,6 +17778,7 @@ pub fn run() {
             );
             install_auth_watchers(app.handle(), &pty_pool, &sessions);
             install_typed_ssh(app.handle(), &pty_pool);
+            install_prompt_mode_recorder(app.handle(), &pty_pool);
 
             let repos: repo::SharedRepoWatcher = Arc::new(repo::RepoWatcher::new());
             let (reconcile_tx, reconcile_rx) = std::sync::mpsc::channel::<()>();

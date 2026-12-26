@@ -177,6 +177,11 @@ CREATE TABLE IF NOT EXISTS session_tunnel (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS session_tunnel_by_session ON session_tunnel (session_id);
+CREATE TABLE IF NOT EXISTS session_shell (
+    session_id TEXT PRIMARY KEY,
+    hook_expected INTEGER,
+    prompt_mode INTEGER
+);
 CREATE TABLE IF NOT EXISTS lsp_managed_consents (
     server_id TEXT PRIMARY KEY,
     version TEXT NOT NULL,
@@ -1977,6 +1982,10 @@ impl Store {
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![key])?;
         tx.execute("DELETE FROM block WHERE session_id = ?1", params![key])?;
         tx.execute(
+            "DELETE FROM session_shell WHERE session_id = ?1",
+            params![key],
+        )?;
+        tx.execute(
             "DELETE FROM block_checkpoint WHERE session_id = ?1",
             params![key],
         )?;
@@ -2301,6 +2310,62 @@ impl Store {
             return Err(StoreError::NoSuchSession(id));
         }
         Ok(())
+    }
+
+    /// O shell da sessão acabou de nascer: grava se o hook do TYBA foi
+    /// injetado e esquece o modo prompt de um shell anterior no mesmo id (o
+    /// novo ainda não reportou nada). Ver [`ShellMemory`].
+    ///
+    /// `false` quando a linha da sessão não existe: nada é gravado, para não
+    /// sobrar registro de sessão que nunca foi ao banco.
+    pub fn set_shell_spawned(
+        &self,
+        id: SessionId,
+        hook_expected: bool,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock();
+        let written = conn.execute(
+            "INSERT INTO session_shell (session_id, hook_expected, prompt_mode)
+             SELECT ?1, ?2, NULL WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)
+             ON CONFLICT(session_id) DO UPDATE SET hook_expected = ?2, prompt_mode = NULL",
+            params![id.to_string(), hook_expected],
+        )?;
+        Ok(written > 0)
+    }
+
+    /// O último modo prompt que o shell da sessão reportou (`633;P`).
+    /// `false` quando a linha da sessão não existe, como em
+    /// [`Self::set_shell_spawned`].
+    pub fn set_shell_prompt_mode(&self, id: SessionId, on: bool) -> Result<bool, StoreError> {
+        let conn = self.conn.lock();
+        let written = conn.execute(
+            "INSERT INTO session_shell (session_id, prompt_mode)
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)
+             ON CONFLICT(session_id) DO UPDATE SET prompt_mode = ?2",
+            params![id.to_string(), on],
+        )?;
+        Ok(written > 0)
+    }
+
+    /// O que foi guardado do shell da sessão. Tudo `None` para a sessão que
+    /// nasceu antes de a tabela existir (ou que nunca gravou nada).
+    pub fn shell_memory(&self, id: SessionId) -> Result<crate::pty::ShellMemory, StoreError> {
+        let conn = self.conn.lock();
+        let found = conn.query_row(
+            "SELECT hook_expected, prompt_mode FROM session_shell WHERE session_id = ?1",
+            params![id.to_string()],
+            |row| {
+                Ok(crate::pty::ShellMemory {
+                    hook_expected: row.get(0)?,
+                    prompt_mode: row.get(1)?,
+                })
+            },
+        );
+        match found {
+            Ok(memory) => Ok(memory),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Default::default()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn ssh_logged_in(&self, id: SessionId) -> Result<bool, StoreError> {
@@ -5815,6 +5880,75 @@ mod tests {
             "upsert de status não apaga o login concluído"
         );
         assert!(!store.ssh_logged_in(SessionId::new_v4()).unwrap());
+    }
+
+    /// O estado do shell que não cabe no anel do daemon: gravado no spawn e a
+    /// cada troca de modo, lido no religar.
+    #[test]
+    fn a_memoria_do_shell_e_gravada_e_lida() {
+        let store = Store::open_in_memory().unwrap();
+        let s = sample("zsh");
+        store.upsert_session(&s).unwrap();
+        assert_eq!(
+            store.shell_memory(s.id).unwrap(),
+            crate::pty::ShellMemory::default(),
+            "sessão de antes da tabela: nada guardado"
+        );
+
+        assert!(store.set_shell_spawned(s.id, true).unwrap());
+        assert!(store.set_shell_prompt_mode(s.id, true).unwrap());
+        store.upsert_session(&s).unwrap();
+        assert_eq!(
+            store.shell_memory(s.id).unwrap(),
+            crate::pty::ShellMemory {
+                hook_expected: Some(true),
+                prompt_mode: Some(true),
+            },
+            "upsert de status não apaga a memória do shell"
+        );
+
+        assert!(store.set_shell_spawned(s.id, false).unwrap());
+        assert_eq!(
+            store.shell_memory(s.id).unwrap(),
+            crate::pty::ShellMemory {
+                hook_expected: Some(false),
+                prompt_mode: None,
+            },
+            "shell novo no mesmo id: o modo prompt do anterior não vale"
+        );
+    }
+
+    /// Sem linha em `sessions` nada é gravado (sessão que nunca foi ao banco,
+    /// ou `633;P` que chegou depois do descarte), e o descarte leva a memória.
+    #[test]
+    fn a_memoria_do_shell_so_existe_com_a_sessao() {
+        let store = Store::open_in_memory().unwrap();
+        let fora = SessionId::new_v4();
+        assert!(!store.set_shell_spawned(fora, true).unwrap());
+        assert!(!store.set_shell_prompt_mode(fora, true).unwrap());
+        assert_eq!(
+            store.shell_memory(fora).unwrap(),
+            crate::pty::ShellMemory::default()
+        );
+
+        let s = sample("zsh");
+        store.upsert_session(&s).unwrap();
+        assert!(
+            store.set_shell_prompt_mode(s.id, false).unwrap(),
+            "sem o registro do spawn, o modo cria a linha"
+        );
+        assert_eq!(
+            store.shell_memory(s.id).unwrap(),
+            crate::pty::ShellMemory {
+                hook_expected: None,
+                prompt_mode: Some(false),
+            }
+        );
+        store.remove_session(s.id).unwrap();
+        assert_eq!(
+            store.shell_memory(s.id).unwrap(),
+            crate::pty::ShellMemory::default()
+        );
     }
 
     #[test]

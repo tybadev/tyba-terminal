@@ -801,6 +801,49 @@ fn detach_handles(remote: &[PtyHandle], wait: Duration) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const DETACH_ON_HOST_WAIT: Duration = Duration::from_millis(500);
 
+/// O estado do shell que não cabe no anel do daemon, guardado no banco
+/// (`session_shell`) e reposto no religar (D4). O anel tem 1 MiB: basta um
+/// programa escrever mais que isso desde o último prompt para os marcadores
+/// do shell saírem dele.
+///
+/// `None` é "não foi guardado": sessão que nasceu antes da tabela, ou shell
+/// que nunca reportou. Ali vale o que o anel disser, como sempre foi.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShellMemory {
+    /// O hook do TYBA foi injetado no spawn ([`ScreenState::hook_expected`]).
+    pub hook_expected: Option<bool>,
+    /// O último modo prompt que o shell reportou (`633;P`).
+    pub prompt_mode: Option<bool>,
+}
+
+/// Quem grava o modo prompt que o shell reportou, para o religar o repor
+/// ([`ShellMemory`]). Devolve se gravou. Instalado no `setup`: o `PtyPool`
+/// não conhece o store.
+pub type PromptModeRecorder = Arc<dyn Fn(PtyId, bool) -> bool + Send + Sync>;
+
+/// O modo prompt que já foi ao banco, para gravar só a TROCA: o `633;P` chega
+/// a cada prompt, e a thread emissora não paga um `UPDATE` por prompt.
+#[derive(Default)]
+struct PromptModeMemo {
+    /// `None` na sessão efêmera e no pool sem gravador (teste).
+    record: Option<PromptModeRecorder>,
+    last: Mutex<Option<bool>>,
+}
+
+impl PromptModeMemo {
+    fn offer(&self, id: PtyId, on: bool) {
+        let Some(record) = &self.record else {
+            return;
+        };
+        let mut last = self.last.lock();
+        // Só conta como gravado se foi: a linha da sessão pode ainda não
+        // existir, e o prompt seguinte tenta de novo.
+        if *last != Some(on) && record(id, on) {
+            *last = Some(on);
+        }
+    }
+}
+
 /// O que o `attach` de um PTY religado (D4) põe na frente da saída: os
 /// primeiros `ring` bytes são o anel, e os primeiros `seen` deles um app
 /// anterior já tinha processado.
@@ -815,6 +858,8 @@ pub struct ReplayCut {
     /// Antes do anel houve saída que nenhum app recebeu (transbordou com o
     /// app fechado): o tap ganha [`TAP_LOST_LINE`] antes de tudo.
     pub lost: bool,
+    /// O que o banco guardou do shell: vale onde o anel não disser nada.
+    pub shell: ShellMemory,
 }
 
 /// A linha que o tap de um PTY religado recebe quando parte da saída se
@@ -1201,6 +1246,7 @@ pub struct PtyPool {
     observers: Mutex<Option<ScreenObserverFactory>>,
     auth_watchers: Mutex<Option<AuthWatchFactory>>,
     typed_ssh: Mutex<Option<TypedSshFactory>>,
+    prompt_mode_recorder: Mutex<Option<PromptModeRecorder>>,
     /// Taps esperando o spawn da sessão ([`PtyPool::set_tap`]).
     taps: Mutex<HashMap<PtyId, OutputTap>>,
     /// Sessões marcadas efêmeras esperando o spawn ([`PtyPool::set_ephemeral`]).
@@ -1640,6 +1686,7 @@ struct ActionSink<R: Runtime> {
     /// `false` na sessão efêmera ([`PtyPool::set_ephemeral`]): nada vai ao
     /// banco, e o bloco só sai como evento.
     persist: bool,
+    prompt_mode_memo: PromptModeMemo,
 }
 
 /// O que a captura manda ao banco. Um ponto só: é aqui que o teste vê o que
@@ -1814,6 +1861,7 @@ impl<R: Runtime> ActionSink<R> {
                         &self.prompt_mode_event,
                         SessionPromptModePayload { prompt_mode: on },
                     );
+                    self.prompt_mode_memo.offer(self.session_id, on);
                 }
                 capture::Action::Cwd(payload) => {
                     let mut pane = self.pane_cwd.lock();
@@ -1942,6 +1990,7 @@ impl PtyPool {
         info: &crate::daemon::protocol::PtyInfo,
         kind: &SessionKind,
         started_at_ms: Option<i64>,
+        shell: ShellMemory,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), PtyError> {
         let daemon = self
@@ -1957,6 +2006,7 @@ impl PtyPool {
             seen: back.seen,
             started_at_ms,
             lost: back.lost,
+            shell,
         };
         self.spawn_inner(
             app,
@@ -1992,7 +2042,7 @@ impl PtyPool {
     ) -> Result<(), PtyError> {
         let id = info.id;
         self.set_ephemeral(id);
-        let back = self.reattach(app, info, kind, None, on_exit);
+        let back = self.reattach(app, info, kind, None, ShellMemory::default(), on_exit);
         if back.is_err() {
             self.ephemeral.lock().remove(&id);
             crate::blocks::LIVE.close(&id.to_string());
@@ -2125,6 +2175,7 @@ impl PtyPool {
             seen: back.seen,
             started_at_ms: None,
             lost: back.lost,
+            shell: ShellMemory::default(),
         };
         let (resizer, asker, namer) = (Arc::clone(client), Arc::clone(client), Arc::clone(client));
         let on_host = HostOps {
@@ -2249,6 +2300,12 @@ impl PtyPool {
     /// digitado.
     pub fn set_typed_ssh(&self, factory: TypedSshFactory) {
         *self.typed_ssh.lock() = Some(factory);
+    }
+
+    /// Instalado uma vez, no `setup`: sem ele o modo prompt de nenhuma sessão
+    /// vai ao banco, e o religar repõe só o que o anel trouxer.
+    pub fn set_prompt_mode_recorder(&self, recorder: PromptModeRecorder) {
+        *self.prompt_mode_recorder.lock() = Some(recorder);
     }
 
     /// O próximo spawn de `id` entrega o fluxo do pane a `tap`. Spawn que
@@ -2721,6 +2778,17 @@ impl PtyPool {
         if let Some(inherited) = inherited {
             state.attachers = inherited.attachers;
         }
+        // D4: o que o banco guardou do shell religado. O hook do spawn vale
+        // desde já — a thread emissora o lê no fim do anel.
+        let shell_memory = replay.map(|cut| cut.shell).unwrap_or_default();
+        if let Some(expected) = shell_memory.hook_expected {
+            state.hook_expected = expected;
+        }
+        let prompt_mode_recorder = self
+            .prompt_mode_recorder
+            .lock()
+            .clone()
+            .filter(|_| !ephemeral);
         let screen: SharedScreen = Arc::new(Mutex::new(state));
         let reader_screen = Arc::clone(&screen);
 
@@ -2959,6 +3027,11 @@ impl PtyPool {
                     cwd_event,
                     prompt_mode_event,
                     persist: !ephemeral,
+                    // O modo reposto do banco já está lá: só a troca grava.
+                    prompt_mode_memo: PromptModeMemo {
+                        record: prompt_mode_recorder,
+                        last: Mutex::new(shell_memory.prompt_mode),
+                    },
                 };
                 if replay.done() {
                     if let Some(at) = unsettled.take() {
@@ -3110,12 +3183,21 @@ impl PtyPool {
                                         sink.settle_checkpoint(&machine, at);
                                     }
                                     // E acabou sem dizer o que roda: o job
-                                    // da frente é o comando em curso.
-                                    if let Some(resumed) = job_in_front
-                                        .then(|| machine.resume_unmarked_command())
-                                        .flatten()
-                                    {
-                                        let actions = vec![resumed];
+                                    // da frente é o comando em curso. Menos
+                                    // no shell que nasceu sem o hook: nenhum
+                                    // marcador fecharia o comando anunciado.
+                                    let resumed = (job_in_front
+                                        && shell_memory.hook_expected != Some(false))
+                                    .then(|| machine.resume_unmarked_command())
+                                    .flatten();
+                                    // Nem disse o modo prompt: vale o último
+                                    // que o shell reportou antes do anel.
+                                    let restored = shell_memory
+                                        .prompt_mode
+                                        .and_then(|on| machine.restore_prompt_mode(on));
+                                    let actions: Vec<_> =
+                                        resumed.into_iter().chain(restored).collect();
+                                    if !actions.is_empty() {
                                         apply_screen(&mut reader_screen.lock(), &[], &actions);
                                         sink.run_as(actions, cols, rows, mode);
                                     }
@@ -6068,6 +6150,7 @@ mod ephemeral_tests {
             command_event: "c".into(),
             cwd_event: "w".into(),
             prompt_mode_event: "p".into(),
+            prompt_mode_memo: Default::default(),
             persist,
         }
     }
@@ -7142,6 +7225,20 @@ mod daemon_pool_tests {
         tauri::App<tauri::test::MockRuntime>,
         std::sync::mpsc::Receiver<String>,
     ) {
+        boot_with(daemon, id, started_at_ms, ShellMemory::default())
+    }
+
+    /// [`boot`] com o que o banco guardou do shell da sessão.
+    fn boot_with(
+        daemon: &Daemon,
+        id: PtyId,
+        started_at_ms: Option<i64>,
+        shell: ShellMemory,
+    ) -> (
+        PtyPool,
+        tauri::App<tauri::test::MockRuntime>,
+        std::sync::mpsc::Receiver<String>,
+    ) {
         use tauri::Listener;
         let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
             .expect("conecta");
@@ -7160,6 +7257,7 @@ mod daemon_pool_tests {
             info,
             &SessionKind::Shell,
             started_at_ms,
+            shell,
             Box::new(|| {}),
         )
         .expect("reattach");
@@ -7678,6 +7776,197 @@ mod daemon_pool_tests {
         pool.kill(id).expect("kill");
     }
 
+    /// Um `/bin/sh -i` no daemon que rodou `script` como job e foi desligado
+    /// (⌘Q) quando `ready` apareceu. `in_front` diz quem tem de estar na frente
+    /// do terminal no desligar: o job (`true`) ou o shell, de volta ao prompt.
+    /// Devolve o id e o que o gravador de modo prompt recebeu.
+    fn shell_job_then_cmd_q(
+        daemon: &Daemon,
+        script: &str,
+        ready: &std::path::Path,
+        in_front: bool,
+    ) -> (PtyId, Vec<(PtyId, bool)>) {
+        let job = daemon.dir.join("job.sh");
+        std::fs::write(&job, script).unwrap();
+        let id = PtyId::new_v4();
+        let app = tauri::test::mock_app();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&recorded);
+        pool.set_prompt_mode_recorder(Arc::new(move |id, on| {
+            log.lock().push((id, on));
+            true
+        }));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-i");
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        pool.write(id, format!("/bin/sh '{}'\n", job.display()).as_bytes())
+            .expect("write");
+        wait_file(ready);
+        let leader = pool.leader_pid(id).expect("líder vivo");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (pool.foreground_group(id) != Some(leader)) != in_front {
+            assert!(Instant::now() < deadline, "a frente do terminal não mudou");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // O daemon lê o resto do PTY para o anel logo depois.
+        std::thread::sleep(Duration::from_millis(300));
+        pool.detach_daemon(Duration::from_secs(5));
+        let recorded = recorded.lock().clone();
+        (id, recorded)
+    }
+
+    /// O job de [`shell_job_then_cmd_q`] que deixa o shell OCIOSO com o anel
+    /// sem marcador: reporta o modo prompt duas vezes, como o hook a cada
+    /// prompt, e escreve mais que o anel antes de devolver o terminal.
+    fn idle_past_the_ring(done: &std::path::Path) -> String {
+        format!(
+            "printf '\\033]633;P;tyba-prompt=1\\007\\033]633;P;tyba-prompt=1\\007antes\\n'\n\
+             awk 'BEGIN {{ for (i = 0; i < 60000; i++) printf \"fundo %06d ..........\\n\", i }}'\n\
+             : > '{}'\n",
+            done.display(),
+        )
+    }
+
+    /// Caso (A): shell ocioso cujo anel perdeu o `633;P` (escreveram mais de
+    /// 1 MiB depois do último prompt). O modo prompt guardado no banco volta,
+    /// com o portão do editor de linha aberto — a linha do TYBA sabe que está
+    /// no prompt e o primeiro Enter não espera o teto do portão.
+    #[test]
+    fn o_shell_ocioso_religado_sem_marcador_no_anel_recupera_o_modo_prompt() {
+        let daemon = daemon();
+        let done = daemon.dir.join("done");
+        let (id, recorded) =
+            shell_job_then_cmd_q(&daemon, &idle_past_the_ring(&done), &done, false);
+        assert_eq!(
+            recorded,
+            [(id, true)],
+            "o modo vai ao banco na troca, não a cada `633;P`"
+        );
+
+        let (pool, _app, _states) = boot_with(
+            &daemon,
+            id,
+            None,
+            ShellMemory {
+                hook_expected: Some(true),
+                prompt_mode: Some(true),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.prompt_mode(id) != Some(true) {
+            assert!(Instant::now() < deadline, "o modo prompt não voltou");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(pool.hook_expected(id), Some(true));
+        assert!(
+            pool.line_editor_gate(id)
+                .expect("sessão viva")
+                .wait_open(Duration::ZERO),
+            "o editor de linha já tinha assumido o terminal antes do ⌘Q"
+        );
+        assert_eq!(
+            pool.command_state(id),
+            Some(SessionCommandPayload::default()),
+            "shell ocioso: nenhum comando em curso"
+        );
+        pool.kill(id).expect("kill");
+    }
+
+    /// A sessão de antes de a memória do shell existir (nada no banco) religa
+    /// como religava: sem modo prompt, portão fechado, sem pânico.
+    #[test]
+    fn o_shell_ocioso_religado_sem_memoria_fica_como_era() {
+        let daemon = daemon();
+        let done = daemon.dir.join("done");
+        let (id, _) = shell_job_then_cmd_q(&daemon, &idle_past_the_ring(&done), &done, false);
+
+        let (pool, _app, _states) = boot(&daemon, id, None);
+        wait_screen(&pool, id, "fundo 059999");
+        // O fim do anel é aplicado logo depois de a tela o mostrar.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(pool.prompt_mode(id), Some(false));
+        assert_eq!(
+            pool.hook_expected(id),
+            Some(false),
+            "quem palpita é a sessão"
+        );
+        assert!(!pool
+            .line_editor_gate(id)
+            .expect("sessão viva")
+            .wait_open(Duration::ZERO));
+        assert_eq!(
+            pool.command_state(id),
+            Some(SessionCommandPayload::default())
+        );
+        pool.kill(id).expect("kill");
+    }
+
+    /// Caso (B): shell que nasceu SEM o hook (fish, integração desligada) com
+    /// um programa na frente no religar. O hook volta como o do spawn, e o
+    /// comando em curso NÃO é anunciado: marcador nenhum o fecharia, e o
+    /// "rodando" ficaria preso depois de o programa acabar.
+    #[test]
+    fn o_shell_sem_hook_religado_nao_prende_um_comando_em_curso() {
+        let daemon = daemon();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let script = format!(
+            "awk 'BEGIN {{ for (i = 0; i < 60000; i++) printf \"saida %06d ..........\\n\", i }}'\n\
+             : > '{}'\n\
+             while [ ! -e '{}' ]; do sleep 0.05; done\n\
+             printf 'acabou-o-programa\\n'\n",
+            done.display(),
+            go.display(),
+        );
+        let (id, recorded) = shell_job_then_cmd_q(&daemon, &script, &done, true);
+        assert!(
+            recorded.is_empty(),
+            "sem hook, nada a guardar: {recorded:?}"
+        );
+
+        let (pool, _app, _states) = boot_with(
+            &daemon,
+            id,
+            None,
+            ShellMemory {
+                hook_expected: Some(false),
+                prompt_mode: None,
+            },
+        );
+        wait_screen(&pool, id, "saida 059999");
+        // O fim do anel é aplicado logo depois de a tela o mostrar.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(pool.hook_expected(id), Some(false));
+        assert_eq!(
+            pool.command_state(id),
+            Some(SessionCommandPayload::default()),
+            "nenhum comando anunciado no shell sem hook"
+        );
+        assert_eq!(pool.prompt_mode(id), Some(false));
+
+        std::fs::write(&go, b"").unwrap();
+        wait_screen(&pool, id, "acabou-o-programa");
+        assert_eq!(
+            pool.command_state(id),
+            Some(SessionCommandPayload::default()),
+            "e nada fica preso depois que o programa termina"
+        );
+        pool.kill(id).expect("kill");
+    }
+
     /// Achado do gate do D4: a janela que anexa enquanto o anel ainda passa
     /// pela thread emissora não recebe byte cru dele — senão o xterm.js
     /// responderia ao `CSI 6n` do passado como se fosse digitação. O anel é
@@ -7737,6 +8026,7 @@ mod daemon_pool_tests {
             &info,
             &SessionKind::Shell,
             None,
+            ShellMemory::default(),
             Box::new(|| {}),
         )
         .expect("reattach");
@@ -8333,6 +8623,7 @@ mod daemon_pool_tests {
             &info,
             &SessionKind::Shell,
             None,
+            ShellMemory::default(),
             Box::new(|| {}),
         )
         .expect("reattach");
