@@ -592,6 +592,20 @@ impl CaptureMachine {
         }))
     }
 
+    /// D4, no fim do anel de um PTY religado: o anel não trouxe `633;P`
+    /// nenhum, e o último modo que o shell reportou antes dele foi guardado
+    /// fora (`session_shell`). Repõe esse modo como se o `633;P` tivesse
+    /// chegado — quem aplica a ação abre o portão do editor de linha junto.
+    ///
+    /// `None` quando o anel já disse o modo: ele é mais novo que o guardado.
+    pub(super) fn restore_prompt_mode(&mut self, on: bool) -> Option<Action> {
+        if self.prompt_mode.is_some() {
+            return None;
+        }
+        self.prompt_mode = Some(on);
+        Some(Action::PromptMode(on))
+    }
+
     /// Fotografia do que já saiu, quando há bloco em voo. Não consome: o
     /// comando segue.
     pub(super) fn checkpoint(&self, now_ms: i64) -> Option<Snapshot> {
@@ -746,6 +760,35 @@ mod tests {
         assert!(
             !end.iter().any(|a| matches!(a, Action::Finalize(_))),
             "sem o começo do comando não há bloco"
+        );
+    }
+
+    /// D4: o modo prompt guardado fora do anel volta quando o anel não o
+    /// disse, e dali em diante a máquina captura como antes do ⌘Q.
+    #[test]
+    fn o_modo_prompt_guardado_volta_quando_o_anel_nao_o_disse() {
+        let mut machine = CaptureMachine::new("s1".into());
+        machine.on_chunk(b"fundo 000001\r\nfundo 000002\r\n", 1_000, false);
+        assert!(matches!(
+            machine.restore_prompt_mode(true),
+            Some(Action::PromptMode(true))
+        ));
+        let block = finalized(machine.on_chunk(&one_shot_chunk("ls", "a.txt\r\n"), 2_000, false));
+        assert!(
+            block.is_some(),
+            "modo prompt reposto: o comando seguinte vira bloco"
+        );
+    }
+
+    /// O `633;P` que veio no anel é mais novo que o guardado, e vence.
+    #[test]
+    fn o_modo_prompt_do_anel_vence_o_guardado() {
+        let mut machine = CaptureMachine::new("s1".into());
+        machine.on_chunk(b"\x1b]633;P;tyba-prompt=0\x07", 1_000, false);
+        assert!(machine.restore_prompt_mode(true).is_none());
+        assert!(
+            finalized(machine.on_chunk(&one_shot_chunk("ls", "a.txt\r\n"), 2_000, false)).is_none(),
+            "modo clássico reportado no anel: sem bloco"
         );
     }
 
