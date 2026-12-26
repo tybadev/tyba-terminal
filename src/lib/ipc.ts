@@ -3094,9 +3094,10 @@ export interface TranscriptEntry {
 export interface EntryReport {
   agent_id: string | null;
   name: string | null;
-  /** `"finished"`: a entrada é só o aviso de fim do filho, não um relatório.
-   * O core só manda com `status` conhecido e sem relatório no texto. */
-  kind?: "finished";
+  /** O core só manda em aviso de fim com `status` conhecido. `"finished"`: a
+   * entrada é só o aviso, sem relatório. `"finished_report"`: o filho
+   * terminou sem handback e o texto da entrada é o relatório dele. */
+  kind?: "finished" | "finished_report";
   /** O `<status>` do aviso de fim: `completed`, `failed`, `killed`, `blocked`
    * ou um que o Claude Code acrescente depois (esse vem sem `kind`). */
   status?: string;

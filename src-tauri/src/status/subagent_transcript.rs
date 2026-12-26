@@ -97,8 +97,10 @@ pub struct TranscriptEntry {
 pub struct EntryReport {
     pub agent_id: Option<String>,
     pub name: Option<String>,
-    /// `"finished"`: a entrada é só o aviso de fim do filho, não um
-    /// relatório. Só vem com `<status>` conhecido e sem `<result>` no texto.
+    /// Só vem em aviso de fim com `<status>` conhecido. `"finished"`: a
+    /// entrada é só o aviso, sem relatório. `"finished_report"`: o filho
+    /// terminou sem `SubagentHandback` e o texto da entrada é o `<result>`
+    /// do aviso, o relatório dele.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
     /// O `<status>` do aviso de fim, como veio (`completed`, `failed`,
@@ -711,14 +713,16 @@ fn xml_tag<'a>(block: &'a str, name: &str) -> Option<&'a str> {
 
 /// Troca cada `<task-notification>` (aviso do Claude Code de que um filho em
 /// background terminou; podem vir vários no mesmo texto) por uma entrada
-/// curta, `<summary> · <status>`, marcada como vinda do filho (`<task-id>`).
-/// O `<result>` vai junto quando é o relatório em si. Bloco sem fecho ou sem
+/// marcada como vinda do filho (`<task-id>`). Bloco sem fecho ou sem
 /// `<summary>` e o texto em volta seguem como texto.
 ///
-/// A entrada leva `kind: "finished"` quando é só o aviso: `<status>` é um
-/// dos que o `subagent_completion` trata como fim e o `<result>` não vai no
-/// texto. Com status desconhecido ou com o `<result>` junto ela segue sem
-/// `kind`, e a tela a mostra como relatório, com o texto inteiro.
+/// Com `<status>` dos que o `subagent_completion` trata como fim, a entrada
+/// leva `kind`: `"finished"` quando é só o aviso (o `<result>` é vazio ou só
+/// aponta para o relatório entregue por `SubagentHandback`), com o texto
+/// curto `<summary> · <status>`; `"finished_report"` quando o `<result>` é o
+/// relatório em si, e o texto é só ele. Com status desconhecido ela segue
+/// sem `kind`, e a tela a mostra como relatório, com o texto inteiro
+/// (`<summary> · <status>` e o `<result>`, se houver).
 fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
     let mut out = Vec::new();
     let mut plain = 0;
@@ -735,16 +739,27 @@ fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
         if !text[plain..start].trim().is_empty() {
             out.push((text[plain..start].to_string(), None));
         }
-        let mut line = summary.to_string();
         let status = xml_tag(block, "status");
-        if let Some(status) = status {
-            line = format!("{line} · {status}");
-        }
         let result = xml_tag(block, "result").filter(|r| !r.starts_with(RESULT_POINTER));
-        if let Some(result) = result {
-            line = format!("{line}\n\n{result}");
-        }
         let is_end = matches!(status, Some("completed" | "failed" | "killed" | "blocked"));
+        let kind = match (is_end, result) {
+            (false, _) => None,
+            (true, None) => Some("finished"),
+            (true, Some(_)) => Some("finished_report"),
+        };
+        let line = match (kind, result) {
+            (Some(_), Some(result)) => result.to_string(),
+            _ => {
+                let mut line = summary.to_string();
+                if let Some(status) = status {
+                    line = format!("{line} · {status}");
+                }
+                if let Some(result) = result {
+                    line = format!("{line}\n\n{result}");
+                }
+                line
+            }
+        };
         // O `<usage>` vem depois do `<result>`: um `<usage>` escrito dentro
         // do relatório não conta.
         let after_result = block.rfind("</result>").map_or(block, |i| &block[i..]);
@@ -753,7 +768,7 @@ fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
                 .filter(|id| is_plausible_subagent_id(id))
                 .map(str::to_string),
             name: None,
-            kind: (is_end && result.is_none()).then_some("finished"),
+            kind,
             status: status.map(|s| truncate_chars(&redact(s), END_STATUS_MAX)),
             duration_ms: xml_tag(after_result, "usage")
                 .and_then(|usage| xml_tag(usage, "duration_ms"))
@@ -1607,19 +1622,54 @@ mod tests {
             assert_eq!(from.status.as_deref(), Some("completed"));
             assert_eq!(from.duration_ms, Some(4000));
         }
+    }
+
+    #[test]
+    fn end_notice_without_handback_carries_the_result_as_the_report() {
+        const CHILD: &str = "a2222222222222222";
         // Filho que não entregou por SubagentHandback: o `<result>` é o
-        // relatório e vai junto.
-        let text = notification(CHILD, "nested check", "failed", "totals do not match");
+        // relatório, e o texto é só ele, sem a linha `<summary> · <status>`.
+        let report = "totals do not match\n\n- invoices: 12\n- refunds: 11";
+        for status in ["completed", "failed", "killed", "blocked"] {
+            let text = notification(CHILD, "nested check", status, report);
+            let entries = parse_line(&user_line(&text, None), 0);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].text, report, "{status}");
+            let from = entries[0].report.as_ref().unwrap();
+            assert_eq!(from.kind, Some("finished_report"), "{status}");
+            assert_eq!(from.status.as_deref(), Some(status));
+        }
+        // O formato que o webview recebe.
+        let from = end_report(&notification(CHILD, "x", "completed", "all good"));
+        assert_eq!(
+            serde_json::to_value(&from).unwrap(),
+            serde_json::json!({
+                "agent_id": CHILD, "name": null,
+                "kind": "finished_report", "status": "completed", "duration_ms": 4000,
+            })
+        );
+        // Status desconhecido com resultado: segue sem `kind`, texto inteiro.
+        let text = notification(CHILD, "nested check", "paused", "half way there");
         let entries = parse_line(&user_line(&text, None), 0);
         assert_eq!(
             entries[0].text,
-            "Agent \"nested check\" finished · failed\n\ntotals do not match"
+            "Agent \"nested check\" finished · paused\n\nhalf way there"
         );
-        // Com o relatório no texto a entrada não é só aviso: fica sem `kind`.
-        let from = entries[0].report.as_ref().unwrap();
-        assert_eq!(from.kind, None);
-        assert_eq!(from.status.as_deref(), Some("failed"));
-        assert_eq!(from.duration_ms, Some(4000));
+        assert_eq!(entries[0].report.as_ref().unwrap().kind, None);
+        // Aviso repetido do mesmo filho: o core manda os dois, com o mesmo
+        // `agent_id`; quem junta é a tela.
+        let twice = format!(
+            "{}\n{}",
+            notification(CHILD, "nested check", "completed", ""),
+            notification(CHILD, "nested check", "completed", "")
+        );
+        let entries = parse_line(&user_line(&twice, Some("task-notification")), 0);
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            let from = entry.report.as_ref().unwrap();
+            assert_eq!(from.agent_id.as_deref(), Some(CHILD));
+            assert_eq!(from.kind, Some("finished"));
+        }
     }
 
     fn end_report(text: &str) -> EntryReport {
