@@ -20518,7 +20518,10 @@ mod tests {
         pane_running(&pool, &app, background.id, "sleep 60 & sleep 60");
         pane_running(&pool, &app, fixed.id, "exec sleep 60");
         let leader = pool.leader_pid(busy.id);
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // Teto folgado nas duas esperas daqui: o `sh` do pane sobe o job
+        // quando a máquina deixa, e se a espera vence antes disso o plano
+        // sai `Reopen` em vez de perguntar.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while pool.foreground_group(busy.id) == leader && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -20557,7 +20560,7 @@ mod tests {
             plan(busy.id, &manual("pessoal"), true).unwrap(),
             ProfileSwitch::Reopen
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !pool.leader_pid(background.id).is_some_and(has_children)
             && std::time::Instant::now() < deadline
         {

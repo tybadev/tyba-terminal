@@ -12137,8 +12137,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (runs, host, _app) = pty_runs(dir.path().join("runs"));
         *host.ports.lock() = vec![24678, 5173];
+        // O processo só acaba quando o teste manda (o arquivo `go`): a porta
+        // só sai na 2ª varredura (~2 s), e sob carga um `sleep 3` acabava
+        // antes de a url chegar ao browser.
+        let go = dir.path().join("go");
+        let wait_go = format!("while [ ! -e '{}' ]; do sleep 0.1; done", go.display());
         let g = graph(
-            vec![process("p", "sleep 3"), browser("b", "")],
+            vec![process("p", &wait_go), browser("b", "")],
             vec![edge("e1", "p", "b", EdgeKind::Url)],
         );
         let run = runs.start_now(g, vec![]).unwrap();
@@ -12148,6 +12153,7 @@ mod tests {
         assert_eq!(mid.nodes["b"].url.as_deref(), Some("http://localhost:5173"));
         let url = std::fs::read_to_string(&mid.nodes["p"].outputs[&EdgeKind::Url]).unwrap();
         assert_eq!(url, "http://localhost:5173");
+        std::fs::write(&go, b"").unwrap();
         let done = wait_finished(&runs, &run.id);
         assert_eq!(done.status, RunStatus::Done, "{done:?}");
     }

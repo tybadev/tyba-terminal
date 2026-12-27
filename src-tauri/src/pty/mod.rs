@@ -7304,7 +7304,9 @@ mod daemon_pool_tests {
     }
 
     fn wait_file(path: &std::path::Path) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Teto folgado: quem grava o arquivo é um `sh` de teste, e sob carga
+        // os ~800 forks do transbordo do anel passavam de 10 s.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !path.exists() {
             assert!(Instant::now() < deadline, "{path:?} não apareceu");
             std::thread::sleep(Duration::from_millis(20));
@@ -8721,7 +8723,7 @@ mod daemon_pool_tests {
             Box::new(|| {}),
         )
         .expect("reattach");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !String::from_utf8_lossy(&second.lock()).contains("depois") {
             assert!(Instant::now() < deadline, "o tap religado não viu o depois");
             std::thread::sleep(Duration::from_millis(20));

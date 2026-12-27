@@ -304,7 +304,9 @@ e linha'\n\
              export PATH SSH_AUTH_SOCK SYNTH_ONLY_IN_RC\n\
              eval \"$2\"",
         );
-        let env = resolve_login_env_with(&shell, Duration::from_secs(3)).expect("resolveu");
+        // Prazo folgado: é só o teto de quem responde na hora, e sob carga
+        // o `sh` falso levava mais de 3 s para subir.
+        let env = resolve_login_env_with(&shell, Duration::from_secs(30)).expect("resolveu");
         assert_eq!(env.path.as_deref(), Some("/opt/fake/bin:/usr/bin"));
         let vars: std::collections::HashMap<_, _> =
             env.vars.clone().expect("env").into_iter().collect();
@@ -333,17 +335,17 @@ e linha'\n\
             dir.path(),
             &format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
         );
-        assert_eq!(
-            resolve_login_env_with(&hangs, Duration::from_millis(500)),
-            None
-        );
+        // O prazo tem de vencer DEPOIS de o rc subir o filho e gravar o pid:
+        // com 500 ms, sob carga o `sh` falso nem tinha chegado lá e o teste
+        // caía sem pid para sondar.
+        assert_eq!(resolve_login_env_with(&hangs, Duration::from_secs(5)), None);
         let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
         let mut gone = false;
-        for _ in 0..40 {
+        for _ in 0..400 {
             // SAFETY: só sonda se o pid existe (sinal 0).
             if unsafe { libc::kill(pid, 0) } != 0 {
                 gone = true;
