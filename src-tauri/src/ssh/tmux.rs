@@ -456,7 +456,6 @@ mod tests {
     #[cfg(unix)]
     mod login_shells {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
 
         fn run_as_login_shell(login_shell: &str, cmd: &str) -> Option<i32> {
@@ -465,8 +464,7 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
             let fake = dir.path().join("login-shell");
-            std::fs::write(&fake, "#!/bin/sh\nexit 42\n").unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_exec(&fake, 0o755, "#!/bin/sh\nexit 42\n");
             Command::new(login_shell)
                 .arg("-c")
                 .arg(cmd)
@@ -488,8 +486,7 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
             let fake = dir.path().join("login-shell");
-            std::fs::write(&fake, "#!/bin/sh\nexit 42\n").unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_exec(&fake, 0o755, "#!/bin/sh\nexit 42\n");
             Command::new(login_shell)
                 .arg("-c")
                 .arg(cmd)

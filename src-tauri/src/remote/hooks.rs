@@ -1238,10 +1238,7 @@ mod tests {
         let other = root.path().join("other");
         std::fs::create_dir_all(&own).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        let exe = |p: &Path, body: &str| {
-            std::fs::write(p, body).unwrap();
-            chmod(p, 0o700);
-        };
+        let exe = |p: &Path, body: &str| crate::test_exec::write_exec(p, 0o700, body);
         let shim = HookSet::agent()
             .files()
             .iter()

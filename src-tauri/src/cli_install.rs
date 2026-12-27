@@ -549,18 +549,21 @@ mod tests {
         // O script de verdade, rodando: chama `<app> _cli <args>`.
         let tmp = tempfile::tempdir().unwrap();
         let app = tmp.path().join("fake app");
-        write_new_executable(&app, b"#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
+        crate::test_exec::write_exec(&app, 0o755, "#!/bin/sh\nprintf '%s|' \"$@\"\n");
         let bin = tmp.path().join("bin");
+        // O `tyba` é gravado pelo `install`, neste processo: o `exec` dele
+        // repete em `ETXTBSY` (ver `crate::test_exec`).
         install(&bin, &app).unwrap();
-        let out = std::process::Command::new(bin.join("tyba"))
-            .args(["ls", "--json"])
-            .output()
-            .unwrap();
+        let out = crate::test_exec::output_past_etxtbsy(
+            std::process::Command::new(bin.join("tyba")).args(["ls", "--json"]),
+        )
+        .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "_cli|ls|--json|");
         std::fs::remove_file(&app).unwrap();
-        let out = std::process::Command::new(bin.join("tyba"))
-            .output()
-            .unwrap();
+        let out = crate::test_exec::output_past_etxtbsy(&mut std::process::Command::new(
+            bin.join("tyba"),
+        ))
+        .unwrap();
         assert_eq!(out.status.code(), Some(4));
     }
 
