@@ -767,15 +767,14 @@ mod tests {
         let d = private_dir();
         let script = d.path().join("fake");
         let out = d.path().join("out");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &script,
+            0o755,
             format!(
                 "#!/bin/sh\nenv > {o}.env\n[ -S /dev/stdin ] && echo sock > {o}.stdin\nsleep 60 &\necho $! > {o}.grandchild\nwait\n",
                 o = out.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let (helper, core) = spawn(&Verified::unchecked(&script), d.path()).unwrap();
         let grandchild = {
             let p = out.with_extension("grandchild");

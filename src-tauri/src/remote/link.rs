@@ -1611,8 +1611,7 @@ print("[notification:%d]" % code)
                 format!("#!/bin/sh\necho \"$*\" > '{}'\n", marker.display()),
             ),
         ] {
-            std::fs::write(bin.join(name), body).unwrap();
-            chmod(&bin.join(name), 0o755);
+            crate::test_exec::write_exec(&bin.join(name), 0o755, body);
         }
 
         // O app: a aba de host conhecida pelo `SessionManager`, o Inbox e o

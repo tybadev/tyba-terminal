@@ -5547,11 +5547,7 @@ sh -c 'claude via-script'
     #[test]
     #[cfg(unix)]
     fn the_wrapper_dir_beats_a_local_bin_the_login_rc_puts_first() {
-        use std::os::unix::fs::PermissionsExt;
-        let exe = |p: &Path, body: &str| {
-            std::fs::write(p, body).unwrap();
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
-        };
+        let exe = |p: &Path, body: &str| crate::test_exec::write_exec(p, 0o700, body);
         for shell in ["bash", "zsh"] {
             if std::process::Command::new(shell)
                 .arg("--version")
@@ -5623,7 +5619,6 @@ sh -c 'claude via-script'
     #[cfg(unix)]
     #[test]
     fn the_wrapper_dir_is_literal_even_with_glob_subst() {
-        use std::os::unix::fs::PermissionsExt;
         if std::process::Command::new("zsh")
             .arg("--version")
             .output()
@@ -5631,10 +5626,7 @@ sh -c 'claude via-script'
         {
             return;
         }
-        let exe = |p: &Path, body: &str| {
-            std::fs::write(p, body).unwrap();
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
-        };
+        let exe = |p: &Path, body: &str| crate::test_exec::write_exec(p, 0o700, body);
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();

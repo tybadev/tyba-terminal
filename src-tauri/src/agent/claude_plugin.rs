@@ -623,21 +623,9 @@ mod tests {
         );
     }
 
-    /// Grava o `claude` falso por um `sh` filho, como o `write_script` de
-    /// `remote::hello_list`: com `std::fs::write` aqui, o fork de outro teste
-    /// herdava o fd de escrita e o exec falhava com `ETXTBSY`.
+    /// Grava o `claude` falso por um `sh` filho — ver [`crate::test_exec`].
     fn write_fake(path: &std::path::Path, body: &str) {
-        let status = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
-                "sh",
-            ])
-            .arg(path)
-            .arg(body)
-            .status()
-            .unwrap();
-        assert!(status.success(), "fake {}", path.display());
+        crate::test_exec::write_exec(path, 0o755, body);
     }
 
     /// O instalador roda os comandos como argv, em ordem, e para no primeiro
@@ -909,19 +897,15 @@ mod tests {
     /// Roda o `hook.sh` de verdade num `sh`, com um `tyba` falso que registra
     /// se foi chamado. Os três casos de env do M6-B.
     fn run_hook(envs: &[(&str, &str)]) -> (i32, bool) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("hook.sh");
-        std::fs::write(&script, HOOK_SCRIPT).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_fake(&script, HOOK_SCRIPT);
         let log = dir.path().join("called");
         let fake = dir.path().join("tyba");
-        std::fs::write(
+        write_fake(
             &fake,
-            format!("#!/bin/sh\necho \"$@\" > '{}'\n", log.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$@\" > '{}'\n", log.display()),
+        );
         let mut cmd = std::process::Command::new(&script);
         cmd.env_clear().env("PATH", "/usr/bin:/bin");
         for (k, v) in envs {
