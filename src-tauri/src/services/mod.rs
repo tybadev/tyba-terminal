@@ -36,6 +36,10 @@ use classify::{Facts, Member, Origin, Refusal, SignalTarget, World};
 pub const EVENT_SESSION_PORTS: &str = "services://session-ports";
 /// Cadência do chip da sidebar: bem mais lenta que a da tela (~3 s, na UI).
 pub const CHIP_POLL: Duration = Duration::from_secs(10);
+/// Varreduras do chip que podem falhar em seguida antes de as portas saírem:
+/// um soluço não pisca o chip, mas falha que persiste não deixa a porta
+/// antiga afirmada para sempre.
+pub const CHIP_MAX_FAILURES: u32 = 3;
 /// SIGKILL só depois disso desde o SIGTERM.
 pub const FORCE_AFTER: Duration = Duration::from_secs(5);
 /// Teto de qualquer `lsof`/`ps`.
@@ -497,23 +501,44 @@ impl TermLog {
 #[derive(Default)]
 pub struct ServicesState {
     term_log: Mutex<TermLog>,
-    chip: Mutex<HashMap<SessionId, Vec<u16>>>,
+    chip: Mutex<Chip>,
+}
+
+/// O último retrato bom das portas por sessão e quantas varreduras falharam
+/// desde ele.
+#[derive(Default)]
+struct Chip {
+    ports: HashMap<SessionId, Vec<u16>>,
+    failures: u32,
 }
 
 pub type SharedServices = std::sync::Arc<ServicesState>;
 
 impl ServicesState {
     pub fn chip(&self) -> HashMap<SessionId, Vec<u16>> {
-        self.chip.lock().clone()
+        self.chip.lock().ports.clone()
     }
 
     /// Grava as portas por sessão; `true` se mudou (o chamador emite).
     pub fn set_chip(&self, next: HashMap<SessionId, Vec<u16>>) -> bool {
         let mut cur = self.chip.lock();
-        if *cur == next {
+        cur.failures = 0;
+        if cur.ports == next {
             return false;
         }
-        *cur = next;
+        cur.ports = next;
+        true
+    }
+
+    /// A varredura do chip falhou. Até [`CHIP_MAX_FAILURES`] seguidas o
+    /// retrato anterior fica; daí as portas saem. `true` se mudou.
+    pub fn chip_scan_failed(&self) -> bool {
+        let mut cur = self.chip.lock();
+        cur.failures = cur.failures.saturating_add(1);
+        if cur.failures < CHIP_MAX_FAILURES || cur.ports.is_empty() {
+            return false;
+        }
+        cur.ports.clear();
         true
     }
 
@@ -956,6 +981,47 @@ mod tests {
         assert!(state.set_chip(a.clone()));
         assert!(!state.set_chip(a));
         assert!(state.set_chip(HashMap::new()));
+    }
+
+    #[test]
+    fn one_failed_scan_keeps_the_chip() {
+        let state = ServicesState::default();
+        let a = HashMap::from([(sid(1), vec![3000])]);
+        state.set_chip(a.clone());
+        for _ in 1..CHIP_MAX_FAILURES {
+            assert!(!state.chip_scan_failed(), "soluço não apaga a porta");
+        }
+        assert_eq!(state.chip(), a);
+    }
+
+    #[test]
+    fn repeated_failed_scans_drop_the_chip() {
+        let state = ServicesState::default();
+        state.set_chip(HashMap::from([(sid(1), vec![3000])]));
+        let changed: Vec<bool> = (0..CHIP_MAX_FAILURES)
+            .map(|_| state.chip_scan_failed())
+            .collect();
+        assert_eq!(changed.last(), Some(&true), "a última falha tira a porta");
+        assert_eq!(changed.iter().filter(|c| **c).count(), 1);
+        assert!(state.chip().is_empty());
+        // Continua falhando: nada novo a emitir.
+        assert!(!state.chip_scan_failed());
+    }
+
+    #[test]
+    fn a_good_scan_resets_the_failure_count() {
+        let state = ServicesState::default();
+        let a = HashMap::from([(sid(1), vec![3000])]);
+        state.set_chip(a.clone());
+        for _ in 1..CHIP_MAX_FAILURES {
+            state.chip_scan_failed();
+        }
+        // Mesmo retrato de antes: não muda o chip, mas zera a contagem.
+        assert!(!state.set_chip(a.clone()));
+        for _ in 1..CHIP_MAX_FAILURES {
+            assert!(!state.chip_scan_failed());
+        }
+        assert_eq!(state.chip(), a);
     }
 
     #[cfg(unix)]
