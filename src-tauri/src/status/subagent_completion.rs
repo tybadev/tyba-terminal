@@ -32,7 +32,7 @@ pub enum CompletionOutcome {
     /// Terminou: `summary` é o relatório final (`<result>`), ainda cru — quem
     /// mostra limpa e redige.
     Completed { summary: Option<String> },
-    /// `failed` ou `killed`: acabou sem resultado.
+    /// `failed`, `killed` ou `stopped`: acabou sem resultado.
     Interrupted,
     /// `blocked`: parou esperando algo e não segue sozinho ("parado").
     Blocked { summary: Option<String> },
@@ -125,7 +125,8 @@ fn parse_notification(text: &str) -> Option<SubagentCompletion> {
     };
     let outcome = match between(body, "<status>", "</status>")?.trim() {
         "completed" => CompletionOutcome::Completed { summary: result() },
-        "failed" | "killed" => CompletionOutcome::Interrupted,
+        // `stopped`: o filho foi parado antes do fim; vem sem `<result>`.
+        "failed" | "killed" | "stopped" => CompletionOutcome::Interrupted,
         // Decisão do dono (2026-10-14): `blocked` é fim — "parado". Sem isso
         // o subagente ficava `Running` e segurava a sessão em "trabalhando".
         "blocked" => CompletionOutcome::Blocked { summary: result() },
@@ -366,8 +367,8 @@ mod tests {
     }
 
     #[test]
-    fn failed_and_killed_are_interrupted() {
-        for status in ["failed", "killed"] {
+    fn failed_killed_and_stopped_are_interrupted() {
+        for status in ["failed", "killed", "stopped"] {
             let line = enqueue(&notification(A, status, ""));
             assert_eq!(
                 parse_completion(&line).unwrap().outcome,

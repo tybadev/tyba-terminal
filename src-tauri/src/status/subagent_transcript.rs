@@ -669,11 +669,11 @@ fn push_user_pieces(
     }
 }
 
-/// Aviso de fim entregue no meio do turno: o Claude Code o grava como anexo
-/// `queued_command`, com o bloco em `prompt` e o mesmo `origin` da linha
-/// `user`, e não grava linha `user`. Anexo de outra origem (prompt
-/// enfileirado por gente ou por outro agente) não é aviso.
-fn parse_queued_notification(
+/// Aviso de fim ou relatório de handback entregue no meio do turno: o Claude
+/// Code o grava como anexo `queued_command`, com o texto em `prompt` e o mesmo
+/// `origin` da linha `user`, e não grava linha `user`. Anexo de outra origem
+/// (prompt enfileirado por gente ou por outro agente) não é nenhum dos dois.
+fn parse_queued_command(
     v: &Value,
     out: &mut Vec<TranscriptEntry>,
     line_offset: u64,
@@ -683,21 +683,28 @@ fn parse_queued_notification(
     let Some(attachment) = v.get("attachment") else {
         return;
     };
-    if attachment.get("type").and_then(Value::as_str) != Some("queued_command")
-        || !is_task_notification(attachment, "")
-    {
+    if attachment.get("type").and_then(Value::as_str) != Some("queued_command") {
         return;
     }
-    if let Some(prompt) = attachment.get("prompt").and_then(Value::as_str) {
-        push_user_pieces(out, line_offset, local, ts, task_notifications(prompt));
-    }
+    let pieces = match handback_report(attachment) {
+        Some((body, from)) => vec![(body.to_string(), Some(from))],
+        None if is_task_notification(attachment, "") => {
+            match attachment.get("prompt").and_then(Value::as_str) {
+                Some(prompt) => task_notifications(prompt),
+                None => return,
+            }
+        }
+        None => return,
+    };
+    push_user_pieces(out, line_offset, local, ts, pieces);
 }
 
 /// O relatório que um subagente devolveu a quem o abriu. O Claude Code grava
 /// a mensagem emoldurada para o modelo (`<agent-message>`, o aviso
 /// `[Subagent hand-back]` e um parágrafo de instruções) e, no `origin` da
 /// linha, o relatório cru (`handbackReportText`), quem mandou (`from`, o id
-/// do filho) e o tipo dele (`name`). Na tela vai só o relatório.
+/// do filho) e o tipo dele (`name`). Na tela vai só o relatório. `v` é a
+/// linha `user` ou o anexo `queued_command`: o `origin` é o mesmo nos dois.
 fn handback_report(v: &Value) -> Option<(&str, EntryReport)> {
     let origin = v.get("origin")?;
     if origin.get("handback").and_then(Value::as_bool) != Some(true) {
@@ -904,7 +911,7 @@ fn parse_into(
     match v.get("type").and_then(Value::as_str) {
         Some("assistant") => parse_assistant(&v, out, line_offset, &mut local, &ts, test_runs),
         Some("user") => parse_user(&v, out, line_offset, &mut local, &ts, test_runs),
-        Some("attachment") => parse_queued_notification(&v, out, line_offset, &mut local, &ts),
+        Some("attachment") => parse_queued_command(&v, out, line_offset, &mut local, &ts),
         _ => {}
     }
 }
@@ -1986,6 +1993,41 @@ mod tests {
                 "{origin:?}"
             );
         }
+    }
+
+    /// Relatório de handback entregue no meio do turno: anexo
+    /// `queued_command` com o `origin` do handback e o texto emoldurado em
+    /// `prompt`, e nenhuma linha `user`.
+    fn queued_handback_line(from: &str, agent_type: &str, report: &str) -> String {
+        let framed = format!(
+            "<agent-message from=\"{from}\">\n[Subagent hand-back] The report follows:\n  \
+             {report}\n</agent-message>"
+        );
+        serde_json::json!({
+            "type": "attachment", "isSidechain": true,
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "attachment": {
+                "type": "queued_command", "isMeta": true, "prompt": framed,
+                "origin": {
+                    "kind": "peer", "from": from, "name": agent_type, "body": framed,
+                    "handback": true, "handbackReportText": report,
+                    "handbackToolUseId": "toolu_handback", "senderTaskId": from,
+                },
+            },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_handback_delivered_mid_turn_as_an_attachment_is_the_same_entry() {
+        const CHILD: &str = "a2222222222222222";
+        let report = "Checked the totals.\n\n- invoices: 12 match";
+        let queued = parse_line(&queued_handback_line(CHILD, "general-purpose", report), 700);
+        let user = parse_line(&handback_line(CHILD, "general-purpose", report), 700);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, report);
+        assert!(!queued[0].text.contains("agent-message"));
+        assert_eq!(queued, user);
     }
 
     #[test]
