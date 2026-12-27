@@ -949,6 +949,7 @@ while True:
     /// Um daemon de verdade (o servidor do `tyba-ptyd`) numa pasta de teste.
     pub(in crate::remote) struct Daemon {
         dir: tempfile::TempDir,
+        host: Arc<tyba_ptyd::host::Host>,
         server: Arc<tyba_ptyd::server::Server>,
     }
 
@@ -957,10 +958,10 @@ while True:
             let dir = short_dir("thd");
             let published = tyba_ptyd::endpoint::publish(&dir.path().join("d.sock")).unwrap();
             let host = Arc::new(tyba_ptyd::host::Host::new());
-            let server = tyba_ptyd::server::Server::new(host);
+            let server = tyba_ptyd::server::Server::new(Arc::clone(&host));
             let serving = Arc::clone(&server);
             std::thread::spawn(move || serving.serve(&published.listener));
-            Self { dir, server }
+            Self { dir, host, server }
         }
 
         pub(in crate::remote) fn socket(&self) -> PathBuf {
@@ -985,7 +986,9 @@ while True:
             (out, input)
         }
 
-        /// Uma sessão com o token do pane no `meta`, como o app grava.
+        /// Uma sessão com o token do pane no `meta`, como o app grava. Vive
+        /// até o teste a encerrar (ou o [`Drop`]): com `sleep 30`, sob carga
+        /// ela saía sozinha no meio do teste e a conta das vivas mudava.
         fn spawn_with_token(&self, token: &str) -> Uuid {
             let (out, mut input) = self.client();
             let id = Uuid::new_v4();
@@ -996,7 +999,7 @@ while True:
                     label: None,
                     seq: 1,
                     id,
-                    argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                    argv: vec!["/bin/sh".into(), "-c".into(), "sleep 600".into()],
                     env: vec![("PATH".into(), "/usr/bin:/bin".into())],
                     cwd: None,
                     cols: 80,
@@ -1022,6 +1025,8 @@ while True:
 
     impl Drop for Daemon {
         fn drop(&mut self) {
+            // Nenhuma sessão de teste fica para trás.
+            self.host.kill_all();
             self.server.stop(&self.socket());
         }
     }
@@ -1867,8 +1872,12 @@ while True:
         let err = host.run().unwrap_err();
 
         assert!(matches!(err, HelloListError::Daemon(_)), "{err:?}");
+        // O teto cobre a volta inteira (`locate`, `ensure`, o forward e o
+        // `cancel`, cada um um `sh` ou `python3`), não só os 2 s da conversa:
+        // sob carga o resto passava de 6 s. Sem o prazo, o pinga-bytes não
+        // acabaria nunca.
         assert!(
-            started.elapsed() < Duration::from_secs(8),
+            started.elapsed() < Duration::from_secs(60),
             "{:?}",
             started.elapsed()
         );
