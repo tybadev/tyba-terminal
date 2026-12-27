@@ -239,6 +239,17 @@ impl crate::pty::Tap for LogWriter {
         }
     }
 
+    /// A linha de perda vai ao log, e o redator segue como se houvesse uma
+    /// chave aberta: o `BEGIN` pode ter ficado no que se perdeu, e o corpo
+    /// que chega depois iria ao disco em claro (princípio 10). O arquivo não
+    /// se reescreve para trás quando o `END` aparece; então as primeiras
+    /// linhas com cara de corpo viram marca, e a primeira que não parece
+    /// corpo encerra.
+    fn lost(&mut self, line: &[u8]) {
+        LogWriter::feed(self, line);
+        self.redactor.assume_open_key();
+    }
+
     /// No ⌘Q a linha aberta não vai ao disco: o boot que religa a refaz
     /// ([`Self::prime`]) e a grava inteira — partida, ela sairia em duas e
     /// um segredo cortado escaparia da redação (princípio 10). Na saída do
@@ -293,7 +304,7 @@ pub fn read_whole(path: &Path, max: u64) -> Option<(String, bool)> {
         bytes.drain(..bytes.len() - max as usize);
     }
     let text = super::orchestrator::strip_ansi(&String::from_utf8_lossy(&bytes));
-    let mut text = crate::session::redact::redact(&text).into_owned();
+    let mut text = redact_after_gaps(&crate::session::redact::redact(&text));
     if cut {
         // A primeira linha veio pela metade.
         text = text
@@ -302,6 +313,36 @@ pub fn read_whole(path: &Path, max: u64) -> Option<(String, bool)> {
             .unwrap_or(text);
     }
     Some((text, cut))
+}
+
+/// O `log.txt` gravado antes de o [`LogWriter`] tratar o buraco
+/// ([`crate::pty::Tap::lost`]): depois de uma linha de perda, as linhas com
+/// cara de corpo de chave viram marca até a primeira que não parece corpo —
+/// o `BEGIN` delas ficou no que se perdeu e o [`redact`] não as reconhece.
+///
+/// [`redact`]: crate::session::redact::redact
+fn redact_after_gaps(text: &str) -> String {
+    use crate::session::redact::{looks_like_key_body, REDACTION_MARK};
+    let lost = [
+        crate::pty::TAP_LOST_LINE,
+        crate::pty::TAP_LOST_AT_SPAWN_LINE,
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut gap = false;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        if lost.contains(&line.as_bytes()) {
+            gap = true;
+        } else if gap && looks_like_key_body(body) {
+            out.push_str(REDACTION_MARK);
+            out.push_str(&line[body.len()..]);
+            continue;
+        } else {
+            gap = false;
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// A primeira url local que a linha traz (`Local: http://localhost:5173/`,
@@ -596,6 +637,128 @@ mod tests {
         assert_eq!(text, "x verde\n");
         let text = quit_mid_line(&path, b"baixando 10%\r", b"baixando 90%\n");
         assert_eq!(text, "baixando 90%\n");
+    }
+
+    /// O log de um tap que começa num buraco: a linha de perda e depois
+    /// `after`, que o anel entrega desde o começo de uma linha.
+    fn after_gap(path: &Path, lost: &[u8], after: &[u8]) -> String {
+        use crate::pty::{Tap, TapEnd};
+        {
+            let mut w = LogWriter::append(path, LOG_MAX_BYTES).unwrap();
+            w.lost(lost);
+            Tap::feed(&mut w, after);
+            w.end(TapEnd::Exit);
+        }
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn lost_lines() -> [&'static [u8]; 2] {
+        [
+            crate::pty::TAP_LOST_LINE,
+            crate::pty::TAP_LOST_AT_SPAWN_LINE,
+        ]
+    }
+
+    /// Princípio 10: o `BEGIN` ficou no que se perdeu; o corpo que chega
+    /// depois do buraco não vai ao disco em claro, e a linha de perda fica.
+    #[test]
+    fn pem_body_after_a_gap_is_redacted_before_disk() {
+        for lost in lost_lines() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("log.txt");
+            let pem = fake_pem();
+            // Do meio do corpo em diante, em linha inteira.
+            let tail = &pem[pem.find(FAKE_BODY[1]).unwrap()..];
+            let text = after_gap(&path, lost, format!("{tail}depois\n").as_bytes());
+            assert_no_body(&text);
+            assert!(!text.contains("END PRIVATE KEY"), "{text:?}");
+            assert!(
+                text.starts_with(std::str::from_utf8(lost).unwrap()),
+                "{text:?}"
+            );
+            assert!(text.ends_with("depois\n"), "{text:?}");
+        }
+    }
+
+    /// Buraco seguido de saída comum: nada a mais vira marca.
+    #[test]
+    fn plain_output_after_a_gap_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        let lost = crate::pty::TAP_LOST_LINE;
+        let after = "GET /health 200 em 3ms\nFAKEsoltoDepoisDoTexto0000\n\nfim\n";
+        let text = after_gap(&path, lost, after.as_bytes());
+        assert_eq!(text, format!("{}{after}", String::from_utf8_lossy(lost)));
+    }
+
+    /// Depois do buraco, só as primeiras linhas com cara de corpo viram
+    /// marca: a primeira que não parece corpo encerra, e base64 solto mais
+    /// adiante passa como sempre.
+    #[test]
+    fn only_the_body_like_head_after_a_gap_is_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        let lost = crate::pty::TAP_LOST_LINE;
+        let after = format!(
+            "{}\n{}\nservidor pronto na porta 3000\n{}\n",
+            FAKE_BODY[1], FAKE_BODY[2], FAKE_BODY[0]
+        );
+        let text = after_gap(&path, lost, after.as_bytes());
+        let mark = crate::session::redact::REDACTION_MARK;
+        assert_eq!(
+            text,
+            format!(
+                "{}{mark}\n{mark}\nservidor pronto na porta 3000\n{}\n",
+                String::from_utf8_lossy(lost),
+                FAKE_BODY[0]
+            )
+        );
+    }
+
+    /// Sem buraco, corpo sem `BEGIN` segue como sempre (base64 solto não é
+    /// tocado), e a linha de perda impressa pelo próprio processo é só texto.
+    #[test]
+    fn without_a_gap_headless_base64_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        let out = format!(
+            "{}{}\nfim\n",
+            String::from_utf8_lossy(crate::pty::TAP_LOST_LINE),
+            FAKE_BODY[0]
+        );
+        LogWriter::create(&path, LOG_MAX_BYTES)
+            .unwrap()
+            .feed(out.as_bytes());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), out);
+    }
+
+    /// O "Ver log inteiro" de um `log.txt` gravado antes desta correção: o
+    /// corpo depois da linha de perda não aparece.
+    #[test]
+    fn whole_log_redacts_the_body_after_a_gap() {
+        for lost in lost_lines() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("log.txt");
+            let lost = String::from_utf8_lossy(lost);
+            let raw = format!(
+                "antes\n{lost}{}\n{}\n-----END PRIVATE KEY-----\ndepois\n{}\n",
+                FAKE_BODY[1], FAKE_BODY[2], FAKE_BODY[0]
+            );
+            std::fs::write(&path, &raw).unwrap();
+            let (text, cut) = read_whole(&path, LOG_VIEW_MAX_BYTES).unwrap();
+            assert!(!cut);
+            assert!(
+                !text.contains(FAKE_BODY[1]) && !text.contains(FAKE_BODY[2]),
+                "{text:?}"
+            );
+            assert!(text.starts_with(&format!("antes\n{lost}")), "{text:?}");
+            // Fora do buraco, base64 solto fica; o número de linhas também.
+            assert!(
+                text.ends_with(&format!("depois\n{}\n", FAKE_BODY[0])),
+                "{text:?}"
+            );
+            assert_eq!(text.lines().count(), raw.lines().count());
+        }
     }
 
     /// A saída do processo (não o ⌘Q) grava a linha aberta, como sempre.
