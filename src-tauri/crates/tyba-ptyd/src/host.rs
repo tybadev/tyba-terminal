@@ -22,8 +22,12 @@ pub const RING_BYTES: usize = 1024 * 1024;
 const READ_BUF: usize = 8 * 1024;
 const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// Quanto a leitura de um PTY que encheu o anel espera pelo primeiro
-/// `attach` (ver [`wait_first_attach`]): o maior prazo que o app dá ao
-/// `attach` dele (o do remoto, pelo SSH).
+/// `attach` de um app (ver [`wait_first_attach`]). Entre o `Spawned` e a
+/// chegada do `Attach` o app abre a conexão de dados (conecta e faz o
+/// `hello`, que tem até 2 s no local e até 20 s no remoto, pelo SSH) e manda
+/// o pedido. O relógio daqui só começa quando o anel enche, não no `Spawn`:
+/// o prazo dá folga a esse caminho, sem garantir que o cobre. Vencido, vale
+/// o de antes: o anel transborda e o `attach` informa o `lost`.
 const FIRST_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const FIRST_ATTACH_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 /// Escritas na fila de um PTY. A conexão é uma só para todas as abas: um
@@ -160,7 +164,7 @@ struct Output {
     /// Um app já se ligou (o `Observe` não conta): daí em diante o anel pode
     /// transbordar com o app fechado. Antes, a leitura espera por ele
     /// ([`wait_first_attach`]).
-    attached: bool,
+    app_attached_once: bool,
     /// Até onde (em `written`) a saída já foi entregue a quem desligou (D4):
     /// o app que volta reprocessa isso sem gravar nem avisar de novo.
     seen: u64,
@@ -325,7 +329,6 @@ impl Pty {
     }
 }
 
-#[derive(Default)]
 pub struct Host {
     ptys: Mutex<HashMap<Uuid, Arc<Pty>>>,
     /// Os `RelayAsk` em voo (`rid` → quem espera). Lock depois do da saída
@@ -333,6 +336,19 @@ pub struct Host {
     relays: Mutex<HashMap<String, PendingRelay>>,
     /// A ordem dos `attach`: o `Relay` vai a quem se ligou por último.
     attach_order: AtomicU64,
+    /// [`FIRST_ATTACH_WAIT`]; só os testes trocam.
+    first_attach_wait: std::time::Duration,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            ptys: Mutex::default(),
+            relays: Mutex::default(),
+            attach_order: AtomicU64::default(),
+            first_attach_wait: FIRST_ATTACH_WAIT,
+        }
+    }
 }
 
 /// Por que um `spawn` não deu certo.
@@ -474,7 +490,7 @@ impl Host {
                 subscribers: HashMap::new(),
                 exited: None,
                 written: 0,
-                attached: false,
+                app_attached_once: false,
                 seen: 0,
                 agent: AgentState::default(),
             }),
@@ -499,13 +515,14 @@ impl Host {
             ptys.insert(id, Arc::clone(&pty));
         }
         let pumped = Arc::clone(&pty);
+        let first_attach_wait = self.first_attach_wait;
         let spawned = std::thread::Builder::new()
             .name(format!("daemon-in-{id}"))
             .spawn(move || feed(writer, queue))
             .and_then(|_| {
                 std::thread::Builder::new()
                     .name(format!("daemon-pty-{id}"))
-                    .spawn(move || pump(id, &pumped, reader))
+                    .spawn(move || pump(id, &pumped, reader, first_attach_wait))
             });
         if let Err(e) = spawned {
             self.ptys.lock().remove(&id);
@@ -680,7 +697,7 @@ impl Host {
                 pos: output.written,
                 open: true,
             }));
-            output.attached |= !observe;
+            output.app_attached_once |= !observe;
             output.subscribers.insert(
                 conn,
                 Subscriber {
@@ -1300,7 +1317,12 @@ fn push_ring(output: &mut Output, chunk: &[u8]) {
 /// Antes do primeiro `attach` quem guarda a saída é o anel. Se ele enche
 /// nessa janela (o `Spawn` e o `Attach` do app são dois pedidos, em duas
 /// conexões), a leitura espera o app em vez de descartar o começo da saída.
-fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
+fn pump(
+    id: Uuid,
+    pty: &Pty,
+    mut reader: Box<dyn Read + Send>,
+    first_attach_wait: std::time::Duration,
+) {
     let mut buf = [0u8; READ_BUF];
     let mut unattached = true;
     loop {
@@ -1308,13 +1330,13 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
             let (attached, full) = {
                 let output = pty.output.lock();
                 let full = output.written + READ_BUF as u64 > RING_BYTES as u64;
-                (output.attached, full)
+                (output.app_attached_once, full)
             };
             if attached || full {
                 unattached = false;
             }
             if full && !attached {
-                wait_first_attach(pty, FIRST_ATTACH_WAIT);
+                wait_first_attach(pty, first_attach_wait);
             }
         }
         let n = match reader.read(&mut buf) {
@@ -1364,7 +1386,7 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
 fn wait_first_attach(pty: &Pty, limit: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + limit;
     loop {
-        if pty.output.lock().attached {
+        if pty.output.lock().app_attached_once {
             return true;
         }
         if pty.killed.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
@@ -1581,7 +1603,7 @@ mod tests {
             subscribers: HashMap::new(),
             exited: None,
             written: 0,
-            attached: false,
+            app_attached_once: false,
             seen: 0,
             agent: AgentState::default(),
         };
@@ -1741,7 +1763,18 @@ mod tests {
 
     /// Um PTY que escreve `bytes` vezes `a` e sai, sem ninguém ligado.
     fn flooding_pty(bytes: usize) -> (Host, Uuid, Arc<Pty>) {
-        let host = Host::new();
+        flooding_pty_within(bytes, FIRST_ATTACH_WAIT)
+    }
+
+    /// O [`flooding_pty`] com outro prazo de espera pelo primeiro `attach`.
+    fn flooding_pty_within(
+        bytes: usize,
+        first_attach_wait: std::time::Duration,
+    ) -> (Host, Uuid, Arc<Pty>) {
+        let host = Host {
+            first_attach_wait,
+            ..Host::default()
+        };
         let id = Uuid::new_v4();
         host.spawn(SpawnSpec {
             id,
@@ -1764,20 +1797,54 @@ mod tests {
         (host, id, pty)
     }
 
-    /// Espera a leitura parar de andar (o anel encheu e ela espera o app, ou
-    /// a saída acabou) e diz quanto o PTY escreveu até ali.
-    fn written_once_still(pty: &Pty) -> u64 {
+    /// Espera o anel encher (daí a leitura espera o app) e diz quanto o PTY
+    /// escreveu até ali. Só volta no limiar: uma pausa do processo antes
+    /// dele não passa por anel cheio.
+    fn written_at_full_ring(pty: &Pty) -> u64 {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut last = (0, std::time::Instant::now());
         loop {
             let written = pty.output.lock().written;
-            if written != last.0 {
-                last = (written, std::time::Instant::now());
-            } else if written > 0 && last.1.elapsed() > std::time::Duration::from_millis(300) {
+            if written + READ_BUF as u64 > RING_BYTES as u64 {
                 return written;
             }
-            assert!(std::time::Instant::now() < deadline, "a saída não parou");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "o anel não encheu: {written}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Lê a ligação de um app até o `Exit`: o `lost` e o `start` do
+    /// `Attached`, os bytes recebidos (anel e saída) e o código de saída.
+    fn drained(queue: &Queue) -> (u64, Option<u64>, usize, Option<i32>) {
+        let mut attached = None;
+        let mut count = 0;
+        loop {
+            let frame = queue
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("a saída chega ao fim");
+            match frame.header {
+                Reply::Attached {
+                    lost,
+                    start,
+                    exited,
+                    ..
+                } => {
+                    attached = Some((lost, start));
+                    count += frame.body.len();
+                    if let Some(code) = exited {
+                        let (lost, start) = attached.unwrap();
+                        return (lost, start, count, code);
+                    }
+                }
+                Reply::Output { .. } => count += frame.body.len(),
+                Reply::Exit { code, .. } => {
+                    let (lost, start) = attached.expect("o `Attached` vem primeiro");
+                    return (lost, start, count, code);
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 
@@ -1787,39 +1854,30 @@ mod tests {
     fn a_flood_before_the_first_attach_waits_for_it_instead_of_overflowing_the_ring() {
         const FLOOD: usize = 3 * RING_BYTES;
         let (host, id, pty) = flooding_pty(FLOOD);
-        let written = written_once_still(&pty);
+        let written = written_at_full_ring(&pty);
         assert!(written <= RING_BYTES as u64, "leu {written} sem app");
 
         let (outbox, queue) = channel(64);
         host.attach(id, 1, 1, &outbox, false).unwrap();
-        let mut count = 0;
-        loop {
-            let frame = queue
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("a saída chega ao fim");
-            match frame.header {
-                Reply::Attached { lost, exited, .. } => {
-                    assert_eq!((lost, exited), (0, None));
-                    count += frame.body.len();
-                }
-                Reply::Output { .. } => count += frame.body.len(),
-                Reply::Exit { code, .. } => {
-                    assert_eq!(code, Some(0));
-                    break;
-                }
-                other => panic!("{other:?}"),
-            }
-        }
-        assert_eq!(count, FLOOD);
+        assert_eq!(drained(&queue), (0, Some(0), FLOOD, Some(0)));
     }
 
-    /// A espera pelo app não segura o kill: o grupo morre, a leitura fecha e
-    /// o PTY é dado por encerrado sem esperar o prazo.
+    /// A espera pelo app não segura o kill: ele volta logo (no macOS o
+    /// `wait` dele só volta com a saída pendente lida, e quem lê é quem
+    /// espera), a leitura fecha e o PTY é dado por encerrado sem esperar o
+    /// prazo.
     #[test]
     fn a_kill_ends_the_wait_for_the_first_attach() {
         let (host, id, pty) = flooding_pty(8 * RING_BYTES);
-        written_once_still(&pty);
+        let written = written_at_full_ring(&pty);
+        assert!(written <= RING_BYTES as u64, "leu {written} sem app");
+        let killing = std::time::Instant::now();
         host.kill(id).unwrap();
+        let took = killing.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "o kill esperou a leitura: {took:?}"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while pty.output.lock().exited.is_none() {
             assert!(std::time::Instant::now() < deadline, "a leitura não fechou");
@@ -1840,6 +1898,63 @@ mod tests {
         host.attach(id, 2, 2, &outbox, false).unwrap();
         assert!(wait_first_attach(&pty, short));
         host.kill(id).unwrap();
+    }
+
+    /// Prazo vencido sem app: a leitura segue até o fim e o anel transborda,
+    /// como com o app fechado. A espera é uma só: de novo a cada leitura, o
+    /// resto da saída (ao menos 256 leituras) levaria mais de 50 s.
+    #[test]
+    fn a_flood_past_the_first_attach_deadline_overflows_the_ring_and_waits_no_more() {
+        const FLOOD: usize = 3 * RING_BYTES;
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+        let spawning = std::time::Instant::now();
+        let (host, id, pty) = flooding_pty_within(FLOOD, WAIT);
+        let deadline = spawning + std::time::Duration::from_secs(20);
+        while pty.output.lock().exited.is_none() {
+            assert!(std::time::Instant::now() < deadline, "a leitura não seguiu");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(spawning.elapsed() >= WAIT, "a leitura não esperou o app");
+        assert_eq!(pty.output.lock().written, FLOOD as u64);
+
+        let (outbox, queue) = channel(64);
+        host.attach(id, 1, 1, &outbox, false).unwrap();
+        let (lost, start, count, code) = drained(&queue);
+        assert!(count <= RING_BYTES, "o anel guardou {count}");
+        assert_eq!(lost, (FLOOD - count) as u64);
+        assert_eq!(start, Some(lost));
+        assert_eq!(code, Some(0));
+    }
+
+    /// O `Observe` que se liga com a leitura à espera não é o app: ela segue
+    /// parada. O `Attach` do app a solta e recebe a saída desde o primeiro
+    /// byte.
+    #[test]
+    fn an_observe_does_not_end_the_wait_for_the_first_attach_and_the_app_does() {
+        const FLOOD: usize = 3 * RING_BYTES;
+        // Prazo longo: o que solta a leitura aqui é o app, nunca o relógio.
+        let (host, id, pty) = flooding_pty_within(FLOOD, std::time::Duration::from_secs(120));
+        let written = written_at_full_ring(&pty);
+        assert!(written <= RING_BYTES as u64, "leu {written} sem app");
+
+        let (observer, observed) = channel(64);
+        host.attach(id, 1, 1, &observer, true).unwrap();
+        match observed.recv().unwrap().header {
+            Reply::Attached { .. } => {}
+            other => panic!("{other:?}"),
+        }
+        // Dezenas de voltas do `FIRST_ATTACH_POLL`: uma espera que o
+        // `Observe` tivesse encerrado já teria lido mais.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(pty.output.lock().written, written);
+        assert!(observed.try_recv().is_err(), "o `Observe` soltou a leitura");
+        // Sai antes de o app chegar: a fila dele, sem leitor, seguraria a
+        // leitura.
+        host.detach(id, 1, None);
+
+        let (outbox, queue) = channel(64);
+        host.attach(id, 2, 2, &outbox, false).unwrap();
+        assert_eq!(drained(&queue), (0, Some(0), FLOOD, Some(0)));
     }
 
     fn agent(n: u32) -> AgentEvent {
