@@ -23,6 +23,7 @@ import type {
 } from "../lib/ipc";
 import type { Graph, NodeRun, Run } from "../lib/orbit";
 import type { Template } from "../lib/orbitTemplate";
+import type { TailnetDevice, TailnetHere, TailnetStatus } from "../lib/ipc";
 import { ID, REPO } from "./fixtures";
 
 const NOW = Date.now();
@@ -1215,3 +1216,78 @@ export const ORBIT_GROUP_RUN_G5: Run = {
     Object.entries(ORBIT_GROUP_RUN.nodes).filter(([id]) => id !== "g-d"),
   ),
 };
+
+// Quadro ParearAparelho22 (Q4), em studio-mac: work-laptop acessa este, com
+// duas sessões abertas aqui; home-linux, os dois; old-macbook é acessado por
+// este e precisa parear de novo. Tudo fictício, do próprio quadro.
+const TAILNET_KEY = (c: string) => `tailnet:${c.repeat(64)}`;
+const TAILNET_NOW = Math.floor(Date.now() / 1000);
+
+export const TAILNET_STATUS: TailnetStatus = {
+  enabled: true,
+  serving: "listening",
+  node: {
+    state: "running",
+    me: {
+      login: "alex@example.com",
+      userId: 1,
+      stableNodeId: "nStudio1",
+      dnsName: "tyba-k3x9.example.ts.net.",
+      ips: ["100.64.0.1"],
+      keyExpiry: null,
+    },
+  },
+  hostname: "tyba-k3x9",
+  relogin: false,
+  pairingsError: null,
+};
+
+export const TAILNET_DEVICES: TailnetDevice[] = [
+  {
+    id: TAILNET_KEY("a"),
+    name: "tyba-p2w7",
+    label: "work-laptop",
+    stableNodeId: "nWork1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 30,
+    lastUsedAt: TAILNET_NOW,
+    needsRepair: false,
+    connectedHere: 1,
+    access: "incoming",
+  },
+  {
+    id: TAILNET_KEY("b"),
+    name: "tyba-m4c8",
+    label: "home-linux",
+    stableNodeId: "nHome1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 30,
+    lastUsedAt: TAILNET_NOW - 86_400,
+    needsRepair: false,
+    connectedHere: 0,
+    access: "both",
+  },
+  {
+    id: TAILNET_KEY("c"),
+    name: "tyba-r8d2",
+    label: "old-macbook",
+    stableNodeId: "nOld1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 60,
+    lastUsedAt: TAILNET_NOW - 86_400 * 44,
+    needsRepair: true,
+    connectedHere: 0,
+    access: "outgoing",
+  },
+];
+
+export const TAILNET_HERE: TailnetHere[] = ["api", "worker"].map((label, i) => ({
+  sessionId: `tailnet-here-${i}`,
+  device: TAILNET_KEY("a"),
+  name: "work-laptop",
+  login: "alex@example.com",
+  label,
+  opened: true,
+  here: i === 0,
+  since: i === 0 ? TAILNET_NOW - 600 : null,
+}));
