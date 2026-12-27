@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SendError, SyncSender, TrySendError};
 use std::sync::Arc;
 
@@ -21,6 +21,11 @@ use crate::session_kill::{self, Leader};
 pub const RING_BYTES: usize = 1024 * 1024;
 const READ_BUF: usize = 8 * 1024;
 const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// Quanto a leitura de um PTY que encheu o anel espera pelo primeiro
+/// `attach` (ver [`wait_first_attach`]): o maior prazo que o app dá ao
+/// `attach` dele (o do remoto, pelo SSH).
+const FIRST_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const FIRST_ATTACH_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 /// Escritas na fila de um PTY. A conexão é uma só para todas as abas: um
 /// PTY que não lê a entrada não pode travar a escrita (nem o kill) das outras.
 const INPUT_QUEUE: usize = 256;
@@ -152,6 +157,10 @@ struct Output {
     exited: Option<Option<i32>>,
     /// Bytes que o PTY já escreveu desde que nasceu: a posição do fim do anel.
     written: u64,
+    /// Um app já se ligou (o `Observe` não conta): daí em diante o anel pode
+    /// transbordar com o app fechado. Antes, a leitura espera por ele
+    /// ([`wait_first_attach`]).
+    attached: bool,
     /// Até onde (em `written`) a saída já foi entregue a quem desligou (D4):
     /// o app que volta reprocessa isso sem gravar nem avisar de novo.
     seen: u64,
@@ -263,6 +272,10 @@ struct Pty {
     /// O token da CLI remota (só com `Spawn { relay: true }`): só em
     /// memória, nunca no `PtyInfo`, no `meta`, no `List` nem em log.
     relay: Option<RelayGate>,
+    /// O kill começou. Fora do lock do filho: no macOS o `wait` do
+    /// [`kill_tree`] só volta depois de a saída pendente do terminal ser
+    /// lida, e quem lê ([`wait_first_attach`]) não pode esperar esse lock.
+    killed: AtomicBool,
 }
 
 /// O token de um PTY com relay e a janela do teto de taxa dele.
@@ -461,6 +474,7 @@ impl Host {
                 subscribers: HashMap::new(),
                 exited: None,
                 written: 0,
+                attached: false,
                 seen: 0,
                 agent: AgentState::default(),
             }),
@@ -473,6 +487,7 @@ impl Host {
                 token,
                 rate: Mutex::new((None, 0)),
             }),
+            killed: AtomicBool::new(false),
         });
         {
             let mut ptys = self.ptys.lock();
@@ -665,6 +680,7 @@ impl Host {
                 pos: output.written,
                 open: true,
             }));
+            output.attached |= !observe;
             output.subscribers.insert(
                 conn,
                 Subscriber {
@@ -1176,6 +1192,7 @@ fn abort(pid: Option<u32>, slot: &mut ChildSlot) {
 }
 
 fn kill_tree(pty: &Pty) {
+    pty.killed.store(true, Ordering::SeqCst);
     // O lock segura a colheita: enquanto ele está preso aqui e `reaped` é
     // falso, o processo é no mínimo um zumbi e o pid ainda é dele.
     let mut slot = pty.child.lock();
@@ -1279,9 +1296,27 @@ fn push_ring(output: &mut Output, chunk: &[u8]) {
 /// A espera acontece FORA do lock da saída: `attach`, `list` e o resto
 /// seguem andando enquanto um assinante lento segura este PTY. Quem se liga
 /// depois do recorte recebe o pedaço pelo anel, e não de novo aqui.
+///
+/// Antes do primeiro `attach` quem guarda a saída é o anel. Se ele enche
+/// nessa janela (o `Spawn` e o `Attach` do app são dois pedidos, em duas
+/// conexões), a leitura espera o app em vez de descartar o começo da saída.
 fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
     let mut buf = [0u8; READ_BUF];
+    let mut unattached = true;
     loop {
+        if unattached {
+            let (attached, full) = {
+                let output = pty.output.lock();
+                let full = output.written + READ_BUF as u64 > RING_BYTES as u64;
+                (output.attached, full)
+            };
+            if attached || full {
+                unattached = false;
+            }
+            if full && !attached {
+                wait_first_attach(pty, FIRST_ATTACH_WAIT);
+            }
+        }
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -1317,6 +1352,25 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
     };
     for outbox in subscribers {
         let _ = outbox.send(Frame::new(Reply::Exit { id, code }));
+    }
+}
+
+/// Espera o primeiro `attach` de um app, até `limit`. `false` se ele não
+/// veio: o PTY foi morto (o app que não consegue se ligar mata) ou o prazo
+/// venceu (o app caiu entre o `Spawn` e o `Attach`) — aí a leitura segue e o
+/// anel transborda, como com o app fechado. Enquanto espera, o processo para
+/// de escrever quando o buffer do terminal enche, como com um leitor lento;
+/// nada é colhido nem morto aqui.
+fn wait_first_attach(pty: &Pty, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if pty.output.lock().attached {
+            return true;
+        }
+        if pty.killed.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(FIRST_ATTACH_POLL);
     }
 }
 
@@ -1527,6 +1581,7 @@ mod tests {
             subscribers: HashMap::new(),
             exited: None,
             written: 0,
+            attached: false,
             seen: 0,
             agent: AgentState::default(),
         };
@@ -1681,6 +1736,109 @@ mod tests {
         host.attach(id, 5, 5, &tab, false).unwrap();
         host.drop_connection(5);
         assert!(seen_on_attach(&host, id, 6) > 0, "a queda da aba conta");
+        host.kill(id).unwrap();
+    }
+
+    /// Um PTY que escreve `bytes` vezes `a` e sai, sem ninguém ligado.
+    fn flooding_pty(bytes: usize) -> (Host, Uuid, Arc<Pty>) {
+        let host = Host::new();
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("head -c {bytes} /dev/zero | tr '\\0' a"),
+            ],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+            relay: false,
+        })
+        .unwrap();
+        let pty = host.get(id).unwrap();
+        (host, id, pty)
+    }
+
+    /// Espera a leitura parar de andar (o anel encheu e ela espera o app, ou
+    /// a saída acabou) e diz quanto o PTY escreveu até ali.
+    fn written_once_still(pty: &Pty) -> u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut last = (0, std::time::Instant::now());
+        loop {
+            let written = pty.output.lock().written;
+            if written != last.0 {
+                last = (written, std::time::Instant::now());
+            } else if written > 0 && last.1.elapsed() > std::time::Duration::from_millis(300) {
+                return written;
+            }
+            assert!(std::time::Instant::now() < deadline, "a saída não parou");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// O `Spawn` e o `Attach` do app são dois pedidos: o que o processo
+    /// escreve entre um e outro não pode cair do anel antes de o app chegar.
+    #[test]
+    fn a_flood_before_the_first_attach_waits_for_it_instead_of_overflowing_the_ring() {
+        const FLOOD: usize = 3 * RING_BYTES;
+        let (host, id, pty) = flooding_pty(FLOOD);
+        let written = written_once_still(&pty);
+        assert!(written <= RING_BYTES as u64, "leu {written} sem app");
+
+        let (outbox, queue) = channel(64);
+        host.attach(id, 1, 1, &outbox, false).unwrap();
+        let mut count = 0;
+        loop {
+            let frame = queue
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("a saída chega ao fim");
+            match frame.header {
+                Reply::Attached { lost, exited, .. } => {
+                    assert_eq!((lost, exited), (0, None));
+                    count += frame.body.len();
+                }
+                Reply::Output { .. } => count += frame.body.len(),
+                Reply::Exit { code, .. } => {
+                    assert_eq!(code, Some(0));
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(count, FLOOD);
+    }
+
+    /// A espera pelo app não segura o kill: o grupo morre, a leitura fecha e
+    /// o PTY é dado por encerrado sem esperar o prazo.
+    #[test]
+    fn a_kill_ends_the_wait_for_the_first_attach() {
+        let (host, id, pty) = flooding_pty(8 * RING_BYTES);
+        written_once_still(&pty);
+        host.kill(id).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pty.output.lock().exited.is_none() {
+            assert!(std::time::Instant::now() < deadline, "a leitura não fechou");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Sem app (ele caiu entre o `Spawn` e o `Attach`), a espera desiste no
+    /// prazo; o `Observe` não é o app.
+    #[test]
+    fn the_wait_for_the_first_attach_gives_up_and_ignores_an_observe() {
+        let (host, id, pty) = sleeping_pty();
+        let short = std::time::Duration::from_millis(50);
+        assert!(!wait_first_attach(&pty, short));
+        let (outbox, _queue) = channel(64);
+        host.attach(id, 1, 1, &outbox, true).unwrap();
+        assert!(!wait_first_attach(&pty, short));
+        host.attach(id, 2, 2, &outbox, false).unwrap();
+        assert!(wait_first_attach(&pty, short));
         host.kill(id).unwrap();
     }
 
