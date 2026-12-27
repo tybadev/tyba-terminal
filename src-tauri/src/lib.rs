@@ -9350,15 +9350,31 @@ async fn list_shells() -> Vec<session::ShellOption> {
     blocking_or_default(session::available_shells).await
 }
 
-#[tauri::command]
-async fn get_pref(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
-    if !key.starts_with("pref.") {
+/// O que o `get_pref`/`set_pref` genérico do webview alcança: as `pref.*` e a
+/// chave da jaula do git, que tem interruptor em Configurações → Segurança. As
+/// outras chaves do arquivo sem o prefixo (tema, ícone, `experimental.*`) têm
+/// comando próprio ou só mudam pelo arquivo, e ficam fora.
+fn is_webview_pref_key(key: &str) -> bool {
+    key.starts_with("pref.") || key == config::schema::KEY_SECURITY_GIT_JAIL
+}
+
+fn read_pref(
+    config: &config::ConfigManager,
+    store: &Store,
+    key: &str,
+) -> Result<Option<String>, String> {
+    if !is_webview_pref_key(key) {
         return Err("chave de preferência inválida".into());
     }
-    if config::is_file_key(&key) {
-        return Ok(state.config.get(&key));
+    if config::is_file_key(key) {
+        return Ok(config.get(key));
     }
-    state.store.get_setting(&key).map_err(|e| e.to_string())
+    store.get_setting(key).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_pref(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
+    read_pref(&state.config, &state.store, &key)
 }
 
 #[tauri::command]
@@ -9368,7 +9384,7 @@ async fn set_pref(
     key: String,
     value: String,
 ) -> Result<(), String> {
-    if !key.starts_with("pref.") {
+    if !is_webview_pref_key(&key) {
         return Err("chave de preferência inválida".into());
     }
     if config::is_file_key(&key) {
@@ -18793,6 +18809,49 @@ mod hermetic_git_tests {
             .filter(|l| l.starts_with("global") || l.starts_with("system"))
             .collect();
         assert!(leaked.is_empty(), "config do dono vazou: {leaked:?}");
+    }
+}
+
+#[cfg(test)]
+mod pref_key_tests {
+    use super::{config, is_webview_pref_key, read_pref, Store};
+    use config::schema::{
+        KEY_EXPERIMENTAL_REMOTE_CLI_FULL, KEY_EXPERIMENTAL_TAILNET, KEY_SECURITY_GIT_JAIL,
+    };
+
+    /// A chave da jaula do git mora no arquivo sem o prefixo `pref.`: o
+    /// interruptor de Configurações lia e gravava por `get_pref`/`set_pref`, e
+    /// os dois a recusavam antes de olhar o arquivo.
+    #[test]
+    fn git_jail_reads_back_what_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cfg = config::ConfigManager::open(dir.path().join(".tyba"), &store);
+        assert_eq!(read_pref(&cfg, &store, KEY_SECURITY_GIT_JAIL), Ok(None));
+        // `true`, não `false`: gravar desliga a jaula do processo inteiro, e os
+        // outros testes rodam git ao mesmo tempo.
+        assert!(is_webview_pref_key(KEY_SECURITY_GIT_JAIL));
+        cfg.set(KEY_SECURITY_GIT_JAIL, "true").unwrap();
+        assert_eq!(
+            read_pref(&cfg, &store, KEY_SECURITY_GIT_JAIL),
+            Ok(Some("true".into()))
+        );
+    }
+
+    #[test]
+    fn generic_pref_commands_reach_nothing_else_outside_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cfg = config::ConfigManager::open(dir.path().join(".tyba"), &store);
+        store.set_setting("remote.consent", "x").unwrap();
+        for key in [
+            KEY_EXPERIMENTAL_TAILNET,
+            KEY_EXPERIMENTAL_REMOTE_CLI_FULL,
+            "remote.consent",
+        ] {
+            assert!(!is_webview_pref_key(key), "{key}");
+            assert!(read_pref(&cfg, &store, key).is_err(), "{key}");
+        }
     }
 }
 
