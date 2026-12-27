@@ -49,6 +49,23 @@ describe("openTerminalPath", () => {
     ]);
   });
 
+  it("falls back to the external editor for a home-relative path outside the session", async () => {
+    const h = harness({ inFiles: "fail", external: "ok" });
+    await openTerminalPath("~/tyba-service/README.md", 3, h.deps);
+    expect(h.calls).toEqual(["files:~/tyba-service/README.md:3", "external:~/tyba-service/README.md"]);
+    expect(h.toasts).toEqual([
+      { tone: "info", title: "terminalPathOutsideTitle", detail: "~/tyba-service/README.md" },
+    ]);
+    expect(h.errors).toEqual([]);
+  });
+
+  it("does not treat another user's home as absolute", async () => {
+    const h = harness({ inFiles: "fail" });
+    await openTerminalPath("~outro/x.ts", undefined, h.deps);
+    expect(h.calls).toEqual(["files:~outro/x.ts:"]);
+    expect(h.errors).toEqual([{ title: "editorOpenError", error: "arquivo fora da raiz da sessão" }]);
+  });
+
   it("never goes external for a relative path; it reports the Files error", async () => {
     const h = harness({ inFiles: "fail" });
     await openTerminalPath("../x.ts", undefined, h.deps);
