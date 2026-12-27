@@ -120,6 +120,12 @@ pub struct ScreenObserver {
     notifier: ObservedNotifier,
     /// O portão de sequência. `None` antes da primeira avaliação.
     last_fingerprint: Option<u64>,
+    /// A sonda já viu um agente nesta sessão e ele ainda não sumiu.
+    had_process: bool,
+    /// O título que estava na tela quando o processo do agente sumiu. O agente
+    /// que morre (kill, crash) não restaura o título e o shell nem sempre
+    /// escreve outro: enquanto for este, o título não identifica ninguém.
+    orphan_title: Option<String>,
     /// O último palpite **de tela**. Guardado para sobreviver a
     /// `Hold`/`NoMatch` — que mandam **não mexer** no estado, não limpá-lo.
     screen: Option<ObservedAgent>,
@@ -157,6 +163,8 @@ impl ScreenObserver {
             sink,
             notifier,
             last_fingerprint: None,
+            had_process: false,
+            orphan_title: None,
             screen: None,
             screen_notifies: false,
             program: None,
@@ -217,11 +225,34 @@ impl ScreenObserver {
         }
         self.last_fingerprint = Some(fingerprint);
 
+        // O título é do agente só enquanto ele vive. A sonda viu o processo e
+        // deixou de ver: o que está no título é resto dele, e sem isto a regra
+        // de título leria o resto como repouso para sempre. Título diferente
+        // é notícia nova e volta a identificar (o próximo agente, antes de a
+        // sonda achá-lo).
+        if process.is_some() {
+            self.had_process = true;
+            self.orphan_title = None;
+        } else if std::mem::take(&mut self.had_process) {
+            self.orphan_title = Some(snapshot.title.clone());
+        }
+        if self
+            .orphan_title
+            .as_ref()
+            .is_some_and(|orphan| *orphan != snapshot.title)
+        {
+            self.orphan_title = None;
+        }
+        let title = if self.orphan_title.is_some() {
+            ""
+        } else {
+            snapshot.title.as_str()
+        };
+
         // Clone do `Arc` para o empréstimo do manifesto não brigar com o
         // `publish`, que é `&mut self`.
         let registry = Arc::clone(&self.registry);
-        let Some(manifest) = registry.identify(self.scope, process.as_deref(), &snapshot.title)
-        else {
+        let Some(manifest) = registry.identify(self.scope, process.as_deref(), title) else {
             // Ninguém reconhece o que está na tela. Identidade é o que sustenta
             // a presença: sem ela não há agente a apontar, e manter o último
             // palpite deixaria um agente morto no quadro para sempre.
@@ -261,6 +292,8 @@ impl ScreenObserver {
     /// O PTY morreu: o que estava na tela deixou de ser notícia do presente.
     pub fn clear(&mut self) {
         self.last_fingerprint = None;
+        self.had_process = false;
+        self.orphan_title = None;
         self.screen = None;
         self.screen_notifies = false;
         self.program = None;
@@ -521,6 +554,46 @@ contains = ["esc to interrupt"]
             "o portão segurou a saída do agente"
         );
         assert_eq!(espiao.ultimo(), None, "agente morto ficou no quadro");
+    }
+
+    /// O relato de 2026-12-23: o `claude` morre sem restaurar o título (kill,
+    /// crash), o shell volta ao prompt e não escreve título nenhum. O binário
+    /// some na sonda, mas o `✳ ` que ficou continuava identificando — e a regra
+    /// de título lia o resto do morto como repouso: "claude Pronto" por horas.
+    #[test]
+    fn titulo_que_o_agente_morto_deixou_nao_sustenta_a_presenca() {
+        let espiao = Arc::new(Espiao::default());
+        *espiao.binario.lock() = Some("claude".to_string());
+        let mut observer = observer_com(
+            &SessionKind::Shell,
+            &espiao,
+            Arc::new(ManifestRegistry::from_sources(&[include_str!(
+                "../../manifests/claude-code.toml"
+            )])),
+            ObservedNotifier::silent(),
+        )
+        .unwrap();
+
+        observer.observe(&snap("✳ Resumo do turno", &["> "]));
+        assert_eq!(espiao.ultimo().unwrap().state, Some(ObservedState::Idle));
+
+        // O processo saiu; o prompt do shell apareceu e o título ficou.
+        *espiao.binario.lock() = None;
+        observer.observe(&snap("✳ Resumo do turno", &["~ %"]));
+        assert_eq!(espiao.ultimo(), None, "agente morto ficou no quadro");
+
+        // Saída nova embaixo do mesmo título órfão não o ressuscita.
+        observer.observe(&snap("✳ Resumo do turno", &["~ % ls"]));
+        assert_eq!(espiao.ultimo(), None, "o título órfão voltou a identificar");
+
+        // Título NOVO é notícia nova: outro `claude` subiu e a sonda ainda não
+        // o achou. A identidade por título volta a valer.
+        observer.observe(&snap("✳ Claude Code", &[]));
+        assert_eq!(
+            espiao.ultimo().map(|o| o.agent),
+            Some("claude-code".to_string()),
+            "título novo depois do órfão não identificou"
+        );
     }
 
     #[test]
