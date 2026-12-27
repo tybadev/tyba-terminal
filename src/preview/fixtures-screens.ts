@@ -726,7 +726,7 @@ const childEnd = (
   agent_id: string,
   name: string,
   status: string,
-  duration_ms: number,
+  duration_ms: number | undefined,
   verb = "finished",
 ): TranscriptEntry => ({
   seq,
@@ -759,6 +759,45 @@ export const CHILD_END_TRANSCRIPT: TranscriptEntry[] = [
   { seq: 17, kind: "assistant_text", text: "Endpoints and retries are covered. The rate-limit audit was stopped, so I will leave that section as a TODO." },
   { seq: 18, kind: "tool_use", tool_name: "Write", tool_use_id: "c5", text: "docs/webhooks.md", detail: "docs/webhooks.md",
     diff: diff(41, 0, ["+# Webhooks", "+", "+## Endpoints", "+- `POST /webhooks` registers a URL."]) },
+];
+
+// --- Os quatro estados do aviso de fim, nas duas formas ---------------------
+// Sem quadro próprio: é o `child-end` com um filho por estado (`completed`,
+// `failed`, `killed`, `blocked`), em cartão com selo (o aviso traz o
+// relatório) e em linha (só o aviso). Escrito à mão.
+export const CHILD_END_STATES_ROUND: SubagentRun[] = [
+  { ...leaf("cs-audit", "general-purpose", "audit the billing service", 300), activity_tool: "Read", activity_detail: "src/billing/invoice.ts", activity_at_ms: NOW - 3000 },
+  finished(leaf("cs-routes", "Explore", "list payment routes", 290, "cs-audit"), 42, "Three routes."),
+  finished(leaf("cs-migr", "general-purpose", "run the migration tests", 288, "cs-audit"), 65, ""),
+  { ...finished(leaf("cs-query", "Explore", "profile the invoice query", 286, "cs-audit"), 130, ""), interrupted: true },
+  finished(leaf("cs-key", "general-purpose", "rotate the staging key", 284, "cs-audit"), 12, ""),
+  finished(leaf("cs-cache", "general-purpose", "warm the price cache", 282, "cs-audit"), 31, ""),
+  finished(leaf("cs-lint", "general-purpose", "fix lint warnings", 280, "cs-audit"), 8, ""),
+  { ...finished(leaf("cs-bench", "general-purpose", "run the benchmarks", 278, "cs-audit"), 244, ""), interrupted: true },
+  finished(leaf("cs-seed", "general-purpose", "compare the refund totals against the ledger export for every currency", 276, "cs-audit"), 19, ""),
+];
+const endCard = (seq: number, agent_id: string, name: string, status: string, text: string, duration_ms?: number): TranscriptEntry => ({
+  seq,
+  kind: "user_text",
+  text,
+  report: { agent_id, name, kind: "finished_report", status, duration_ms },
+});
+export const CHILD_END_STATES_TRANSCRIPT: TranscriptEntry[] = [
+  { seq: 1, kind: "user_text", text: "Audit the billing service in ~/tyba-service before the release." },
+  endCard(2, "cs-routes", "list payment routes", "completed",
+    "Three routes: POST /payments, POST /payments/:id/refund and GET /payments/:id. All of them check the tenant id.", 42_000),
+  // Sem `<usage>`: o aviso de quem falhou ou foi morto não traz duração.
+  endCard(3, "cs-migr", "run the migration tests", "failed",
+    "Stopped at 0043_up.sql: column invoices.total_cents already exists. Nothing was rolled back."),
+  endCard(4, "cs-query", "profile the invoice query", "killed",
+    "Partial: the query does a sequential scan on invoices (41k rows). The index check did not run.", 130_000),
+  endCard(5, "cs-key", "rotate the staging key", "blocked",
+    "Waiting for approval: rotating the key needs the STAGING_ADMIN role, which this session does not have.", 12_000),
+  childEnd(6, "cs-cache", "warm the price cache", "completed", 31_000),
+  childEnd(7, "cs-lint", "fix lint warnings", "failed", undefined, "failed"),
+  childEnd(8, "cs-bench", "run the benchmarks", "killed", 244_000, "was stopped"),
+  childEnd(9, "cs-seed", "compare the refund totals against the ledger export for every currency", "blocked", 19_000, "is blocked"),
+  { seq: 10, kind: "assistant_text", text: "Routes are fine. The migration fails on 0043 and the key rotation is waiting for a role." },
 ];
 
 /** O subagente em foco por sessão (o `focused` do core), semeado pela tela. */

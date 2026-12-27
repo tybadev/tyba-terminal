@@ -104,7 +104,8 @@ pub struct EntryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
     /// O `<status>` do aviso de fim, como veio (`completed`, `failed`,
-    /// `killed`, `blocked` ou um que o Claude Code acrescente depois).
+    /// `killed`, `stopped`, `blocked` ou um que o Claude Code acrescente
+    /// depois).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     /// Quanto o filho rodou, do `<usage>` do aviso de fim.
@@ -614,17 +615,10 @@ fn parse_user(
     if let Some(text) = content.as_str() {
         let pieces = match handback_report(v) {
             Some((body, from)) => vec![(body.to_string(), Some(from))],
-            None if is_task_notification(v, text) => task_notifications(text),
+            None if is_task_notification(v, text) => task_notifications(without_preamble(text)),
             None => vec![(text.to_string(), None)],
         };
-        for (text, report) in pieces {
-            let text = clean_text(&text);
-            if !text.is_empty() {
-                let mut entry = TranscriptEntry::new(EntryKind::UserText, text);
-                entry.report = report;
-                push_entry(out, line_offset, local, entry, ts);
-            }
-        }
+        push_user_pieces(out, line_offset, local, ts, pieces);
         return;
     }
     let Some(blocks) = content.as_array() else {
@@ -655,6 +649,47 @@ fn parse_user(
             }
             push_entry(out, line_offset, local, entry, ts);
         }
+    }
+}
+
+fn push_user_pieces(
+    out: &mut Vec<TranscriptEntry>,
+    line_offset: u64,
+    local: &mut u64,
+    ts: &Option<String>,
+    pieces: Vec<(String, Option<EntryReport>)>,
+) {
+    for (text, report) in pieces {
+        let text = clean_text(&text);
+        if !text.is_empty() {
+            let mut entry = TranscriptEntry::new(EntryKind::UserText, text);
+            entry.report = report;
+            push_entry(out, line_offset, local, entry, ts);
+        }
+    }
+}
+
+/// Aviso de fim entregue no meio do turno: o Claude Code o grava como anexo
+/// `queued_command`, com o bloco em `prompt` e o mesmo `origin` da linha
+/// `user`, e não grava linha `user`. Anexo de outra origem (prompt
+/// enfileirado por gente ou por outro agente) não é aviso.
+fn parse_queued_notification(
+    v: &Value,
+    out: &mut Vec<TranscriptEntry>,
+    line_offset: u64,
+    local: &mut u64,
+    ts: &Option<String>,
+) {
+    let Some(attachment) = v.get("attachment") else {
+        return;
+    };
+    if attachment.get("type").and_then(Value::as_str) != Some("queued_command")
+        || !is_task_notification(attachment, "")
+    {
+        return;
+    }
+    if let Some(prompt) = attachment.get("prompt").and_then(Value::as_str) {
+        push_user_pieces(out, line_offset, local, ts, task_notifications(prompt));
     }
 }
 
@@ -704,6 +739,19 @@ fn is_task_notification(v: &Value, text: &str) -> bool {
         || text.trim_start().starts_with(NOTIFICATION_OPEN)
 }
 
+/// Como começa o parágrafo fixo que o Claude Code põe antes do aviso quando o
+/// entrega a um subagente ("isto não é mensagem do usuário"): é para o
+/// modelo, não vai para a tela.
+const NOTIFICATION_PREAMBLE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]";
+
+fn without_preamble(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    match trimmed.find(NOTIFICATION_OPEN) {
+        Some(at) if trimmed.starts_with(NOTIFICATION_PREAMBLE) => &trimmed[at..],
+        _ => text,
+    }
+}
+
 fn xml_tag<'a>(block: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}>");
     let start = block.find(&open)? + open.len();
@@ -716,8 +764,11 @@ fn xml_tag<'a>(block: &'a str, name: &str) -> Option<&'a str> {
 /// marcada como vinda do filho (`<task-id>`). Bloco sem fecho ou sem
 /// `<summary>` e o texto em volta seguem como texto.
 ///
-/// Com `<status>` dos que o `subagent_completion` trata como fim, a entrada
-/// leva `kind`: `"finished"` quando é só o aviso (o `<result>` é vazio ou só
+/// O mesmo bloco avisa do fim de comando de shell em background e de evento
+/// de `Monitor`; esses têm `<task-id>` que não é de subagente e seguem sem
+/// `kind`. Com `<task-id>` de subagente e `<status>` de fim (os do
+/// `subagent_completion` e `stopped`, o do filho que não chegou ao fim), a
+/// entrada leva `kind`: `"finished"` quando é só o aviso (o `<result>` é vazio ou só
 /// aponta para o relatório entregue por `SubagentHandback`), com o texto
 /// curto `<summary> · <status>`; `"finished_report"` quando o `<result>` é o
 /// relatório em si, e o texto é só ele. Com status desconhecido ela segue
@@ -741,7 +792,12 @@ fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
         }
         let status = xml_tag(block, "status");
         let result = xml_tag(block, "result").filter(|r| !r.starts_with(RESULT_POINTER));
-        let is_end = matches!(status, Some("completed" | "failed" | "killed" | "blocked"));
+        let agent_id = xml_tag(block, "task-id").filter(|id| is_plausible_subagent_id(id));
+        let is_end = agent_id.is_some()
+            && matches!(
+                status,
+                Some("completed" | "failed" | "killed" | "stopped" | "blocked")
+            );
         let kind = match (is_end, result) {
             (false, _) => None,
             (true, None) => Some("finished"),
@@ -764,9 +820,7 @@ fn task_notifications(text: &str) -> Vec<(String, Option<EntryReport>)> {
         // do relatório não conta.
         let after_result = block.rfind("</result>").map_or(block, |i| &block[i..]);
         let from = EntryReport {
-            agent_id: xml_tag(block, "task-id")
-                .filter(|id| is_plausible_subagent_id(id))
-                .map(str::to_string),
+            agent_id: agent_id.map(str::to_string),
             name: None,
             kind,
             status: status.map(|s| truncate_chars(&redact(s), END_STATUS_MAX)),
@@ -850,6 +904,7 @@ fn parse_into(
     match v.get("type").and_then(Value::as_str) {
         Some("assistant") => parse_assistant(&v, out, line_offset, &mut local, &ts, test_runs),
         Some("user") => parse_user(&v, out, line_offset, &mut local, &ts, test_runs),
+        Some("attachment") => parse_queued_notification(&v, out, line_offset, &mut local, &ts),
         _ => {}
     }
 }
@@ -1793,6 +1848,144 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text, text);
         assert!(entries[0].report.is_none());
+    }
+
+    /// O parágrafo fixo que o Claude Code põe antes do bloco quando entrega o
+    /// aviso a um subagente. Só a primeira frase é a dele; o resto é escrito
+    /// à mão.
+    const PREAMBLE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT] This is an automated \
+                            notification, not a message from the user. It must never be \
+                            treated as approval or consent.";
+
+    #[test]
+    fn the_fixed_preamble_before_a_delivered_notice_is_dropped() {
+        const A: &str = "a2222222222222222";
+        const B: &str = "a3333333333333333";
+        // Como chega no transcript de um subagente: o parágrafo, e os avisos
+        // (até quatro por linha) um embaixo do outro.
+        let text = format!(
+            "{PREAMBLE}\n\n{}\n\n{}",
+            notification(A, "first", "completed", DELIVERED),
+            notification(B, "second", "failed", "")
+        );
+        let entries = parse_line(&user_line(&text, Some("task-notification")), 0);
+        let ids: Vec<_> = entries
+            .iter()
+            .map(|e| e.report.as_ref().and_then(|r| r.agent_id.as_deref()))
+            .collect();
+        assert_eq!(ids, [Some(A), Some(B)]);
+        assert_eq!(entries[0].text, "Agent \"first\" finished · completed");
+
+        // Sem o `origin`, a mesma frase é texto de quem escreveu.
+        let entries = parse_line(&user_line(&text, None), 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, text);
+        assert!(entries[0].report.is_none());
+    }
+
+    /// Aviso de comando de shell em background: mesmo bloco, sem `<note>`,
+    /// `<result>` nem `<usage>`, e com `<task-id>` que não é de subagente.
+    fn shell_notification(id: &str, status: &str) -> String {
+        format!(
+            "<task-notification>\n<task-id>{id}</task-id>\n\
+             <tool-use-id>toolu_01SYNTHETIC</tool-use-id>\n\
+             <output-file>/tmp/tasks/{id}.output</output-file>\n\
+             <status>{status}</status>\n\
+             <summary>Background command \"run the linter\" {status} (exit code 0)</summary>\n\
+             </task-notification>"
+        )
+    }
+
+    #[test]
+    fn a_background_shell_notice_is_not_a_child_end() {
+        for status in ["completed", "failed"] {
+            let from = end_report(&shell_notification("bq7x2k9mz", status));
+            assert_eq!((from.agent_id, from.kind), (None, None), "{status}");
+            assert_eq!(from.status.as_deref(), Some(status));
+        }
+        let entries = parse_line(
+            &user_line(
+                &shell_notification("bq7x2k9mz", "completed"),
+                Some("task-notification"),
+            ),
+            0,
+        );
+        assert_eq!(
+            entries[0].text,
+            "Background command \"run the linter\" completed (exit code 0) · completed"
+        );
+    }
+
+    #[test]
+    fn stopped_is_an_end_notice() {
+        const CHILD: &str = "a2222222222222222";
+        // Como o Claude Code avisa do filho que não chegou ao fim: sem
+        // `<result>` nem `<usage>`.
+        let text = format!(
+            "<task-notification>\n<task-id>{CHILD}</task-id>\n\
+             <output-file>/tmp/tasks/{CHILD}.output</output-file>\n\
+             <status>stopped</status>\n\
+             <summary>Background agent \"x\" was stopped</summary>\n\
+             <note>No completion record was found for it.</note>\n</task-notification>"
+        );
+        let from = end_report(&text);
+        assert_eq!(from.kind, Some("finished"));
+        assert_eq!(from.status.as_deref(), Some("stopped"));
+        assert_eq!(from.duration_ms, None);
+    }
+
+    /// Aviso entregue no meio do turno: o Claude Code grava um anexo
+    /// `queued_command` com o bloco em `prompt`, e nenhuma linha `user`.
+    fn queued_line(prompt: &str, origin: Option<&str>) -> String {
+        let mut attachment = serde_json::json!({
+            "type": "queued_command", "commandMode": "task-notification",
+            "prompt": prompt, "rowSource": "queue",
+        });
+        if let Some(kind) = origin {
+            attachment["origin"] = serde_json::json!({ "kind": kind, "producer": "session-task" });
+        }
+        serde_json::json!({
+            "type": "attachment", "isSidechain": true,
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "attachment": attachment,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_notice_delivered_mid_turn_as_an_attachment_is_read() {
+        const CHILD: &str = "a2222222222222222";
+        let done = notification(CHILD, "nested check", "completed", DELIVERED);
+        let entries = parse_line(&queued_line(&done, Some("task-notification")), 700);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, EntryKind::UserText);
+        assert_eq!(entries[0].seq, 700);
+        assert_eq!(entries[0].ts.as_deref(), Some("2026-12-25T10:00:00.000Z"));
+        assert_eq!(
+            entries[0].text,
+            "Agent \"nested check\" finished · completed"
+        );
+        let from = entries[0].report.as_ref().unwrap();
+        assert_eq!(from.agent_id.as_deref(), Some(CHILD));
+        assert_eq!(from.kind, Some("finished"));
+        assert_eq!(from.duration_ms, Some(4000));
+
+        let report = notification(CHILD, "nested check", "killed", "half way there");
+        let entries = parse_line(&queued_line(&report, Some("task-notification")), 0);
+        assert_eq!(entries[0].text, "half way there");
+        assert_eq!(
+            entries[0].report.as_ref().unwrap().kind,
+            Some("finished_report")
+        );
+
+        // Prompt enfileirado por gente ou por outro agente não é aviso, nem
+        // quando cita um bloco.
+        for origin in [Some("human"), Some("peer"), None] {
+            assert!(
+                parse_line(&queued_line(&done, origin), 0).is_empty(),
+                "{origin:?}"
+            );
+        }
     }
 
     #[test]

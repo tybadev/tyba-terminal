@@ -10,6 +10,8 @@ import { ID } from "./fixtures";
 import {
   CHILD_END_ROUND,
   CHILD_END_TRANSCRIPT,
+  CHILD_END_STATES_ROUND,
+  CHILD_END_STATES_TRANSCRIPT,
   GLANCE_ROUND,
   NEST_ROUND_2,
   NEST_ROUND_MANY,
@@ -97,6 +99,12 @@ if (screen === "child-end") {
   SUBAGENTS[ID.claudeApi] = CHILD_END_ROUND;
   SUBAGENT_FOCUS[ID.claudeApi] = "ce-docs";
   SUBAGENT_TRANSCRIPTS["ce-docs"] = CHILD_END_TRANSCRIPT;
+}
+// Os quatro estados do aviso de fim, em cartão com selo e em linha.
+if (screen === "child-end-states") {
+  SUBAGENTS[ID.claudeApi] = CHILD_END_STATES_ROUND;
+  SUBAGENT_FOCUS[ID.claudeApi] = "cs-audit";
+  SUBAGENT_TRANSCRIPTS["cs-audit"] = CHILD_END_STATES_TRANSCRIPT;
 }
 // A árvore de subagentes no cartão da lateral (quadro AgentesLateral22).
 if (screen.startsWith("agents-tree")) {
