@@ -10651,8 +10651,15 @@ fn poll_session_ports(app: &AppHandle) {
         }
         return;
     }
-    if let Ok(scan) = services::scan_local(false) {
-        emit_session_ports(app, &state, &scan, &ctx);
+    match services::scan_local(false) {
+        Ok(scan) => emit_session_ports(app, &state, &scan, &ctx),
+        Err(e) => {
+            crate::diag!("services", "varredura do chip falhou: code={}", e.code);
+            // Falha que persiste: a porta antiga não fica afirmada.
+            if state.services.chip_scan_failed() {
+                let _ = app.emit(services::EVENT_SESSION_PORTS, state.services.chip());
+            }
+        }
     }
 }
 
