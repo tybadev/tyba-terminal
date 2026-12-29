@@ -522,6 +522,43 @@ fn run_capture(list: &[&str], socket: &Path) -> (i32, String, String) {
     )
 }
 
+/// Solta o servidor noutra thread e falha se o `Drop` não voltar: um `stop`
+/// preso no `join()` da accept-thread travaria o teste para sempre.
+fn drop_must_return(server: ControlServer, when: &str) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(server);
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+        "o servidor não parou {when}: a accept-thread não acordou"
+    );
+}
+
+#[test]
+fn the_server_stops_when_the_socket_file_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, socket) = serve_fixture(dir.path());
+    fs::remove_file(&socket).unwrap();
+    drop_must_return(server, "com o arquivo de socket apagado");
+}
+
+#[test]
+fn the_server_stops_when_another_took_the_path_and_leaves_its_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, socket) = serve_fixture(dir.path());
+    let (new, _) = serve_fixture(dir.path());
+
+    drop_must_return(old, "com o path religado por outro servidor");
+
+    assert!(socket.exists(), "o stop do antigo apagou o socket do novo");
+    let (code, _, err) = run_capture(&["ls"], &socket);
+    assert_eq!(code, EXIT_OK, "o servidor novo ficou surdo: {err}");
+    drop(new);
+    assert!(!socket.exists());
+}
+
 #[test]
 fn ls_over_the_socket_prints_the_listing() {
     let dir = tempfile::tempdir().unwrap();

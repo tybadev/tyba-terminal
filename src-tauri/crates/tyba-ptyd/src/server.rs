@@ -312,7 +312,11 @@ impl Server {
         }
         let _ = input.get_ref().set_read_timeout(None);
         // Quadro inválido ou fim do fluxo: a conexão acaba. Os PTYs seguem.
-        while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+        // Pelo `poll` antes do `recv`: o `shutdown` do cliente que coincide
+        // com a entrada na leitura não deixa esta thread (e a vaga da
+        // conexão) presa para sempre no macOS (ver `woken`).
+        while let Ok(Some(frame)) = read_frame::<Request>(&mut crate::woken::WokenRead(&mut input))
+        {
             if let Some(reply) = self.answer(conn, &outbox, frame) {
                 if outbox.send(reply).is_err() {
                     break;

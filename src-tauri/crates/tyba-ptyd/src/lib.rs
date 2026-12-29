@@ -48,6 +48,8 @@ pub mod remote_previous;
 pub mod run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod server;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod woken;
 
 #[cfg(test)]
 mod tests {

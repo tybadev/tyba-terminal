@@ -18,11 +18,10 @@ impl Drop for InflightGuard {
 #[cfg(unix)]
 mod imp {
     use super::{Handler, InflightGuard, MAX_INFLIGHT};
+    use crate::accept_loop::{socket_id, Incoming};
     use crate::hook_ipc::framing;
     use std::fs;
-    use std::io::{self, BufReader};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::MetadataExt;
+    use std::io::BufReader;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -43,63 +42,6 @@ mod imp {
         #[cfg(test)]
         hold:
             std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
-    }
-
-    /// `accept` que o `stop` acorda sem depender do path do socket.
-    ///
-    /// O aviso antigo era um `UnixStream::connect(socket_path)`, e o
-    /// `accept()` bloqueante só acordava se essa conexão chegasse NESTE
-    /// listener. Bastava ela falhar (arquivo de socket apagado, fds
-    /// esgotados) ou cair no listener de outro servidor que religou no mesmo
-    /// path para a accept-thread dormir para sempre — e o `join()` do `stop`
-    /// com ela. Aqui a thread espera no `poll` o listener E a ponta de um
-    /// par de sockets que só o `stop` fecha: acordar não abre fd nem passa
-    /// pelo sistema de arquivos, então não tem como falhar nem errar de dono.
-    struct Incoming {
-        listener: UnixListener,
-        wake: UnixStream,
-    }
-
-    impl Iterator for Incoming {
-        type Item = io::Result<UnixStream>;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            loop {
-                let mut fds = [
-                    libc::pollfd {
-                        fd: self.listener.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: self.wake.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                // SAFETY: `fds` é um array válido de 2 `pollfd` vivo durante
-                // a chamada, e os dois fds pertencem a `self`.
-                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-                if ready < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Some(Err(err));
-                }
-                if fds[1].revents != 0 {
-                    return None;
-                }
-                // O listener é não-bloqueante: se o cliente desistiu entre o
-                // `poll` e o `accept`, volta para o `poll` em vez de dormir
-                // num `accept` que o `stop` não alcança.
-                match self.listener.accept() {
-                    Ok((stream, _)) => return Some(stream.set_nonblocking(false).map(|()| stream)),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(err) => return Some(Err(err)),
-                }
-            }
-        }
     }
 
     impl HookServer {
@@ -184,12 +126,6 @@ mod imp {
         fn drop(&mut self) {
             self.stop();
         }
-    }
-
-    fn socket_id(path: &Path) -> Option<(u64, u64)> {
-        fs::symlink_metadata(path)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()))
     }
 
     fn dispatch(stream: UnixStream, handler: &Handler, inflight: &Arc<AtomicUsize>) {
