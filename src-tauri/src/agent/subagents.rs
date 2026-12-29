@@ -1066,6 +1066,8 @@ pub struct SubagentTracker {
     sessions: SharedSessions,
     watchers: TranscriptWatchers,
     coordinator: SharedCoordinator,
+    /// Geração do último layout aplicado em `sync_detail_below`.
+    below_generation: Mutex<u64>,
 }
 
 impl SubagentTracker {
@@ -1406,8 +1408,19 @@ impl SubagentTracker {
     /// panes agora. Quem ENTROU nele com a gaveta aberta em Agentes recolhe
     /// (a mesma cascata ficaria duas vezes na tela) e volta aqui para o
     /// chamador emitir. Só a passagem recolhe: a gaveta reaberta à mão fica.
-    /// Não desarma a rodada, como o recolher do fim dela.
-    pub fn sync_detail_below(&self, below: &HashSet<SessionId>) -> Vec<DrawerState> {
+    /// Não desarma a rodada, como o recolher do fim dela. `generation` é a
+    /// do layout lido: várias threads emitem, e um retrato mais velho que o
+    /// último aplicado é ignorado em vez de inverter a conta.
+    pub fn sync_detail_below(
+        &self,
+        generation: u64,
+        below: &HashSet<SessionId>,
+    ) -> Vec<DrawerState> {
+        let mut last = self.below_generation.lock().expect("below generation lock");
+        if generation < *last {
+            return Vec::new();
+        }
+        *last = generation;
         let mut sessions = self.sessions.lock().expect("subagents lock");
         for session in below {
             sessions.entry(*session).or_default();
@@ -3536,26 +3549,46 @@ mod tests {
         let side = HashSet::new();
 
         // Painel na lateral: nada recolhe.
-        assert!(tracker.sync_detail_below(&side).is_empty());
+        assert!(tracker.sync_detail_below(0, &side).is_empty());
         assert!(tracker.drawer_state(session).open);
 
         // Desceu: recolhe, uma vez.
-        let collapsed = tracker.sync_detail_below(&below);
+        let collapsed = tracker.sync_detail_below(0, &below);
         assert_eq!(collapsed.len(), 1);
         assert_eq!(collapsed[0].session_id, session);
         assert!(!collapsed[0].open);
-        assert!(tracker.sync_detail_below(&below).is_empty());
+        assert!(tracker.sync_detail_below(0, &below).is_empty());
 
         // Reaberta à mão com o painel ainda embaixo: fica.
         tracker.open_drawer(session, Some(DrawerTab::Agents));
-        assert!(tracker.sync_detail_below(&below).is_empty());
+        assert!(tracker.sync_detail_below(0, &below).is_empty());
         assert!(tracker.drawer_state(session).open);
 
         // Só uma nova descida recolhe de novo.
-        assert!(tracker.sync_detail_below(&side).is_empty());
+        assert!(tracker.sync_detail_below(0, &side).is_empty());
         assert!(tracker.drawer_state(session).open);
-        assert_eq!(tracker.sync_detail_below(&below).len(), 1);
+        assert_eq!(tracker.sync_detail_below(0, &below).len(), 1);
         assert!(!tracker.drawer_state(session).open);
+    }
+
+    /// Layout lido antes e aplicado depois de um mais novo não vale.
+    #[test]
+    fn a_stale_layout_never_flips_the_detail_below() {
+        let app = tauri::test::mock_app();
+        let (tracker, session) = running_auto_panel(app.handle());
+        let below = HashSet::from([session]);
+
+        // O novo (lateral) chegou primeiro; o velho (embaixo) não recolhe.
+        assert!(tracker.sync_detail_below(7, &HashSet::new()).is_empty());
+        assert!(tracker.sync_detail_below(6, &below).is_empty());
+        assert!(tracker.drawer_state(session).open);
+
+        // O velho também não desfaz o "embaixo": sem falsa descida depois.
+        assert_eq!(tracker.sync_detail_below(8, &below).len(), 1);
+        tracker.open_drawer(session, Some(DrawerTab::Agents));
+        assert!(tracker.sync_detail_below(7, &HashSet::new()).is_empty());
+        assert!(tracker.sync_detail_below(9, &below).is_empty());
+        assert!(tracker.drawer_state(session).open);
     }
 
     #[test]
@@ -3565,7 +3598,7 @@ mod tests {
             let (tracker, session) = running_auto_panel(app.handle());
             tracker.set_drawer_tab(session, tab);
             assert!(tracker
-                .sync_detail_below(&HashSet::from([session]))
+                .sync_detail_below(0, &HashSet::from([session]))
                 .is_empty());
             assert!(tracker.drawer_state(session).open);
         }
@@ -3573,7 +3606,7 @@ mod tests {
         // Sem escolha do dono e rodada assentada, a regra dá Fila.
         let (tracker, session) = settled_auto_panel(app.handle());
         assert!(tracker
-            .sync_detail_below(&HashSet::from([session]))
+            .sync_detail_below(0, &HashSet::from([session]))
             .is_empty());
         assert!(tracker.drawer_state(session).open);
     }
@@ -3588,7 +3621,9 @@ mod tests {
         tracker.open_drawer(other, Some(DrawerTab::Agents));
 
         assert_eq!(
-            tracker.sync_detail_below(&HashSet::from([session])).len(),
+            tracker
+                .sync_detail_below(0, &HashSet::from([session]))
+                .len(),
             1
         );
         assert!(tracker.drawer_state(other).open, "só a sessão que desceu");

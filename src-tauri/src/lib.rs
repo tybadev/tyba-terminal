@@ -836,7 +836,7 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     // recolhe, senão a cascata da rodada aparece duas vezes (2026-12-28).
     for drawer in state
         .subagents
-        .sync_detail_below(&layout::agents_panels_below(&snapshot))
+        .sync_detail_below(generation, &layout::agents_panels_below_own_tab(&snapshot))
     {
         let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
     }
@@ -999,9 +999,9 @@ pub(crate) fn coordinate_subagent_viewer(
         .layout
         .open_side_view_beside(session, &view)
         .unwrap_or(false);
-    // Aba dividida: o detalhe fica embaixo dos panes e já traz a cascata da
-    // rodada; a gaveta não abre por cima dele.
-    let below = layout::agents_panels_below(&state.layout.state()).contains(&session);
+    // Aba da sessão dividida: o detalhe fica embaixo dos panes e já traz a
+    // cascata da rodada; a gaveta não abre por cima dele.
+    let below = layout::agents_panels_below_own_tab(&state.layout.state()).contains(&session);
     if !below && state.subagents.auto_open_drawer(session) {
         let _ = app.emit(
             agent::subagents::EVENT_DRAWER_CHANGED,

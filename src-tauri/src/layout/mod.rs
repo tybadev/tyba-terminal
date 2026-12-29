@@ -365,24 +365,32 @@ pub fn screen_file_session(view: &str) -> Option<SessionId> {
 }
 
 /// Sessões cujo detalhe de subagente (`agents:<sessão>`) está EMBAIXO dos
-/// panes em vez de na lateral: painel aberto e não ampliado, e a aba ativa do
-/// workspace dividida em 2+ panes sem zoom. É a conta do `agentsBelow` do
-/// webview; a gaveta do rodapé recolhe quando a sessão entra aqui.
-pub fn agents_panels_below(state: &LayoutState) -> HashSet<SessionId> {
+/// panes da aba em que a própria sessão tem pane: painel aberto e não
+/// ampliado, a aba ativa do workspace dividida em 2+ panes sem zoom (a conta
+/// do `agentsBelow` do webview), e a sessão nessa aba. O painel é do
+/// workspace e desce em qualquer aba dividida dele, mas só na aba da sessão
+/// a gaveta do rodapé repete a cascata; é ela que recolhe quando a sessão
+/// entra aqui.
+pub fn agents_panels_below_own_tab(state: &LayoutState) -> HashSet<SessionId> {
     state
         .workspaces
         .iter()
         .filter(|w| !w.side_expanded)
-        .filter(|w| {
-            w.tabs
-                .iter()
-                .find(|t| Some(t.id) == w.active_tab)
-                .is_some_and(|t| {
-                    t.zoomed.is_none() && matches!(t.root, Some(PaneNode::Split { .. }))
-                })
+        .filter_map(|w| {
+            let session: SessionId = w
+                .side_view
+                .as_deref()?
+                .strip_prefix(VIEW_AGENTS_PREFIX)?
+                .parse()
+                .ok()?;
+            let tab = w.tabs.iter().find(|t| Some(t.id) == w.active_tab)?;
+            let root @ PaneNode::Split { .. } = tab.root.as_ref()? else {
+                return None;
+            };
+            let mut panes = Vec::new();
+            root.leaf_sessions(&mut panes);
+            (tab.zoomed.is_none() && panes.contains(&session)).then_some(session)
         })
-        .filter_map(|w| w.side_view.as_deref()?.strip_prefix(VIEW_AGENTS_PREFIX))
-        .filter_map(|s| s.parse().ok())
         .collect()
 }
 
@@ -4579,7 +4587,7 @@ mod tests {
         let mgr = manager();
         let s = sid();
         let ws_id = mgr.create_workspace("api", None, s).unwrap();
-        let below = |mgr: &LayoutManager| agents_panels_below(&mgr.state());
+        let below = |mgr: &LayoutManager| agents_panels_below_own_tab(&mgr.state());
         let first_pane =
             |mgr: &LayoutManager| mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
 
@@ -4607,6 +4615,22 @@ mod tests {
         // Outra aba ativa, de um pane só; de volta à dividida, desce.
         let split_tab = mgr.state().workspaces[0].tabs[0].id;
         mgr.create_tab(sid(), Some(ws_id)).unwrap();
+        assert!(below(&mgr).is_empty());
+        mgr.activate_tab(split_tab).unwrap();
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Outra aba do workspace, dividida mas sem a sessão: o painel desce
+        // lá, só que a gaveta dela não está nessa aba. Nem ao visitar a aba,
+        // nem num começo de rodada com o dono nela, a sessão conta.
+        let other_tab = mgr.create_tab(sid(), Some(ws_id)).unwrap();
+        let other_pane = mgr.state().workspaces[0]
+            .tabs
+            .iter()
+            .find(|t| t.id == other_tab)
+            .and_then(|t| t.active_pane)
+            .unwrap();
+        mgr.split_pane(other_pane, SplitKind::V, sid()).unwrap();
+        assert_eq!(mgr.state().workspaces[0].active_tab, Some(other_tab));
         assert!(below(&mgr).is_empty());
         mgr.activate_tab(split_tab).unwrap();
         assert_eq!(below(&mgr), HashSet::from([s]));
