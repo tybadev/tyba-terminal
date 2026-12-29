@@ -1013,8 +1013,8 @@ fn spawn_agents_panel_closer(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let state = app.state::<AppState>();
-        // O mesmo tick relê, uma vez por subagente, quem o abriu: no
-        // `SubagentStart` o `meta.json` dele ainda não existe.
+        // O mesmo tick relê quem abriu cada subagente e o nome dele, até o
+        // `meta.json` aparecer: no `SubagentStart` ele ainda não existe.
         state
             .subagents
             .refresh_late_parents(&app, approvals::now_ms());
