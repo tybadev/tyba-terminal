@@ -949,8 +949,11 @@ fn run_codex_client(socket_path: Option<&Path>, args: &[String]) -> i32 {
             cwd,
         } = resolve_agent_outcome(socket_path, "codex", args)
         {
-            if let Some((program, rest)) = argv.split_first() {
-                let child_env = hosted_child_env(std::env::vars_os(), &env_remove, &env);
+            let child_env = hosted_child_env(std::env::vars_os(), &env_remove, &env);
+            // Nunca pelo nome: o PATH do pane devolve o wrapper do TYBA, que
+            // voltaria aqui e recusaria os `--config` que o próprio TYBA pôs.
+            let real = real_hosted_codex(&child_env, is_executable_file);
+            if let (Some(program), Some((_, rest))) = (real, argv.split_first()) {
                 // O codex filtra o env dos comandos que roda: o hook pre-push
                 // vai também em `shell_environment_policy.set.*`, como no
                 // `tyba _codex`. O guarda-corpo por texto (`--guard-only`)
@@ -976,6 +979,28 @@ fn run_codex_client(socket_path: Option<&Path>, args: &[String]) -> i32 {
         }
     }
     crate::agent::codex_shim::exec_free_codex(args)
+}
+
+/// O codex de verdade no env do codex hospedado, fora da pasta do wrapper —
+/// a mesma regra do `tyba _codex` ([`crate::agent::codex_shim::real_codex`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn real_hosted_codex(
+    child_env: &[(std::ffi::OsString, std::ffi::OsString)],
+    is_executable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let get = |key: &str| {
+        child_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_os_str() == key)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+    };
+    crate::agent::codex_shim::real_codex(
+        get("TYBA_REAL_CODEX").as_deref(),
+        get("PATH").as_deref(),
+        get("TYBA_WRAPPER_DIR").map(PathBuf::from).as_deref(),
+        is_executable,
+    )
 }
 
 /// `exec` do `claude` de verdade com os args intactos (argv, nunca shell).
@@ -1822,5 +1847,32 @@ mod protocol_tests {
             let value = serde_json::to_value(&resp).unwrap();
             assert_eq!(value, json!({"status": "refused", "reason": wire}));
         }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_hosted_codex_is_never_the_tyba_wrapper() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+            pairs.iter().map(|(k, v)| (k.into(), v.into())).collect()
+        };
+        let exists = |p: &Path| p == Path::new("/w/codex") || p == Path::new("/real/codex");
+        // O PATH do pane tem a pasta do wrapper na frente.
+        let pane = env(&[("PATH", "/w:/real"), ("TYBA_WRAPPER_DIR", "/w")]);
+        assert_eq!(
+            real_hosted_codex(&pane, exists),
+            Some(PathBuf::from("/real/codex"))
+        );
+        // O caminho que o core resolveu ao abrir o pane vence o PATH.
+        let pinned = env(&[
+            ("PATH", "/w"),
+            ("TYBA_WRAPPER_DIR", "/w"),
+            ("TYBA_REAL_CODEX", "/real/codex"),
+        ]);
+        assert_eq!(
+            real_hosted_codex(&pinned, exists),
+            Some(PathBuf::from("/real/codex"))
+        );
+        // Só o wrapper no PATH: nada a executar, cai no codex livre.
+        let only_wrapper = env(&[("PATH", "/w"), ("TYBA_WRAPPER_DIR", "/w")]);
+        assert_eq!(real_hosted_codex(&only_wrapper, exists), None);
     }
 }
