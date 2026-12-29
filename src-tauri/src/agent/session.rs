@@ -53,8 +53,9 @@ impl HookServerRegistry {
     /// tempo de vida do `MutexGuard` temporário até o FIM do `if let` — o
     /// `shutdown()` (que faz `join()` bloqueante na accept-thread antiga)
     /// corre com o Mutex de `servers` AINDA TRANCADO. Se esse `join()`
-    /// travar (ver `stop()` em `hook_ipc/server.rs` — `UnixStream::connect`
-    /// só acorda a accept-loop antiga se o path ainda for DELA), todo o
+    /// travar (travava: o `stop()` de `hook_ipc/server.rs` acordava a
+    /// accept-loop antiga por um `connect` no path, que só chegava nela se
+    /// o path ainda fosse DELA; hoje o aviso não passa pelo path), todo o
     /// resto do registry — `insert`/`shutdown` de QUALQUER outra sessão —
     /// trava atrás do mesmo Mutex, para sempre. Solta o guard ANTES de
     /// chamar `shutdown()`: mesmo que o `join()` demore ou trave, o Mutex
@@ -2461,8 +2462,10 @@ pub fn prepare_hosted_agent(
     // ser avisado: o `UnixStream::connect` do `stop()` do antigo acordaria o
     // listener NOVO (mesmo path, inode diferente), nunca a accept-loop antiga
     // — que travaria para sempre em `accept()`, e o `join()` de `stop()` nunca
-    // retornaria. Derrubar antes garante que o `connect` ainda acorda o dono
-    // certo do path.
+    // retornaria. Derrubar antes garantia que o `connect` ainda acordava o
+    // dono certo do path. O `stop()` já não depende disso (acorda a
+    // accept-thread por um par de sockets próprio), mas a ordem fica: nunca
+    // há dois servidores vivos no mesmo path.
     ctx.servers.shutdown(id);
     let server = HookServer::bind(
         &socket_path,
@@ -3919,16 +3922,16 @@ mod hook_server_registry_tests {
 
     /// A metade que a reprodução acima não alcança: quando ALGUÉM (uma
     /// chamada errada, um caminho futuro que não segue a disciplina
-    /// shutdown-antes-do-bind) trava um `shutdown()` de verdade — path
-    /// roubado por um bind concorrente, o cenário exato do achado —, esse
-    /// travamento tem que ficar CONTIDO na sessão travada, nunca vazar para
-    /// o registry inteiro. Reproduz a ORDEM ERRADA de propósito (bind do
-    /// novo servidor ANTES de avisar o registry) para travar o
-    /// `old.shutdown()` por dentro do `insert` — aceito e esperado nesta
-    /// prova — e confere que uma sessão DIFERENTE, no MESMO registry,
-    /// continua funcionando. A thread travada nunca é joinada (não tem como
-    /// — é o próprio bug sendo provado); o processo do teste a descarta ao
-    /// sair.
+    /// shutdown-antes-do-bind) religa no path ANTES de avisar o registry —
+    /// o cenário exato do achado —, isso tem que ficar CONTIDO naquela
+    /// sessão, nunca vazar para o registry inteiro. Reproduz a ORDEM ERRADA
+    /// de propósito (bind do novo servidor ANTES do `insert`) e confere que
+    /// uma sessão DIFERENTE, no MESMO registry, continua funcionando.
+    ///
+    /// Até o `stop()` de `hook_ipc/server.rs` passar a acordar a
+    /// accept-thread sem depender do path, o `old.shutdown()` dessa ordem
+    /// travava para sempre no `join()` e este teste largava a thread presa
+    /// de propósito. Hoje ele volta, e o teste cobra isso também.
     #[test]
     fn a_stuck_shutdown_never_blocks_the_registry_for_other_sessions() {
         let dir = tempfile::tempdir().unwrap();
@@ -3941,17 +3944,16 @@ mod hook_server_registry_tests {
         // Rouba o path ANTES de avisar o registry — a ordem que
         // `prepare_hosted_agent` tinha antes do fix. O `insert` abaixo vai
         // disparar `old.shutdown()` sobre um servidor cujo path já não é
-        // mais dele: o `join()` nunca retorna.
+        // mais dele.
         let server2 =
             HookServer::bind(&socket_path, no_op_handler()).expect("bind 2 (rouba o path)");
 
         let stuck_registry = Arc::clone(&registry);
+        let (stuck_tx, stuck_rx) = mpsc::channel();
         std::thread::spawn(move || {
             stuck_registry.insert(stuck_id, server2);
+            let _ = stuck_tx.send(());
         });
-        // Tempo para o `insert` acima começar e travar dentro do
-        // `old.shutdown()`.
-        std::thread::sleep(Duration::from_millis(200));
 
         let other_id = SessionId::new_v4();
         let other_dir = tempfile::tempdir().unwrap();
@@ -3971,6 +3973,16 @@ mod hook_server_registry_tests {
              Mutex ficou preso atrás de um join() bloqueante (achado \
              bloqueante do review round 1)"
         );
+        assert!(
+            stuck_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "o shutdown do servidor antigo, com o path já religado por \
+             outro, não voltou — a accept-thread dele não acordou"
+        );
+        assert!(
+            socket_path.exists(),
+            "o shutdown do antigo apagou o socket do servidor novo"
+        );
+        registry.shutdown(stuck_id);
     }
 }
 
