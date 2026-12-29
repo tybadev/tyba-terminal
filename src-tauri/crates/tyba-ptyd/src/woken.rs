@@ -1,10 +1,13 @@
 //! Leitura de socket Unix que espera no `poll` antes de cada `recv`.
 //!
-//! No macOS, o `shutdown` do outro lado de um socket Unix que chega bem
-//! quando a thread está ENTRANDO no `recv` bloqueante perde o aviso: o fim
-//! do fluxo fica marcado no socket, mas o `recv` não acorda nunca (medido no
-//! 27.3: 60 em 20 mil; com `poll` antes, 0 em 40 mil). O `poll` confere o
-//! estado ao entrar, então vê o fim já marcado.
+//! No macOS, um `shutdown` que chega bem quando a thread está ENTRANDO no
+//! `recv` bloqueante perde o aviso: o fim do fluxo fica marcado no socket,
+//! mas o `recv` segue dormindo enquanto o par mantiver o fd aberto. Vale
+//! para o `shutdown` do par e para o feito no MESMO socket, por um clone,
+//! de outra thread; um segundo `shutdown` não solta, o `close` do par solta
+//! (medido no 27.3, num par de sockets: 25 a 60 presas em 20 mil; com
+//! `poll` antes, 0 em 40 mil). O `poll` confere o estado ao entrar, então
+//! vê o fim já marcado.
 //!
 //! O `poll` espera sem prazo: só serve a leitura que não depende do
 //! `set_read_timeout` do socket (quem lê com prazo tira o prazo antes de

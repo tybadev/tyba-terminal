@@ -29,7 +29,7 @@ pub fn serve<S>(
 }
 
 #[cfg(unix)]
-pub use unix::{socket_id, Incoming};
+pub use unix::{socket_id, wake, Incoming};
 
 #[cfg(unix)]
 mod unix {
@@ -47,8 +47,9 @@ mod unix {
     /// esgotados) ou cair no listener de outro servidor que religou no mesmo
     /// path para a accept-thread dormir para sempre — e o `join()` do `stop`
     /// com ela. Aqui a thread espera no `poll` o listener E a ponta de um
-    /// par de sockets que só o `stop` fecha: acordar não abre fd nem passa
-    /// pelo sistema de arquivos, então não tem como falhar nem errar de dono.
+    /// par de sockets que só o `stop` encerra ([`wake`]): acordar não abre
+    /// fd nem passa pelo sistema de arquivos, então não tem como falhar nem
+    /// errar de dono.
     pub struct Incoming {
         pub listener: UnixListener,
         pub wake: UnixStream,
@@ -96,6 +97,17 @@ mod unix {
         }
     }
 
+    /// O aviso de parada: recebe a ponta que o servidor guardou.
+    ///
+    /// É um `shutdown`, não só soltar o fd. No macOS o `socketpair` da std
+    /// só vira `CLOEXEC` numa segunda chamada, e um filho aberto por outra
+    /// thread nessa janela herda uma cópia da ponta: fechar a nossa não
+    /// encerraria o socket, e a accept-thread dormiria até esse filho sair.
+    /// O `shutdown` vale para o socket, com quantas cópias do fd houver.
+    pub fn wake(end: UnixStream) {
+        let _ = end.shutdown(std::net::Shutdown::Both);
+    }
+
     /// `(dev, ino)` do arquivo de socket em `path`: o servidor guarda o do
     /// arquivo que criou e só apaga o path enquanto ele ainda for esse.
     pub fn socket_id(path: &Path) -> Option<(u64, u64)> {
@@ -122,6 +134,37 @@ mod tests {
         let mut atendidas = Vec::new();
         serve(incoming.into_iter(), &shutdown, |s| atendidas.push(s));
         assert_eq!(atendidas, vec![1, 2]);
+    }
+
+    /// No macOS o `socketpair` da std só vira `CLOEXEC` numa segunda
+    /// chamada: um filho aberto por outra thread nessa janela herda a ponta
+    /// de acordar e a mantém aberta enquanto viver.
+    #[cfg(unix)]
+    #[test]
+    fn the_stop_wakes_the_accept_thread_while_a_copy_of_the_wake_end_lives() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (end, wake_rx) = UnixStream::pair().unwrap();
+        let _inherited = end.try_clone().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut incoming = Incoming {
+                listener,
+                wake: wake_rx,
+            };
+            let _ = tx.send(incoming.next().is_none());
+        });
+        wake(end);
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "a accept-thread não acordou com uma cópia da ponta ainda aberta"
+        );
     }
 
     #[test]

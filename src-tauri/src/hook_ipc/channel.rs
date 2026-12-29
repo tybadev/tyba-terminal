@@ -189,7 +189,12 @@ fn current_uid() -> u32 {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct ChannelServer {
     socket_path: PathBuf,
+    /// `(dev, ino)` do arquivo de socket que ESTE servidor criou: o `stop`
+    /// só apaga o path enquanto ele ainda for este arquivo.
+    socket_id: Option<(u64, u64)>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Ponta que acorda a accept-thread (`accept_loop::wake`).
+    wake: Option<std::os::unix::net::UnixStream>,
     accept_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -210,7 +215,7 @@ impl ChannelServer {
         profile_env: Option<ProfileEnvHandler>,
     ) -> std::io::Result<ChannelServer> {
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
+        use std::os::unix::net::{UnixListener, UnixStream};
 
         let parent = socket_path.parent().ok_or_else(|| {
             std::io::Error::new(
@@ -226,6 +231,9 @@ impl ChannelServer {
         }
         let listener = UnixListener::bind(socket_path)?;
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        let socket_id = crate::accept_loop::socket_id(socket_path);
+        let (wake, wake_rx) = UnixStream::pair()?;
 
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let accept_shutdown = shutdown.clone();
@@ -236,20 +244,20 @@ impl ChannelServer {
             limiter: std::sync::Arc::new(TokenLimiter::default()),
         };
         let accept_handle = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if accept_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                match stream {
-                    Ok(stream) => dispatch(stream, &handlers, &inflight),
-                    Err(_) => break,
-                }
-            }
+            let incoming = crate::accept_loop::Incoming {
+                listener,
+                wake: wake_rx,
+            };
+            crate::accept_loop::serve(incoming, &accept_shutdown, |stream| {
+                dispatch(stream, &handlers, &inflight)
+            });
         });
 
         Ok(ChannelServer {
             socket_path: socket_path.to_path_buf(),
+            socket_id,
             shutdown,
+            wake: Some(wake),
             accept_handle: Some(accept_handle),
         })
     }
@@ -261,11 +269,21 @@ impl ChannelServer {
     fn stop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
+        // Como o `HookServer::stop`: o aviso não passa pelo path (um
+        // `connect` nele falhava com o arquivo apagado, ou acordava o
+        // servidor que religou no mesmo path, e o `join` ficava preso), e o
+        // arquivo só sai se ainda for o deste servidor.
+        if let Some(id) = self.socket_id.take() {
+            if crate::accept_loop::socket_id(&self.socket_path) == Some(id) {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+        }
+        if let Some(wake) = self.wake.take() {
+            crate::accept_loop::wake(wake);
+        }
         if let Some(handle) = self.accept_handle.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -1023,6 +1041,44 @@ mod client_tests {
         let path = dir.path().join("channel.sock");
         let server = ChannelServer::bind(&path, handler).unwrap();
         (dir, path, server)
+    }
+
+    fn drop_must_return(server: ChannelServer, when: &str) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(server);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "o canal não parou {when}: a accept-thread não acordou"
+        );
+    }
+
+    #[test]
+    fn the_channel_stops_when_the_socket_file_is_gone() {
+        let (_dir, path, server) =
+            bound_server(std::sync::Arc::new(|_pid, _req| ChannelResponse::Plugin));
+        std::fs::remove_file(&path).unwrap();
+        drop_must_return(server, "com o arquivo de socket apagado");
+    }
+
+    #[test]
+    fn the_channel_stops_when_another_took_the_path_and_leaves_its_socket() {
+        let handler =
+            || -> ChannelHandler { std::sync::Arc::new(|_pid, _req| ChannelResponse::Plugin) };
+        let (_dir, path, old) = bound_server(handler());
+        let new = ChannelServer::bind(&path, handler()).unwrap();
+
+        drop_must_return(old, "com o path religado por outro servidor");
+
+        assert!(path.exists(), "o stop do antigo apagou o socket do novo");
+        assert!(
+            std::os::unix::net::UnixStream::connect(&path).is_ok(),
+            "o canal novo ficou surdo"
+        );
+        drop(new);
+        assert!(!path.exists());
     }
 
     #[test]

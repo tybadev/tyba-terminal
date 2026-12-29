@@ -34,7 +34,7 @@ mod imp {
         /// `stop` só apaga o path enquanto ele ainda for este arquivo.
         socket_id: Option<(u64, u64)>,
         shutdown: Arc<AtomicBool>,
-        /// Ponta que acorda a accept-thread: soltá-la é o aviso de parada.
+        /// Ponta que acorda a accept-thread (`accept_loop::wake`).
         wake: Option<UnixStream>,
         accept_handle: Option<JoinHandle<()>>,
         /// Só de teste: o `stop` avisa que entrou e espera a liberação
@@ -115,7 +115,9 @@ mod imp {
                     let _ = fs::remove_file(&self.socket_path);
                 }
             }
-            drop(self.wake.take());
+            if let Some(wake) = self.wake.take() {
+                crate::accept_loop::wake(wake);
+            }
             if let Some(handle) = self.accept_handle.take() {
                 let _ = handle.join();
             }

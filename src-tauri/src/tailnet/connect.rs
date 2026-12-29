@@ -180,7 +180,8 @@ impl Pump {
         // As duas leituras da ponte esperam no `poll` antes do `recv`
         // (`Woken`): cada thread acaba pelo `shutdown` que a outra, o `Drop`
         // ou o par fazem, e no macOS o que coincide com a entrada no `recv`
-        // puro não acorda nunca. A rede já está sem prazo de leitura aqui.
+        // puro deixa a leitura dormindo enquanto o par não fechar o fd
+        // (ver `woken`). A rede já está sem prazo de leitura aqui.
         let (rx, tx) = transport.split(Woken(net.try_clone()?), net.try_clone()?);
         let (net_up, local_up) = (net.try_clone()?, local.try_clone()?);
         let (net_down, local_down) = (net.try_clone()?, local.try_clone()?);

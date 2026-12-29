@@ -314,7 +314,7 @@ impl Server {
         // Quadro inválido ou fim do fluxo: a conexão acaba. Os PTYs seguem.
         // Pelo `poll` antes do `recv`: o `shutdown` do cliente que coincide
         // com a entrada na leitura não deixa esta thread (e a vaga da
-        // conexão) presa para sempre no macOS (ver `woken`).
+        // conexão) presa no macOS enquanto ele não fechar o fd (ver `woken`).
         while let Ok(Some(frame)) = read_frame::<Request>(&mut crate::woken::WokenRead(&mut input))
         {
             if let Some(reply) = self.answer(conn, &outbox, frame) {
