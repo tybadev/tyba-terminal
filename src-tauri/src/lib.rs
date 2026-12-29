@@ -7274,6 +7274,8 @@ async fn terminal_open_path_external(
     if is_ssh_session(&state, id) || remote_target(&state, id).is_some() {
         return Err("arquivo de sessão remota não abre no editor externo".into());
     }
+    // Local daqui em diante: `~/x` escrito no terminal é o home desta máquina.
+    let path = files::expand_local_home(&path, ssh::home_dir().as_deref());
     open_path_in_editor(local_file_outside_root(&path)?, editor)
 }
 
@@ -10482,7 +10484,13 @@ async fn open_in_files_screen(
         } else {
             files::find_repo_root(&root)
         };
-        match files::editor_rel_path(&root, repo_root.as_deref(), path, |p| remote || p.is_file()) {
+        // `~/x` só é o home daqui em sessão local; no remoto o `~` é do outro
+        // host e segue como veio.
+        let home = if remote { None } else { ssh::home_dir() };
+        let asked = files::expand_local_home(path, home.as_deref());
+        match files::editor_rel_path(&root, repo_root.as_deref(), &asked, |p| {
+            remote || p.is_file()
+        }) {
             Ok(rel) => {
                 let view = layout::editor_view(sid, &rel);
                 let files_view = layout::files_view(sid);
@@ -10643,8 +10651,15 @@ fn poll_session_ports(app: &AppHandle) {
         }
         return;
     }
-    if let Ok(scan) = services::scan_local(false) {
-        emit_session_ports(app, &state, &scan, &ctx);
+    match services::scan_local(false) {
+        Ok(scan) => emit_session_ports(app, &state, &scan, &ctx),
+        Err(e) => {
+            crate::diag!("services", "varredura do chip falhou: code={}", e.code);
+            // Falha que persiste: a porta antiga não fica afirmada.
+            if state.services.chip_scan_failed() {
+                let _ = app.emit(services::EVENT_SESSION_PORTS, state.services.chip());
+            }
+        }
     }
 }
 
@@ -18874,6 +18889,21 @@ mod terminal_path_external_tests {
         assert!(local_file_outside_root("src/app.ts").is_err());
         assert!(local_file_outside_root(dir.path().join("nope.md").to_str().unwrap()).is_err());
         assert!(local_file_outside_root(dir.path().to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn opens_a_home_relative_path_once_expanded_and_refuses_it_raw() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("notes.md"), "x").unwrap();
+        assert!(local_file_outside_root("~/notes.md").is_err());
+        let expanded = crate::files::expand_local_home("~/notes.md", Some(home.path()));
+        assert_eq!(
+            local_file_outside_root(&expanded).unwrap(),
+            home.path().join("notes.md").canonicalize().unwrap()
+        );
+        // Home de outro usuário não expande: continua relativo, recusado.
+        let other = crate::files::expand_local_home("~outro/notes.md", Some(home.path()));
+        assert!(local_file_outside_root(&other).is_err());
     }
 }
 

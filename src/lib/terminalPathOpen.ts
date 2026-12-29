@@ -30,7 +30,8 @@ export async function openTerminalPath(
   } catch (e) {
     inFilesError = e;
   }
-  if (!path.startsWith("/")) {
+  // `~/x` é absoluto para quem escreveu: o core expande para o home local.
+  if (!path.startsWith("/") && !path.startsWith("~/")) {
     deps.notifyError(deps.t("editorOpenError"), inFilesError);
     return;
   }

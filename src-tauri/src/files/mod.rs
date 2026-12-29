@@ -240,6 +240,26 @@ fn rel_string(rel: &Path) -> String {
         .join("/")
 }
 
+/// `~` e `~/x` de um caminho que alguém escreveu (saída do terminal, link de
+/// markdown) → o home local, como o shell leria. Roda antes de qualquer
+/// checagem de caminho: o resultado passa pelas mesmas que um absoluto digitado
+/// passaria. `~outro/x` fica como está — o home de outro usuário não é nosso
+/// para adivinhar. `home` é `None` em sessão remota, onde `~` é o home do
+/// outro host, e aí nada expande.
+pub fn expand_local_home<'a>(path: &'a str, home: Option<&Path>) -> std::borrow::Cow<'a, str> {
+    let Some(home) = home else {
+        return path.into();
+    };
+    let expanded = if path == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        return path.into();
+    };
+    expanded.to_string_lossy().into_owned().into()
+}
+
 /// Caminho pedido para a aba de editor → relativo à raiz do painel da sessão.
 ///
 /// Absoluto (link de log mapeado para o host) precisa cair dentro da raiz.
@@ -1020,6 +1040,64 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tyba-files-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn expand_local_home_expands_only_the_local_users_tilde() {
+        let home = Path::new("/home/dev");
+        assert_eq!(expand_local_home("~", Some(home)), "/home/dev");
+        assert_eq!(
+            Path::new(&*expand_local_home("~/tyba-service/README.md", Some(home))),
+            home.join("tyba-service/README.md")
+        );
+        // Home de outro usuário, til no meio e absoluto: intactos.
+        for same in [
+            "~outro/x.md",
+            "~~/x.md",
+            "docs/~/x.md",
+            "/home/dev/x.md",
+            "src/app.ts",
+            "",
+        ] {
+            assert_eq!(expand_local_home(same, Some(home)), same);
+        }
+        // Sessão remota (ou sem home): `~` é do outro host, não expande.
+        assert_eq!(
+            expand_local_home("~/tyba-service/README.md", None),
+            "~/tyba-service/README.md"
+        );
+        assert_eq!(expand_local_home("~", None), "~");
+    }
+
+    #[test]
+    fn expanded_home_path_goes_through_the_same_root_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let root = home.join("tyba-service");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/guide.md"), "x").unwrap();
+        std::fs::write(home.join("notes.md"), "x").unwrap();
+        let exists = |p: &Path| p.is_file();
+
+        // Sem expandir, `~/…` é relativo e não existe: o erro do relato.
+        let raw = editor_rel_path(&root, None, "~/tyba-service/docs/guide.md", exists);
+        assert_eq!(
+            raw.unwrap_err(),
+            "arquivo não encontrado: ~/tyba-service/docs/guide.md"
+        );
+
+        let inside = expand_local_home("~/tyba-service/docs/guide.md", Some(&home));
+        assert_eq!(
+            editor_rel_path(&root, None, &inside, exists).unwrap(),
+            "docs/guide.md"
+        );
+        // Fora da raiz continua recusado, agora como absoluto.
+        let outside = expand_local_home("~/notes.md", Some(&home));
+        let err = editor_rel_path(&root, None, &outside, exists).unwrap_err();
+        assert!(err.contains("fora da raiz"), "{err}");
+        // `..` depois do til não escapa da checagem.
+        let dotdot = expand_local_home("~/tyba-service/../notes.md", Some(&home));
+        assert!(editor_rel_path(&root, None, &dotdot, exists).is_err());
     }
 
     #[test]
