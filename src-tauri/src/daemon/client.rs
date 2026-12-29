@@ -683,7 +683,7 @@ fn listen(
     std::thread::Builder::new()
         .name("tyba-daemon-client".into())
         .spawn(move || {
-            while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+            while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                 if let Some(id) = dispatch(&state, frame) {
                     // Fora desta thread: ela nunca espera o socket de
                     // escrita. A resposta (seq 0) não tem quem espere.
@@ -767,6 +767,11 @@ pub(crate) enum Seen<'a> {
 /// (`tailnet/connect.rs`): a leitura do `observe` dormia para sempre e o
 /// laço dele ficava só nos `Tick`. O `poll` confere o estado ao entrar, então
 /// vê o fim já marcado.
+///
+/// Vale para toda thread de leitura deste arquivo (controle, saída do pane,
+/// `observe`, avisos do registro). O `poll` espera sem prazo: só serve a
+/// leitura que já tirou o `set_read_timeout` do socket, como todas essas
+/// fazem antes de abrir a thread.
 struct WokenRead<'a>(&'a mut BufReader<UnixStream>);
 
 impl Read for WokenRead<'_> {
@@ -778,9 +783,18 @@ impl Read for WokenRead<'_> {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: um `pollfd` válido, do socket vivo durante a chamada.
-            // Erro (ou sinal) aqui não importa: o `read` abaixo decide.
-            unsafe { libc::poll(&mut fd, 1, -1) };
+            // Um sinal no meio (EINTR) repete: seguir dali para o `read`
+            // reabriria a janela. Qualquer outro erro, o `read` decide.
+            loop {
+                // SAFETY: um `pollfd` válido, do socket vivo durante a
+                // chamada.
+                let ready = unsafe { libc::poll(&mut fd, 1, -1) };
+                if ready >= 0
+                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    break;
+                }
+            }
         }
         self.0.read(buf)
     }
@@ -878,7 +892,7 @@ fn attach(
             let data_out = Arc::downgrade(&out);
             let _out = out;
             let _keep = keep;
-            while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+            while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                 // Só o daemon remoto (o portão do tailnet) derruba assim.
                 if remote && dropped_by_owner(&frame.header) {
                     held.store(true, Ordering::SeqCst);
@@ -1978,7 +1992,7 @@ impl DaemonClient {
         std::thread::Builder::new()
             .name("tyba-registry-watch".into())
             .spawn(move || {
-                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                     if let Reply::RegistryUpdated { version } = frame.header {
                         if tx.send(version).is_err() {
                             break;
