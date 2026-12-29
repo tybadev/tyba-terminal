@@ -364,6 +364,28 @@ pub fn screen_file_session(view: &str) -> Option<SessionId> {
     })
 }
 
+/// Sessões cujo detalhe de subagente (`agents:<sessão>`) está EMBAIXO dos
+/// panes em vez de na lateral: painel aberto e não ampliado, e a aba ativa do
+/// workspace dividida em 2+ panes sem zoom. É a conta do `agentsBelow` do
+/// webview; a gaveta do rodapé recolhe quando a sessão entra aqui.
+pub fn agents_panels_below(state: &LayoutState) -> HashSet<SessionId> {
+    state
+        .workspaces
+        .iter()
+        .filter(|w| !w.side_expanded)
+        .filter(|w| {
+            w.tabs
+                .iter()
+                .find(|t| Some(t.id) == w.active_tab)
+                .is_some_and(|t| {
+                    t.zoomed.is_none() && matches!(t.root, Some(PaneNode::Split { .. }))
+                })
+        })
+        .filter_map(|w| w.side_view.as_deref()?.strip_prefix(VIEW_AGENTS_PREFIX))
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
 /// Containers com aba de logs aberta em algum workspace — o que pode ter um
 /// `docker logs -f` vivo.
 pub fn open_log_containers(state: &LayoutState) -> HashSet<String> {
@@ -4548,6 +4570,52 @@ mod tests {
         assert!(!target.side_expanded);
         // Fechar o painel nunca toca nas sessões/tabs.
         assert_eq!(target.tabs.len(), 1);
+    }
+
+    /// O detalhe de subagente fica embaixo só com o painel aberto e não
+    /// ampliado, e a aba ativa dividida sem zoom.
+    #[test]
+    fn agents_panel_is_below_only_on_a_split_unzoomed_active_tab() {
+        let mgr = manager();
+        let s = sid();
+        let ws_id = mgr.create_workspace("api", None, s).unwrap();
+        let below = |mgr: &LayoutManager| agents_panels_below(&mgr.state());
+        let first_pane =
+            |mgr: &LayoutManager| mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
+
+        // Um pane só: o painel fica na lateral.
+        mgr.open_workspace_side_view(s, &agents_view(s)).unwrap();
+        assert!(below(&mgr).is_empty());
+
+        // Dividiu: desce.
+        let pane = first_pane(&mgr);
+        let second = mgr.split_pane(pane, SplitKind::H, sid()).unwrap();
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Zoom num pane: volta para a lateral; sem zoom, desce de novo.
+        assert!(mgr.toggle_zoom(second).unwrap());
+        assert!(below(&mgr).is_empty());
+        assert!(!mgr.toggle_zoom(second).unwrap());
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Ampliado ocupa tudo.
+        mgr.set_side_view_expanded(ws_id, true).unwrap();
+        assert!(below(&mgr).is_empty());
+        mgr.set_side_view_expanded(ws_id, false).unwrap();
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Outra aba ativa, de um pane só; de volta à dividida, desce.
+        let split_tab = mgr.state().workspaces[0].tabs[0].id;
+        mgr.create_tab(sid(), Some(ws_id)).unwrap();
+        assert!(below(&mgr).is_empty());
+        mgr.activate_tab(split_tab).unwrap();
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Outro painel no lugar (ou nenhum): não é o de agentes.
+        mgr.open_workspace_side_view(s, &diff_view(s)).unwrap();
+        assert!(below(&mgr).is_empty());
+        mgr.close_side_view(ws_id).unwrap();
+        assert!(below(&mgr).is_empty());
     }
 
     #[test]
