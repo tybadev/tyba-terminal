@@ -977,9 +977,7 @@ impl SessionSubagents {
             .find(|run| run.agent_id.as_deref() == Some(agent_id))
         {
             run.parent_checked = true;
-            if parent_agent_id.is_some() {
-                run.parent_agent_id = parent_agent_id;
-            }
+            run.parent_agent_id = parent_agent_id;
         }
     }
 
@@ -995,7 +993,7 @@ impl SessionSubagents {
     /// roda e segue sem `meta.json` lido — o pai e o nome. Repete a cada tick
     /// até o meta aparecer: com muitos netos em paralelo ele demora mais que
     /// um tick, e até lá a tela mostra o palpite do pedido, que pode ser de
-    /// outro pai. Custa uma abertura de arquivo por subagente rodando.
+    /// outro pai. Custa até duas leituras do meta por subagente rodando.
     fn refresh_late_parents(&mut self, now: u64) -> bool {
         let due = |run: &SubagentRun| {
             run.status == SubagentStatus::Running
@@ -2250,6 +2248,41 @@ mod tests {
             parent_in(&tracker, session, FAMILY_QUIET_B).as_deref(),
             Some(FAMILY_CHILD)
         );
+    }
+
+    /// Meta lido no start sem `parentAgentId`: quem abriu foi o orquestrador,
+    /// e o palpite do pedido (de um subagente do mesmo tipo) não fica.
+    #[test]
+    fn a_meta_without_a_parent_drops_the_guess_at_the_start() {
+        let dir = TempDir::new().unwrap();
+        let app = tauri::test::mock_app();
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        let main = dir.path().join("main.jsonl");
+        write(&main, "{}");
+        let sidecar = sidecar_dir(&main);
+        fs::create_dir_all(&sidecar).unwrap();
+        tracker.register_session(session);
+        tracker.on_spawn_requested_by(
+            app.handle(),
+            session,
+            Some("general-purpose".into()),
+            Some("neto".into()),
+            Some(FAMILY_CHILD.into()),
+        );
+        write(
+            &sidecar.join(format!("agent-{FAMILY_QUIET_A}.meta.json")),
+            r#"{"agentType":"general-purpose","description":"filho direto","spawnDepth":1}"#,
+        );
+        tracker.on_subagent_started(
+            app.handle(),
+            session,
+            FAMILY_QUIET_A.into(),
+            "general-purpose".into(),
+            None,
+            Some(&main),
+        );
+        assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_A), None);
     }
 
     /// Quem já terminou sem meta não é relido para sempre pelo tick.
