@@ -53,7 +53,7 @@ Enquanto o hook do `PreToolUse` roda, o Claude Code mostra *"Conferindo no TYBA�
 
 O `PermissionRequest` é **só um sinal**: o TYBA responde sem decidir, e quem pergunta é o prompt nativo do agente. Aprovar por você seria exatamente o que o TYBA não faz.
 
-O que o `PreToolUse` pode fazer é **recusar**, e só o que está no [guarda-corpo](/pt-br/seguranca/classificacao-de-risco): push para `main`/`master`, merge e aprovação de PR/MR, escrita na branch padrão pela API ou por ferramenta MCP, e desligar o hook `pre-push`. Todo o resto passa sem o TYBA opinar.
+O que o `PreToolUse` pode fazer é **recusar**, e só a parte do [guarda-corpo](/pt-br/seguranca/classificacao-de-risco) que é texto de comando: merge e aprovação de PR/MR, escrita na branch padrão pela API ou por ferramenta MCP, e desligar o hook `pre-push`. O push para `main`/`master` não é decidido aqui: quem recusa é o hook `pre-push` do git, que a sessão do agente recebe pelo ambiente. Todo o resto passa sem o TYBA opinar.
 
 ## De onde vem o status da sessão
 
@@ -63,7 +63,7 @@ Quando não há hook (um `claude` aberto por outro caminho, sem o plugin), o TYB
 
 ## O plugin para o claude cru
 
-Um `claude` que escapa do shell do TYBA (caminho absoluto, `npx`) não recebe a configuração de hooks. Para ele, **Configurações → Integrações → Claude Code** instala um plugin do TYBA no seu Claude Code: num pane do TYBA, ele avisa o app quando o claude começa, para e pede permissão, e recusa push para main/master e merge de PR. Fora do TYBA o plugin não faz nada.
+Um `claude` que escapa do shell do TYBA (caminho absoluto, `npx`) não recebe a configuração de hooks. Para ele, **Configurações → Integrações → Claude Code** instala um plugin do TYBA no seu Claude Code: num pane do TYBA, ele avisa o app quando o claude começa, para e pede permissão, e recusa merge e aprovação de PR/MR e desligar o hook `pre-push`. O push para main/master ele não recusa: essa recusa é do hook `pre-push` do git, que vem do ambiente das sessões do TYBA e que este `claude` não recebe. Fora do TYBA o plugin não faz nada.
 
 O plugin não funciona se o seu Claude Code estiver com `disableAllHooks`, ou com uma configuração gerenciada que só permite os hooks da empresa. A tela diz qual dos dois.
 
