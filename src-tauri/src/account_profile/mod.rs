@@ -206,31 +206,76 @@ pub fn claude_dir(profile: Option<&ProfileRef>, home: &Path) -> PathBuf {
     }
 }
 
+/// Prazo de cada comando do `claude` na instalação do plugin num perfil.
+pub const PLUGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Instala o plugin do TYBA no Claude de um perfil recém-criado (dono,
 /// 2026-12-29). O perfil nasce sem a config do dono, e sem o plugin um
 /// `claude` cru num pane dele fica sem a recusa de merge e aprovação de
-/// PR/MR. `install` é o instalador do chip
-/// ([`crate::agent::claude_plugin::install`]) e recebe o `CLAUDE_CONFIG_DIR`
-/// do perfil. Quem chama nunca falha a criação por um erro daqui: o chip do
-/// pane segue oferecendo o clique.
+/// PR/MR. `install` recebe a pasta do Claude do perfil, já preparada. Quem
+/// chama nunca falha a criação por um erro daqui: o chip do pane segue
+/// oferecendo o clique.
+///
+/// Roda fora da thread que criou o perfil, então `still_exists` (o store)
+/// é consultado aqui: perfil apagado nesse meio-tempo não é instalado e a
+/// pasta dele não é recriada. Apagar o perfil com o `claude` já rodando
+/// continua possível; não há trava entre os dois.
 pub fn install_claude_plugin(
     profile: &AccountProfile,
     home: &Path,
-    install: impl FnOnce(&str) -> Result<(), String>,
+    base: &dyn Fn(&str) -> Option<String>,
+    still_exists: impl FnOnce() -> bool,
+    install: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     // Sem id válido não há pasta de perfil, e instalar cairia na do dono.
     if !valid_id(&profile.id) {
         return Err("id de perfil inválido".into());
     }
-    // A mesma preparação do spawn ([`shared::prepare`]): a pasta do perfil
-    // e, dentro dela, a do Claude.
-    let dir = gitconfig::ensure_files(profile, home)
-        .and_then(|dir| {
-            let claude = dir.join("claude");
-            crate::session::create_private_dir(&claude).map(|()| claude)
-        })
-        .map_err(|e| format!("pasta do claude do perfil ({})", e.kind()))?;
-    install(dir.to_str().ok_or("pasta do perfil não é UTF-8")?)
+    let is_dir = |dir: &Path| std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    if !still_exists() || !is_dir(&profile.dir(home)) {
+        return Err("o perfil não existe mais".into());
+    }
+    // A preparação do spawn, antes de o `claude` gravar: uma pasta que
+    // sobrou de um perfil da 2.1 com o mesmo id pode ter `plugins` ou
+    // `settings.json` ligados à config do dono, e a instalação escreveria
+    // nela através do link.
+    shared::prepare(profile, &|k| match k {
+        "HOME" => home.to_str().map(str::to_string),
+        _ => base(k),
+    });
+    let claude = profile.dir(home).join("claude");
+    if !is_dir(&claude) {
+        return Err("pasta do claude do perfil indisponível".into());
+    }
+    install(&claude)
+}
+
+/// Um comando do `claude` em nome de um perfil: só o `env` dado (o do
+/// perfil, sem os tokens do dono), grupo próprio e prazo. Devolve a saída
+/// padrão; código diferente de zero vira o stderr, redigido e cortado.
+pub fn run_claude(
+    argv: &[std::ffi::OsString],
+    env: &std::collections::HashMap<String, String>,
+    cwd: &Path,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let (program, args) = argv.split_first().ok_or("comando vazio")?;
+    let args: Vec<&str> = args
+        .iter()
+        .map(|a| a.to_str())
+        .collect::<Option<_>>()
+        .ok_or("argumento não é UTF-8")?;
+    let out = accounts::run(Path::new(program), &args, env, cwd, timeout).ok_or_else(|| {
+        format!(
+            "claude não rodou ou não terminou em {}s",
+            timeout.as_secs_f32()
+        )
+    })?;
+    if out.exit != Some(0) {
+        let msg: String = out.stderr.trim().chars().take(400).collect();
+        return Err(crate::session::redact::redact(&msg).into_owned());
+    }
+    Ok(out.stdout)
 }
 
 pub fn profiles_root(home: &Path) -> PathBuf {
@@ -466,15 +511,16 @@ mod tests {
     }
 
     /// Um `claude` falso que faz o que o de verdade faz no `plugin install`:
-    /// grava o registro em `$CLAUDE_CONFIG_DIR`. Nunca o desta máquina.
+    /// grava o registro em `$CLAUDE_CONFIG_DIR`. Nunca o desta máquina. Deixa
+    /// o env que recebeu em `env.txt`, ao lado dele.
     #[cfg(unix)]
-    fn fake_claude(dir: &Path, install_exit: i32) -> PathBuf {
+    fn fake_claude(dir: &Path, install_body: &str) -> PathBuf {
         let fake = dir.join("claude");
         crate::test_exec::write_exec(
             &fake,
             0o755,
             format!(
-                "#!/bin/sh\n[ \"$2\" = install ] || exit 0\n[ {install_exit} = 0 ] || {{ echo 'sem rede' >&2; exit {install_exit}; }}\nmkdir -p \"$CLAUDE_CONFIG_DIR/plugins\"\nprintf '{{\"plugins\":{{\"tyba@tyba\":[]}}}}' > \"$CLAUDE_CONFIG_DIR/plugins/installed_plugins.json\"\n"
+                "#!/bin/sh\n[ \"$2\" = install ] || exit 0\nenv > \"$(dirname \"$0\")/env.txt\"\n{install_body}\nmkdir -p \"$CLAUDE_CONFIG_DIR/plugins\"\nprintf '{{\"plugins\":{{\"tyba@tyba\":[]}}}}' > \"$CLAUDE_CONFIG_DIR/plugins/installed_plugins.json\"\n"
             ),
         );
         fake
@@ -486,52 +532,170 @@ mod tests {
         is_installed(read_json(&config.join("plugins/installed_plugins.json")).as_ref())
     }
 
-    /// Perfil novo sai com o plugin do TYBA, pelo instalador do chip, na
-    /// pasta do Claude do perfil; a config do dono não é tocada.
+    /// Um perfil salvo (pasta e `gitconfig` no disco) e a instalação como o
+    /// core a faz: os comandos do chip, pelo `run_claude`, no env dado.
+    #[cfg(unix)]
+    fn seed(
+        tmp: &Path,
+        fake: &Path,
+        still_exists: bool,
+        timeout: std::time::Duration,
+    ) -> (AccountProfile, PathBuf, Result<(), String>) {
+        use crate::agent::claude_plugin::install_with;
+        let home = tmp.join("home");
+        let profile = build(input("Acme"), &[], &home).unwrap();
+        if still_exists {
+            gitconfig::write_files(&profile, &home).unwrap();
+        }
+        let result = install_claude_plugin(
+            &profile,
+            &home,
+            &|_| None,
+            || still_exists,
+            |claude| {
+                let env = std::collections::HashMap::from([
+                    ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                    (
+                        "CLAUDE_CONFIG_DIR".to_string(),
+                        claude.to_str().unwrap().to_string(),
+                    ),
+                ]);
+                install_with(fake, &tmp.join("mkt"), &|argv| {
+                    run_claude(argv, &env, claude, timeout)
+                })
+            },
+        );
+        (profile, home, result)
+    }
+
+    #[cfg(unix)]
+    const LONG: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Perfil novo sai com o plugin do TYBA, pelos comandos do chip, na pasta
+    /// do Claude do perfil.
     #[cfg(unix)]
     #[test]
     fn a_new_profile_gets_the_tyba_plugin_in_its_own_claude_dir() {
-        use crate::agent::claude_plugin::{install_commands, run_commands};
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let fake = fake_claude(tmp.path(), 0);
-        let profile = build(input("Acme"), &[], &home).unwrap();
-
-        install_claude_plugin(&profile, &home, |dir| {
-            run_commands(&install_commands(&fake, &tmp.path().join("mkt")), Some(dir))
-        })
-        .expect("instala");
+        let fake = fake_claude(tmp.path(), "");
+        let (profile, home, result) = seed(tmp.path(), &fake, true, LONG);
+        result.expect("instala");
 
         let claude = profile.dir(&home).join("claude");
         assert_eq!(claude, claude_dir(Some(&profile.to_ref()), &home));
         assert!(installed_in(&claude));
-        assert!(
-            !home.join(".claude").exists(),
-            "a config do dono não é tocada"
-        );
     }
 
-    /// O instalador falhou (sem claude, sem rede): devolve o erro, a pasta
-    /// do perfil fica e o chip segue oferecendo. A criação do perfil não
-    /// depende deste resultado.
+    /// O `claude` da instalação recebe só o env do perfil: nada do processo
+    /// do TYBA (que pode ter os tokens do dono) chega nele.
     #[cfg(unix)]
     #[test]
-    fn a_failed_plugin_install_leaves_the_profile_as_it_was() {
-        use crate::agent::claude_plugin::{install_commands, run_commands};
+    fn the_plugin_install_runs_without_the_env_of_the_tyba_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = fake_claude(tmp.path(), "");
+        // O cargo põe esta no processo de teste: faz o papel do token do dono.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let (_, _, result) = seed(tmp.path(), &fake, true, LONG);
+        result.expect("instala");
+
+        let seen = std::fs::read_to_string(tmp.path().join("env.txt")).unwrap();
+        assert!(seen.contains("CLAUDE_CONFIG_DIR="), "{seen}");
+        assert!(!seen.contains("CARGO_MANIFEST_DIR="), "{seen}");
+    }
+
+    /// A1 do portão: a pasta que sobrou de um perfil da 2.1 com o mesmo id
+    /// tem `plugins` ligado à config do dono. A preparação do spawn desfaz o
+    /// link antes de o `claude` gravar, e a config do dono não ganha nada.
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_link_to_the_owner_plugins_is_undone_before_the_install() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        let fake = fake_claude(tmp.path(), 3);
+        let owner_plugins = home.join(".claude/plugins");
+        std::fs::create_dir_all(&owner_plugins).unwrap();
         let profile = build(input("Acme"), &[], &home).unwrap();
+        let claude = gitconfig::write_files(&profile, &home)
+            .unwrap()
+            .join("claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::os::unix::fs::symlink(&owner_plugins, claude.join("plugins")).unwrap();
 
-        let err = install_claude_plugin(&profile, &home, |dir| {
-            run_commands(&install_commands(&fake, &tmp.path().join("mkt")), Some(dir))
-        })
-        .unwrap_err();
+        let fake = fake_claude(tmp.path(), "");
+        let (_, _, result) = seed(tmp.path(), &fake, true, LONG);
+        result.expect("instala");
 
-        assert_eq!(err, "sem rede");
-        let claude = profile.dir(&home).join("claude");
-        assert!(claude.is_dir());
-        assert!(!installed_in(&claude));
+        assert!(installed_in(&claude));
+        assert!(!claude.join("plugins").is_symlink());
+        assert_eq!(std::fs::read_dir(&owner_plugins).unwrap().count(), 0);
+    }
+
+    /// O instalador falhou (sem rede): o erro do `claude` volta para quem
+    /// chamou e o plugin não fica registrado. A criação do perfil não
+    /// depende deste resultado, e o chip segue oferecendo.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_plugin_install_returns_the_claude_error_and_installs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = fake_claude(tmp.path(), "echo 'sem rede' >&2; exit 3");
+        let (profile, home, result) = seed(tmp.path(), &fake, true, LONG);
+
+        assert_eq!(result.unwrap_err(), "sem rede");
+        assert!(!installed_in(&profile.dir(&home).join("claude")));
+    }
+
+    /// Um `claude` que não volta é morto no prazo, com o grupo dele, e vira
+    /// erro: a thread da instalação nunca fica presa.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_install_that_hangs_is_killed_at_the_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = fake_claude(tmp.path(), "sleep 30");
+        let started = std::time::Instant::now();
+        let (profile, home, result) = seed(
+            tmp.path(),
+            &fake,
+            true,
+            std::time::Duration::from_millis(200),
+        );
+
+        assert!(result.unwrap_err().contains("não terminou"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(!installed_in(&profile.dir(&home).join("claude")));
+    }
+
+    /// Perfil apagado antes de a instalação começar: o instalador não roda
+    /// e a pasta do perfil não é recriada.
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_deleted_meanwhile_is_neither_installed_nor_recreated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = fake_claude(tmp.path(), "");
+        let (profile, home, result) = seed(tmp.path(), &fake, false, LONG);
+
+        assert_eq!(result.unwrap_err(), "o perfil não existe mais");
+        assert!(!tmp.path().join("env.txt").exists(), "o claude não rodou");
+        assert!(!profile.dir(&home).exists());
+    }
+
+    /// Ainda está no store, mas a pasta sumiu: também não recria.
+    #[test]
+    fn a_profile_without_its_dir_is_not_recreated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = build(input("Acme"), &[], tmp.path()).unwrap();
+        let mut ran = false;
+        let result = install_claude_plugin(
+            &profile,
+            tmp.path(),
+            &|_| None,
+            || true,
+            |_| {
+                ran = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!ran);
+        assert!(!profile.dir(tmp.path()).exists());
     }
 
     /// Id inválido não tem pasta de perfil: o instalador nem roda, para
@@ -542,10 +706,16 @@ mod tests {
         let mut profile = build(input("Acme"), &[], tmp.path()).unwrap();
         profile.id = "../fora".into();
         let mut ran = false;
-        let result = install_claude_plugin(&profile, tmp.path(), |_| {
-            ran = true;
-            Ok(())
-        });
+        let result = install_claude_plugin(
+            &profile,
+            tmp.path(),
+            &|_| None,
+            || true,
+            |_| {
+                ran = true;
+                Ok(())
+            },
+        );
         assert!(result.is_err());
         assert!(!ran);
     }

@@ -283,8 +283,8 @@ fn suggest_in(config: &Path, managed: Option<&Value>) -> bool {
 }
 
 /// Roda os comandos do Claude Code em sequência, parando no primeiro que
-/// falha. Por clique do usuário (Configurações → Integrações, chip do pane)
-/// ou na criação de um perfil, com a pasta do perfil em `config_dir`.
+/// falha. Só por clique do usuário (Configurações → Integrações, chip do
+/// pane); a criação de um perfil usa o [`install_with`].
 /// `config_dir`: o `CLAUDE_CONFIG_DIR` do claude do pane (chip); `None`
 /// herda o do TYBA (Configurações).
 pub fn run_commands(commands: &[Vec<OsString>], config_dir: Option<&str>) -> Result<(), String> {
@@ -322,6 +322,22 @@ pub fn install(marketplace_dir: &Path, config_dir: Option<&str>) -> Result<(), S
         });
     write_marketplace(marketplace_dir, legacy).map_err(|e| format!("arquivos do plugin: {e}"))?;
     run_commands(&install_commands(&claude, marketplace_dir), config_dir)
+}
+
+/// O [`install`] para a pasta de um perfil: os mesmos passos, com cada
+/// comando do `claude` rodado por `run` (o env do perfil, com prazo), que
+/// devolve a saída padrão.
+pub fn install_with(
+    claude: &Path,
+    marketplace_dir: &Path,
+    run: &dyn Fn(&[OsString]) -> Result<String, String>,
+) -> Result<(), String> {
+    let legacy = run(&[claude.into(), "--version".into()])
+        .is_ok_and(|out| tyba_ptyd::hook_events::needs_legacy_events(&out));
+    write_marketplace(marketplace_dir, legacy).map_err(|e| format!("arquivos do plugin: {e}"))?;
+    install_commands(claude, marketplace_dir)
+        .iter()
+        .try_for_each(|argv| run(argv).map(|_| ()))
 }
 
 pub fn uninstall() -> Result<(), String> {

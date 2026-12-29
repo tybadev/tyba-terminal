@@ -12110,10 +12110,30 @@ fn seed_profile_claude_plugin(
 ) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let installed = claude_plugin_marketplace_dir(&app).and_then(|marketplace| {
-            account_profile::install_claude_plugin(&profile, &home, |dir| {
-                agent::claude_plugin::install(&marketplace, Some(dir))
+        let still_exists = || {
+            app.state::<AppState>()
+                .store
+                .load_account_profiles()
+                .is_ok_and(|all| all.iter().any(|p| p.id == profile.id))
+        };
+        let install = |marketplace: std::path::PathBuf, claude_dir: &std::path::Path| {
+            let claude = agent::resolved_binary(&session::AgentRunnerKind::ClaudeCode)
+                .ok_or("claude não encontrado no PATH")?;
+            // O env do perfil, não o do TYBA: os tokens do dono não chegam
+            // a um `claude` rodado em nome de outra conta.
+            let env = account_profile::command_env(&profile);
+            agent::claude_plugin::install_with(&claude, &marketplace, &|argv| {
+                account_profile::run_claude(argv, &env, claude_dir, account_profile::PLUGIN_TIMEOUT)
             })
+        };
+        let installed = claude_plugin_marketplace_dir(&app).and_then(|marketplace| {
+            account_profile::install_claude_plugin(
+                &profile,
+                &home,
+                &|k| std::env::var(k).ok(),
+                still_exists,
+                |claude_dir| install(marketplace, claude_dir),
+            )
         });
         match installed {
             Ok(()) => reemit_agent_payloads(&app),
