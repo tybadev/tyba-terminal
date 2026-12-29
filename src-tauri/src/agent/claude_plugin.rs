@@ -2,8 +2,9 @@
 //! TYBA observa).
 //!
 //! O claude que o usuário roda num pane pede permissão pelo prompt dele
-//! mesmo; o plugin, instalado só por ação explícita do usuário, não nega
-//! ferramenta nenhuma. Ele faz duas coisas:
+//! mesmo; o plugin, instalado por ação explícita do usuário (e sozinho só
+//! no perfil recém-criado, `account_profile::install_claude_plugin`), não
+//! nega ferramenta nenhuma. Ele faz duas coisas:
 //!
 //! - Fora do TYBA (sem `TYBA_PANE_TOKEN`) o hook sai na hora com 0: um `sh`
 //!   puro, sem `jq` e sem spawn de binário nenhum.
@@ -282,7 +283,8 @@ fn suggest_in(config: &Path, managed: Option<&Value>) -> bool {
 }
 
 /// Roda os comandos do Claude Code em sequência, parando no primeiro que
-/// falha. Só por clique do usuário (Configurações → Integrações).
+/// falha. Por clique do usuário (Configurações → Integrações, chip do pane)
+/// ou na criação de um perfil, com a pasta do perfil em `config_dir`.
 /// `config_dir`: o `CLAUDE_CONFIG_DIR` do claude do pane (chip); `None`
 /// herda o do TYBA (Configurações).
 pub fn run_commands(commands: &[Vec<OsString>], config_dir: Option<&str>) -> Result<(), String> {

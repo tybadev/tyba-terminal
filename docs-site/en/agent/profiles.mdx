@@ -39,7 +39,7 @@ The reason: skills, hooks, plugins and aliases are code that runs. When they wer
 
 **MCP servers:** Claude's user MCP servers live in `.claude.json`, next to the sign-in, so they belong to the profile; add the ones you want inside the profile. Codex's `config.toml` (MCP, plugins, model) is also the profile's own.
 
-**TYBA plugin:** the [TYBA plugin for Claude Code](/en/agent/hooks#the-plugin-for-a-raw-claude) doesn't come from your config either. TYBA offers to install it inside the profile.
+**TYBA plugin:** the [TYBA plugin for Claude Code](/en/agent/hooks#the-plugin-for-a-raw-claude) doesn't come from your config either: it is the one thing TYBA puts in a new profile. When you create the profile (macOS and Linux), TYBA installs the plugin in the profile's Claude folder, without touching yours. In a profile created before 2.2, or if the install fails (no `claude` on the PATH, for example), TYBA offers to install it inside the profile.
 
 ### Profiles created in 2.1
 
