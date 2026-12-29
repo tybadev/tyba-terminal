@@ -3920,45 +3920,42 @@ mod hook_server_registry_tests {
         );
     }
 
-    /// A metade que a reprodução acima não alcança: quando ALGUÉM (uma
-    /// chamada errada, um caminho futuro que não segue a disciplina
-    /// shutdown-antes-do-bind) religa no path ANTES de avisar o registry —
-    /// o cenário exato do achado —, isso tem que ficar CONTIDO naquela
-    /// sessão, nunca vazar para o registry inteiro. Reproduz a ORDEM ERRADA
-    /// de propósito (bind do novo servidor ANTES do `insert`) e confere que
-    /// uma sessão DIFERENTE, no MESMO registry, continua funcionando.
+    /// A metade que a reprodução acima não alcança: o `insert` solta o
+    /// Mutex de `servers` ANTES de desligar o servidor antigo. Se um
+    /// `shutdown()` demorar ou travar, isso fica CONTIDO naquela sessão,
+    /// nunca vaza para o registry inteiro.
     ///
-    /// Até o `stop()` de `hook_ipc/server.rs` passar a acordar a
-    /// accept-thread sem depender do path, o `old.shutdown()` dessa ordem
-    /// travava para sempre no `join()` e este teste largava a thread presa
-    /// de propósito. Hoje ele volta, e o teste cobra isso também.
+    /// O `shutdown()` de verdade hoje volta na hora (o `stop()` de
+    /// `hook_ipc/server.rs` acorda a accept-thread sem depender do path), e
+    /// não há mais como prendê-lo por fora. Por isso o teste o segura com
+    /// `hold_shutdown`: o `old.shutdown()` do `insert` fica parado, a prova
+    /// roda com ele parado — uma sessão DIFERENTE, no MESMO registry, tem de
+    /// funcionar —, e só então é liberado. Com o guard do Mutex vivo durante
+    /// o `shutdown()`, a outra sessão não passa e o teste falha.
     #[test]
     fn a_stuck_shutdown_never_blocks_the_registry_for_other_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let socket_path = dir.path().join("hook.sock");
         let registry = Arc::new(HookServerRegistry::default());
         let stuck_id = SessionId::new_v4();
 
-        let server1 = HookServer::bind(&socket_path, no_op_handler()).expect("bind 1");
-        registry.insert(stuck_id, server1);
-        // Rouba o path ANTES de avisar o registry — a ordem que
-        // `prepare_hosted_agent` tinha antes do fix. O `insert` abaixo vai
-        // disparar `old.shutdown()` sobre um servidor cujo path já não é
-        // mais dele.
-        let server2 =
-            HookServer::bind(&socket_path, no_op_handler()).expect("bind 2 (rouba o path)");
+        let mut old = HookServer::bind(&dir.path().join("old.sock"), no_op_handler())
+            .expect("bind do antigo");
+        let (entered, release) = old.hold_shutdown();
+        registry.insert(stuck_id, old);
+        let new =
+            HookServer::bind(&dir.path().join("new.sock"), no_op_handler()).expect("bind do novo");
 
         let stuck_registry = Arc::clone(&registry);
-        let (stuck_tx, stuck_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            stuck_registry.insert(stuck_id, server2);
-            let _ = stuck_tx.send(());
-        });
+        let stuck = std::thread::spawn(move || stuck_registry.insert(stuck_id, new));
+        assert!(
+            entered.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "o insert não chegou a desligar o servidor antigo"
+        );
 
+        // O `old.shutdown()` está parado dentro do `insert` acima.
         let other_id = SessionId::new_v4();
-        let other_dir = tempfile::tempdir().unwrap();
-        let other_path = other_dir.path().join("hook.sock");
-        let other_server = HookServer::bind(&other_path, no_op_handler()).expect("bind 3");
+        let other_server = HookServer::bind(&dir.path().join("other.sock"), no_op_handler())
+            .expect("bind da outra sessão");
         let (tx, rx) = mpsc::channel();
         let other_registry = Arc::clone(&registry);
         std::thread::spawn(move || {
@@ -3966,21 +3963,16 @@ mod hook_server_registry_tests {
             other_registry.shutdown(other_id);
             let _ = tx.send(());
         });
+        let other_went_through = rx.recv_timeout(Duration::from_secs(5)).is_ok();
 
+        // Libera antes de cobrar: a thread do `insert` nunca fica para trás.
+        drop(release);
+        stuck.join().expect("o insert da sessão parada");
         assert!(
-            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "uma sessão travada no shutdown travou o registry inteiro — o \
-             Mutex ficou preso atrás de um join() bloqueante (achado \
-             bloqueante do review round 1)"
-        );
-        assert!(
-            stuck_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "o shutdown do servidor antigo, com o path já religado por \
-             outro, não voltou — a accept-thread dele não acordou"
-        );
-        assert!(
-            socket_path.exists(),
-            "o shutdown do antigo apagou o socket do servidor novo"
+            other_went_through,
+            "uma sessão parada no shutdown travou o registry inteiro — o \
+             Mutex ficou preso atrás do shutdown() do servidor antigo \
+             (achado bloqueante do review round 1)"
         );
         registry.shutdown(stuck_id);
     }

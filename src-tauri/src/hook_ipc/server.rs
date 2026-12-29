@@ -38,6 +38,11 @@ mod imp {
         /// Ponta que acorda a accept-thread: soltá-la é o aviso de parada.
         wake: Option<UnixStream>,
         accept_handle: Option<JoinHandle<()>>,
+        /// Só de teste: o `stop` avisa que entrou e espera a liberação
+        /// (ver [`HookServer::hold_shutdown`]).
+        #[cfg(test)]
+        hold:
+            std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
 
     /// `accept` que o `stop` acorda sem depender do path do socket.
@@ -126,7 +131,23 @@ mod imp {
                 shutdown,
                 wake: Some(wake),
                 accept_handle: Some(accept_handle),
+                #[cfg(test)]
+                hold: std::sync::Mutex::new(None),
             })
+        }
+
+        /// Só de teste: segura o `shutdown()` deste servidor. Devolve o
+        /// canal que avisa quando o `stop` entrou e o que o libera; soltar o
+        /// segundo sem mandar nada também libera, então nenhuma thread fica
+        /// presa se o teste falhar no meio.
+        #[cfg(test)]
+        pub(crate) fn hold_shutdown(
+            &mut self,
+        ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *self.hold.lock().unwrap() = Some((entered_tx, release_rx));
+            (entered_rx, release_tx)
         }
 
         pub fn shutdown(mut self) {
@@ -134,14 +155,23 @@ mod imp {
         }
 
         fn stop(&mut self) {
+            #[cfg(test)]
+            if let Some((entered, release)) = self.hold.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             self.shutdown.store(true, Ordering::SeqCst);
             // Apaga o arquivo de socket só se ele ainda for o deste servidor:
             // outro servidor que religou no mesmo path fica com o arquivo
             // dele (antes isso nunca era alcançado — o `join` travava). A
             // conferência vem com o listener ainda aberto, para o inode
-            // comparado ser o de um socket vivo.
-            if self.socket_id.is_some() && self.socket_id == socket_id(&self.socket_path) {
-                let _ = fs::remove_file(&self.socket_path);
+            // comparado ser o de um socket vivo, e só na primeira chamada
+            // (o `take`): o `shutdown()` passa aqui de novo pelo `Drop`, já
+            // com o listener solto e o inode livre para ser de outro.
+            if let Some(id) = self.socket_id.take() {
+                if socket_id(&self.socket_path) == Some(id) {
+                    let _ = fs::remove_file(&self.socket_path);
+                }
             }
             drop(self.wake.take());
             if let Some(handle) = self.accept_handle.take() {
