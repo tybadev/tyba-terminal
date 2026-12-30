@@ -488,6 +488,49 @@ fn drop_removes_socket_file() {
     assert!(!path.exists());
 }
 
+/// Roda `server.shutdown()` noutra thread e falha se ele não voltar: um
+/// `stop` preso no `join()` da accept-thread travaria o teste para sempre.
+fn shutdown_must_return(server: HookServer, when: &str) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        server.shutdown();
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "shutdown() não voltou {when}: a accept-thread não acordou"
+    );
+}
+
+#[test]
+fn shutdown_returns_when_the_socket_file_is_gone() {
+    let dir = TempDir::new().unwrap();
+    let path = socket_in(&dir, "s.sock");
+    let server = HookServer::bind(&path, Arc::new(|_e: HookEvent| HookAction::Ack)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    shutdown_must_return(server, "com o arquivo de socket apagado");
+}
+
+#[test]
+fn shutdown_returns_when_another_server_took_the_path_and_leaves_its_socket() {
+    let dir = TempDir::new().unwrap();
+    let path = socket_in(&dir, "s.sock");
+    let old = HookServer::bind(&path, Arc::new(|_e: HookEvent| HookAction::Ack)).unwrap();
+    let new = HookServer::bind(
+        &path,
+        Arc::new(|_e: HookEvent| HookAction::Allow { reason: None }),
+    )
+    .unwrap();
+
+    shutdown_must_return(old, "com o path religado por outro servidor");
+
+    assert!(path.exists(), "o stop do antigo apagou o socket do novo");
+    let out = run(pretooluse_event("Bash"), Some(&path));
+    assert!(out.contains("allow"), "o servidor novo ficou surdo: {out}");
+    new.shutdown();
+    assert!(!path.exists());
+}
+
 struct ReverseGate {
     lock: Mutex<usize>,
     cvar: Condvar,
