@@ -832,6 +832,14 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     release_docker_screen_sessions(state, &snapshot);
     // O `tyba events` fica sabendo junto com a tela.
     cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
+    // O detalhe de subagente desceu para baixo dos panes: a gaveta do rodapé
+    // recolhe, senão a cascata da rodada aparece duas vezes (2026-12-28).
+    for drawer in state
+        .subagents
+        .sync_detail_below(generation, &layout::agents_panels_below_own_tab(&snapshot))
+    {
+        let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
+    }
     emit_layout_to_windows(app, &state.layout);
     emit_windows(app, &state.layout);
     let _ = state.repo_reconcile.send(());
@@ -986,17 +994,20 @@ pub(crate) fn coordinate_subagent_viewer(
     if coordination.panel_disarmed {
         return;
     }
-    if state.subagents.auto_open_drawer(session) {
-        let _ = app.emit(
-            agent::subagents::EVENT_DRAWER_CHANGED,
-            state.subagents.drawer_state(session),
-        );
-    }
     let view = layout::agents_view(session);
     let opened = state
         .layout
         .open_side_view_beside(session, &view)
         .unwrap_or(false);
+    // Aba da sessão dividida: o detalhe fica embaixo dos panes e já traz a
+    // cascata da rodada; a gaveta não abre por cima dele.
+    let below = layout::agents_panels_below_own_tab(&state.layout.state()).contains(&session);
+    if !below && state.subagents.auto_open_drawer(session) {
+        let _ = app.emit(
+            agent::subagents::EVENT_DRAWER_CHANGED,
+            state.subagents.drawer_state(session),
+        );
+    }
     let already = session_side_view(&state, session).as_deref() == Some(view.as_str());
     if opened || already {
         state.subagents.mark_detail_auto_open(session);
@@ -7274,6 +7285,8 @@ async fn terminal_open_path_external(
     if is_ssh_session(&state, id) || remote_target(&state, id).is_some() {
         return Err("arquivo de sessão remota não abre no editor externo".into());
     }
+    // Local daqui em diante: `~/x` escrito no terminal é o home desta máquina.
+    let path = files::expand_local_home(&path, ssh::home_dir().as_deref());
     open_path_in_editor(local_file_outside_root(&path)?, editor)
 }
 
@@ -10482,7 +10495,13 @@ async fn open_in_files_screen(
         } else {
             files::find_repo_root(&root)
         };
-        match files::editor_rel_path(&root, repo_root.as_deref(), path, |p| remote || p.is_file()) {
+        // `~/x` só é o home daqui em sessão local; no remoto o `~` é do outro
+        // host e segue como veio.
+        let home = if remote { None } else { ssh::home_dir() };
+        let asked = files::expand_local_home(path, home.as_deref());
+        match files::editor_rel_path(&root, repo_root.as_deref(), &asked, |p| {
+            remote || p.is_file()
+        }) {
             Ok(rel) => {
                 let view = layout::editor_view(sid, &rel);
                 let files_view = layout::files_view(sid);
@@ -10643,8 +10662,15 @@ fn poll_session_ports(app: &AppHandle) {
         }
         return;
     }
-    if let Ok(scan) = services::scan_local(false) {
-        emit_session_ports(app, &state, &scan, &ctx);
+    match services::scan_local(false) {
+        Ok(scan) => emit_session_ports(app, &state, &scan, &ctx),
+        Err(e) => {
+            crate::diag!("services", "varredura do chip falhou: code={}", e.code);
+            // Falha que persiste: a porta antiga não fica afirmada.
+            if state.services.chip_scan_failed() {
+                let _ = app.emit(services::EVENT_SESSION_PORTS, state.services.chip());
+            }
+        }
     }
 }
 
@@ -18874,6 +18900,21 @@ mod terminal_path_external_tests {
         assert!(local_file_outside_root("src/app.ts").is_err());
         assert!(local_file_outside_root(dir.path().join("nope.md").to_str().unwrap()).is_err());
         assert!(local_file_outside_root(dir.path().to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn opens_a_home_relative_path_once_expanded_and_refuses_it_raw() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("notes.md"), "x").unwrap();
+        assert!(local_file_outside_root("~/notes.md").is_err());
+        let expanded = crate::files::expand_local_home("~/notes.md", Some(home.path()));
+        assert_eq!(
+            local_file_outside_root(&expanded).unwrap(),
+            home.path().join("notes.md").canonicalize().unwrap()
+        );
+        // Home de outro usuário não expande: continua relativo, recusado.
+        let other = crate::files::expand_local_home("~outro/notes.md", Some(home.path()));
+        assert!(local_file_outside_root(&other).is_err());
     }
 }
 

@@ -668,6 +668,19 @@ export const SUBAGENT_TRANSCRIPTS: Record<string, unknown[]> = {
     { seq: 1, kind: "user_text", text: "Read the seed files and list the tables each one fills." },
     { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "e1", text: "db/seeds/users.sql", detail: "db/seeds/users.sql" },
   ],
+  // O filho em foco no painel embaixo (quadro DetalheHorizontal22).
+  "g-bill-4": [
+    { seq: 1, kind: "user_text", text: "Run the migration tests for 0043 against a fresh database and report what fails." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "b1", text: "db/migrations/0043_up.sql", detail: "db/migrations/0043_up.sql" },
+    { seq: 3, kind: "tool_result", tool_use_id: "b1", text: "48 lines", output_total: 48 },
+    { seq: 4, kind: "tool_use", tool_name: "Bash", tool_use_id: "b2", text: "bun run db:reset --env test", detail: "bun run db:reset --env test" },
+    { seq: 5, kind: "tool_result", tool_use_id: "b2", text: "ok", output_lines: ["dropped 12 tables", "applied 42 migrations in 1.8s"], output_total: 2 },
+    { seq: 6, kind: "assistant_text", text: "The test database is clean. The down test still expects the old column name, so I fix it before running the suite." },
+    { seq: 7, kind: "tool_use", tool_name: "Edit", tool_use_id: "b3", text: "tests/migrations/0043.test.ts", detail: "tests/migrations/0043.test.ts",
+      diff: diff(2, 1, ["-  expect(cols).toContain(\"total\");", "+  expect(cols).toContain(\"total_cents\");", "+  expect(cols).not.toContain(\"total\");"]) },
+    { seq: 8, kind: "tool_result", tool_use_id: "b3", text: "ok" },
+    { seq: 9, kind: "tool_use", tool_name: "Bash", tool_use_id: "b4", text: "bun test migrations --bail --timeout 20000", detail: "bun test migrations --bail --timeout 20000" },
+  ],
 };
 
 // --- Sub do sub ---------------------------------------------------------------
