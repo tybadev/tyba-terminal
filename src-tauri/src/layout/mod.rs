@@ -364,6 +364,36 @@ pub fn screen_file_session(view: &str) -> Option<SessionId> {
     })
 }
 
+/// Sessões cujo detalhe de subagente (`agents:<sessão>`) está EMBAIXO dos
+/// panes da aba em que a própria sessão tem pane: painel aberto e não
+/// ampliado, a aba ativa do workspace dividida em 2+ panes sem zoom (a conta
+/// do `agentsBelow` do webview), e a sessão nessa aba. O painel é do
+/// workspace e desce em qualquer aba dividida dele, mas só na aba da sessão
+/// a gaveta do rodapé repete a cascata; é ela que recolhe quando a sessão
+/// entra aqui.
+pub fn agents_panels_below_own_tab(state: &LayoutState) -> HashSet<SessionId> {
+    state
+        .workspaces
+        .iter()
+        .filter(|w| !w.side_expanded)
+        .filter_map(|w| {
+            let session: SessionId = w
+                .side_view
+                .as_deref()?
+                .strip_prefix(VIEW_AGENTS_PREFIX)?
+                .parse()
+                .ok()?;
+            let tab = w.tabs.iter().find(|t| Some(t.id) == w.active_tab)?;
+            let root @ PaneNode::Split { .. } = tab.root.as_ref()? else {
+                return None;
+            };
+            let mut panes = Vec::new();
+            root.leaf_sessions(&mut panes);
+            (tab.zoomed.is_none() && panes.contains(&session)).then_some(session)
+        })
+        .collect()
+}
+
 /// Containers com aba de logs aberta em algum workspace — o que pode ter um
 /// `docker logs -f` vivo.
 pub fn open_log_containers(state: &LayoutState) -> HashSet<String> {
@@ -4548,6 +4578,68 @@ mod tests {
         assert!(!target.side_expanded);
         // Fechar o painel nunca toca nas sessões/tabs.
         assert_eq!(target.tabs.len(), 1);
+    }
+
+    /// O detalhe de subagente fica embaixo só com o painel aberto e não
+    /// ampliado, e a aba ativa dividida sem zoom.
+    #[test]
+    fn agents_panel_is_below_only_on_a_split_unzoomed_active_tab() {
+        let mgr = manager();
+        let s = sid();
+        let ws_id = mgr.create_workspace("api", None, s).unwrap();
+        let below = |mgr: &LayoutManager| agents_panels_below_own_tab(&mgr.state());
+        let first_pane =
+            |mgr: &LayoutManager| mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
+
+        // Um pane só: o painel fica na lateral.
+        mgr.open_workspace_side_view(s, &agents_view(s)).unwrap();
+        assert!(below(&mgr).is_empty());
+
+        // Dividiu: desce.
+        let pane = first_pane(&mgr);
+        let second = mgr.split_pane(pane, SplitKind::H, sid()).unwrap();
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Zoom num pane: volta para a lateral; sem zoom, desce de novo.
+        assert!(mgr.toggle_zoom(second).unwrap());
+        assert!(below(&mgr).is_empty());
+        assert!(!mgr.toggle_zoom(second).unwrap());
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Ampliado ocupa tudo.
+        mgr.set_side_view_expanded(ws_id, true).unwrap();
+        assert!(below(&mgr).is_empty());
+        mgr.set_side_view_expanded(ws_id, false).unwrap();
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Outra aba ativa, de um pane só; de volta à dividida, desce.
+        let split_tab = mgr.state().workspaces[0].tabs[0].id;
+        mgr.create_tab(sid(), Some(ws_id)).unwrap();
+        assert!(below(&mgr).is_empty());
+        mgr.activate_tab(split_tab).unwrap();
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Outra aba do workspace, dividida mas sem a sessão: o painel desce
+        // lá, só que a gaveta dela não está nessa aba. Nem ao visitar a aba,
+        // nem num começo de rodada com o dono nela, a sessão conta.
+        let other_tab = mgr.create_tab(sid(), Some(ws_id)).unwrap();
+        let other_pane = mgr.state().workspaces[0]
+            .tabs
+            .iter()
+            .find(|t| t.id == other_tab)
+            .and_then(|t| t.active_pane)
+            .unwrap();
+        mgr.split_pane(other_pane, SplitKind::V, sid()).unwrap();
+        assert_eq!(mgr.state().workspaces[0].active_tab, Some(other_tab));
+        assert!(below(&mgr).is_empty());
+        mgr.activate_tab(split_tab).unwrap();
+        assert_eq!(below(&mgr), HashSet::from([s]));
+
+        // Outro painel no lugar (ou nenhum): não é o de agentes.
+        mgr.open_workspace_side_view(s, &diff_view(s)).unwrap();
+        assert!(below(&mgr).is_empty());
+        mgr.close_side_view(ws_id).unwrap();
+        assert!(below(&mgr).is_empty());
     }
 
     #[test]
