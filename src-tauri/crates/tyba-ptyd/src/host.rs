@@ -30,6 +30,19 @@ const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// o de antes: o anel transborda e o `attach` informa o `lost`.
 const FIRST_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const FIRST_ATTACH_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+/// De quanto em quanto a entrega a uma fila cheia tenta de novo e confere se
+/// o PTY foi morto ([`deliver`]).
+const DELIVER_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+/// Quanto a fila cheia de um assinante pode ficar sem abrir uma vaga, com o
+/// PTY já morto, até ele ser dado como travado ([`deliver`]). Quem lê abre
+/// vaga em milissegundos, até atrasado; meio segundo parado (250 voltas de
+/// [`DELIVER_POLL`]) é de quem não lê, com folga para uma pausa do leitor
+/// sob carga. É também o que um assinante travado soma ao `kill` no macOS,
+/// uma décima parte do prazo em que o cliente desiste dele.
+const DELIVER_STALL: std::time::Duration = std::time::Duration::from_millis(500);
+/// De quanto em quanto o `Exit` tenta de novo as filas cheias
+/// ([`send_exit`]).
+const EXIT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 /// Escritas na fila de um PTY. A conexão é uma só para todas as abas: um
 /// PTY que não lê a entrada não pode travar a escrita (nem o kill) das outras.
 const INPUT_QUEUE: usize = 256;
@@ -190,8 +203,8 @@ struct AgentState {
 }
 
 /// Quem está ligado: a fila e até onde (em `written`) ela já recebeu. O lock
-/// do `delivered` cobre o envio inteiro: quem desliga espera o pedaço em
-/// curso e lê a posição exata do último que entrou na fila.
+/// do `delivered` cobre cada tentativa de envio: quem desliga lê a posição
+/// exata do último pedaço que entrou na fila.
 struct Subscriber {
     outbox: Outbox,
     delivered: Arc<Mutex<Delivery>>,
@@ -217,20 +230,91 @@ struct Subscriber {
 struct Delivery {
     pos: u64,
     open: bool,
+    /// Dado como travado depois do kill ([`DELIVER_STALL`]): daí em diante
+    /// todo `Output` é descartado para ele, sem esperar e sem buraco no meio.
+    stalled: bool,
 }
 
-/// Põe `frame` na fila se ela ainda recebe. `false` só quando a fila caiu
-/// (a conexão fechou): quem chama desliga o assinante.
-fn deliver(delivery: &Mutex<Delivery>, outbox: &Outbox, frame: Frame<Reply>, end: u64) -> bool {
-    let mut delivery = delivery.lock();
-    if !delivery.open {
-        return true;
+/// Um assinante que ainda não recebeu o pedaço em curso.
+struct Pending {
+    conn: u64,
+    outbox: Outbox,
+    delivered: Arc<Mutex<Delivery>>,
+    frame: Option<Frame<Reply>>,
+    /// Desde quando a fila está cheia com o PTY já morto.
+    full_since: Option<std::time::Instant>,
+}
+
+/// Entrega o pedaço que acaba em `end` a cada assinante cuja fila ainda
+/// recebe, esperando vaga. Devolve as conexões cuja fila caiu: quem chama
+/// desliga esses assinantes.
+///
+/// PTY vivo: contrapressão, a entrega espera a vaga de cada um e nada se
+/// perde. PTY morto (`killed`): quem lê segue recebendo tudo; a fila que
+/// fica [`DELIVER_STALL`] sem abrir uma vaga é de quem não lê, e esse
+/// assinante passa a ter todo `Output` descartado (o pedaço em curso e os
+/// seguintes, na hora). Sem isso, no macOS, o `wait` do [`kill_tree`] (que
+/// só volta com a saída pendente do terminal lida) ficaria preso atrás de um
+/// assinante que não lê.
+///
+/// A espera é em voltas de [`DELIVER_POLL`] sobre todos os pendentes, e não
+/// num `send` que bloqueia um por vez: enxerga o `killed`, e o prazo de
+/// vários travados corre junto em vez de se somar.
+fn deliver(
+    id: Uuid,
+    chunk: &[u8],
+    end: u64,
+    subscribers: Vec<(u64, Outbox, Arc<Mutex<Delivery>>)>,
+    killed: &AtomicBool,
+) -> Vec<u64> {
+    let mut pending: Vec<Pending> = subscribers
+        .into_iter()
+        .map(|(conn, outbox, delivered)| Pending {
+            conn,
+            outbox,
+            delivered,
+            frame: Some(Frame::with_body(Reply::Output { id }, chunk.to_vec())),
+            full_since: None,
+        })
+        .collect();
+    let mut gone = Vec::new();
+    loop {
+        let killed = killed.load(Ordering::SeqCst);
+        pending.retain_mut(|sub| {
+            let mut delivery = sub.delivered.lock();
+            let Some(frame) = sub.frame.take() else {
+                return false;
+            };
+            if !delivery.open || delivery.stalled {
+                return false;
+            }
+            match sub.outbox.try_send(frame) {
+                Ok(()) => {
+                    delivery.pos = end;
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    gone.push(sub.conn);
+                    false
+                }
+                Err(TrySendError::Full(back)) => {
+                    if killed {
+                        let since = *sub.full_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= DELIVER_STALL {
+                            delivery.stalled = true;
+                            return false;
+                        }
+                    }
+                    sub.frame = Some(back);
+                    true
+                }
+            }
+        });
+        if pending.is_empty() {
+            return gone;
+        }
+        std::thread::sleep(DELIVER_POLL);
     }
-    let sent = outbox.send(frame).is_ok();
-    if sent {
-        delivery.pos = end;
-    }
-    sent
 }
 
 /// Fecha a entrega e diz até onde ela foi: daqui em diante nada mais entra.
@@ -696,6 +780,7 @@ impl Host {
             let delivered = Arc::new(Mutex::new(Delivery {
                 pos: output.written,
                 open: true,
+                stalled: false,
             }));
             output.app_attached_once |= !observe;
             output.subscribers.insert(
@@ -1178,8 +1263,8 @@ fn lost_before(output: &Output, len: usize) -> u64 {
     start.saturating_sub(output.seen)
 }
 
-/// Fora do lock da saída enquanto espera o envio em curso: o `pump` que
-/// falha no envio pega esse lock para desligar o assinante. `processed` nunca
+/// Fora do lock da saída ao fechar a entrega: o `pump` que falha no envio
+/// pega esse lock para desligar o assinante. `processed` nunca
 /// passa do que foi entregue nem recua o visto de um app anterior.
 fn unsubscribe(pty: &Pty, conn: u64, processed: Option<u64>) {
     let Some(subscriber) = pty.output.lock().subscribers.remove(&conn) else {
@@ -1304,11 +1389,15 @@ fn push_ring(output: &mut Output, chunk: &[u8]) {
     }
 }
 
-/// Lê o PTY até fechar e entrega cada pedaço a quem está ligado, ESPERANDO
-/// vaga na fila de cada um — nada se perde, e quem não dá conta segura a
-/// leitura deste PTY (o processo para de escrever, como num terminal comum).
-/// O app tem uma conexão por PTY, então a espera de uma aba nunca segura a
-/// saída de outra. Fila que fechou (conexão caiu) desliga o assinante.
+/// Lê o PTY até fechar e entrega cada pedaço a quem está ligado
+/// ([`deliver`]). Com o PTY vivo a entrega ESPERA vaga na fila de cada um —
+/// nada se perde, e quem não dá conta segura a leitura deste PTY (o processo
+/// para de escrever, como num terminal comum). Com o PTY morto pelo kill,
+/// quem está lendo ainda recebe tudo até o fim, e quem não lê tem o resto da
+/// saída descartado: não há mais processo a segurar, e a leitura precisa
+/// chegar ao fim. O `Exit` nunca se descarta. O app tem uma conexão por PTY,
+/// então a espera de uma aba nunca segura a saída de outra. Fila que fechou
+/// (conexão caiu) desliga o assinante.
 ///
 /// A espera acontece FORA do lock da saída: `attach`, `list` e o resto
 /// seguem andando enquanto um assinante lento segura este PTY. Quem se liga
@@ -1355,11 +1444,8 @@ fn pump(
                 .collect();
             (output.written, subscribers)
         };
-        for (conn, outbox, delivered) in subscribers {
-            let frame = Frame::with_body(Reply::Output { id }, buf[..n].to_vec());
-            if !deliver(&delivered, &outbox, frame, end) {
-                pty.output.lock().subscribers.remove(&conn);
-            }
+        for conn in deliver(id, &buf[..n], end, subscribers, &pty.killed) {
+            pty.output.lock().subscribers.remove(&conn);
         }
     }
     let code = reap(pty);
@@ -1372,8 +1458,25 @@ fn pump(
             .map(|(_, sub)| sub.outbox)
             .collect()
     };
-    for outbox in subscribers {
-        let _ = outbox.send(Frame::new(Reply::Exit { id, code }));
+    send_exit(id, code, subscribers);
+}
+
+/// Manda o `Exit` a cada fila, em voltas: quem tem vaga recebe na primeira,
+/// e cada fila cheia recebe assim que abre vaga, sem esperar atrás de outra.
+/// O `Exit` não se descarta: o de quem não lê fica tentando até a vaga ou a
+/// queda da conexão. Isso segura só a thread do `pump`, que não tem mais o
+/// que ler — e, com ela, o `Arc<Pty>` (o fd do master e o anel) e o fd de
+/// leitura.
+fn send_exit(id: Uuid, code: Option<i32>, mut pending: Vec<Outbox>) {
+    loop {
+        pending.retain(|outbox| {
+            let exit = Frame::new(Reply::Exit { id, code });
+            matches!(outbox.try_send(exit), Err(TrySendError::Full(_)))
+        });
+        if pending.is_empty() {
+            return;
+        }
+        std::thread::sleep(EXIT_RETRY);
     }
 }
 
@@ -1556,27 +1659,43 @@ mod tests {
         }
     }
 
+    fn delivery(pos: u64) -> Arc<Mutex<Delivery>> {
+        Arc::new(Mutex::new(Delivery {
+            pos,
+            open: true,
+            stalled: false,
+        }))
+    }
+
+    /// O [`deliver`] de um pedaço a um assinante só: `false` se a fila caiu.
+    fn deliver_one(
+        delivery: &Arc<Mutex<Delivery>>,
+        outbox: &Outbox,
+        chunk: &[u8],
+        end: u64,
+        killed: bool,
+    ) -> bool {
+        let subscribers = vec![(1, outbox.clone(), Arc::clone(delivery))];
+        deliver(
+            Uuid::new_v4(),
+            chunk,
+            end,
+            subscribers,
+            &AtomicBool::new(killed),
+        )
+        .is_empty()
+    }
+
     /// D6 fatia 3: o `pump` pegou o assinante antes do `detach` e só chega
     /// ao envio depois. O pedaço não pode ir à fila: o `detach` já disse até
     /// onde ela foi, e o que entrasse agora voltaria como não visto.
     #[test]
     fn a_chunk_late_for_a_closed_delivery_does_not_reach_the_queue() {
         let (outbox, queue) = channel(4);
-        let delivery = Mutex::new(Delivery { pos: 3, open: true });
-        let id = Uuid::new_v4();
-        assert!(deliver(
-            &delivery,
-            &outbox,
-            Frame::with_body(Reply::Output { id }, b"um".to_vec()),
-            5
-        ));
+        let delivery = delivery(3);
+        assert!(deliver_one(&delivery, &outbox, b"um", 5, false));
         assert_eq!(close_delivery(&delivery), 5);
-        assert!(deliver(
-            &delivery,
-            &outbox,
-            Frame::with_body(Reply::Output { id }, b"dois".to_vec()),
-            9
-        ));
+        assert!(deliver_one(&delivery, &outbox, b"dois", 9, false));
         assert_eq!(
             queue.try_iter().count(),
             1,
@@ -1589,10 +1708,119 @@ mod tests {
     fn a_queue_that_fell_drops_the_subscriber() {
         let (outbox, queue) = channel(4);
         drop(queue);
-        let delivery = Mutex::new(Delivery { pos: 0, open: true });
-        let frame = Frame::with_body(Reply::Output { id: Uuid::new_v4() }, b"x".to_vec());
-        assert!(!deliver(&delivery, &outbox, frame, 1));
+        let delivery = delivery(0);
+        assert!(!deliver_one(&delivery, &outbox, b"x", 1, false));
         assert_eq!(delivery.lock().pos, 0);
+    }
+
+    /// Sem kill, a fila cheia segura a entrega (contrapressão): o pedaço
+    /// espera a vaga e chega, nada é descartado.
+    #[test]
+    fn a_full_queue_holds_the_delivery_until_there_is_room() {
+        let (outbox, queue) = channel(1);
+        let id = Uuid::new_v4();
+        outbox
+            .send(Frame::with_body(Reply::Output { id }, b"um".to_vec()))
+            .unwrap();
+        let delivery = delivery(2);
+        let sender = {
+            let delivery = Arc::clone(&delivery);
+            std::thread::spawn(move || deliver_one(&delivery, &outbox, b"dois", 6, false))
+        };
+        let wait = std::time::Duration::from_secs(20);
+        assert_eq!(queue.recv_timeout(wait).unwrap().body, b"um");
+        assert_eq!(queue.recv_timeout(wait).unwrap().body, b"dois");
+        assert!(sender.join().unwrap());
+        assert_eq!(delivery.lock().pos, 6);
+    }
+
+    /// Com o PTY morto, a fila cheia que não anda só segura a leitura por
+    /// [`DELIVER_STALL`]: o pedaço é descartado (não conta como entregue) e
+    /// o assinante segue ligado. Daí em diante ele não recebe mais `Output`,
+    /// nem com vaga na fila — senão ficaria um buraco na saída — e o
+    /// descarte é na hora.
+    #[test]
+    fn a_queue_stuck_after_the_kill_gets_no_more_output() {
+        let (outbox, queue) = channel(1);
+        let id = Uuid::new_v4();
+        outbox
+            .send(Frame::with_body(Reply::Output { id }, b"um".to_vec()))
+            .unwrap();
+        let delivery = delivery(2);
+        let waiting = std::time::Instant::now();
+        assert!(deliver_one(&delivery, &outbox, b"dois", 6, true));
+        assert!(
+            waiting.elapsed() >= DELIVER_STALL,
+            "desistiu da fila cheia sem esperar por ela"
+        );
+        assert_eq!(delivery.lock().pos, 2);
+        assert_eq!(queue.try_iter().count(), 1, "só o que já estava na fila");
+        // A fila esvaziou: o pedaço seguinte teria vaga.
+        assert!(deliver_one(&delivery, &outbox, b"tres", 10, true));
+        assert_eq!(queue.try_iter().count(), 0, "pedaço depois do descarte");
+        assert_eq!(delivery.lock().pos, 2);
+        // O `Exit` não é `Output`: chega.
+        send_exit(id, Some(0), vec![outbox]);
+        assert!(matches!(
+            queue.try_recv().map(|frame| frame.header),
+            Ok(Reply::Exit { .. })
+        ));
+    }
+
+    /// Com o PTY morto e a fila cheia, quem está lendo ainda recebe: o
+    /// pedaço espera a vaga em vez de ser descartado.
+    #[test]
+    fn a_full_queue_that_moves_after_the_kill_gets_the_chunk() {
+        let (outbox, queue) = channel(1);
+        let id = Uuid::new_v4();
+        outbox
+            .send(Frame::with_body(Reply::Output { id }, b"um".to_vec()))
+            .unwrap();
+        let delivery = delivery(2);
+        // O leitor não espera nada: tira o que houver. A fila está cheia
+        // quando a entrega começa ou ele já abriu a vaga; nos dois casos o
+        // pedaço tem de chegar.
+        let reader = std::thread::spawn(move || {
+            let wait = std::time::Duration::from_secs(20);
+            let first = queue.recv_timeout(wait).map(|frame| frame.body);
+            let second = queue.recv_timeout(wait).map(|frame| frame.body);
+            (first, second)
+        });
+        assert!(deliver_one(&delivery, &outbox, b"dois", 6, true));
+        let (first, second) = reader.join().unwrap();
+        assert_eq!(first.unwrap(), b"um");
+        assert_eq!(second.unwrap(), b"dois");
+        assert_eq!(delivery.lock().pos, 6);
+    }
+
+    /// O `Exit` de quem não lê não segura o de quem só estava com a fila
+    /// cheia naquele instante: o travado vem primeiro na lista e, mesmo
+    /// assim, o outro recebe o `Exit` assim que abre vaga.
+    #[test]
+    fn a_stuck_subscriber_does_not_hold_the_exit_of_another() {
+        let id = Uuid::new_v4();
+        let filler = || Frame::new(Reply::Ok { seq: 0 });
+        let (stuck_outbox, stuck) = channel(1);
+        stuck_outbox.send(filler()).unwrap();
+        let (busy_outbox, busy) = channel(1);
+        busy_outbox.send(filler()).unwrap();
+        // O último da lista, com vaga: o `Exit` dele prova que a primeira
+        // volta já passou pelos outros dois, ambos de fila cheia.
+        let (free_outbox, free) = channel(1);
+        let sending = std::thread::spawn(move || {
+            send_exit(id, Some(0), vec![stuck_outbox, busy_outbox, free_outbox])
+        });
+        let wait = std::time::Duration::from_secs(20);
+        let next = |queue: &Queue| queue.recv_timeout(wait).map(|frame| frame.header);
+        assert!(matches!(next(&free), Ok(Reply::Exit { .. })));
+        assert!(matches!(next(&busy), Ok(Reply::Ok { .. })));
+        let exit = next(&busy);
+        // O do travado não se descarta: espera a vaga.
+        assert!(matches!(next(&stuck), Ok(Reply::Ok { .. })));
+        let late = next(&stuck);
+        sending.join().unwrap();
+        assert!(matches!(exit, Ok(Reply::Exit { .. })), "{exit:?}");
+        assert!(matches!(late, Ok(Reply::Exit { .. })), "{late:?}");
     }
 
     #[test]
@@ -1846,6 +2074,163 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// Um PTY que escreve sem parar até ser morto.
+    fn endless_pty() -> (Host, Uuid, Arc<Pty>) {
+        shell_pty("yes aaaaaaaa")
+    }
+
+    fn shell_pty(script: &str) -> (Host, Uuid, Arc<Pty>) {
+        let host = Host::new();
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+            relay: false,
+        })
+        .unwrap();
+        let pty = host.get(id).unwrap();
+        (host, id, pty)
+    }
+
+    /// O `kill` com `stuck` assinantes que não leem: a fila de cada um (uma
+    /// vaga, já com o `Attached`) está cheia desde o primeiro pedaço, então
+    /// a leitura do PTY para na entrega. No macOS o `wait` do líder só volta
+    /// com a saída pendente lida: sem a leitura soltar a entrega depois do
+    /// `killed`, o `kill` ficaria preso (e, com ele, a conexão de controle
+    /// do app). Devolve quanto o `kill` levou.
+    fn kill_with_subscribers_that_never_read(stuck: u64) -> std::time::Duration {
+        let (host, id, pty) = endless_pty();
+        let stuck: Vec<Queue> = (0..stuck)
+            .map(|conn| {
+                let (outbox, queue) = channel(1);
+                host.attach(id, conn, conn, &outbox, false).unwrap();
+                queue
+            })
+            .collect();
+        let (live_outbox, live) = channel(64);
+        host.attach(id, 100, 100, &live_outbox, false).unwrap();
+        // Com saída escrita, a leitura já está (ou vai estar, no primeiro
+        // pedaço) parada na fila cheia.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while pty.output.lock().written == 0 {
+            assert!(std::time::Instant::now() < deadline, "o PTY não escreveu");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Quem lê a própria fila, como a conexão de um app saudável.
+        let exit = std::thread::spawn(move || loop {
+            match live.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(frame) => {
+                    if let Reply::Exit { .. } = frame.header {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        });
+        let host = Arc::new(host);
+        let (done, killed) = std::sync::mpsc::channel();
+        let killer = Arc::clone(&host);
+        let killing = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let _ = done.send((killer.kill(id), killing.elapsed()));
+        });
+        // O cliente desiste do `Kill` em 5 s (`REPLY_TIMEOUT`).
+        let outcome = killed.recv_timeout(std::time::Duration::from_secs(5));
+        if outcome.is_err() {
+            // Solta a leitura (as filas caem) para o `kill` preso acabar.
+            drop(stuck);
+            panic!("o kill ficou preso atrás de quem não lê");
+        }
+        let (result, took) = outcome.unwrap();
+        result.unwrap();
+        assert!(pty.child.lock().reaped, "o filho foi colhido");
+        assert!(exit.join().unwrap(), "o `Exit` chega a quem está lendo");
+        // O `Exit` de quem não lia espera a vaga, não se perde.
+        for queue in stuck {
+            let mut last = None;
+            while let Ok(frame) = queue.recv_timeout(std::time::Duration::from_secs(20)) {
+                let exit = matches!(frame.header, Reply::Exit { .. });
+                last = Some(frame.header);
+                if exit {
+                    break;
+                }
+            }
+            assert!(matches!(last, Some(Reply::Exit { .. })), "{last:?}");
+        }
+        took
+    }
+
+    #[test]
+    fn a_kill_returns_with_a_subscriber_that_never_reads() {
+        kill_with_subscribers_that_never_read(1);
+    }
+
+    /// O prazo de vários travados corre junto: oito, um depois do outro,
+    /// somariam 4 s.
+    #[test]
+    fn a_kill_does_not_add_up_the_stall_of_each_stuck_subscriber() {
+        let took = kill_with_subscribers_that_never_read(8);
+        assert!(took < 4 * DELIVER_STALL, "o kill levou {took:?}");
+    }
+
+    /// O `kill` com um assinante atrasado, mas lendo: a fila dele está cheia
+    /// na hora do kill e mesmo assim ele recebe a saída inteira, até o último
+    /// byte que o daemon leu, sem buraco. O processo conta (`seq`), então a
+    /// posição de cada byte se confere pelo conteúdo.
+    #[test]
+    fn a_kill_keeps_the_whole_output_for_a_slow_reader() {
+        let (host, id, pty) = shell_pty("seq 1 2000000000");
+        let (outbox, queue) = channel(16);
+        host.attach(id, 1, 1, &outbox, false).unwrap();
+        let (reading, read_some) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut frames = 0;
+            loop {
+                let frame = queue
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("a saída chega ao fim");
+                match frame.header {
+                    Reply::Attached { .. } | Reply::Output { .. } => got.extend(frame.body),
+                    Reply::Exit { .. } => return got,
+                    other => panic!("{other:?}"),
+                }
+                frames += 1;
+                // A leitura do PTY é muito mais rápida que isto: a esta
+                // altura a fila já encheu e a entrega espera vaga.
+                if frames == 50 {
+                    let _ = reading.send(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        });
+        read_some
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("o leitor andou");
+        host.kill(id).unwrap();
+        let got = reader.join().unwrap();
+        // O `Exit` só sai depois do EOF: `written` já é o total lido.
+        let written = pty.output.lock().written;
+        assert_eq!(got.len() as u64, written, "faltou saída no leitor lento");
+        let text: Vec<u8> = got.into_iter().filter(|b| *b != b'\r').collect();
+        let mut expected = Vec::with_capacity(text.len() + 16);
+        let mut n = 1u64;
+        while expected.len() < text.len() {
+            expected.extend(format!("{n}\n").bytes());
+            n += 1;
+        }
+        expected.truncate(text.len());
+        let hole = text.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(hole, None, "buraco na saída do leitor lento");
     }
 
     /// O `Spawn` e o `Attach` do app são dois pedidos: o que o processo
