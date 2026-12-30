@@ -8,7 +8,7 @@ description: "Duas camadas que parecem uma só — e o que cada uma deixa você 
 | | Workspace | Aba |
 | --- | --- | --- |
 | **Onde aparece** | Na sidebar | Na barra de abas, dentro do workspace |
-| **Tem nome próprio?** | Sim — você renomeia | **Não** |
+| **Tem nome próprio?** | Sim — você renomeia | Só pelo CLI (`tyba rename`); sem isso, segue a pasta |
 | **Tem cor e grupo?** | Sim | Não |
 | **Contém** | Abas | Uma árvore de painéis |
 
@@ -45,6 +45,8 @@ Fechar algo que tem um **agente em execução** abre uma confirmação, com **Fe
 
 A confirmação só aparece quando há razão para ela. Shell comum e agente ocioso fecham direto, sem fricção.
 
+No macOS e no Linux, fechar uma aba local mostra o toast **Aba fechada**, com **Desfazer** por 60 segundos — veja [split de painéis](/pt-br/interface/split-de-paineis#fechar). No Windows não há desfazer: a aba fecha na hora.
+
 ### Trocar
 
 Clicando, ou:
@@ -70,14 +72,26 @@ O tooltip de cada aba é o atalho numérico dela.
 
 ### O nome da aba é derivado
 
-Você não escolhe. O TYBA resolve nesta ordem:
+Pela interface, você não escolhe. O TYBA resolve nesta ordem:
 
 1. O nome da vista, se for uma [vista especial](#vistas-especiais).
-2. **A pasta da primeira sessão da aba** — é o caso normal.
-3. O título da sessão.
-4. `shell`.
+2. O nome dado à aba pelo CLI, com `tyba rename -t` — ele vence a pasta.
+3. **A pasta da primeira sessão da aba** — é o caso normal.
+4. O título da sessão.
+5. `shell`.
 
-Mudou de pasta no shell, o rótulo acompanha.
+Mudou de pasta no shell, o rótulo acompanha — menos na aba que ganhou nome: ela fica com ele até você limpar com `tyba rename -t <aba> ""`. Veja o [CLI do TYBA](/pt-br/agente/cli#tyba-split-new-tab-e-rename).
+
+### O menu de contexto da aba
+
+O botão direito numa aba só abre menu quando há o que oferecer:
+
+| Item | Quando aparece |
+| --- | --- |
+| **Perfil da sessão** | Em aba de shell local, com algum [perfil](/pt-br/agente/perfis) criado. É o mesmo menu do ponto da aba. |
+| **Desanexar** | Em aba de uma sessão que roda no [daemon de um host](/pt-br/ssh/daemon-no-host). Fecha a aba e deixa a sessão rodando lá. |
+
+Nas outras abas, o botão direito não faz nada.
 
 ## Workspaces
 
@@ -102,6 +116,13 @@ Mudou de pasta no shell, o rótulo acompanha.
 
 Com muitos workspaces abertos, a [paleta de sessões](/pt-br/interface/paleta-de-comandos) ganha do ciclo.
 
+### Reordenar
+
+Arraste um workspace na sidebar para mudar a posição dele. A ordem fica gravada e volta na próxima abertura.
+
+- Só **dentro do mesmo grupo** (*Este computador*, o grupo de um host SSH, um grupo seu). Para trocar de grupo, use **Cor e grupo** no menu de contexto.
+- Só com a **sidebar aberta**: recolhida, ela não arrasta.
+
 ### O menu de contexto
 
 Botão direito num workspace da sidebar — ou o `⋯` que aparece no hover (*Opções da sessão*):
@@ -113,6 +134,7 @@ Botão direito num workspace da sidebar — ou o `⋯` que aparece no hover (*Op
 | --- | --- |
 | **Renomear** | Abre um diálogo. Renomear **trava** o nome: ele para de seguir a pasta. |
 | **Cor e grupo** | Submenu: **Cor** (uma grade de cores mais *Sem cor*) e **Mover para grupo** (os grupos que existem, mais *Novo grupo…*). Escolher o grupo atual tira dele. |
+| **Mover para janela** | Submenu **Janelas abertas**: as outras janelas, com quantas sessões cada uma tem, e **Nova janela**. Veja [várias janelas](#varias-janelas). |
 | **Tirar do grupo** | Só quando já está num grupo. |
 | **Dividir à direita** | Só no workspace que está na tela: divide o painel ativo. |
 | **Copiar branch** | Só quando a branch é conhecida. |
@@ -137,9 +159,36 @@ Criar grupo é digitar um nome que ainda não existe em *Novo grupo…*. **Nome 
 
 ### Várias janelas
 
-`⌘⇧N` / `Ctrl+Alt+Shift+N` abre outra janela. A sidebar das duas lista os mesmos workspaces, mas **cada janela mostra o seu workspace ativo**: clicar num workspace da sidebar troca só a janela do clique. A janela nova começa no workspace de quem a abriu e daí segue sozinha.
+`⌘⇧N` / `Ctrl+Alt+Shift+N` abre outra janela, **vazia**: ela começa perguntando onde a primeira sessão vai trabalhar. **Cada janela tem os seus workspaces**: a sidebar lista só os dela, e fechar o workspace que ela mostra leva ao vizinho da mesma janela, nunca ao de outra.
 
-Duas janelas no mesmo workspace mostram o mesmo conteúdo; o tamanho do terminal segue a janela com foco. Se o workspace que uma janela mostra é fechado (nela ou em outra), ela passa para o vizinho.
+Duas coisas continuam enxergando todas as janelas:
+
+- **A busca.** Digitar em *Buscar sessão…* acha também os workspaces das outras janelas, com o nome da janela ao lado. Escolher um leva até a janela dele. A paleta de sessões faz o mesmo.
+- **A seção Agentes.** Lista os agentes de todas as janelas; o cartão de outra janela mostra o nome dela.
+
+Ao reabrir o TYBA, as janelas voltam, cada uma com os seus workspaces.
+
+#### O nome da janela
+
+Cada janela nasce como *Janela 1*, *Janela 2*… Com duas ou mais abertas, o nome aparece no cabeçalho, ao lado da marca. Para trocar: duplo clique no nome, **Renomear janela…** na paleta de comandos ou, no macOS, no menu **Janela**. Deixar em branco volta ao nome padrão.
+
+#### Mover um workspace para outra janela
+
+No menu de contexto do workspace, **Mover para janela** lista as outras janelas abertas e **Nova janela**, que abre uma janela só com ele. O workspace segue rodando e a janela de destino não toma o foco: um toast diz para onde ele foi, com **Ir** para chegar lá.
+
+#### Fechar uma janela
+
+Fechar uma janela que ainda tem workspaces, com outra janela aberta, abre uma pergunta com a lista deles:
+
+| Botão | O que faz |
+| --- | --- |
+| **Cancelar** | O padrão. A janela fica como está. |
+| **Mover para a Janela N** | Leva as sessões, rodando, para a outra janela (a última que você usou). |
+| **Encerrar N sessões** | Em vermelho. Mata os processos. |
+
+Janela sem workspace fecha direto. A última janela aberta também fecha sem perguntar, e os workspaces dela voltam com ela na próxima abertura.
+
+`⌘W` / `Ctrl+Shift+W` numa janela sem nada aberto fecha a janela, pelo mesmo caminho.
 
 ## O painel lateral
 
@@ -188,12 +237,11 @@ Veja [hosts e grupos](/pt-br/ssh/hosts-e-grupos).
 
 | | |
 | --- | --- |
-| **Renomear aba** | Não existe. O modelo tem um campo de título, mas **nenhuma parte da interface escreve nele**. O rótulo vem da pasta. |
-| **Reordenar aba** | Não existe. Não há arraste nem comando. |
-| **Menu de contexto na aba** | Não existe. Botão direito numa aba não faz nada. |
+| **Renomear aba pela interface** | Não existe: não há menu nem duplo clique para isso. O nome vem da pasta, ou do `tyba rename -t` no [CLI](/pt-br/agente/cli#tyba-split-new-tab-e-rename). |
+| **Reordenar aba** | Não existe. Não há arraste nem comando. Só os workspaces da sidebar [se arrastam](#reordenar). |
 
 <Note>
-Quer nome próprio? **Renomeie o workspace.** É a única camada que aceita nome seu.
+Quer um nome sem sair da interface? **Renomeie o workspace.**
 </Note>
 
 ## Veja também

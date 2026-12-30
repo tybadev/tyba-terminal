@@ -108,6 +108,8 @@ Um AppImage numa pasta em que você não tem permissão de escrita não pode ser
 
 A linha de baixo do card troca para *Saiu a versão X* e um aviso aparece no canto da janela, com **Ver o que mudou**. O TYBA não baixa nada nesses casos: atualize pelo gerenciador de pacotes ou pela [página de download](https://www.tyba.dev/pt-br/download).
 
+No `.deb` e no `.rpm` existe uma instalação pelo próprio aviso, experimental e desligada por padrão: a chave `update_packages` da seção `[experimental]`, descrita na [config de usuário](/pt-br/configuracao/usuario).
+
 <Warning>
 **Quem está na 2.1 baixa a 2.2 à mão, uma vez.** A atualização automática entrou na 2.2: as versões anteriores só sabem avisar. Daí em diante, no Windows e no AppImage, a próxima versão chega pelo aviso.
 </Warning>
