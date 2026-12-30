@@ -12,8 +12,9 @@
 //!
 //! Pasta do perfil: `~/<HOME_DIR>/profiles/<id>/`, modo 0700, com `claude/`,
 //! `codex/`, `gh/`, o `gitconfig` gerado e, com acesso por SSH, `ssh_config`
-//! e `ssh/id_ed25519`. Em `claude/` e `codex/`, a config do dono (instruções,
-//! skills, plugins) entra por link a cada spawn ([`shared`]); a conta não.
+//! e `ssh/id_ed25519`. `claude/`, `codex/` e `gh/` nascem vazias: nada da
+//! config do dono (instruções, skills, plugins, settings) entra nelas. A cada
+//! spawn o [`shared`] só desfaz os links e as cópias que a 2.1 deixou.
 
 pub mod accounts;
 pub mod env;
