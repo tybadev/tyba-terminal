@@ -3567,6 +3567,8 @@ async fn save_account_profile(
 ) -> Result<account_profile::AccountProfileView, crate::error::AppError> {
     let home = profile_home()?;
     let existing = state.store.load_account_profiles().map_err(store_err)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let created = input.id.is_none();
     let profile = account_profile::build(input, &existing, &home)?;
     state
         .store
@@ -3576,6 +3578,10 @@ async fn save_account_profile(
     account_profile::gitconfig::write_files(&profile, &home).map_err(|e| {
         crate::error::AppError::new("account_profile.files_failed").with("detail", e.to_string())
     })?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if created {
+        seed_profile_claude_plugin(&app, profile.clone(), home);
+    }
     Ok(account_profile::AccountProfileView::of(&profile))
 }
 
@@ -12094,6 +12100,62 @@ async fn claude_plugin_status() -> Result<agent::claude_plugin::PluginStatus, St
         .map_err(|e| e.to_string())
 }
 
+/// Onde o TYBA grava o marketplace local do plugin.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn claude_plugin_marketplace_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(std::env::var_os("TYBA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| app.path().app_data_dir().ok())
+        .ok_or("pasta de dados do TYBA indisponível")?
+        .join("claude-plugin"))
+}
+
+/// Perfil recém-criado: instala o plugin do TYBA no Claude dele, fora da
+/// thread do comando ([`account_profile::install_claude_plugin`]). Falhou,
+/// fica no log e o chip do pane segue oferecendo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn seed_profile_claude_plugin(
+    app: &AppHandle,
+    profile: account_profile::AccountProfile,
+    home: std::path::PathBuf,
+) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let still_exists = || {
+            app.state::<AppState>()
+                .store
+                .load_account_profiles()
+                .is_ok_and(|all| all.iter().any(|p| p.id == profile.id))
+        };
+        let install = |marketplace: std::path::PathBuf, claude_dir: &std::path::Path| {
+            let claude = agent::resolved_binary(&session::AgentRunnerKind::ClaudeCode)
+                .ok_or("claude não encontrado no PATH")?;
+            // O env do perfil, não o do TYBA: os tokens do dono não chegam
+            // a um `claude` rodado em nome de outra conta.
+            let env = account_profile::command_env(&profile);
+            agent::claude_plugin::install_with(&claude, &marketplace, &|argv| {
+                account_profile::run_claude(argv, &env, claude_dir, account_profile::PLUGIN_TIMEOUT)
+            })
+        };
+        let installed = claude_plugin_marketplace_dir(&app).and_then(|marketplace| {
+            account_profile::install_claude_plugin(
+                &profile,
+                &home,
+                &|k| std::env::var(k).ok(),
+                still_exists,
+                |claude_dir| install(marketplace, claude_dir),
+            )
+        });
+        match installed {
+            Ok(()) => reemit_agent_payloads(&app),
+            Err(e) => eprintln!(
+                "[tyba] perfil {}: plugin do TYBA não instalado ({e})",
+                profile.id
+            ),
+        }
+    });
+}
+
 /// M6-B: instala o plugin do TYBA no Claude Code do usuário. Só por clique
 /// explícito em Configurações → Integrações: mexe na config global do Claude.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -12106,11 +12168,7 @@ async fn install_claude_plugin(
     let config_dir = session_id
         .and_then(|id| app.state::<AppState>().agent_prober.detected(id))
         .and_then(|d| pane_claude_config_dir(d.pid));
-    let dir = std::env::var_os("TYBA_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| app.path().app_data_dir().ok())
-        .ok_or("pasta de dados do TYBA indisponível")?
-        .join("claude-plugin");
+    let dir = claude_plugin_marketplace_dir(&app)?;
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .ok_or("HOME indisponível")?;

@@ -39,7 +39,7 @@ El motivo: las skills, los hooks, los plugins y los alias son código que corre.
 
 **Servidores MCP:** los servidores MCP de usuario de Claude viven en `.claude.json`, junto con la sesión, así que son del perfil; agrega dentro del perfil los que quieras ahí. El `config.toml` de Codex (MCP, plugins, modelo) también es solo del perfil.
 
-**Plugin de TYBA:** el [plugin de TYBA para Claude Code](/es/agente/hooks#el-plugin-para-el-claude-crudo) tampoco viene de tu config. TYBA ofrece instalarlo dentro del perfil.
+**Plugin de TYBA:** el [plugin de TYBA para Claude Code](/es/agente/hooks#el-plugin-para-el-claude-crudo) tampoco viene de tu config. En la carpeta de Claude del perfil, lo único que entra antes de que inicies sesión es el plugin de TYBA y los archivos que el propio Claude crea al instalarlo. Al crear el perfil (macOS y Linux), TYBA instala el plugin en esa carpeta, sin tocar la tuya. En un perfil creado antes de la 2.2, o si la instalación falla (sin `claude` en el PATH, por ejemplo), TYBA ofrece instalarlo dentro del perfil.
 
 ### Perfil creado en la 2.1
 
