@@ -18,6 +18,8 @@ import "@xterm/xterm/css/xterm.css";
 import i18n from "../i18n";
 import { CanoStatus } from "./CanoStatus";
 import { SessionNoticeBar } from "./SessionNoticeBar";
+import { AgentAccountNotice } from "./AgentAccountNotice";
+import type { ProfileColor } from "../lib/accountProfile";
 import { ApprovalPanel } from "./ApprovalPanel";
 import type { AgentRunner, ApprovalRequest, RemoteInstall } from "../lib/ipc";
 
@@ -410,6 +412,14 @@ interface Props {
    * de outro perfil. A faixa oferece reabrir nele ou dispensar. */
   /** `pinned`: a aba fixada noutro perfil; a ação volta ao Automático. */
   profileHint?: { name: string; pinned: boolean; onReopen: () => void; onDismiss: () => void } | null;
+  /** O agente roda na conta de um perfil (`runsIn`; null = Padrão) e trabalha
+   * na pasta de outro (`folderOf`). */
+  agentAccountNotice?: {
+    agent: string;
+    runsIn: { name: string; color: ProfileColor } | null;
+    folderOf: { name: string; color: ProfileColor };
+    onDismiss: () => void;
+  } | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -548,6 +558,7 @@ export function TerminalView({
   onOpenSettings,
   profileLogin = null,
   profileHint = null,
+  agentAccountNotice = null,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -1554,6 +1565,15 @@ export function TerminalView({
         onAction={profileHint.onReopen}
         dismissLabel={i18n.t("profileHintDismiss")}
         onDismiss={profileHint.onDismiss}
+      />
+    )}
+    {agentAccountNotice && rect && visible && !exited && (
+      <AgentAccountNotice
+        rect={rect}
+        agent={agentAccountNotice.agent}
+        runsIn={agentAccountNotice.runsIn}
+        folderOf={agentAccountNotice.folderOf}
+        onDismiss={agentAccountNotice.onDismiss}
       />
     )}
     {remoteHost && remoteElsewhere && rect && visible && !exited && (

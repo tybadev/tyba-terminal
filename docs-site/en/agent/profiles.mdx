@@ -142,6 +142,19 @@ With no profile created, the shell doesn't even turn this on: if you don't use p
 - With TYBA closed, nothing switches.
 - A process that was already running keeps the accounts it started with; only the next command runs in the new profile.
 
+### Notice: account differs from the folder
+
+`claude` (or `codex`) runs with the account of the profile it was opened in, and stays on it even if it starts working in another folder. When the agent moves into a folder that belongs to **another** profile, a card shows in the top-right corner of the pane: *Account differs from the folder*, with the two profiles side by side, for example *claude in Default → Acme* (the account it runs with and the folder's profile).
+
+**How to switch** opens the three steps: exit `claude`, go into the profile's folder and open `claude` again. The **X** dismisses the notice for that agent and that profile in that pane.
+
+The card **only tells you**: TYBA doesn't switch the account, doesn't reopen the agent and doesn't hold any command. It goes away when the agent exits. It doesn't show in a folder with no profile, or when the banner *This folder belongs to the Acme profile* is already in the pane saying the same thing.
+
+**Limits:**
+
+- The notice looks at the folder the agent is in. If it edits another profile's files by full path, without moving into the folder, nothing shows.
+- A `codex` typed in a regular pane gives no notice; a `codex` opened by TYBA does.
+
 <Note>
 **Tokens from your shell don't enter the profile.** If your shell exports `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or a `GIT_SSH_COMMAND`, they would override the profile's account, so TYBA removes them from the profile's sessions. If the profile needs one, set it under **Variable**: only this profile's sessions get it, and the value is not shown again.
 </Note>

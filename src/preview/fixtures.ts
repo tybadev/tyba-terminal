@@ -30,7 +30,7 @@ export const ID = {
   api: "00000000-0000-4000-8000-0000000000a1",
   core: "00000000-0000-4000-8000-0000000000a2",
   site: "00000000-0000-4000-8000-0000000000a3",
-  notas: "00000000-0000-4000-8000-0000000000a4",
+  notes: "00000000-0000-4000-8000-0000000000a4",
   tyba: "00000000-0000-4000-8000-0000000000a5",
   dev: "00000000-0000-4000-8000-0000000000a6",
   claudeApi: "00000000-0000-4000-8000-0000000000a7",
@@ -44,11 +44,11 @@ export const ID = {
 } as const;
 
 export const REPO = {
-  api: `${HOME}/projetos/api`,
-  core: `${HOME}/projetos/core`,
-  site: `${HOME}/projetos/site`,
-  notas: `${HOME}/projetos/notas`,
-  tyba: `${HOME}/projetos/tyba-terminal`,
+  api: `${HOME}/tyba-service/api`,
+  core: `${HOME}/tyba-service/core`,
+  site: `${HOME}/tyba-service/site`,
+  notes: `${HOME}/tyba-service/notes`,
+  tyba: `${HOME}/tyba-service/tyba-terminal`,
 };
 
 function session(over: Partial<Session> & Pick<Session, "id" | "kind" | "title">): Session {
@@ -108,10 +108,10 @@ export const SESSIONS: Session[] = [
     repo_root: REPO.site,
   }),
   session({
-    id: ID.notas,
+    id: ID.notes,
     kind: { type: "agent", runner: "claude_code" },
-    title: "notas",
-    repo_root: REPO.notas,
+    title: "notes",
+    repo_root: REPO.notes,
     status: { state: "idle", summary: "atualizou v2.md (3 seções)" },
     // "Pronto · há 12 min" do quadro Sidebar.
     last_turn: {
@@ -271,9 +271,9 @@ export function initialLayout(): LayoutState {
       workspace("site", ID.site, REPO.site),
       workspace("prod-01", ID.prod, null),
       workspace("staging", ID.staging, null),
-      // Os agentes notas e tyba-terminal do quadro moram no grupo Clientes
+      // Os agentes notes e tyba-terminal do quadro moram no grupo Clientes
       // (fechado na barra), para "Este computador" ficar com api, core e site.
-      { ...workspace("notas", ID.notas, REPO.notas), group: "Clientes" },
+      { ...workspace("notes", ID.notes, REPO.notes), group: "Clientes" },
       { ...workspace("tyba-terminal", ID.tyba, REPO.tyba), group: "Clientes" },
     ],
     active_workspace: "ws-api",
@@ -574,7 +574,7 @@ export const SCREENS: Record<string, string> = {
     dim("  ⎿ +18 −4"),
     dim("  ⎿ Explore: achar o TurnPanel"),
   ]),
-  [ID.notas]: nl([`${orange("●")} Atualizei v2.md (3 seções).`]),
+  [ID.notes]: nl([`${orange("●")} Atualizei v2.md (3 seções).`]),
   [ID.server]: nl([
     "Listening on http://localhost:3000",
     dim("GET /health 200 · 2 ms"),
