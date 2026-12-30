@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 
 import type { RemoteSession, Session, TailnetDevice, TailnetHere, TailnetStatus } from "./ipc";
 import {
+  accessesThis,
+  reachableFromHere,
   PAIR_START,
   LABEL_MAX,
   clockTime,
@@ -117,6 +119,14 @@ describe("aparelhos pareados (T2)", () => {
 
   test("conta quem está conectado aqui agora", () => {
     expect(connectedDevices([device({ connectedHere: 2 }), device(), device({ connectedHere: 1 })])).toBe(2);
+  });
+
+  test("a direção diz quem se revoga e quem vira cartão em Conexões (Q4)", () => {
+    const incoming = device({ access: "incoming" });
+    const outgoing = device({ access: "outgoing" });
+    const both = device({ access: "both" });
+    expect([incoming, outgoing, both].map(accessesThis)).toEqual([true, false, true]);
+    expect([incoming, outgoing, both].map(reachableFromHere)).toEqual([false, true, true]);
   });
 
   test("só a lista que não abre oferece recomeçar", () => {

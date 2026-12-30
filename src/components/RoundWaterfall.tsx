@@ -84,7 +84,11 @@ export function RoundWaterfall({
   selectedId,
   onSelect,
   renderApproval,
+  column = false,
 }: {
+  /** Na coluna do painel embaixo (quadro DetalheHorizontal22): ocupa a altura
+   *  que tem, em vez do teto da gaveta, e não dobra o grupo do selecionado. */
+  column?: boolean;
   rows: AgentTreeRow[];
   now: number;
   inline: ReadonlyMap<string, ApprovalRequest>;
@@ -166,7 +170,7 @@ export function RoundWaterfall({
     }`;
 
   return (
-    <div className="flex min-w-0 flex-col pt-1.5">
+    <div className={`flex min-w-0 flex-col pt-1.5${column ? " min-h-0 flex-1" : ""}`}>
       {/* O que pede o dono vem primeiro; à direita, quanto a rodada já durou. */}
       <div className="flex h-6 min-w-0 items-center gap-3 px-2 text-[12px]">
         {asking > 0 && (
@@ -205,20 +209,31 @@ export function RoundWaterfall({
         <span />
       </div>
 
-      <ul className="flex max-h-[40vh] min-w-0 flex-col gap-1 overflow-y-auto overflow-x-hidden">
+      <ul
+        className={`flex min-w-0 flex-col gap-1 overflow-y-auto overflow-x-hidden ${
+          column ? "min-h-0 flex-1" : "max-h-[40vh]"
+        }`}
+      >
         {blocks.map(({ root, kids }) => {
           const rootId = root.run.agent_id;
           const settled = quiet(root) && kids.every((k) => quiet(k.row));
           const folded = kids.filter((k) => quiet(k.row)).map((k) => k.row);
-          const fold = !settled && folded.length >= 2 && !open.has(root.key);
+          const fold =
+            !settled &&
+            folded.length >= 2 &&
+            !open.has(root.key) &&
+            !(column && folded.some((r) => r.run.agent_id === selectedId));
           // Dobrados, os concluídos viram a primeira linha da cascata; os
           // demais seguem, sem pular nível por causa de um pai dobrado.
-          const items: Item[] = settled
+          // Na coluna, o grupo concluído do selecionado também fica aberto.
+          const shut =
+            settled && !(column && kids.some((k) => k.row.run.agent_id === selectedId));
+          const items: Item[] = shut
             ? []
             : fold
               ? [{ kind: "fold", rows: folded, depth: 1 }]
               : [];
-          if (!settled) {
+          if (!shut) {
             for (const k of kids) {
               if (fold && quiet(k.row)) continue;
               const prev = items.length > 0 ? items[items.length - 1].depth : 0;

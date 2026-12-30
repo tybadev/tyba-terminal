@@ -832,6 +832,14 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     release_docker_screen_sessions(state, &snapshot);
     // O `tyba events` fica sabendo junto com a tela.
     cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
+    // O detalhe de subagente desceu para baixo dos panes: a gaveta do rodapé
+    // recolhe, senão a cascata da rodada aparece duas vezes (2026-12-28).
+    for drawer in state
+        .subagents
+        .sync_detail_below(generation, &layout::agents_panels_below_own_tab(&snapshot))
+    {
+        let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
+    }
     emit_layout_to_windows(app, &state.layout);
     emit_windows(app, &state.layout);
     let _ = state.repo_reconcile.send(());
@@ -986,17 +994,20 @@ pub(crate) fn coordinate_subagent_viewer(
     if coordination.panel_disarmed {
         return;
     }
-    if state.subagents.auto_open_drawer(session) {
-        let _ = app.emit(
-            agent::subagents::EVENT_DRAWER_CHANGED,
-            state.subagents.drawer_state(session),
-        );
-    }
     let view = layout::agents_view(session);
     let opened = state
         .layout
         .open_side_view_beside(session, &view)
         .unwrap_or(false);
+    // Aba da sessão dividida: o detalhe fica embaixo dos panes e já traz a
+    // cascata da rodada; a gaveta não abre por cima dele.
+    let below = layout::agents_panels_below_own_tab(&state.layout.state()).contains(&session);
+    if !below && state.subagents.auto_open_drawer(session) {
+        let _ = app.emit(
+            agent::subagents::EVENT_DRAWER_CHANGED,
+            state.subagents.drawer_state(session),
+        );
+    }
     let already = session_side_view(&state, session).as_deref() == Some(view.as_str());
     if opened || already {
         state.subagents.mark_detail_auto_open(session);
@@ -1013,8 +1024,8 @@ fn spawn_agents_panel_closer(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let state = app.state::<AppState>();
-        // O mesmo tick relê, uma vez por subagente, quem o abriu: no
-        // `SubagentStart` o `meta.json` dele ainda não existe.
+        // O mesmo tick relê quem abriu cada subagente e o nome dele, até o
+        // `meta.json` aparecer: no `SubagentStart` ele ainda não existe.
         state
             .subagents
             .refresh_late_parents(&app, approvals::now_ms());
@@ -3556,6 +3567,8 @@ async fn save_account_profile(
 ) -> Result<account_profile::AccountProfileView, crate::error::AppError> {
     let home = profile_home()?;
     let existing = state.store.load_account_profiles().map_err(store_err)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let created = input.id.is_none();
     let profile = account_profile::build(input, &existing, &home)?;
     state
         .store
@@ -3565,6 +3578,10 @@ async fn save_account_profile(
     account_profile::gitconfig::write_files(&profile, &home).map_err(|e| {
         crate::error::AppError::new("account_profile.files_failed").with("detail", e.to_string())
     })?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if created {
+        seed_profile_claude_plugin(&app, profile.clone(), home);
+    }
     Ok(account_profile::AccountProfileView::of(&profile))
 }
 
@@ -12083,6 +12100,62 @@ async fn claude_plugin_status() -> Result<agent::claude_plugin::PluginStatus, St
         .map_err(|e| e.to_string())
 }
 
+/// Onde o TYBA grava o marketplace local do plugin.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn claude_plugin_marketplace_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(std::env::var_os("TYBA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| app.path().app_data_dir().ok())
+        .ok_or("pasta de dados do TYBA indisponível")?
+        .join("claude-plugin"))
+}
+
+/// Perfil recém-criado: instala o plugin do TYBA no Claude dele, fora da
+/// thread do comando ([`account_profile::install_claude_plugin`]). Falhou,
+/// fica no log e o chip do pane segue oferecendo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn seed_profile_claude_plugin(
+    app: &AppHandle,
+    profile: account_profile::AccountProfile,
+    home: std::path::PathBuf,
+) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let still_exists = || {
+            app.state::<AppState>()
+                .store
+                .load_account_profiles()
+                .is_ok_and(|all| all.iter().any(|p| p.id == profile.id))
+        };
+        let install = |marketplace: std::path::PathBuf, claude_dir: &std::path::Path| {
+            let claude = agent::resolved_binary(&session::AgentRunnerKind::ClaudeCode)
+                .ok_or("claude não encontrado no PATH")?;
+            // O env do perfil, não o do TYBA: os tokens do dono não chegam
+            // a um `claude` rodado em nome de outra conta.
+            let env = account_profile::command_env(&profile);
+            agent::claude_plugin::install_with(&claude, &marketplace, &|argv| {
+                account_profile::run_claude(argv, &env, claude_dir, account_profile::PLUGIN_TIMEOUT)
+            })
+        };
+        let installed = claude_plugin_marketplace_dir(&app).and_then(|marketplace| {
+            account_profile::install_claude_plugin(
+                &profile,
+                &home,
+                &|k| std::env::var(k).ok(),
+                still_exists,
+                |claude_dir| install(marketplace, claude_dir),
+            )
+        });
+        match installed {
+            Ok(()) => reemit_agent_payloads(&app),
+            Err(e) => eprintln!(
+                "[tyba] perfil {}: plugin do TYBA não instalado ({e})",
+                profile.id
+            ),
+        }
+    });
+}
+
 /// M6-B: instala o plugin do TYBA no Claude Code do usuário. Só por clique
 /// explícito em Configurações → Integrações: mexe na config global do Claude.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -12095,11 +12168,7 @@ async fn install_claude_plugin(
     let config_dir = session_id
         .and_then(|id| app.state::<AppState>().agent_prober.detected(id))
         .and_then(|d| pane_claude_config_dir(d.pid));
-    let dir = std::env::var_os("TYBA_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| app.path().app_data_dir().ok())
-        .ok_or("pasta de dados do TYBA indisponível")?
-        .join("claude-plugin");
+    let dir = claude_plugin_marketplace_dir(&app)?;
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .ok_or("HOME indisponível")?;
