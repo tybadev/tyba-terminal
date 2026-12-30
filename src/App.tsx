@@ -10466,6 +10466,8 @@ export default function App() {
                               subagentsBySession.get(agentsTarget.id) ?? null
                             }
                             expanded={sideExpanded}
+                            below={agentsBelow}
+                            approvals={approvals}
                             onToggleExpand={() =>
                               void setSideViewExpanded(
                                 activeWorkspace.id,

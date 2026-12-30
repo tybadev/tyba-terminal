@@ -978,6 +978,24 @@ fn the_first_frame_must_be_hello() {
     assert_eq!(d.dials.load(Ordering::SeqCst), 0);
 }
 
+/// O par termina o handshake e nunca manda o `Hello`: a ponte cai no prazo.
+/// A leitura do par só passa a esperar no `poll` (sem prazo) depois dele.
+#[test]
+fn a_peer_that_never_sends_hello_is_dropped_at_the_deadline() {
+    let d = FakeDaemon::start();
+    let limits = Limits {
+        hello_timeout: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let r = rig_with(d.dial(), limits);
+    let (mut p, h) = dial(&r);
+    let t = Instant::now();
+    assert_eq!(join(h), End::Hello);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    peer_sees_end(&mut p);
+    assert_eq!(d.dials.load(Ordering::SeqCst), 0);
+}
+
 // --- tetos ------------------------------------------------------------------
 
 #[test]

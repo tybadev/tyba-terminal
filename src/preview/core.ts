@@ -55,6 +55,9 @@ import {
   SUBAGENTS,
   SUBAGENT_FOCUS,
   SUBAGENT_TRANSCRIPTS,
+  TAILNET_DEVICES,
+  TAILNET_HERE,
+  TAILNET_STATUS,
   TURN_PANEL_GUTTER,
   MARKDOWN_SRC,
   TURN_PANEL_SRC,
@@ -85,6 +88,8 @@ export const state = {
   /** Perfil na sessão: o que roda no pane ao trocar de perfil (a confirmação
    *  da prancha 7); nulo, reabre direto. */
   profileRunning: null as string | null,
+  /** Tailscale de pé com os aparelhos do quadro ParearAparelho22 (Q4). */
+  tailnet: false,
 };
 
 // Quadro Perfis: dados fictícios do próprio quadro (Client e Personal).
@@ -470,7 +475,10 @@ const handlers: Record<string, Handler> = {
   config_warnings: () => [],
   list_hosts: () => HOSTS,
   // T4g: ninguém do tailnet aqui (sem a lista, o app caía no boot).
-  tailnet_here: () => [],
+  tailnet_here: () => (state.tailnet ? TAILNET_HERE : []),
+  tailnet_status: () => (state.tailnet ? TAILNET_STATUS : null),
+  tailnet_devices: () => (state.tailnet ? TAILNET_DEVICES : []),
+  tailnet_label: () => (state.tailnet ? "studio-mac" : null),
   list_account_profiles: () => state.profiles,
   set_session_profile: ({ force }) =>
     state.profileRunning && !force
@@ -866,7 +874,10 @@ export function setup(opts: {
   profiles?: boolean;
   /** O processo que roda no pane ao trocar de perfil (prancha 7). */
   profileRunning?: string;
+  /** Quadro ParearAparelho22 (Q4): o nó de pé e três aparelhos pareados. */
+  tailnet?: boolean;
 }): void {
+  if (opts.tailnet) state.tailnet = true;
   if (opts.profiles) state.profiles = PREVIEW_PROFILES;
   if (opts.profileRunning) state.profileRunning = opts.profileRunning;
   if (opts.remoteElsewhere) REMOTE_ELSEWHERE.push(...opts.remoteElsewhere);
