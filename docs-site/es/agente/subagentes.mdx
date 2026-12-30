@@ -18,27 +18,34 @@ Un clic en la píldora abre el cajón, con tres pestañas:
 | **Agents** | El orquestador y los subagentes de la sesión. Solo aparece cuando hay subagente. |
 | **Turn** | Lo que cambió el último turno. Solo aparece después del primer turno. |
 
-{/* PRINT: gaveta-agentes — sesión de agente con el cajón abierto en la pestaña Agents: orquestador "in progress" y tres subagentes ficticios (dos terminados, uno corriendo con la caja NOW · Bash · npm test), píldora "Queue · 0 | Agents 2/3" en la esquina
+{/* PRINT: gaveta-agentes — sesión de agente con el cajón abierto en la pestaña Agents: orquestador "in progress" y la ronda en cascada, con la regla de tiempo arriba: un grupo ficticio con dos hijos plegados en "2 done" y uno corriendo, con "Bash npm test" bajo el nombre, píldora "Queue · 0 | Agents 2/3" en la esquina
 <Frame>![El cajón de la sesión en la pestaña Agents](/images/v2/gaveta-agentes.png)</Frame> */}
 
-El cajón **se abre solo** cuando empieza una ronda de subagentes, y el [detalle](#el-detalle-del-subagente) se abre con él en el panel lateral. Cuando la ronda termina, cajón y detalle **se cierran solos 3 segundos después**, aunque los hayas tocado. Solo esperan mientras estás en uno de los dos: el mouse moviéndose encima o el foco del teclado dentro, con la ventana de TYBA activa. Abierto a mano fuera de una ronda, el cajón queda hasta que lo cierres. **Collapse** lo cierra.
+El cajón **se abre solo** cuando empieza una ronda de subagentes, y el [detalle](#el-detalle-del-subagente) se abre con él en el panel lateral. Con la pestaña de la sesión dividida en dos o más paneles, solo se abre el detalle, debajo de los paneles: ya trae la cascada de la ronda, y el cajón queda recogido. Si está abierto en la pestaña Agents cuando el detalle baja, se recoge; reabierto a mano, queda. Cuando la ronda termina, cajón y detalle **se cierran solos 3 segundos después**, aunque los hayas tocado. Solo esperan mientras estás en uno de los dos: el mouse moviéndose encima o el foco del teclado dentro, con la ventana de TYBA activa. Abierto a mano fuera de una ronda, el cajón queda hasta que lo cierres. **Collapse** lo cierra.
 
 ## La pestaña Agents
 
-En la raíz está el **orquestador** — la propia sesión —, con el tiempo de sesión y el uso de contexto. Debajo, los subagentes de la ronda, cada uno con:
+En la raíz está el **orquestador** — la propia sesión —, con el tiempo de sesión y el uso de contexto. Debajo, la ronda actual aparece en **cascada**: un grupo por subagente que abrió el agente, y los subagentes que ese abrió justo debajo, unidos por un hilo. Arriba, **N running** — o **Round finished** — y cuánto lleva la ronda.
 
-| Campo | Qué muestra |
+| Qué | Cómo aparece |
 | --- | --- |
-| Tipo y tarea | Qué subagente es y qué se le pidió |
-| Estado | **starting**, **running**, **done**, **stopped** o **interrupted** |
-| Tiempo | Cuánto está tardando — o tardó |
-| **NOW** | Mientras corre: la herramienta y el comando del momento |
+| Nombre | La tarea que se le pidió al subagente, o su tipo cuando no hay descripción. En el grupo con hijos, `2/3` cuenta cuántos ya terminaron |
+| Estado | El color del punto: verde **running**, ámbar **starting**, apagado **done**, rojo **interrupted**, contorno ámbar **stopped** |
+| Regla de tiempo | Todos en la misma regla: la barra muestra cuándo empezó cada uno y cuánto corrió. A la derecha, la duración |
+| Comando | Bajo el nombre de quien corre: la herramienta y el comando del momento |
+| Terminados | Dos o más hijos terminados se pliegan en una línea (**2 done**), que se abre con un clic. Un grupo entero terminado queda en una sola línea |
 
-Las rondas anteriores quedan agrupadas abajo (*Round N*).
+La lista se desplaza cuando la ronda no cabe. Las rondas antiguas se pliegan en **Earlier rounds**; abierta, cada *Round N* se abre aparte, en líneas simples, con la caja **NOW** mostrando la herramienta y el comando de quien todavía corre. Quien todavía corre en una ronda antigua sigue a la vista, fuera del pliegue.
+
+Los subagentes en curso también aparecen en la tarjeta del agente, en la sidebar: hasta cuatro líneas, el resto en **+N subagents**, y **stopped** en ámbar para el que se detuvo. Un clic en una línea lleva a la sesión y abre el detalle de ese subagente.
 
 ## El detalle del subagente
 
-El detalle **sigue la ronda**: se abre solo en el subagente que empezó último y, cuando empieza otro o el que sigue termina, pasa al más nuevo que todavía corre. Solo se abre solo con el panel lateral libre — nunca saca un diff o Files del frente. **Un clic en un subagente fija el detalle en él** hasta que termina la ronda; fuera de una ronda, el clic abre el detalle de ese subagente y queda.
+El detalle **sigue la ronda**: se abre solo en el subagente que empezó último y, cuando empieza otro o el que sigue termina, pasa al más nuevo que todavía corre. Solo se abre solo con el panel lateral libre — nunca saca un diff o Files del frente. **Un clic en un subagente fija el detalle en él** hasta que termina la ronda; fuera de una ronda, el clic abre el detalle de ese subagente y queda. En el encabezado, las flechas **Previous subagent** y **Next subagent** recorren los subagentes de la ronda, en el orden de la cascada.
+
+En la pestaña sin división, el detalle es el panel lateral, a la derecha; arrastra su borde izquierdo para cambiar el ancho. Con la pestaña dividida, baja debajo de los paneles, a todo el ancho, y el borde de arriba cambia la altura. Las dos medidas quedan guardadas.
+
+Debajo de los paneles, el detalle gana una columna a la izquierda con la cascada de la ronda, la misma del cajón, y los pasos quedan a la derecha. Un clic en una línea de la columna cambia de subagente. La columna desaparece cuando el panel mide menos de 720 px de ancho o la ronda tiene un solo subagente.
 
 {/* PRINT: subagente-detalhe — detalle de un subagente ficticio en ~/tyba-service: línea de contexto (model, worktree, branch tyba/fix-retry, "3 files changed so far"), filtro All · Commands only · Edits only, un ⏺ Bash(bun test) con la lista de tests (✗ 1 arriba, "+ 4 green files") y un ⏺ Update con diff numerado
 <Frame>![El detalle del subagente](/images/v2/subagente-detalhe.png)</Frame> */}
@@ -51,6 +58,8 @@ Se lee como la terminal del propio Claude:
 | **Salida** | Las últimas 6 líneas a la vista; el resto en **+ N lines**, que se abre en el lugar. Read muestra **Read N lines**; sin salida, **(no output)**. |
 | **Edición** | Aparece como `Update`, con el diff del fragmento: número de línea, `+` en verde, `−` en rojo, la cuenta `+a −r` y hasta 6 líneas antes de **+ N lines**. |
 | **Lo que dice el subagente** | El texto entero, con el mismo `⏺`. |
+| **Informe de un hijo** | Cuando el subagente abre otros subagentes: una tarjeta **report from *nombre*** por hijo. A la derecha del título, el sello de cómo terminó y cuánto tardó: `✓ done · 48s`. |
+| **Hijo sin informe** | Una línea, sin tarjeta: `✓ code-review finished · 31s`. El ícono cambia con el final: una `✗` roja en **failed**, un cuadrado ámbar en **was stopped** e **is blocked**. |
 
 Arriba, **All · Commands only · Edits only** filtra los pasos, al lado de la cuenta de herramientas. Justo debajo del título, la línea de contexto dice dónde y con qué trabaja: el **model**, el **worktree** o la **folder**, la **branch** (leída por git en la carpeta del subagente, no la de la sesión) y **N files changed** — *so far*, mientras corre.
 
@@ -58,7 +67,7 @@ La carpeta y la branch siguen **donde trabaja el subagente**, no donde empezó: 
 
 El scroll sigue el final como un `tail -f`: sube para leer algo que pasó, y deja de seguir hasta que vuelvas al final. El pie dice **Follows the end on its own** mientras el subagente corre; al terminar, **Result delivered to the main claude** y **Copy result**, que copia su último mensaje (o el informe que entregó). El **Summary** de lo que hizo queda destacado.
 
-**Expand** (`⤢`) lleva el detalle al área entera del panel, con el rastro `claude › Agents › tarea`. **Back to terminal** (`←`) o `Esc` vuelven a la terminal; **Reduce** (`⤡`) devuelve el detalle al lateral.
+**Expand** (`⤢`) lleva el detalle al área entera del panel, con el rastro `claude › Agents › tarea`. **Back to terminal** (`←`) o `Esc` vuelven a la terminal; **Reduce** (`⤡`) devuelve el detalle a su lugar: el lateral o, en la pestaña dividida, debajo de los paneles.
 
 ### Tests en ✓ y ✗
 

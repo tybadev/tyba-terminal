@@ -233,6 +233,24 @@ The CLI goes through the same guard rail as agents:
 Any program running as your user can call the CLI, including an agent in another pane. It can read the panes, already redacted, and open tabs. The guard rail above is what keeps those calls from turning into a merge or a push to main.
 </Warning>
 
+## Installing the command on the system
+
+Outside the panes, `tyba` only exists once you install it. In **Settings → CLI**, the *tyba command on the system* row takes care of that, on macOS and Linux:
+
+- **Install in PATH** writes the command to `~/.local/bin/tyba`, with no administrator password, and the state becomes *Installed in ~/.local/bin*. From then on it works in any terminal, always talking to the running TYBA.
+- **Not in PATH** shows when your shell doesn't look for commands in `~/.local/bin`. The screen shows the line to add and which file it goes in, with **Copy**; TYBA doesn't edit your shell's configuration. Add the line and open a new terminal:
+
+  ```bash
+  export PATH="$HOME/.local/bin:$PATH"   # zsh (~/.zshrc), bash (~/.bashrc; ~/.bash_profile on macOS)
+  fish_add_path ~/.local/bin             # fish (~/.config/fish/config.fish)
+  ```
+
+- **Remove** deletes the command. **Reinstall** shows when it runs another TYBA (*Runs another TYBA*) or one that no longer exists (*Broken*), and makes the command run this app.
+- A `tyba` in `~/.local/bin` that TYBA didn't put there is never replaced or deleted: the screen says *Another tyba is already in ~/.local/bin*, and to install you delete or rename that file.
+- On macOS, with the app opened straight from the DMG, the screen says *Outside Applications*: move TYBA to Applications before installing.
+
+On Windows, installing on the system isn't available yet (*Not on Windows yet*): `tyba` still exists only inside the panes.
+
 ## Teaching the agent to use it
 
 ```bash
@@ -242,6 +260,8 @@ tyba skill install
 Claude Code and Codex running in a TYBA pane already start the session knowing this: TYBA tells them which pane they are in and that `tyba whoami` and the skill exist.
 
 `tyba skill install` installs the skill into whichever of Claude Code and Codex are on the machine (`~/.claude/skills/tyba` and `~/.codex/skills/tyba`, or `CLAUDE_CONFIG_DIR` and `CODEX_HOME`). Run it again after updating TYBA, so the skill matches the version. A `SKILL.md` you wrote yourself there is never overwritten. `tyba skill` only prints the skill.
+
+The button does the same: in **Settings → CLI**, the *Skill for Claude Code and Codex* row shows *Installed* or *Not installed* and has **Install** (**Reinstall**, once it is installed).
 
 ## Exit codes
 

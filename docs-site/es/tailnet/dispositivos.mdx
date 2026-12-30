@@ -7,17 +7,18 @@ description: "Experimental: empareja las computadoras de tu cuenta de Tailscale 
 Con el tailnet, TYBA en una de tus computadoras abre sesiones en TYBA de otra computadora tuya, por [Tailscale](https://tailscale.com), sin SSH y sin abrir un puerto a internet. Sigues el trabajo del escritorio en la laptop, en la misma pestaña, con el agente que ya estaba corriendo ahí.
 
 <Warning>
-**Experimental y apagado por defecto.** Puede cambiar entre versiones. **Solo macOS y Linux**; en Windows la sección ni aparece. Las dos computadoras necesitan TYBA 2.1 abierto y en el tailnet.
+**Experimental y apagado por defecto.** Puede cambiar entre versiones. **Solo macOS y Linux**; en Windows la sección ni aparece. TYBA tiene que estar abierto y en el tailnet en las dos computadoras. Esta página describe TYBA 2.2 en las dos: la dirección del emparejamiento y la [CLI desde dentro de la sesión remota](/es/agente/cli#desde-dentro-de-una-sesion-remota) no existen en la 2.1.
 </Warning>
 
 ## Lo que esto le da a un dispositivo
 
-Un dispositivo emparejado **ve la pantalla y escribe** en las sesiones de esta computadora, como una clave SSH sin contraseña. Escribir en un pane es ejecutar; escribir en el prompt de un agente vivo hace que el agente actúe con los permisos que ya le diste. Empareja solo computadoras tuyas, y trata un dispositivo perdido o robado como una clave filtrada: [revócalo](#revocar) enseguida.
+Un dispositivo al que dejaste acceder a esta computadora **ve la pantalla y escribe** en las sesiones de aquí, como una clave SSH sin contraseña. Escribir en un pane es ejecutar; escribir en el prompt de un agente vivo hace que el agente actúe con los permisos que ya le diste. Empareja solo computadoras tuyas, y trata un dispositivo perdido o robado como una clave filtrada: [revócalo](#revocar) enseguida.
 
 Por eso TYBA pone capas además de Tailscale:
 
 - **Estar en el tailnet no da acceso a nada.** Solo entran dispositivos de **tu** cuenta de Tailscale. Los nodos con tag (un runner de CI, un servidor), los nodos compartidos desde otro tailnet y los dispositivos de otra persona se rechazan antes que nada.
 - **Cada dispositivo se empareja a mano**, con un código de 6 dígitos que verificas en las dos pantallas.
+- **El emparejamiento tiene dirección.** Solo la computadora que pidió abre sesiones en la que dejó. El sentido contrario pide otro emparejamiento.
 - **Encima del WireGuard de Tailscale**, cada conexión usa una segunda capa de cifrado con las claves fijadas al emparejar. Quien controla el coordinador de Tailscale puede tumbar el servicio, pero no abrir una sesión ni leer la pantalla.
 - **El dispositivo no ejecuta comandos tuyos.** Una sesión nueva pedida desde allá abre aquí tu shell de login, en tu carpeta personal, con la [baranda](/es/seguridad/clasificacion-de-riesgo) de TYBA: un `claude` o `codex` escrito ahí tiene rechazados el push a `main`/`master`, el merge y la aprobación de PR, igual que aquí. No ve las sesiones de Orbit ni el env de la app.
 
@@ -52,24 +53,40 @@ Cuando el login expira, ningún dispositivo conecta hasta que hagas clic en **Si
 Llama **A** a la computadora cuyas sesiones quieres abrir y **B** a la computadora desde donde las vas a abrir. Las dos ya están en el tailnet.
 
 <Steps>
-  <Step title="En A, abre la ventana de emparejamiento">
-    En **Settings → Integrations → Tailscale**, haz clic en **Pair a device** y en **Open 2-min window**. La pantalla muestra el nombre del nodo de A. La ventana queda abierta 2 minutos y acepta **un solo intento**: fuera de ella, A ni responde a pedidos de emparejamiento.
+  <Step title="En A, deja que B acceda">
+    Haz clic en **Pair device**, en **Settings → Integrations → Tailscale → Paired devices** o en la pantalla **Connections**. En la pregunta **Who will open sessions on whom?**, elige **Let another computer access this one** y haz clic en **Continue**. La pantalla muestra el nombre del nodo de A, con **Copy**. La ventana queda abierta 2 minutos y acepta **un solo intento**: fuera de ella, A ni responde a pedidos de emparejamiento.
   </Step>
-  <Step title="En B, pide el emparejamiento">
-    En la pantalla **Connections**, haz clic en **Pair device**, escribe el **Node name** de A y haz clic en **Pair with …**.
+  <Step title="En B, pide el acceso">
+    Haz clic en **Pair device**, elige **Access another computer** y haz clic en **Continue**. En **Node name of the other computer**, escribe el nombre que A muestra y haz clic en **Pair with …**.
   </Step>
   <Step title="Verifica el código en las dos pantallas">
     Las dos pantallas muestran **Check the code** con 6 dígitos. Si son **iguales**, haz clic en **Confirm** en las dos. Si son distintos, cancela: alguien puede estar intentando hacerse pasar por uno de los dispositivos.
   </Step>
 </Steps>
 
-Cada lado guarda al otro: una vez emparejados, cualquiera de los dos abre sesiones en el otro. La ventana solo decide quién atiende el pedido esa vez.
+El emparejamiento vale **en un solo sentido**: B abre sesiones en A, y A no abre sesiones en B. La computadora que elige **Let another computer access this one** es la accedida. Hecho desde la pantalla **Connections**, B ofrece **Open session** al final.
+
+Para que valga en los dos sentidos, empareja de nuevo con los papeles cambiados: los dos emparejamientos se suman. Un dispositivo que figura como *needs pairing again* no suma: vale solo el sentido del emparejamiento nuevo.
+
+<Note>
+Los emparejamientos hechos en la 2.1 siguen valiendo **en los dos sentidos** después de actualizar, y aparecen en la lista como *both*.
+</Note>
 
 Si algo falla, la pantalla dice por qué: la ventana se cerró, ya se usó, el dispositivo es de otra cuenta, es un nodo con tag o compartido. No se guarda nada hasta que los dos confirman.
 
+## Quién accede a quién
+
+En **Settings → Integrations → Tailscale → Paired devices**, cada dispositivo lleva una etiqueta con la dirección, siempre desde el punto de vista de esta computadora:
+
+| Etiqueta | Qué quiere decir | Para quitarlo |
+| --- | --- | --- |
+| *accesses this one* | Él abre sesiones en esta computadora; esta no abre sesiones en él | **Revoke** |
+| *this one accesses* | Esta computadora abre sesiones en él; él no abre sesiones aquí | **Remove**, en el menú **…** de la fila |
+| *both* | Vale en los dos sentidos | **Revoke**, que quita los dos sentidos |
+
 ## Abrir una sesión en el otro dispositivo
 
-En B, la pantalla **Connections** gana el grupo **Tailscale · your devices**, con una tarjeta por dispositivo emparejado. **Connect** (u **Open**, cuando ya hay una pestaña ligada a él) muestra **Sessions on …**:
+En B, la pantalla **Connections** gana el grupo **Tailscale · your devices**, con una tarjeta por dispositivo al que esta computadora accede (*this one accesses* o *both*). El que solo accede a esta computadora no tiene tarjeta ahí: aparece solo en **Settings**. **Connect** (u **Open**, cuando ya hay una pestaña ligada a él) muestra **Sessions on …**:
 
 - **Open there**: las sesiones vivas de A, con nombre y tamaño. Abrir una trae la misma pantalla y el mismo proceso, incluido el agente que corre en ella;
 - **New**: una shell nueva en la carpeta personal de A.
@@ -79,7 +96,7 @@ La sesión abre como una pestaña de acá. Las sesiones de Orbit de A no aparece
 {/* PRINT: tailnet-abrir — diálogo "Sessions on studio" en la pantalla Connections: "Open there" con dos sesiones (claude en ~/tyba-service, zsh) y la línea "New · shell in the home folder there". Datos ficticios.
 <Frame>![El diálogo con las sesiones del otro dispositivo](/images/v2/tailnet-abrir.png)</Frame> */}
 
-Para listar y leer las sesiones del otro dispositivo desde la terminal, la [CLI de TYBA](/es/agente/cli) tiene `tyba hosts` y `-S` en `ls`, `capture`, `wait` y `events`, solo lectura. `-S` solo lee un dispositivo que también tenga `sessions_in_daemon = true` en la sección `[experimental]` (ver [Sesiones que siguen](/es/terminal/sesiones-que-siguen)); las pestañas de la pantalla **Connections** no dependen de eso.
+Para listar y leer las sesiones del otro dispositivo desde la terminal, la [CLI de TYBA](/es/agente/cli) tiene `tyba hosts` y `-S` en `ls`, `capture`, `wait` y `events`, solo lectura. `-S` solo lee un dispositivo que también tenga `sessions_in_daemon = true` en la sección `[experimental]` (ver [Sesiones que siguen](/es/terminal/sesiones-que-siguen)); las pestañas de la pantalla **Connections** no dependen de eso. Como **Connect**, `-S` solo alcanza un dispositivo al que esta computadora accede. Para usar `tyba` desde dentro de una sesión abierta en el otro dispositivo, mira [Desde dentro de una sesión remota](/es/agente/cli#desde-dentro-de-una-sesion-remota).
 
 ## Quién está aquí
 
@@ -94,7 +111,7 @@ Son cosas distintas, y la diferencia importa:
 
 | | **Drop** (desconectar) | **Revoke** (revocar) |
 | --- | --- | --- |
-| Dónde | La barra del pane y **Who's here** | **Settings → Integrations → Tailscale → Paired devices**, o el menú de la tarjeta en **Connections** |
+| Dónde | La barra del pane y **Who's here** | **Settings → Integrations → Tailscale → Paired devices**. Para un dispositivo *both*, también el menú de la tarjeta en **Connections** |
 | Su conexión | Cae ahora | Cae ahora |
 | Las sesiones que abrió aquí | **Siguen abiertas** | Se **cierran** |
 | El emparejamiento | **Sigue**: puede volver con **Reconnect** | Se va: para volver, solo emparejando de nuevo |
@@ -107,7 +124,13 @@ Son cosas distintas, y la diferencia importa:
 
 **Revoke** borra la clave del dispositivo y corta su conexión en el acto. La confirmación dice cuántas sesiones abiertas por él se cierran, y cuáles. Tus sesiones que él solo estaba viendo siguen abiertas.
 
+En un dispositivo *both*, revocar quita el emparejamiento entero: esta computadora también deja de abrir sesiones en él.
+
 TYBA no toca tu cuenta de Tailscale: revocar aquí no saca el nodo del tailnet. Quita el nodo en la consola de Tailscale para que deje de hablar con cualquier dispositivo tuyo.
+
+### Quitar (Remove)
+
+**Remove** es para el dispositivo al que solo esta computadora accede (*this one accesses*): él no abre sesiones aquí, así que no hay acceso suyo que revocar. Está en el menú **…** de la fila, en **Paired devices**, y en el menú de la tarjeta en **Connections**. El dispositivo sale de la lista y esta computadora deja de abrir sesiones en él. Para volver, empareja de nuevo.
 
 ### Salir del tailnet
 
