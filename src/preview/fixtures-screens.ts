@@ -23,6 +23,7 @@ import type {
 } from "../lib/ipc";
 import type { Graph, NodeRun, Run } from "../lib/orbit";
 import type { Template } from "../lib/orbitTemplate";
+import type { TailnetDevice, TailnetHere, TailnetStatus } from "../lib/ipc";
 import { ID, REPO } from "./fixtures";
 
 const NOW = Date.now();
@@ -667,6 +668,19 @@ export const SUBAGENT_TRANSCRIPTS: Record<string, unknown[]> = {
     { seq: 1, kind: "user_text", text: "Read the seed files and list the tables each one fills." },
     { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "e1", text: "db/seeds/users.sql", detail: "db/seeds/users.sql" },
   ],
+  // O filho em foco no painel embaixo (quadro DetalheHorizontal22).
+  "g-bill-4": [
+    { seq: 1, kind: "user_text", text: "Run the migration tests for 0043 against a fresh database and report what fails." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "b1", text: "db/migrations/0043_up.sql", detail: "db/migrations/0043_up.sql" },
+    { seq: 3, kind: "tool_result", tool_use_id: "b1", text: "48 lines", output_total: 48 },
+    { seq: 4, kind: "tool_use", tool_name: "Bash", tool_use_id: "b2", text: "bun run db:reset --env test", detail: "bun run db:reset --env test" },
+    { seq: 5, kind: "tool_result", tool_use_id: "b2", text: "ok", output_lines: ["dropped 12 tables", "applied 42 migrations in 1.8s"], output_total: 2 },
+    { seq: 6, kind: "assistant_text", text: "The test database is clean. The down test still expects the old column name, so I fix it before running the suite." },
+    { seq: 7, kind: "tool_use", tool_name: "Edit", tool_use_id: "b3", text: "tests/migrations/0043.test.ts", detail: "tests/migrations/0043.test.ts",
+      diff: diff(2, 1, ["-  expect(cols).toContain(\"total\");", "+  expect(cols).toContain(\"total_cents\");", "+  expect(cols).not.toContain(\"total\");"]) },
+    { seq: 8, kind: "tool_result", tool_use_id: "b3", text: "ok" },
+    { seq: 9, kind: "tool_use", tool_name: "Bash", tool_use_id: "b4", text: "bun test migrations --bail --timeout 20000", detail: "bun test migrations --bail --timeout 20000" },
+  ],
 };
 
 // --- Sub do sub ---------------------------------------------------------------
@@ -1215,3 +1229,78 @@ export const ORBIT_GROUP_RUN_G5: Run = {
     Object.entries(ORBIT_GROUP_RUN.nodes).filter(([id]) => id !== "g-d"),
   ),
 };
+
+// Quadro ParearAparelho22 (Q4), em studio-mac: work-laptop acessa este, com
+// duas sessões abertas aqui; home-linux, os dois; old-macbook é acessado por
+// este e precisa parear de novo. Tudo fictício, do próprio quadro.
+const TAILNET_KEY = (c: string) => `tailnet:${c.repeat(64)}`;
+const TAILNET_NOW = Math.floor(Date.now() / 1000);
+
+export const TAILNET_STATUS: TailnetStatus = {
+  enabled: true,
+  serving: "listening",
+  node: {
+    state: "running",
+    me: {
+      login: "alex@example.com",
+      userId: 1,
+      stableNodeId: "nStudio1",
+      dnsName: "tyba-k3x9.example.ts.net.",
+      ips: ["100.64.0.1"],
+      keyExpiry: null,
+    },
+  },
+  hostname: "tyba-k3x9",
+  relogin: false,
+  pairingsError: null,
+};
+
+export const TAILNET_DEVICES: TailnetDevice[] = [
+  {
+    id: TAILNET_KEY("a"),
+    name: "tyba-p2w7",
+    label: "work-laptop",
+    stableNodeId: "nWork1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 30,
+    lastUsedAt: TAILNET_NOW,
+    needsRepair: false,
+    connectedHere: 1,
+    access: "incoming",
+  },
+  {
+    id: TAILNET_KEY("b"),
+    name: "tyba-m4c8",
+    label: "home-linux",
+    stableNodeId: "nHome1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 30,
+    lastUsedAt: TAILNET_NOW - 86_400,
+    needsRepair: false,
+    connectedHere: 0,
+    access: "both",
+  },
+  {
+    id: TAILNET_KEY("c"),
+    name: "tyba-r8d2",
+    label: "old-macbook",
+    stableNodeId: "nOld1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 60,
+    lastUsedAt: TAILNET_NOW - 86_400 * 44,
+    needsRepair: true,
+    connectedHere: 0,
+    access: "outgoing",
+  },
+];
+
+export const TAILNET_HERE: TailnetHere[] = ["api", "worker"].map((label, i) => ({
+  sessionId: `tailnet-here-${i}`,
+  device: TAILNET_KEY("a"),
+  name: "work-laptop",
+  login: "alex@example.com",
+  label,
+  opened: true,
+  here: i === 0,
+  since: i === 0 ? TAILNET_NOW - 600 : null,
+}));
