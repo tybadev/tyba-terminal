@@ -17,4 +17,25 @@ ignore = [
   # Remove these the moment wayland-scanner bumps. Reviewed: 2026-07-13.
   "RUSTSEC-2026-0194",
   "RUSTSEC-2026-0195",
+
+  # zbus 5.17.0: a D-Bus message with an unknown header field (or, before 6.0, an
+  # unknown flag) makes the connection stop reading. Denial of service only
+  # (CVSS 5.5, AV:L, no confidentiality or integrity impact), Linux only.
+  #
+  # Who can send it: a peer on the same bus. TYBA only talks to the SESSION bus,
+  # through `notify-rust` (desktop notifications) and `tauri-plugin-opener` (the
+  # FileManager1 call behind "reveal in file manager") — it owns no bus name and
+  # runs no service, and both open a connection per call (`Connection::session()`).
+  # A session-bus peer is a process of the same user, which can already do far
+  # worse to TYBA. Worst case: one notification or one "reveal" fails on Linux;
+  # terminals, agents and the daemon do not use D-Bus.
+  #
+  # We cannot fix it ourselves: the patch is 6.9.0 only, and both dependents
+  # still require zbus 5. A full `cargo update` (2026-12-27) keeps a 5.x copy in
+  # the tree, and bumping `tauri-plugin-opener` to its latest 2.x drags tauri
+  # 2.11 -> 2.12 and wry 0.55 -> 0.57 without removing it.
+  #
+  # Remove this the moment notify-rust and tauri-plugin-opener move to zbus >= 6.9.
+  # Reviewed: 2026-12-27.
+  "RUSTSEC-2026-0724",
 ]

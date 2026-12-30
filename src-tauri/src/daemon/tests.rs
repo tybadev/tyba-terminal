@@ -786,6 +786,24 @@ fn sh(script: &str) -> CommandBuilder {
 
 /// Lê do `Read` do master até `needle` aparecer (numa thread, com teto).
 fn read_until(reader: Box<dyn std::io::Read + Send>, needle: &'static str) -> String {
+    read_until_and(reader, needle, false)
+}
+
+/// O [`read_until`] para quem confere o código de saída depois: a thread
+/// segue lendo até o fim da saída em vez de largar o leitor. Largado, o
+/// próximo `Output` não tem a quem ir, o cliente fecha a conexão do PTY sem
+/// esperar o `Exit` e o `wait` devolve 1 no lugar do código. No Linux o
+/// master às vezes entrega a linha em duas leituras (o texto e depois o
+/// `\r\n`), e a segunda é esse `Output`.
+fn read_until_and_drain(reader: Box<dyn std::io::Read + Send>, needle: &'static str) -> String {
+    read_until_and(reader, needle, true)
+}
+
+fn read_until_and(
+    reader: Box<dyn std::io::Read + Send>,
+    needle: &'static str,
+    drain: bool,
+) -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = reader;
@@ -801,6 +819,7 @@ fn read_until(reader: Box<dyn std::io::Read + Send>, needle: &'static str) -> St
             }
         }
         let _ = tx.send(String::from_utf8_lossy(&seen).into_owned());
+        while drain && matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
     });
     rx.recv_timeout(Duration::from_secs(10))
         .unwrap_or_else(|_| panic!("sem {needle:?} a tempo"))
@@ -933,7 +952,7 @@ fn output_written_before_the_attach_comes_back_from_the_ring() {
             None,
         )
         .unwrap();
-    let seen = read_until(master.try_clone_reader().unwrap(), "cedo");
+    let seen = read_until_and_drain(master.try_clone_reader().unwrap(), "cedo");
     assert!(seen.contains("cedo"));
     assert_eq!(child.wait().unwrap().exit_code(), 0);
 }
@@ -1030,7 +1049,7 @@ fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
         .unwrap();
 
     // Ninguém lê a enchente, e a outra aba segue inteira até o `Exit`.
-    let calm_out = read_until(calm.try_clone_reader().unwrap(), "dois");
+    let calm_out = read_until_and_drain(calm.try_clone_reader().unwrap(), "dois");
     assert!(calm_out.contains("um"), "{calm_out:?}");
     assert_eq!(calm_child.wait().unwrap().exit_code(), 0);
 

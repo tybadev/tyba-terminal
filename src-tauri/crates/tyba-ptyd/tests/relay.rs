@@ -216,10 +216,10 @@ fn the_cli_inside_the_pty_asks_the_relay_subscriber_and_prints_its_answer() {
     assert_eq!(got, id);
     assert_eq!(argv, ["pane", "ls", "--json"]);
     assert_eq!(rid.len(), 32);
-    let seq = app.seq();
+    let first = app.seq();
     app.send_with(
         Request::RelayReply {
-            seq,
+            seq: first,
             rid: rid.clone(),
             code: 3,
             stderr: "aviso-sintetico\n".into(),
@@ -237,9 +237,13 @@ fn the_cli_inside_the_pty_asks_the_relay_subscriber_and_prints_its_answer() {
         code: 0,
         stderr: String::new(),
     });
+    // O `Ok` da primeira resposta não tem ordem com a saída do PTY: o daemon
+    // entrega a resposta ao `_cli` antes de pôr o `Ok` na fila, e o `rc=3`
+    // pode chegar antes dele.
     let reply = loop {
         match app.next() {
             Reply::Output { .. } => continue,
+            Reply::Ok { seq } if seq == first => continue,
             other => break other,
         }
     };
