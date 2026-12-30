@@ -8389,6 +8389,19 @@ export default function App() {
                 ? { name: s.profile.name, onBack: openProfileSettings }
                 : null
             }
+            agentAccountNotice={(() => {
+              const id = s.agent_profile_hint?.id;
+              const p = id ? (accountProfiles ?? []).find((x) => x.id === id) : null;
+              if (!p || dismissedHints.has(hintKey(s.id, `agent:${p.id}`))) return null;
+              const own = s.profile ? (accountProfiles ?? []).find((x) => x.id === s.profile?.id) : null;
+              return {
+                agent: s.kind.type === "agent" && s.kind.runner === "codex" ? "codex" : "claude",
+                runsIn: own ? { name: own.name, color: own.color } : null,
+                folderOf: { name: p.name, color: p.color },
+                onDismiss: () =>
+                  setDismissedHints((prev) => new Set(prev).add(hintKey(s.id, `agent:${p.id}`))),
+              };
+            })()}
             profileHint={(() => {
               const cwd = sessionCwds[s.id]?.cwd ?? null;
               const hint = bare ? null : profileHint(s, cwd, accountProfiles ?? [], dismissedHints);

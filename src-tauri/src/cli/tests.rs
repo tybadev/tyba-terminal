@@ -45,6 +45,8 @@ fn session(kind: SessionKind, title: &str) -> Session {
         login_for: None,
         profile_mode: Default::default(),
         profile_hint: None,
+        agent_profile_hint: None,
+        agent_cwd: None,
         follows_cd: false,
         profile_born_in: None,
         owner: Default::default(),

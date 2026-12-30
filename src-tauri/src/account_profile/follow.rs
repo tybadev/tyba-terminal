@@ -274,6 +274,20 @@ pub fn on_cwd_changed(
     }
 }
 
+/// O perfil da pasta em que o agente trabalha, quando ela é de um perfil e
+/// esse perfil não é o da conta em que o agente roda (`runs_in`; `None` é o
+/// Padrão). Pasta sem perfil não pede nada: o aviso é sobre a conta de outro
+/// perfil, não sobre sair de um.
+pub fn agent_folder_profile(
+    profiles: &[AccountProfile],
+    cwd: &Path,
+    home: &Path,
+    runs_in: Option<&str>,
+) -> Option<String> {
+    let folder = resolve_cwd(profiles, cwd, home).profile?;
+    (Some(folder.id.as_str()) != runs_in).then(|| folder.id.clone())
+}
+
 /// O estado do core para o gancho: o host e o `prepare` com TTL.
 pub struct ProfileFollow {
     host: Box<dyn FollowHost>,
@@ -447,6 +461,24 @@ mod tests {
         let outside = mkdir(&home.join("pessoal"));
         assert_eq!(resolve_cwd(&ps, &outside, &home).profile, None);
         assert_eq!(resolve_cwd(&ps, &outside, &home).scope, None);
+    }
+
+    #[test]
+    fn agent_folder_profile_is_the_folder_profile_only_when_it_differs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = mkdir(&tmp.path().join("home"));
+        let web = mkdir(&home.join("acme/web/src"));
+        let outside = mkdir(&home.join("pessoal"));
+        let ps = vec![profile("acme", &["~/acme/*"], &[])];
+        let acme = Some("acme".to_string());
+        assert_eq!(agent_folder_profile(&ps, &web, &home, None), acme);
+        assert_eq!(agent_folder_profile(&ps, &web, &home, Some("cli")), acme);
+        assert_eq!(agent_folder_profile(&ps, &web, &home, Some("acme")), None);
+        assert_eq!(agent_folder_profile(&ps, &outside, &home, None), None);
+        assert_eq!(
+            agent_folder_profile(&ps, &outside, &home, Some("acme")),
+            None
+        );
     }
 
     #[test]

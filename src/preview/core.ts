@@ -91,18 +91,18 @@ export const state = {
 export const PREVIEW_PROFILES: AccountProfileView[] = [
   {
     id: "acme",
-    name: "Acme",
+    name: "Client",
     color: "blue",
     folders: ["~/acme/*", "~/clients/acme-*"],
     git_access: "https_gh",
     git_name: "Dev",
-    git_email: "dev@acme.example",
+    git_email: "dev@client.example",
     vars: [],
     dir: "~/.tyba/profiles/acme",
   },
   {
     id: "pessoal",
-    name: "Pessoal",
+    name: "Personal",
     color: "green",
     folders: ["~/personal/*"],
     git_access: "https_gh",
@@ -114,7 +114,7 @@ export const PREVIEW_PROFILES: AccountProfileView[] = [
 ];
 const PROFILE_STATUS: Record<string, AccountStatus> = {
   acme: {
-    claude: { state: "in", who: "dev@acme.example" },
+    claude: { state: "in", who: "dev@client.example" },
     codex: { state: "out", who: null },
     gh: { state: "in", who: "acme-dev" },
     git: { state: "in", who: null },
@@ -480,7 +480,7 @@ const handlers: Record<string, Handler> = {
   account_profile_public_key: () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE Acme (TYBA)",
   // ⌘T: a pasta padrão do preview pega o Acme; a pessoal, nenhum.
   resolve_account_profiles: ({ paths }) =>
-    (paths as string[]).map((p) => (p === "~" ? null : { id: "acme", name: "Acme", color: "blue" })),
+    (paths as string[]).map((p) => (p === "~" ? null : { id: "acme", name: "Client", color: "blue" })),
   // O ⌘T (NewSessionPrompt) só mostra os shells com mais de um.
   list_shells: () => [],
   // Listas que o Inbox e o boot leem: vazias no preview (null derrubava o Inbox).

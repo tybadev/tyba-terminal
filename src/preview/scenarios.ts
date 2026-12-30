@@ -254,8 +254,22 @@ async function remoteDetail() {
   byText("h2", /^Hosts SSH$/)?.scrollIntoView({ block: "start" });
 }
 
-const ACME = { id: "acme", name: "Acme", color: "blue" as const };
-const PESSOAL = { id: "pessoal", name: "Pessoal", color: "green" as const };
+const ACME = { id: "acme", name: "Client", color: "blue" as const };
+const PESSOAL = { id: "pessoal", name: "Personal", color: "green" as const };
+
+/** Saída longa, de ponta a ponta, por baixo do cartão do aviso de conta. */
+function longOutput() {
+  const files = ["orders/order", "orders/refund", "billing/invoice", "billing/discount", "billing/tax", "users/session", "users/profile", "catalog/product", "catalog/price", "shipping/rate", "shipping/label", "webhooks/payment"];
+  const lines = ["\u001b[2J\u001b[H\u276f bun test --coverage"];
+  files.forEach((f, i) => {
+    lines.push(`\u001b[32m\u2713\u001b[0m src/${f}.test.ts > keeps the total stable when the discount is applied after tax and the currency is rounded half up  \u001b[90m[${(i * 7 + 3) % 40}.${i}0ms]\u001b[0m`);
+    lines.push(`\u001b[32m\u2713\u001b[0m src/${f}.test.ts > rejects a payload without an idempotency key and answers 422 with the field list in the body  \u001b[90m[${(i * 5 + 1) % 30}.${i}0ms]\u001b[0m`);
+  });
+  lines.push("", " 24 pass", " 0 fail", " 61 expect() calls", "Ran 24 tests across 12 files. [1.42s]");
+  const text = lines.join("\r\n");
+  const data = btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+  setTimeout(() => void emit(`pty://output/${ID.claudeApi}`, { data }), 600);
+}
 
 /** Estado inicial do core falso por cenário (antes do app montar). */
 export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
@@ -409,6 +423,51 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
       [ID.claudeSplit]: { profile: ACME, profile_mode: { mode: "manual", id: "acme" } },
       [ID.dev]: { profile: PESSOAL, profile_mode: { mode: "manual", id: "pessoal" } },
     },
+  },
+  // O aviso de conta diferente da pasta (quadro AvisoContaPerfil22).
+  "agent-account-before": { profiles: true, branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
+  "agent-account-default": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme" } } },
+  },
+  "agent-account-profile": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: { [ID.claudeApi]: { profile: PESSOAL, agent_profile_hint: { id: "acme" } } },
+  },
+  "agent-account-split": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    sessions: { [ID.claudeSplit]: { agent_profile_hint: { id: "acme" } } },
+  },
+  "agent-account-how": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme" } } },
+  },
+  "agent-account-long": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme" } } },
+  },
+  "notice-red": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    // Parado: a faixa de login some sozinha quando a sessão volta a rodar.
+    sessions: { [ID.claudeApi]: { status: { state: "idle", summary: null } } },
   },
   "profile-hint": { profiles: true, branch: "main", sessions: { [ID.dev]: { profile_hint: { id: "acme" } } } },
   "profile-hint-pinned": {
@@ -621,6 +680,17 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   "focus-hud": () => focusTurn(false),
   "focus-hud-paused": () => focusTurn(true),
   main: () => {},
+  "agent-account-long": longOutput,
+  "agent-account-how": async () => {
+    // Há dois gatilhos (o do pane estreito fica escondido): o visível.
+    const visible = () =>
+      [...document.querySelectorAll<HTMLElement>("button")].find(
+        (b) => /^Como trocar$/.test(b.textContent ?? "") && b.offsetParent !== null,
+      ) ?? null;
+    (await waitFor(visible)).click();
+  },
+  "notice-red": () =>
+    emit("agent://auth-alert", { session_id: ID.claudeApi, phase: "runtime", kind: "TokenExpiredOrRevoked" }),
   sidebar: () => {},
   header: () => {},
   "shell-split": () => {},

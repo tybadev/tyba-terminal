@@ -44,11 +44,11 @@ export const ID = {
 } as const;
 
 export const REPO = {
-  api: `${HOME}/projetos/api`,
-  core: `${HOME}/projetos/core`,
-  site: `${HOME}/projetos/site`,
-  notas: `${HOME}/projetos/notas`,
-  tyba: `${HOME}/projetos/tyba-terminal`,
+  api: `${HOME}/tyba-service/api`,
+  core: `${HOME}/tyba-service/core`,
+  site: `${HOME}/tyba-service/site`,
+  notas: `${HOME}/tyba-service/notas`,
+  tyba: `${HOME}/tyba-service/tyba-terminal`,
 };
 
 function session(over: Partial<Session> & Pick<Session, "id" | "kind" | "title">): Session {

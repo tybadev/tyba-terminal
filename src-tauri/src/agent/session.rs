@@ -995,6 +995,25 @@ fn capture_conversation_id(ctx: &HandlerCtx, event: &HookEvent) {
     }
 }
 
+/// A pasta em que o fio principal trabalha (`cwd` do payload), para o aviso de
+/// conta diferente da pasta. Evento com `agent_id` é de subagente, que pode
+/// estar em outra pasta sem o dono ter saído do lugar. Dado do payload: só
+/// entra na comparação com as pastas dos perfis, nunca vira `cd`.
+fn capture_agent_cwd(ctx: &HandlerCtx, event: &HookEvent) {
+    if event.agent_id.is_some() || event.hook_event_name == "SessionEnd" {
+        return;
+    }
+    let cwd = event
+        .cwd
+        .as_deref()
+        .filter(|c| c.len() <= MAX_CONVERSATION_CWD)
+        .map(Path::new)
+        .filter(|c| c.is_absolute());
+    if let Some(cwd) = cwd {
+        ctx.sessions.set_agent_cwd(&ctx.app, ctx.session_id, cwd);
+    }
+}
+
 /// O modelo que o agente declara no payload (`model`, extensão do Codex
 /// presente em todo evento menos `SessionEnd`; vale para qualquer runner que o
 /// mande). Só do fio principal: evento com `agent_id` é de subagente, que pode
@@ -1499,6 +1518,7 @@ fn handle_event(ctx: &HandlerCtx, event: HookEvent) -> HookAction {
     });
     let signal = signal_for(&event.hook_event_name, event.notification_type.as_deref());
     capture_model(ctx, &event);
+    capture_agent_cwd(ctx, &event);
     if event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none() {
         begin_turn(ctx, &event);
     }
@@ -1594,6 +1614,7 @@ fn handle_event(ctx: &HandlerCtx, event: HookEvent) -> HookAction {
             if session_end_ends_subagents(&event.raw) {
                 ctx.subagents.on_session_ended(&ctx.app, ctx.session_id);
             }
+            ctx.sessions.clear_agent_cwd(&ctx.app, ctx.session_id);
             // Claude hospedado num shell: o pane continua depois que ele sai,
             // e o painel não pode seguir mostrando o custo de uma conversa
             // que acabou. O `/clear` também zera — o próximo `statusLine`
