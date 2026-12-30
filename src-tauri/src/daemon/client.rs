@@ -683,7 +683,7 @@ fn listen(
     std::thread::Builder::new()
         .name("tyba-daemon-client".into())
         .spawn(move || {
-            while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+            while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                 if let Some(id) = dispatch(&state, frame) {
                     // Fora desta thread: ela nunca espera o socket de
                     // escrita. A resposta (seq 0) não tem quem espere.
@@ -755,6 +755,49 @@ pub(crate) enum Seen<'a> {
     Exit(Option<i32>),
     /// Nada chegou em [`OBSERVE_TICK`]: quem olha confere os prazos dele.
     Tick,
+}
+
+/// Leitura que espera no `poll` antes de cada `recv`.
+///
+/// No macOS, o `shutdown` do outro lado de um socket Unix que chega bem
+/// quando esta thread está ENTRANDO no `recv` bloqueante perde o aviso: o
+/// fim do fluxo fica marcado no socket, mas o `recv` não acorda nunca
+/// (medido no 27.3: 60 em 20 mil; com `poll` antes, 0 em 40 mil). É o caso
+/// da ponte do tailnet, que avisa a queda por `shutdown` na ponta dela
+/// (`tailnet/connect.rs`): a leitura do `observe` dormia para sempre e o
+/// laço dele ficava só nos `Tick`. O `poll` confere o estado ao entrar, então
+/// vê o fim já marcado.
+///
+/// Vale para toda thread de leitura deste arquivo (controle, saída do pane,
+/// `observe`, avisos do registro). O `poll` espera sem prazo: só serve a
+/// leitura que já tirou o `set_read_timeout` do socket, como todas essas
+/// fazem antes de abrir a thread.
+struct WokenRead<'a>(&'a mut BufReader<UnixStream>);
+
+impl Read for WokenRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::io::AsRawFd;
+        if self.0.buffer().is_empty() {
+            let mut fd = libc::pollfd {
+                fd: self.0.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Um sinal no meio (EINTR) repete: seguir dali para o `read`
+            // reabriria a janela. Qualquer outro erro, o `read` decide.
+            loop {
+                // SAFETY: um `pollfd` válido, do socket vivo durante a
+                // chamada.
+                let ready = unsafe { libc::poll(&mut fd, 1, -1) };
+                if ready >= 0
+                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    break;
+                }
+            }
+        }
+        self.0.read(buf)
+    }
 }
 
 /// De quanto em quanto tempo o [`DaemonClient::observe`] parado avisa.
@@ -849,7 +892,7 @@ fn attach(
             let data_out = Arc::downgrade(&out);
             let _out = out;
             let _keep = keep;
-            while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+            while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                 // Só o daemon remoto (o portão do tailnet) derruba assim.
                 if remote && dropped_by_owner(&frame.header) {
                     held.store(true, Ordering::SeqCst);
@@ -1565,6 +1608,7 @@ impl DaemonClient {
             writer_taken: AtomicBool::new(false),
             data: a.data,
             start: a.start,
+            lost: a.lost,
             cut: a.cut,
             dropped: a.dropped,
             held: a.held,
@@ -1678,7 +1722,7 @@ impl DaemonClient {
             .name(format!("tyba-daemon-observe-{id}"))
             .spawn(move || {
                 let _keep = keep;
-                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                     if tx.send(frame).is_err() {
                         return;
                     }
@@ -1949,7 +1993,7 @@ impl DaemonClient {
         std::thread::Builder::new()
             .name("tyba-registry-watch".into())
             .spawn(move || {
-                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                     if let Reply::RegistryUpdated { version } = frame.header {
                         if tx.send(version).is_err() {
                             break;
@@ -1999,6 +2043,8 @@ pub struct DaemonMaster {
     /// A conexão de dados, para o `Detach`.
     data: Arc<Mutex<UnixStream>>,
     start: Option<u64>,
+    /// O `lost` do `Attached` desta ligação.
+    lost: bool,
     cut: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
@@ -2025,6 +2071,13 @@ impl DaemonMaster {
     /// conferirem que é o mesmo).
     pub fn daemon_id(&self) -> DaemonId {
         self.client.daemon_id()
+    }
+
+    /// Antes do que esta ligação recebeu houve saída que nenhum app viu. No
+    /// PTY recém-nascido: o `attach` do spawn chegou depois do prazo em que
+    /// o daemon segura a leitura, e o começo da saída caiu do anel.
+    pub(crate) fn lost_before_attach(&self) -> bool {
+        self.lost
     }
 
     /// O mesmo, para quem fica com a saída depois que o master vai embora
@@ -2380,6 +2433,33 @@ mod tests {
         assert!(!dropped_by_owner(&notice(3, DROPPED_BY_OWNER)));
         assert!(!dropped_by_owner(&notice(0, "outro erro")));
         assert!(!dropped_by_owner(&Reply::Ok { seq: 0 }));
+    }
+
+    /// O par faz `shutdown` bem quando a leitura começa — a corrida em que o
+    /// `recv` puro do macOS perde o fim do fluxo (ver [`WokenRead`]). Cada
+    /// volta tem de ver o fim; sem o `poll`, alguma das 2000 fica presa.
+    #[test]
+    fn woken_read_sees_a_shutdown_that_races_with_the_start_of_the_read() {
+        for round in 0..2000 {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut input = BufReader::new(theirs);
+                let mut byte = [0u8; 1];
+                let _ = tx.send(WokenRead(&mut input).read(&mut byte).ok());
+            });
+            // Atraso variado, para o `shutdown` cair antes, durante e
+            // depois da entrada da outra thread na leitura.
+            for _ in 0..(round % 50) * 20 {
+                std::hint::spin_loop();
+            }
+            ours.shutdown(std::net::Shutdown::Both).unwrap();
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Some(0)),
+                "volta {round}: a leitura não viu o fim do fluxo"
+            );
+        }
     }
 
     fn reader(output: Receiver<Vec<u8>>) -> DaemonReader {
@@ -2815,7 +2895,7 @@ mod tests {
                     id,
                     exited: None,
                     seen: 0,
-                    lost: 0,
+                    lost: if id == LATE_ATTACH_ID { 4096 } else { 0 },
                     start: Some(0),
                 },
                 Request::Query { seq, .. } => Reply::State {
@@ -2853,6 +2933,33 @@ mod tests {
     }
 
     const SYNTHETIC_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+    /// O PTY cujo `attach` do spawn o [`PairDial`] responde com `lost`.
+    const LATE_ATTACH_ID: Uuid = Uuid::from_u128(0x1a7e);
+
+    /// O `attach` do spawn que chega com `lost` (o prazo da espera do daemon
+    /// venceu, o começo da saída caiu do anel): o master diz, para o pool
+    /// marcar a perda em vez de mostrar a saída sem o começo e sem aviso.
+    #[test]
+    fn a_spawn_whose_attach_lost_output_says_so() {
+        let lost = |id: Uuid| {
+            let (dial, _spawns, _dropped) = pair_dial(true);
+            let client = DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT).unwrap();
+            let remote = RemoteSpawn {
+                argv: vec!["/bin/sh".into()],
+                ..Default::default()
+            };
+            let (master, _child) = client
+                .spawn_remote(id, remote, PtySize::default(), Sweep::Never)
+                .unwrap();
+            let master: &dyn MasterPty = &*master;
+            master
+                .downcast_ref::<DaemonMaster>()
+                .unwrap()
+                .lost_before_attach()
+        };
+        assert!(lost(LATE_ATTACH_ID));
+        assert!(!lost(Uuid::new_v4()));
+    }
 
     fn pair_dial_with(
         answers: bool,

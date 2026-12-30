@@ -832,6 +832,14 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     release_docker_screen_sessions(state, &snapshot);
     // O `tyba events` fica sabendo junto com a tela.
     cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
+    // O detalhe de subagente desceu para baixo dos panes: a gaveta do rodapé
+    // recolhe, senão a cascata da rodada aparece duas vezes (2026-12-28).
+    for drawer in state
+        .subagents
+        .sync_detail_below(generation, &layout::agents_panels_below_own_tab(&snapshot))
+    {
+        let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
+    }
     emit_layout_to_windows(app, &state.layout);
     emit_windows(app, &state.layout);
     let _ = state.repo_reconcile.send(());
@@ -986,17 +994,20 @@ pub(crate) fn coordinate_subagent_viewer(
     if coordination.panel_disarmed {
         return;
     }
-    if state.subagents.auto_open_drawer(session) {
-        let _ = app.emit(
-            agent::subagents::EVENT_DRAWER_CHANGED,
-            state.subagents.drawer_state(session),
-        );
-    }
     let view = layout::agents_view(session);
     let opened = state
         .layout
         .open_side_view_beside(session, &view)
         .unwrap_or(false);
+    // Aba da sessão dividida: o detalhe fica embaixo dos panes e já traz a
+    // cascata da rodada; a gaveta não abre por cima dele.
+    let below = layout::agents_panels_below_own_tab(&state.layout.state()).contains(&session);
+    if !below && state.subagents.auto_open_drawer(session) {
+        let _ = app.emit(
+            agent::subagents::EVENT_DRAWER_CHANGED,
+            state.subagents.drawer_state(session),
+        );
+    }
     let already = session_side_view(&state, session).as_deref() == Some(view.as_str());
     if opened || already {
         state.subagents.mark_detail_auto_open(session);
@@ -1013,8 +1024,8 @@ fn spawn_agents_panel_closer(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let state = app.state::<AppState>();
-        // O mesmo tick relê, uma vez por subagente, quem o abriu: no
-        // `SubagentStart` o `meta.json` dele ainda não existe.
+        // O mesmo tick relê quem abriu cada subagente e o nome dele, até o
+        // `meta.json` aparecer: no `SubagentStart` ele ainda não existe.
         state
             .subagents
             .refresh_late_parents(&app, approvals::now_ms());

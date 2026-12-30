@@ -342,6 +342,27 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     tab: "tab-api-split",
     side: `agents:${ID.claudeSplit}`,
   },
+  // O painel embaixo com a família da rodada (quadro DetalheHorizontal22).
+  "agents-side-split-family": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
+  // Um filho pede aprovação: a coluna marca o grupo.
+  "agents-side-split-family-ask": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
+  // O painel na altura mínima: a coluna rola.
+  "agents-side-split-family-short": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
   handoff: { workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud-paused": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
@@ -367,6 +388,9 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   // Quadro Perfis: P1, P2, P3 e P4.
   "settings-profiles": { profiles: true },
   "settings-profiles-new": { profiles: true },
+  // Quadro ParearAparelho22, Q4a (a lista com a direção) e Q4c (Conexões).
+  "settings-tailnet-devices": { tailnet: true },
+  "connections-tailnet": { tailnet: true, branch: "main" },
   "profile-login": {
     profiles: true,
     workspace: "ws-api",
@@ -691,6 +715,15 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   "settings-cli-path": () => {
     Object.assign(CLI_INSTALL, { command: { kind: "installed" }, on_path: false, skill: "installed" });
     return settingsPage("CLI");
+  },
+  "settings-tailnet-devices": async () => {
+    await settingsPage("Integrações");
+    const title = await waitFor(() => byText("h2", /^Aparelhos pareados$/));
+    title.scrollIntoView({ block: "start" });
+  },
+  "connections-tailnet": async () => {
+    const button = await waitFor(() => byText("button", /^Conexões( SSH)?$/));
+    button.click();
   },
   "settings-profiles": async () => {
     await settingsPage("Perfis");
