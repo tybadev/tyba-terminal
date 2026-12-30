@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
+use tyba_ptyd::woken::WokenRead;
 use uuid::Uuid;
 
 use super::protocol::{
@@ -683,7 +684,7 @@ fn listen(
     std::thread::Builder::new()
         .name("tyba-daemon-client".into())
         .spawn(move || {
-            while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+            while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                 if let Some(id) = dispatch(&state, frame) {
                     // Fora desta thread: ela nunca espera o socket de
                     // escrita. A resposta (seq 0) não tem quem espere.
@@ -849,7 +850,7 @@ fn attach(
             let data_out = Arc::downgrade(&out);
             let _out = out;
             let _keep = keep;
-            while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+            while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                 // Só o daemon remoto (o portão do tailnet) derruba assim.
                 if remote && dropped_by_owner(&frame.header) {
                     held.store(true, Ordering::SeqCst);
@@ -1565,6 +1566,7 @@ impl DaemonClient {
             writer_taken: AtomicBool::new(false),
             data: a.data,
             start: a.start,
+            lost: a.lost,
             cut: a.cut,
             dropped: a.dropped,
             held: a.held,
@@ -1678,7 +1680,7 @@ impl DaemonClient {
             .name(format!("tyba-daemon-observe-{id}"))
             .spawn(move || {
                 let _keep = keep;
-                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                     if tx.send(frame).is_err() {
                         return;
                     }
@@ -1949,7 +1951,7 @@ impl DaemonClient {
         std::thread::Builder::new()
             .name("tyba-registry-watch".into())
             .spawn(move || {
-                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                     if let Reply::RegistryUpdated { version } = frame.header {
                         if tx.send(version).is_err() {
                             break;
@@ -1999,6 +2001,8 @@ pub struct DaemonMaster {
     /// A conexão de dados, para o `Detach`.
     data: Arc<Mutex<UnixStream>>,
     start: Option<u64>,
+    /// O `lost` do `Attached` desta ligação.
+    lost: bool,
     cut: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
@@ -2025,6 +2029,13 @@ impl DaemonMaster {
     /// conferirem que é o mesmo).
     pub fn daemon_id(&self) -> DaemonId {
         self.client.daemon_id()
+    }
+
+    /// Antes do que esta ligação recebeu houve saída que nenhum app viu. No
+    /// PTY recém-nascido: o `attach` do spawn chegou depois do prazo em que
+    /// o daemon segura a leitura, e o começo da saída caiu do anel.
+    pub(crate) fn lost_before_attach(&self) -> bool {
+        self.lost
     }
 
     /// O mesmo, para quem fica com a saída depois que o master vai embora
@@ -2815,7 +2826,7 @@ mod tests {
                     id,
                     exited: None,
                     seen: 0,
-                    lost: 0,
+                    lost: if id == LATE_ATTACH_ID { 4096 } else { 0 },
                     start: Some(0),
                 },
                 Request::Query { seq, .. } => Reply::State {
@@ -2853,6 +2864,33 @@ mod tests {
     }
 
     const SYNTHETIC_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+    /// O PTY cujo `attach` do spawn o [`PairDial`] responde com `lost`.
+    const LATE_ATTACH_ID: Uuid = Uuid::from_u128(0x1a7e);
+
+    /// O `attach` do spawn que chega com `lost` (o prazo da espera do daemon
+    /// venceu, o começo da saída caiu do anel): o master diz, para o pool
+    /// marcar a perda em vez de mostrar a saída sem o começo e sem aviso.
+    #[test]
+    fn a_spawn_whose_attach_lost_output_says_so() {
+        let lost = |id: Uuid| {
+            let (dial, _spawns, _dropped) = pair_dial(true);
+            let client = DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT).unwrap();
+            let remote = RemoteSpawn {
+                argv: vec!["/bin/sh".into()],
+                ..Default::default()
+            };
+            let (master, _child) = client
+                .spawn_remote(id, remote, PtySize::default(), Sweep::Never)
+                .unwrap();
+            let master: &dyn MasterPty = &*master;
+            master
+                .downcast_ref::<DaemonMaster>()
+                .unwrap()
+                .lost_before_attach()
+        };
+        assert!(lost(LATE_ATTACH_ID));
+        assert!(!lost(Uuid::new_v4()));
+    }
 
     fn pair_dial_with(
         answers: bool,

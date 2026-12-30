@@ -101,7 +101,7 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -110,6 +110,7 @@ use sha2::{Digest, Sha256};
 use tyba_ptyd::protocol::{
     read_frame, read_frame_within, write_frame, Frame, Reply, Request, Sweep,
 };
+use tyba_ptyd::woken::{wait_readable, WokenRead};
 
 use self::filter::{Known, NewSession, Pending, Verdict};
 use self::limit::{Full, KeySlots, Rate, RateLimit, RelayRids, Sessions, Slot};
@@ -852,6 +853,13 @@ impl Gate {
             return End::Dropped;
         };
         let _ = stream.set_write_timeout(Some(lim.write_timeout));
+        // O `Hello` lê com o prazo do socket; só depois dele a leitura do par
+        // passa a esperar no `poll` (ver [`PeerRead`]).
+        let untimed = Arc::new(AtomicBool::new(false));
+        let rx_io = PeerRead {
+            io: rx_io,
+            untimed: untimed.clone(),
+        };
         let (rx, tx) = transport.split(rx_io, tx_io);
         let mut from_peer = NoiseRead::new(rx);
         let to_peer = Arc::new(Mutex::new(NoiseWrite(tx)));
@@ -868,6 +876,7 @@ impl Gate {
             }
         };
         let _ = stream.set_read_timeout(None);
+        untimed.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let Ok(daemon) = (self.cfg.daemon)() else {
             let _ = stream.shutdown(Shutdown::Both);
@@ -924,7 +933,9 @@ impl Gate {
                     let mut input = BufReader::new(daemon_in);
                     // Segue lendo depois de o par cair: o `Spawned` de um
                     // `Spawn` em voo ainda tem de chegar (ver o fim da ponte).
-                    while let Ok(Some(f)) = read_frame::<Reply>(&mut input) {
+                    // Pelo `poll`: quem a encerra é o `shutdown` do fim da
+                    // ponte, que o `recv` puro do macOS pode perder.
+                    while let Ok(Some(f)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                         let mut born = Vec::new();
                         let spawned = |id, ok| {
                             gate.spawn_resolved(id, ok);
@@ -1381,6 +1392,26 @@ impl PeerQueue {
     fn close(&self) {
         lock(&self.state).closed = true;
         self.ready.notify_all();
+    }
+}
+
+/// O socket do par na ponte. Com prazo (o `Hello`) lê direto: o prazo é o
+/// `set_read_timeout` do socket, que um `poll` sem prazo na frente anularia.
+/// Depois do `Hello` a leitura não tem prazo e espera no `poll` antes do
+/// `recv`: quem a encerra é um `shutdown` neste mesmo socket, feito de outra
+/// thread (revogar, derrubar, o fim das respostas, a escrita que falhou), e o
+/// `recv` puro do macOS pode perdê-lo (ver [`tyba_ptyd::woken`]).
+struct PeerRead {
+    io: UnixStream,
+    untimed: Arc<AtomicBool>,
+}
+
+impl Read for PeerRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.untimed.load(std::sync::atomic::Ordering::SeqCst) {
+            wait_readable(&self.io);
+        }
+        self.io.read(buf)
     }
 }
 

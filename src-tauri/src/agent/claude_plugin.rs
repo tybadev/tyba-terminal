@@ -2,8 +2,9 @@
 //! TYBA observa).
 //!
 //! O claude que o usuário roda num pane pede permissão pelo prompt dele
-//! mesmo; o plugin, instalado só por ação explícita do usuário, não nega
-//! ferramenta nenhuma. Ele faz duas coisas:
+//! mesmo; o plugin, instalado por ação explícita do usuário (e sozinho só
+//! no perfil recém-criado, `account_profile::install_claude_plugin`), não
+//! nega ferramenta nenhuma. Ele faz duas coisas:
 //!
 //! - Fora do TYBA (sem `TYBA_PANE_TOKEN`) o hook sai na hora com 0: um `sh`
 //!   puro, sem `jq` e sem spawn de binário nenhum.
@@ -282,7 +283,8 @@ fn suggest_in(config: &Path, managed: Option<&Value>) -> bool {
 }
 
 /// Roda os comandos do Claude Code em sequência, parando no primeiro que
-/// falha. Só por clique do usuário (Configurações → Integrações).
+/// falha. Só por clique do usuário (Configurações → Integrações, chip do
+/// pane); a criação de um perfil usa o [`install_with`].
 /// `config_dir`: o `CLAUDE_CONFIG_DIR` do claude do pane (chip); `None`
 /// herda o do TYBA (Configurações).
 pub fn run_commands(commands: &[Vec<OsString>], config_dir: Option<&str>) -> Result<(), String> {
@@ -320,6 +322,22 @@ pub fn install(marketplace_dir: &Path, config_dir: Option<&str>) -> Result<(), S
         });
     write_marketplace(marketplace_dir, legacy).map_err(|e| format!("arquivos do plugin: {e}"))?;
     run_commands(&install_commands(&claude, marketplace_dir), config_dir)
+}
+
+/// O [`install`] para a pasta de um perfil: os mesmos passos, com cada
+/// comando do `claude` rodado por `run` (o env do perfil, com prazo), que
+/// devolve a saída padrão.
+pub fn install_with(
+    claude: &Path,
+    marketplace_dir: &Path,
+    run: &dyn Fn(&[OsString]) -> Result<String, String>,
+) -> Result<(), String> {
+    let legacy = run(&[claude.into(), "--version".into()])
+        .is_ok_and(|out| tyba_ptyd::hook_events::needs_legacy_events(&out));
+    write_marketplace(marketplace_dir, legacy).map_err(|e| format!("arquivos do plugin: {e}"))?;
+    install_commands(claude, marketplace_dir)
+        .iter()
+        .try_for_each(|argv| run(argv).map(|_| ()))
 }
 
 pub fn uninstall() -> Result<(), String> {

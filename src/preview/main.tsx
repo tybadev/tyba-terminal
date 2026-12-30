@@ -90,9 +90,25 @@ if (screen === "agents-rounds") {
 // O painel lateral com a lista (quadro PainelAgentesLista22): a rodada em que
 // um subagente abre outro; `agents-side-many` é a rodada cheia.
 if (screen.startsWith("agents-side")) {
-  const sid = screen === "agents-side-split" ? ID.claudeSplit : ID.claudeApi;
-  SUBAGENTS[sid] = screen === "agents-side-many" ? NEST_ROUND_MANY : NEST_ROUND_2;
-  SUBAGENT_FOCUS[sid] = params.get("focus") ?? "sa-migr";
+  const sid = screen.startsWith("agents-side-split") ? ID.claudeSplit : ID.claudeApi;
+  // `-family`: três subagentes que abriram quatro cada e duas folhas.
+  const family = screen.startsWith("agents-side-split-family");
+  SUBAGENTS[sid] = family ? GLANCE_ROUND : screen === "agents-side-many" ? NEST_ROUND_MANY : NEST_ROUND_2;
+  SUBAGENT_FOCUS[sid] = params.get("focus") ?? (family ? "g-bill-4" : "sa-migr");
+  if (screen === "agents-side-split-family-short") PREFS["pref.agents_below_height"] = "200";
+  if (screen === "agents-side-split-family-ask") {
+    APPROVALS.push({
+      id: 7002,
+      session_id: sid,
+      command: "bun run db:migrate --env staging",
+      cwd: null,
+      risk: "yellow",
+      risk_reason: null,
+      context: null,
+      requested_at_ms: Date.now() - 8000,
+      agent_id: "g-bill-3",
+    });
+  }
 }
 // O aviso de fim de filho no detalhe (quadro CartaoFimDeFilho22).
 if (screen === "child-end") {

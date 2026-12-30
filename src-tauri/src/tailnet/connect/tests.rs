@@ -1173,7 +1173,11 @@ fn observing_through_the_tailnet_never_moves_what_the_daemon_counts_as_seen() {
     // Até a saída chegar e, depois, um fim normal (`Detach`).
     let observe_until_output = |cut: bool| {
         let mut got = Vec::new();
+        let until = Instant::now() + WAIT;
         let _ = client.observe(grid, &mut |s| {
+            // O `observe` só acaba pela saída ou pela queda da ponte: se
+            // nenhuma das duas chegar, falha em vez de girar para sempre.
+            assert!(Instant::now() < until, "o observe não acabou");
             match s {
                 Seen::Ring { bytes, .. } | Seen::Output(bytes) => got.extend_from_slice(bytes),
                 _ => {}
