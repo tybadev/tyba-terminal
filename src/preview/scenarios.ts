@@ -342,6 +342,27 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     tab: "tab-api-split",
     side: `agents:${ID.claudeSplit}`,
   },
+  // O painel embaixo com a família da rodada (quadro DetalheHorizontal22).
+  "agents-side-split-family": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
+  // Um filho pede aprovação: a coluna marca o grupo.
+  "agents-side-split-family-ask": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
+  // O painel na altura mínima: a coluna rola.
+  "agents-side-split-family-short": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
   handoff: { workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud-paused": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
