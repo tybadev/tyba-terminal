@@ -38,6 +38,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tyba_ptyd::woken::Woken;
+
 use super::gate::{NoiseRead, NoiseWrite};
 use super::identity::{DeviceKey, PublicKey};
 use super::noise::{self, Binding};
@@ -175,18 +177,23 @@ impl Pump {
         transport: noise::Transport,
         live: super::pairing::Live,
     ) -> io::Result<Pump> {
-        let (rx, tx) = transport.split(net.try_clone()?, net.try_clone()?);
+        // As duas leituras da ponte esperam no `poll` antes do `recv`
+        // (`Woken`): cada thread acaba pelo `shutdown` que a outra, o `Drop`
+        // ou o par fazem, e no macOS o que coincide com a entrada no `recv`
+        // puro deixa a leitura dormindo enquanto o par não fechar o fd
+        // (ver `woken`). A rede já está sem prazo de leitura aqui.
+        let (rx, tx) = transport.split(Woken(net.try_clone()?), net.try_clone()?);
         let (net_up, local_up) = (net.try_clone()?, local.try_clone()?);
         let (net_down, local_down) = (net.try_clone()?, local.try_clone()?);
         // Daqui para o par: o que o `DaemonClient` escreve, cifrado.
         std::thread::Builder::new()
             .name("tailnet-client-up".into())
             .spawn(move || {
-                let mut from = local_up;
+                let mut from = Woken(local_up);
                 let mut to = NoiseWrite(tx);
                 let _ = copy(&mut from, &mut to);
                 let _ = net_up.shutdown(Shutdown::Both);
-                let _ = from.shutdown(Shutdown::Both);
+                let _ = from.0.shutdown(Shutdown::Both);
             })?;
         // Do par para cá: decifrado, na ponta do `DaemonClient`. A conexão
         // viva (`live`) sai do registro quando esta acaba.

@@ -334,11 +334,13 @@ pub fn bridge(
         let _ = pump(&mut input, &mut to_daemon);
         let _ = to_daemon.shutdown(std::net::Shutdown::Write);
     });
-    let mut from_daemon = stream;
+    // Pelo `poll` antes do `recv`: o daemon fecha a conexão por `shutdown`,
+    // e o que coincide com a entrada na leitura não pode prender a ponte.
+    let mut from_daemon = crate::woken::Woken(stream);
     let mut output = output;
     // Saída fechada (o `ssh` caiu) também é o fim, não um erro.
     let _ = pump(&mut from_daemon, &mut output);
-    let _ = from_daemon.shutdown(std::net::Shutdown::Both);
+    let _ = from_daemon.0.shutdown(std::net::Shutdown::Both);
     Ok(())
 }
 
