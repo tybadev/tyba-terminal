@@ -117,7 +117,7 @@ use self::limit::{Full, KeySlots, Rate, RateLimit, RelayRids, Sessions, Slot};
 use super::identity::{DeviceKey, PublicKey};
 use super::noise::{self, Binding, Receiver, Sender, Transport, MAX_PLAINTEXT};
 use super::pairing::flow::Until;
-use super::pairing::{check_peer, Direction, Pairings, Refusal, VerifiedPeer};
+use super::pairing::{check_peer, Direction, Live, Pairings, Refusal, VerifiedPeer};
 use super::state::{NodeState, PeerInfo, SelfInfo};
 use crate::remote::spawn::{agent_vars, guarded_spawn, RemotePasswd};
 
@@ -825,7 +825,7 @@ impl Gate {
             Err(e) => return End::Admit(e),
         };
         self.conns_changed();
-        let end = self.bridge(stream, transport, key);
+        let end = self.bridge(stream, transport, key, &live);
         let revoked = live.revoked();
         // A conexão sai da contagem antes do aviso: quem relê vê o número novo.
         drop(live);
@@ -842,6 +842,7 @@ impl Gate {
         stream: UnixStream,
         transport: Transport,
         device: PublicKey,
+        live: &Live,
     ) -> End {
         let lim = &self.cfg.limits;
         let conn = self
@@ -877,6 +878,10 @@ impl Gate {
         };
         let _ = stream.set_read_timeout(None);
         untimed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if live.revoked() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return End::Revoked;
+        }
 
         let Ok(daemon) = (self.cfg.daemon)() else {
             let _ = stream.shutdown(Shutdown::Both);
@@ -996,6 +1001,12 @@ impl Gate {
         while let Ok(Some(frame)) =
             read_frame_within::<Request>(&mut from_peer, lim.max_header, lim.max_body)
         {
+            // A marca vem antes do fechamento do socket (`pairing::close_all`),
+            // e é ela que vale: revogada ou derrubada, a conexão não repassa
+            // mais nada, nem o que o socket ainda entregar.
+            if live.revoked() {
+                break;
+            }
             let sent = match filter::request(frame, &self.known, &pending) {
                 Verdict::Forward(f) => {
                     let f = self.relay_attach(f, &device);
