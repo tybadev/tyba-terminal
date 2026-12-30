@@ -42,6 +42,25 @@ export function parseAgentsBelowHeight(raw: string | null): number {
     : AGENTS_BELOW_DEFAULT_HEIGHT;
 }
 
+/** A coluna da família no painel embaixo: a largura máxima da gaveta do
+ *  rodapé (`DRAWER_MAX`), para a régua de tempo caber igual. */
+export const AGENTS_BELOW_FAMILY_WIDTH = 430;
+
+/**
+ * O painel embaixo dos panes traz a cascata da rodada numa coluna ao lado do
+ * detalhe (quadro DetalheHorizontal22). Na lateral e ampliado, nunca; com um
+ * subagente só não há família para mostrar. Painel mais estreito que 720px
+ * esconde a coluna por CSS (`@min-[720px]`), sem passar por aqui.
+ */
+export function showsFamilyColumn(input: {
+  below: boolean;
+  expanded: boolean;
+  /** Subagentes da rodada do que está em foco. */
+  roundSize: number;
+}): boolean {
+  return input.below && !input.expanded && input.roundSize >= 2;
+}
+
 /** Passos da régua de tempo, do mais fino ao mais largo. */
 const TICK_STEPS_MS = [
   5_000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000,

@@ -74,7 +74,7 @@ import { TailnetPairDialog } from "@/components/settings/TailnetPair";
 import { TailnetOpenDialog } from "@/components/TailnetOpenDialog";
 import { TailnetRevokeDialog } from "@/components/settings/TailnetSection";
 import { useTailnetHere } from "@/lib/useTailnetHere";
-import { deviceAction, deviceName } from "@/lib/tailnet";
+import { accessesThis, deviceAction, deviceName, reachableFromHere } from "@/lib/tailnet";
 import {
   ColorPicker,
   FormField,
@@ -281,7 +281,8 @@ function useTailnetDevices(running: boolean): TailnetDevice[] {
     let alive = true;
     const load = () =>
       void tailnetDevices()
-        .then((list) => alive && setDevices(list))
+        // Só vira cartão o aparelho que este acessa (quadro ParearAparelho22, Q4c).
+        .then((list) => alive && setDevices(list.filter(reachableFromHere)))
         .catch(() => alive && setDevices([]));
     load();
     const off = onTailnetDevices(load);
@@ -666,7 +667,7 @@ export function ConnectionsView({
               {/* O mesmo diálogo das Configurações: nomeia o que fecha. */}
               <DropdownMenuItem variant="destructive" onSelect={() => setRevoking(d)}>
                 <Trash />
-                {t("tailnetRevoke")}
+                {t(accessesThis(d) ? "tailnetRevoke" : "tailnetRemove")}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>

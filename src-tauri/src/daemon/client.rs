@@ -1565,6 +1565,7 @@ impl DaemonClient {
             writer_taken: AtomicBool::new(false),
             data: a.data,
             start: a.start,
+            lost: a.lost,
             cut: a.cut,
             dropped: a.dropped,
             held: a.held,
@@ -1999,6 +2000,8 @@ pub struct DaemonMaster {
     /// A conexão de dados, para o `Detach`.
     data: Arc<Mutex<UnixStream>>,
     start: Option<u64>,
+    /// O `lost` do `Attached` desta ligação.
+    lost: bool,
     cut: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
@@ -2025,6 +2028,13 @@ impl DaemonMaster {
     /// conferirem que é o mesmo).
     pub fn daemon_id(&self) -> DaemonId {
         self.client.daemon_id()
+    }
+
+    /// Antes do que esta ligação recebeu houve saída que nenhum app viu. No
+    /// PTY recém-nascido: o `attach` do spawn chegou depois do prazo em que
+    /// o daemon segura a leitura, e o começo da saída caiu do anel.
+    pub(crate) fn lost_before_attach(&self) -> bool {
+        self.lost
     }
 
     /// O mesmo, para quem fica com a saída depois que o master vai embora
@@ -2815,7 +2825,7 @@ mod tests {
                     id,
                     exited: None,
                     seen: 0,
-                    lost: 0,
+                    lost: if id == LATE_ATTACH_ID { 4096 } else { 0 },
                     start: Some(0),
                 },
                 Request::Query { seq, .. } => Reply::State {
@@ -2853,6 +2863,33 @@ mod tests {
     }
 
     const SYNTHETIC_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+    /// O PTY cujo `attach` do spawn o [`PairDial`] responde com `lost`.
+    const LATE_ATTACH_ID: Uuid = Uuid::from_u128(0x1a7e);
+
+    /// O `attach` do spawn que chega com `lost` (o prazo da espera do daemon
+    /// venceu, o começo da saída caiu do anel): o master diz, para o pool
+    /// marcar a perda em vez de mostrar a saída sem o começo e sem aviso.
+    #[test]
+    fn a_spawn_whose_attach_lost_output_says_so() {
+        let lost = |id: Uuid| {
+            let (dial, _spawns, _dropped) = pair_dial(true);
+            let client = DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT).unwrap();
+            let remote = RemoteSpawn {
+                argv: vec!["/bin/sh".into()],
+                ..Default::default()
+            };
+            let (master, _child) = client
+                .spawn_remote(id, remote, PtySize::default(), Sweep::Never)
+                .unwrap();
+            let master: &dyn MasterPty = &*master;
+            master
+                .downcast_ref::<DaemonMaster>()
+                .unwrap()
+                .lost_before_attach()
+        };
+        assert!(lost(LATE_ATTACH_ID));
+        assert!(!lost(Uuid::new_v4()));
+    }
 
     fn pair_dial_with(
         answers: bool,

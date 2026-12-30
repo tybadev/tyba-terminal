@@ -329,6 +329,9 @@ pub(crate) struct SessionSubagents {
     drawer_tab: Option<DrawerTab>,
     /// O dono abriu a gaveta depois que a rodada corrente assentou.
     outcome_seen: bool,
+    /// O detalhe desta sessão estava embaixo dos panes no último layout
+    /// emitido: a gaveta só recolhe na passagem para `true`.
+    detail_below: bool,
 }
 
 impl SessionSubagents {
@@ -445,6 +448,16 @@ impl SessionSubagents {
         self.drawer_present = false;
         self.drawer_tab = None;
         self.keep_panel();
+    }
+
+    /// A gaveta mostra a aba Agentes: escolha do dono, ou a regra do quadro
+    /// 4C com a rodada sem assentar. Pedido pendente de subagente também
+    /// leva a regra a Agentes, mas quem sabe dele é o front.
+    fn drawer_on_agents(&self) -> bool {
+        match self.drawer_tab {
+            Some(tab) => tab == DrawerTab::Agents,
+            None => !self.runs.is_empty() && !self.current_round_settled(),
+        }
     }
 
     fn drawer_state(&self, session: SessionId) -> DrawerState {
@@ -1068,6 +1081,8 @@ pub struct SubagentTracker {
     sessions: SharedSessions,
     watchers: TranscriptWatchers,
     coordinator: SharedCoordinator,
+    /// Geração do último layout aplicado em `sync_detail_below`.
+    below_generation: Mutex<u64>,
 }
 
 impl SubagentTracker {
@@ -1403,6 +1418,40 @@ impl SubagentTracker {
         if let Some(entry) = sessions.get_mut(&session) {
             entry.detail_present = present;
         }
+    }
+
+    /// O layout mudou: `below` são as sessões com o detalhe embaixo dos
+    /// panes agora. Quem ENTROU nele com a gaveta aberta em Agentes recolhe
+    /// (a mesma cascata ficaria duas vezes na tela) e volta aqui para o
+    /// chamador emitir. Só a passagem recolhe: a gaveta reaberta à mão fica.
+    /// Não desarma a rodada, como o recolher do fim dela. `generation` é a
+    /// do layout lido: várias threads emitem, e um retrato mais velho que o
+    /// último aplicado é ignorado em vez de inverter a conta.
+    pub fn sync_detail_below(
+        &self,
+        generation: u64,
+        below: &HashSet<SessionId>,
+    ) -> Vec<DrawerState> {
+        let mut last = self.below_generation.lock().expect("below generation lock");
+        if generation < *last {
+            return Vec::new();
+        }
+        *last = generation;
+        let mut sessions = self.sessions.lock().expect("subagents lock");
+        for session in below {
+            sessions.entry(*session).or_default();
+        }
+        let mut collapsed = Vec::new();
+        for (id, entry) in sessions.iter_mut() {
+            let now = below.contains(id);
+            let entered = now && !entry.detail_below;
+            entry.detail_below = now;
+            if entered && entry.drawer_open && entry.drawer_on_agents() {
+                entry.collapse_drawer();
+                collapsed.push(entry.drawer_state(*id));
+            }
+        }
+        collapsed
     }
 
     pub fn drawer_state(&self, session: SessionId) -> DrawerState {
@@ -3620,6 +3669,114 @@ mod tests {
                 detail: true
             })
         );
+    }
+
+    /// Rodada rodando, gaveta aberta sozinha (aba da regra: Agentes).
+    fn running_auto_panel(
+        handle: &tauri::AppHandle<tauri::test::MockRuntime>,
+    ) -> (SubagentTracker, SessionId) {
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        tracker.register_session(session);
+        tracker
+            .on_subagent_started(handle, session, "a1".into(), "explorer".into(), None, None)
+            .expect("rodada 1 coordena");
+        tracker.mark_coordinated(session);
+        assert!(tracker.auto_open_drawer(session));
+        (tracker, session)
+    }
+
+    #[test]
+    fn detail_going_below_collapses_the_agents_drawer_once() {
+        let app = tauri::test::mock_app();
+        let (tracker, session) = running_auto_panel(app.handle());
+        let below = HashSet::from([session]);
+        let side = HashSet::new();
+
+        // Painel na lateral: nada recolhe.
+        assert!(tracker.sync_detail_below(0, &side).is_empty());
+        assert!(tracker.drawer_state(session).open);
+
+        // Desceu: recolhe, uma vez.
+        let collapsed = tracker.sync_detail_below(0, &below);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].session_id, session);
+        assert!(!collapsed[0].open);
+        assert!(tracker.sync_detail_below(0, &below).is_empty());
+
+        // Reaberta à mão com o painel ainda embaixo: fica.
+        tracker.open_drawer(session, Some(DrawerTab::Agents));
+        assert!(tracker.sync_detail_below(0, &below).is_empty());
+        assert!(tracker.drawer_state(session).open);
+
+        // Só uma nova descida recolhe de novo.
+        assert!(tracker.sync_detail_below(0, &side).is_empty());
+        assert!(tracker.drawer_state(session).open);
+        assert_eq!(tracker.sync_detail_below(0, &below).len(), 1);
+        assert!(!tracker.drawer_state(session).open);
+    }
+
+    /// Layout lido antes e aplicado depois de um mais novo não vale.
+    #[test]
+    fn a_stale_layout_never_flips_the_detail_below() {
+        let app = tauri::test::mock_app();
+        let (tracker, session) = running_auto_panel(app.handle());
+        let below = HashSet::from([session]);
+
+        // O novo (lateral) chegou primeiro; o velho (embaixo) não recolhe.
+        assert!(tracker.sync_detail_below(7, &HashSet::new()).is_empty());
+        assert!(tracker.sync_detail_below(6, &below).is_empty());
+        assert!(tracker.drawer_state(session).open);
+
+        // O velho também não desfaz o "embaixo": sem falsa descida depois.
+        assert_eq!(tracker.sync_detail_below(8, &below).len(), 1);
+        tracker.open_drawer(session, Some(DrawerTab::Agents));
+        assert!(tracker.sync_detail_below(7, &HashSet::new()).is_empty());
+        assert!(tracker.sync_detail_below(9, &below).is_empty());
+        assert!(tracker.drawer_state(session).open);
+    }
+
+    #[test]
+    fn detail_going_below_leaves_queue_and_turn_tabs_open() {
+        let app = tauri::test::mock_app();
+        for tab in [DrawerTab::Queue, DrawerTab::Turn] {
+            let (tracker, session) = running_auto_panel(app.handle());
+            tracker.set_drawer_tab(session, tab);
+            assert!(tracker
+                .sync_detail_below(0, &HashSet::from([session]))
+                .is_empty());
+            assert!(tracker.drawer_state(session).open);
+        }
+
+        // Sem escolha do dono e rodada assentada, a regra dá Fila.
+        let (tracker, session) = settled_auto_panel(app.handle());
+        assert!(tracker
+            .sync_detail_below(0, &HashSet::from([session]))
+            .is_empty());
+        assert!(tracker.drawer_state(session).open);
+    }
+
+    #[test]
+    fn collapsing_for_the_detail_below_does_not_disarm_the_round() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = running_auto_panel(handle);
+        let other = SessionId::new_v4();
+        tracker.register_session(other);
+        tracker.open_drawer(other, Some(DrawerTab::Agents));
+
+        assert_eq!(
+            tracker
+                .sync_detail_below(0, &HashSet::from([session]))
+                .len(),
+            1
+        );
+        assert!(tracker.drawer_state(other).open, "só a sessão que desceu");
+        tracker.on_subagent_stopped(handle, session, "a1".into(), None, None);
+        let next = tracker
+            .on_subagent_started(handle, session, "b2".into(), "reviewer".into(), None, None)
+            .expect("rodada nova coordena");
+        assert!(!next.panel_disarmed);
     }
 
     #[test]

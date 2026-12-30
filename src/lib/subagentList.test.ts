@@ -10,6 +10,7 @@ import {
   tickLabel,
   timeTicks,
   parseAgentsSideWidth,
+  showsFamilyColumn,
 } from "./subagentList";
 
 const run = (id: string, parent: string | null = null): { run: SubagentRun } => ({
@@ -106,5 +107,25 @@ describe("linha do tempo da rodada", () => {
     const blip = barOf(at("c", 99_900, 100_000), win, 100_000);
     expect(blip.width).toBe(1.5);
     expect(blip.left + blip.width).toBeLessThanOrEqual(100);
+  });
+});
+
+describe("coluna da família no painel embaixo", () => {
+  const at = (over: Partial<Parameters<typeof showsFamilyColumn>[0]>) =>
+    showsFamilyColumn({ below: true, expanded: false, roundSize: 5, ...over });
+
+  it("aparece embaixo, com dois ou mais na rodada", () => {
+    expect(at({})).toBe(true);
+    expect(at({ roundSize: 2 })).toBe(true);
+  });
+
+  it("não aparece na lateral nem ampliado", () => {
+    expect(at({ below: false })).toBe(false);
+    expect(at({ expanded: true })).toBe(false);
+  });
+
+  it("não aparece com um subagente só, nem sem rodada", () => {
+    expect(at({ roundSize: 1 })).toBe(false);
+    expect(at({ roundSize: 0 })).toBe(false);
   });
 });
