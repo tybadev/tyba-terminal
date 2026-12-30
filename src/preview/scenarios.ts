@@ -388,6 +388,9 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   // Quadro Perfis: P1, P2, P3 e P4.
   "settings-profiles": { profiles: true },
   "settings-profiles-new": { profiles: true },
+  // Quadro ParearAparelho22, Q4a (a lista com a direção) e Q4c (Conexões).
+  "settings-tailnet-devices": { tailnet: true },
+  "connections-tailnet": { tailnet: true, branch: "main" },
   "profile-login": {
     profiles: true,
     workspace: "ws-api",
@@ -712,6 +715,15 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   "settings-cli-path": () => {
     Object.assign(CLI_INSTALL, { command: { kind: "installed" }, on_path: false, skill: "installed" });
     return settingsPage("CLI");
+  },
+  "settings-tailnet-devices": async () => {
+    await settingsPage("Integrações");
+    const title = await waitFor(() => byText("h2", /^Aparelhos pareados$/));
+    title.scrollIntoView({ block: "start" });
+  },
+  "connections-tailnet": async () => {
+    const button = await waitFor(() => byText("button", /^Conexões( SSH)?$/));
+    button.click();
   },
   "settings-profiles": async () => {
     await settingsPage("Perfis");
