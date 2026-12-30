@@ -19,27 +19,40 @@ Si nunca creas un perfil, no cambia nada. Todo sigue como antes, en el perfil **
 
 Cada cuenta **empieza vacía**: el perfil no copia ninguna sesión de tus cuentas actuales. Inicias sesión una vez en cada una, dentro del perfil.
 
-## Qué comparte un perfil
+## Qué es del perfil y qué viene de tu config
 
-El perfil separa la **cuenta**, no tu forma de trabajar. Toda sesión del perfil ve tus instrucciones y herramientas de Claude y de Codex: cada vez que se abre una sesión, TYBA enlaza la carpeta del perfil con tu carpeta de configuración (`~/.claude` y `~/.codex`, o la de `CLAUDE_CONFIG_DIR`/`CODEX_HOME` que define tu shell).
+Un perfil es una cuenta nueva y un entorno nuevo. El perfil **nace vacío**: ninguna instrucción, skill, agent, hook, plugin, atajo, statusline ni configuración de Claude, de Codex o de `gh` viene de tu cuenta principal. Lo que instalas o configuras dentro del perfil se queda solo en él.
 
-| | Compartido con el perfil | Solo del perfil |
+El motivo: las skills, los hooks, los plugins y los alias son código que corre. Enlazados a tu config, lo que era de tu cuenta corría dentro de la cuenta del perfil (la de un cliente, por ejemplo), y lo que se instalaba en el perfil se grababa en tu config personal.
+
+| | Del perfil | Viene de tu config |
 | --- | --- | --- |
-| **Claude Code** | `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins` (enlace; incluye `plugins/data`) | Sesión (`.claude.json`, `.credentials.json`) y las conversaciones (`projects/`) |
-| **`settings.json` de Claude** | Tus claves, llevadas al del perfil | Las claves de cuenta, que nunca entran: `env`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `proxyAuthHelper`, `forceLoginMethod`, `forceLoginOrgUUID`, `forceLoginGatewayUrl`, `gatewayInternalNetworks`, `inferenceIdpOidc`, `allowNestedModelAccessUnderForceLogin` |
-| **Codex** | `AGENTS.md`, `prompts`, `skills`, `rules` (enlace) | `auth.json`, `config.toml`, `hooks.json` |
-| **GitHub (gh)** | De tu `config.yml`, solo: `version`, `git_protocol`, `editor`, `prefer_editor_prompt`, `pager`, `aliases`, `browser`, `clipboard`, `color_labels`, `accessible_colors`, `accessible_prompter`, `spinner` | La sesión (`hosts.yml`); `hosts`, `http_unix_socket`, `prompt`, claves que TYBA no conoce y cualquier clave con `token` u `oauth` en el nombre |
-| **git** | Todo tu `.gitconfig` (incluido) | Nombre, email, la forma de hablar con GitHub y la **firma de commits** |
-
-El `settings.json` del perfil no es una copia ciega: lo que cambies dentro del perfil (el `/model`, el tema, un plugin activado) se queda, y lo que cambies en tu config llega al perfil en la siguiente sesión. Una clave que quitas de tu config también sale del perfil. El `config.yml` de `gh` sigue la misma regla; solo la primera vez el tuyo gana sobre el predeterminado que `gh` grabó en el perfil, y lo que tenía el perfil se guarda en `config.yml.perfil-<fecha>`. Tus alias corren dentro del perfil, con la cuenta del perfil: un alias de shell (`!`) es un comando tuyo corriendo ahí.
+| **Claude Code** | Todo: sesión (`.claude.json`, `.credentials.json`), conversaciones (`projects/`), `settings.json`, `CLAUDE.md`, `rules`, `skills`, `agents`, `commands`, `output-styles`, `hooks`, `keybindings.json`, `statusline-command.sh`, `plugins` | Nada |
+| **Codex** | Todo: `auth.json`, `config.toml`, `hooks.json`, `AGENTS.md`, `prompts`, `skills`, `rules` | Nada |
+| **GitHub (gh)** | Todo: la sesión (`hosts.yml`) y el `config.yml` (alias, editor, protocolo) | Nada |
+| **git** | Nombre, email, la forma de hablar con GitHub y la **firma de commits** | El resto de tu `.gitconfig` (incluido) |
+| **SSH** | En el modo **SSH key**, la clave del perfil para github.com | En el modo **SSH key**, tu `~/.ssh/config`, para hosts fuera de github.com |
 
 **Identidad de git:** el nombre y el email del perfil valen para autor y committer, aunque tu `.gitconfig` tenga `[author]` o `[committer]`. Un perfil sin **Git identity** (nombre y email) no hace commit hasta que la completes: git rechaza el commit en vez de usar tu identidad. La config local de un repositorio (`.git/config`) gana sobre la del perfil, como gana sobre tu global.
 
 **Firma de commits:** tu firma (`commit.gpgsign`, `user.signingkey`, `gpg.format`) nunca firma un commit del perfil. En el modo **SSH key** el perfil firma con su propia clave; en el modo **https via gh** los commits del perfil salen sin firma.
 
-Si el perfil ya tenía una carpeta con uno de esos nombres (por ejemplo un `plugins/` que Claude creó dentro del perfil), TYBA no la borra: la renombra a `plugins.perfil-<fecha>` y pone el enlace en su lugar.
+**Servidores MCP:** los servidores MCP de usuario de Claude viven en `.claude.json`, junto con la sesión, así que son del perfil; agrega dentro del perfil los que quieras ahí. El `config.toml` de Codex (MCP, plugins, modelo) también es solo del perfil.
 
-**Lo que todavía no entra en el perfil:** los servidores MCP de usuario de Claude viven en `.claude.json`, junto con la sesión, así que no se comparten; agrega de nuevo dentro del perfil los que quieras ahí. El `config.toml` de Codex (MCP, plugins, modelo) también sigue separado, porque puede tener un token.
+**Plugin de TYBA:** el [plugin de TYBA para Claude Code](/es/agente/hooks#el-plugin-para-el-claude-crudo) tampoco viene de tu config. TYBA ofrece instalarlo dentro del perfil.
+
+### Perfil creado en la 2.1
+
+En la 2.1, TYBA enlazaba la carpeta del perfil con tu config por enlace simbólico y llevaba claves de tu `settings.json` y de tu `config.yml` de `gh` al perfil en cada sesión. En la 2.2, al abrir una sesión del perfil, deshace lo que había enlazado:
+
+- Los enlaces a tu config se quitan. Si el perfil tenía una carpeta o un archivo propio que fue renombrado a `<nombre>.perfil-<fecha>`, vuelve a su lugar. Un enlace que creaste tú hacia otro lugar no se toca.
+- Del `settings.json` del perfil sale lo que vino de tu config, incluso una clave que cambiaste dentro del perfil: está en el archivo anterior, guardado en `settings.json.perfil-<fecha>`. Lo que solo existía en el perfil se queda.
+- El `config.yml` de `gh` sigue la misma regla, con el archivo anterior guardado en `config.yml.perfil-<fecha>`: un alias que agregaste en el perfil sale junto con los alias que vinieron de tu config.
+- La sesión y las conversaciones del perfil no se tocan.
+
+<Note>
+**La primera sesión en la 2.2 queda más vacía.** En un perfil que viene de la 2.1, abre sin los hooks, los permisos, los plugins activados, el modelo y el tema que venían de tu config. Lo que quieras en el perfil, instálalo o configúralo de nuevo dentro de él.
+</Note>
 
 ## Crear un perfil
 
