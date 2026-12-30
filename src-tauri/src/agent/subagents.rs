@@ -105,9 +105,6 @@ pub struct SubagentRun {
     /// ele ainda não existe: enquanto for `false`, os eventos seguintes do
     /// subagente tentam de novo (ver [`SessionSubagents::refresh_parents`]).
     pub parent_checked: bool,
-    /// O tick do core já fez a releitura única dele (ver
-    /// [`SubagentTracker::refresh_late_parents`]).
-    pub parent_retried: bool,
 }
 
 /// Ferramenta + argumento curto, já recortados para uma linha.
@@ -548,7 +545,6 @@ impl SessionSubagents {
             stale_end_len: None,
             parent_agent_id: requested_by,
             parent_checked: false,
-            parent_retried: false,
         });
     }
 
@@ -626,7 +622,6 @@ impl SessionSubagents {
                     stale_end_len: None,
                     parent_agent_id: None,
                     parent_checked: false,
-                    parent_retried: false,
                 });
             }
         }
@@ -773,7 +768,6 @@ impl SessionSubagents {
             stale_end_len: None,
             parent_agent_id: None,
             parent_checked: false,
-            parent_retried: false,
         });
         true
     }
@@ -996,9 +990,7 @@ impl SessionSubagents {
             .find(|run| run.agent_id.as_deref() == Some(agent_id))
         {
             run.parent_checked = true;
-            if parent_agent_id.is_some() {
-                run.parent_agent_id = parent_agent_id;
-            }
+            run.parent_agent_id = parent_agent_id;
         }
     }
 
@@ -1010,29 +1002,52 @@ impl SessionSubagents {
         self.read_parents(|_| true)
     }
 
-    /// A releitura única do tick: só quem começou há
-    /// [`PARENT_RETRY_DELAY_MS`] e ainda não teve a sua vez.
+    /// A releitura do tick: quem começou há [`PARENT_RETRY_DELAY_MS`], ainda
+    /// roda e segue sem `meta.json` lido — o pai e o nome. Repete a cada tick
+    /// até o meta aparecer: com muitos netos em paralelo ele demora mais que
+    /// um tick, e até lá a tela mostra o palpite do pedido, que pode ser de
+    /// outro pai. Custa até duas leituras do meta por subagente rodando.
     fn refresh_late_parents(&mut self, now: u64) -> bool {
-        self.read_parents(|run| {
-            let due = !run.parent_retried
-                && now.saturating_sub(run.started_at_ms) >= PARENT_RETRY_DELAY_MS;
-            run.parent_retried |= due;
-            due
-        })
+        let due = |run: &SubagentRun| {
+            run.status == SubagentStatus::Running
+                && now.saturating_sub(run.started_at_ms) >= PARENT_RETRY_DELAY_MS
+        };
+        let unnamed: Vec<String> = self
+            .runs
+            .iter()
+            .filter(|run| !run.description_confirmed && due(run))
+            .filter_map(|run| run.agent_id.clone())
+            .collect();
+        let mut changed = false;
+        for agent_id in unnamed {
+            changed |= self.refresh_description(&agent_id);
+        }
+        let before: Vec<Option<String>> = self
+            .runs
+            .iter()
+            .map(|run| run.parent_agent_id.clone())
+            .collect();
+        self.read_parents(|run| due(run));
+        changed
+            || self
+                .runs
+                .iter()
+                .map(|run| &run.parent_agent_id)
+                .ne(before.iter())
     }
 
-    fn read_parents(&mut self, mut wanted: impl FnMut(&mut SubagentRun) -> bool) -> bool {
+    fn read_parents(&mut self, mut wanted: impl FnMut(&SubagentRun) -> bool) -> bool {
         let mut found = false;
         for run in self.runs.iter_mut().filter(|run| !run.parent_checked) {
-            if !wanted(run) {
-                continue;
-            }
             let (Some(agent_id), Some(parent_path)) = (
                 run.agent_id.as_deref(),
                 run.parent_transcript_path.as_deref(),
             ) else {
                 continue;
             };
+            if !wanted(run) {
+                continue;
+            }
             let Some(parent) = meta_parent_lookup(parent_path, agent_id) else {
                 continue;
             };
@@ -1299,10 +1314,11 @@ impl SubagentTracker {
         coordination
     }
 
-    /// Releitura única de quem abriu, passado [`PARENT_RETRY_DELAY_MS`] do
-    /// start, para o subagente que não gera evento (só responde, sem
+    /// Releitura de quem abriu e do nome, passado [`PARENT_RETRY_DELAY_MS`]
+    /// do start, para o subagente que não gera evento (só responde, sem
     /// ferramenta) numa sessão em que ninguém mais gera. Chamado pelo tick
-    /// que o core já tem (o do fim da rodada); cada run tenta uma vez.
+    /// que o core já tem (o do fim da rodada); repete enquanto o subagente
+    /// roda sem `meta.json` lido.
     pub fn refresh_late_parents<R: Runtime>(&self, app: &AppHandle<R>, now: u64) {
         let payloads: Vec<_> = {
             let mut sessions = self.sessions.lock().expect("subagents lock");
@@ -2251,11 +2267,10 @@ mod tests {
         );
     }
 
-    /// Sem evento nenhum na sessão: o tick do core relê uma vez, passado o
-    /// atraso curto do start. Não repete: quem ficou sem meta espera o
-    /// próximo evento.
+    /// Sem evento nenhum na sessão: o tick do core relê, passado o atraso
+    /// curto do start, e repete até o meta de quem ficou sem ele aparecer.
     #[test]
-    fn the_core_tick_reads_the_parent_once_shortly_after_the_start() {
+    fn the_core_tick_reads_the_parent_until_the_meta_exists() {
         let dir = TempDir::new().unwrap();
         let (app, tracker, session) = family_started_before_the_metas(&dir);
         let sidecar = sidecar_dir(&dir.path().join("main.jsonl"));
@@ -2275,10 +2290,140 @@ mod tests {
         );
         assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_B), None);
 
-        // O meta que faltava chega depois: o tick não tenta de novo.
+        // O meta que faltava chega depois: o tick seguinte o lê.
         write(&late, &late_body);
         tracker.refresh_late_parents(app.handle(), started + 20 * PARENT_RETRY_DELAY_MS);
+        assert_eq!(
+            parent_in(&tracker, session, FAMILY_QUIET_B).as_deref(),
+            Some(FAMILY_CHILD)
+        );
+    }
+
+    /// Meta lido no start sem `parentAgentId`: quem abriu foi o orquestrador,
+    /// e o palpite do pedido (de um subagente do mesmo tipo) não fica.
+    #[test]
+    fn a_meta_without_a_parent_drops_the_guess_at_the_start() {
+        let dir = TempDir::new().unwrap();
+        let app = tauri::test::mock_app();
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        let main = dir.path().join("main.jsonl");
+        write(&main, "{}");
+        let sidecar = sidecar_dir(&main);
+        fs::create_dir_all(&sidecar).unwrap();
+        tracker.register_session(session);
+        tracker.on_spawn_requested_by(
+            app.handle(),
+            session,
+            Some("general-purpose".into()),
+            Some("neto".into()),
+            Some(FAMILY_CHILD.into()),
+        );
+        write(
+            &sidecar.join(format!("agent-{FAMILY_QUIET_A}.meta.json")),
+            r#"{"agentType":"general-purpose","description":"filho direto","spawnDepth":1}"#,
+        );
+        tracker.on_subagent_started(
+            app.handle(),
+            session,
+            FAMILY_QUIET_A.into(),
+            "general-purpose".into(),
+            None,
+            Some(&main),
+        );
+        assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_A), None);
+    }
+
+    /// Quem já terminou sem meta não é relido para sempre pelo tick.
+    #[test]
+    fn the_core_tick_leaves_a_finished_subagent_alone() {
+        let dir = TempDir::new().unwrap();
+        let (app, tracker, session) = family_started_before_the_metas(&dir);
+        let sidecar = sidecar_dir(&dir.path().join("main.jsonl"));
+        let late = sidecar.join(format!("agent-{FAMILY_QUIET_B}.meta.json"));
+        let late_body = fs::read_to_string(&late).unwrap();
+        fs::remove_file(&late).unwrap();
+        tracker.on_subagent_stopped(
+            app.handle(),
+            session,
+            FAMILY_QUIET_B.into(),
+            None,
+            Some("ok".into()),
+        );
+        write(&late, &late_body);
+        tracker.refresh_late_parents(app.handle(), now_ms() + 20 * PARENT_RETRY_DELAY_MS);
         assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_B), None);
+    }
+
+    /// A captura do dono (2026-12-28): 3 filhos pedem 4 netos cada, todos do
+    /// mesmo tipo. O pedido fica pendente mais que o atraso do tick antes de
+    /// o neto começar, o start chega fora de ordem e casa com o pedido de
+    /// OUTRO filho, e o `meta.json` só aparece depois. O tick tem de trocar o
+    /// palpite pelo pai de verdade, e o nome também.
+    #[test]
+    fn the_tick_replaces_a_wrong_guess_once_the_meta_exists() {
+        let dir = TempDir::new().unwrap();
+        let app = tauri::test::mock_app();
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        let main = dir.path().join("main.jsonl");
+        write(&main, "{}");
+        let sidecar = sidecar_dir(&main);
+        fs::create_dir_all(&sidecar).unwrap();
+        tracker.register_session(session);
+        for id in [FAMILY_CHILD, FAMILY_QUIET_A] {
+            tracker.on_subagent_started(
+                app.handle(),
+                session,
+                id.into(),
+                "general-purpose".into(),
+                None,
+                Some(&main),
+            );
+        }
+        // Quem pediu primeiro foi o OUTRO filho.
+        tracker.on_spawn_requested_by(
+            app.handle(),
+            session,
+            Some("general-purpose".into()),
+            Some("neto do outro".into()),
+            Some(FAMILY_QUIET_A.into()),
+        );
+        // O tick passa com o pedido ainda pendente.
+        let requested = now_ms();
+        tracker.refresh_late_parents(app.handle(), requested + 10 * PARENT_RETRY_DELAY_MS);
+
+        tracker.on_subagent_started(
+            app.handle(),
+            session,
+            FAMILY_QUIET_B.into(),
+            "general-purpose".into(),
+            None,
+            Some(&main),
+        );
+        assert_eq!(
+            parent_in(&tracker, session, FAMILY_QUIET_B).as_deref(),
+            Some(FAMILY_QUIET_A),
+            "sem meta, vale o palpite do pedido"
+        );
+
+        // Um tick sem o meta não gasta a vez.
+        tracker.refresh_late_parents(app.handle(), requested + 20 * PARENT_RETRY_DELAY_MS);
+        write(
+            &sidecar.join(format!("agent-{FAMILY_QUIET_B}.meta.json")),
+            &format!(
+                r#"{{"agentType":"general-purpose","description":"neto certo","parentAgentId":"{FAMILY_CHILD}","spawnDepth":2}}"#
+            ),
+        );
+        tracker.refresh_late_parents(app.handle(), requested + 30 * PARENT_RETRY_DELAY_MS);
+        let run = tracker
+            .snapshot(session)
+            .subagents
+            .into_iter()
+            .find(|run| run.agent_id.as_deref() == Some(FAMILY_QUIET_B))
+            .unwrap();
+        assert_eq!(run.parent_agent_id.as_deref(), Some(FAMILY_CHILD));
+        assert_eq!(run.description, "neto certo");
     }
 
     #[test]
