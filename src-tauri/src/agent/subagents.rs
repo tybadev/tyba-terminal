@@ -105,9 +105,6 @@ pub struct SubagentRun {
     /// ele ainda não existe: enquanto for `false`, os eventos seguintes do
     /// subagente tentam de novo (ver [`SessionSubagents::refresh_parents`]).
     pub parent_checked: bool,
-    /// O tick do core já fez a releitura única dele (ver
-    /// [`SubagentTracker::refresh_late_parents`]).
-    pub parent_retried: bool,
 }
 
 /// Ferramenta + argumento curto, já recortados para uma linha.
@@ -332,6 +329,9 @@ pub(crate) struct SessionSubagents {
     drawer_tab: Option<DrawerTab>,
     /// O dono abriu a gaveta depois que a rodada corrente assentou.
     outcome_seen: bool,
+    /// O detalhe desta sessão estava embaixo dos panes no último layout
+    /// emitido: a gaveta só recolhe na passagem para `true`.
+    detail_below: bool,
 }
 
 impl SessionSubagents {
@@ -450,6 +450,16 @@ impl SessionSubagents {
         self.keep_panel();
     }
 
+    /// A gaveta mostra a aba Agentes: escolha do dono, ou a regra do quadro
+    /// 4C com a rodada sem assentar. Pedido pendente de subagente também
+    /// leva a regra a Agentes, mas quem sabe dele é o front.
+    fn drawer_on_agents(&self) -> bool {
+        match self.drawer_tab {
+            Some(tab) => tab == DrawerTab::Agents,
+            None => !self.runs.is_empty() && !self.current_round_settled(),
+        }
+    }
+
     fn drawer_state(&self, session: SessionId) -> DrawerState {
         DrawerState {
             session_id: session,
@@ -535,7 +545,6 @@ impl SessionSubagents {
             stale_end_len: None,
             parent_agent_id: requested_by,
             parent_checked: false,
-            parent_retried: false,
         });
     }
 
@@ -613,7 +622,6 @@ impl SessionSubagents {
                     stale_end_len: None,
                     parent_agent_id: None,
                     parent_checked: false,
-                    parent_retried: false,
                 });
             }
         }
@@ -760,7 +768,6 @@ impl SessionSubagents {
             stale_end_len: None,
             parent_agent_id: None,
             parent_checked: false,
-            parent_retried: false,
         });
         true
     }
@@ -983,9 +990,7 @@ impl SessionSubagents {
             .find(|run| run.agent_id.as_deref() == Some(agent_id))
         {
             run.parent_checked = true;
-            if parent_agent_id.is_some() {
-                run.parent_agent_id = parent_agent_id;
-            }
+            run.parent_agent_id = parent_agent_id;
         }
     }
 
@@ -997,29 +1002,52 @@ impl SessionSubagents {
         self.read_parents(|_| true)
     }
 
-    /// A releitura única do tick: só quem começou há
-    /// [`PARENT_RETRY_DELAY_MS`] e ainda não teve a sua vez.
+    /// A releitura do tick: quem começou há [`PARENT_RETRY_DELAY_MS`], ainda
+    /// roda e segue sem `meta.json` lido — o pai e o nome. Repete a cada tick
+    /// até o meta aparecer: com muitos netos em paralelo ele demora mais que
+    /// um tick, e até lá a tela mostra o palpite do pedido, que pode ser de
+    /// outro pai. Custa até duas leituras do meta por subagente rodando.
     fn refresh_late_parents(&mut self, now: u64) -> bool {
-        self.read_parents(|run| {
-            let due = !run.parent_retried
-                && now.saturating_sub(run.started_at_ms) >= PARENT_RETRY_DELAY_MS;
-            run.parent_retried |= due;
-            due
-        })
+        let due = |run: &SubagentRun| {
+            run.status == SubagentStatus::Running
+                && now.saturating_sub(run.started_at_ms) >= PARENT_RETRY_DELAY_MS
+        };
+        let unnamed: Vec<String> = self
+            .runs
+            .iter()
+            .filter(|run| !run.description_confirmed && due(run))
+            .filter_map(|run| run.agent_id.clone())
+            .collect();
+        let mut changed = false;
+        for agent_id in unnamed {
+            changed |= self.refresh_description(&agent_id);
+        }
+        let before: Vec<Option<String>> = self
+            .runs
+            .iter()
+            .map(|run| run.parent_agent_id.clone())
+            .collect();
+        self.read_parents(|run| due(run));
+        changed
+            || self
+                .runs
+                .iter()
+                .map(|run| &run.parent_agent_id)
+                .ne(before.iter())
     }
 
-    fn read_parents(&mut self, mut wanted: impl FnMut(&mut SubagentRun) -> bool) -> bool {
+    fn read_parents(&mut self, mut wanted: impl FnMut(&SubagentRun) -> bool) -> bool {
         let mut found = false;
         for run in self.runs.iter_mut().filter(|run| !run.parent_checked) {
-            if !wanted(run) {
-                continue;
-            }
             let (Some(agent_id), Some(parent_path)) = (
                 run.agent_id.as_deref(),
                 run.parent_transcript_path.as_deref(),
             ) else {
                 continue;
             };
+            if !wanted(run) {
+                continue;
+            }
             let Some(parent) = meta_parent_lookup(parent_path, agent_id) else {
                 continue;
             };
@@ -1053,6 +1081,8 @@ pub struct SubagentTracker {
     sessions: SharedSessions,
     watchers: TranscriptWatchers,
     coordinator: SharedCoordinator,
+    /// Geração do último layout aplicado em `sync_detail_below`.
+    below_generation: Mutex<u64>,
 }
 
 impl SubagentTracker {
@@ -1284,10 +1314,11 @@ impl SubagentTracker {
         coordination
     }
 
-    /// Releitura única de quem abriu, passado [`PARENT_RETRY_DELAY_MS`] do
-    /// start, para o subagente que não gera evento (só responde, sem
+    /// Releitura de quem abriu e do nome, passado [`PARENT_RETRY_DELAY_MS`]
+    /// do start, para o subagente que não gera evento (só responde, sem
     /// ferramenta) numa sessão em que ninguém mais gera. Chamado pelo tick
-    /// que o core já tem (o do fim da rodada); cada run tenta uma vez.
+    /// que o core já tem (o do fim da rodada); repete enquanto o subagente
+    /// roda sem `meta.json` lido.
     pub fn refresh_late_parents<R: Runtime>(&self, app: &AppHandle<R>, now: u64) {
         let payloads: Vec<_> = {
             let mut sessions = self.sessions.lock().expect("subagents lock");
@@ -1387,6 +1418,40 @@ impl SubagentTracker {
         if let Some(entry) = sessions.get_mut(&session) {
             entry.detail_present = present;
         }
+    }
+
+    /// O layout mudou: `below` são as sessões com o detalhe embaixo dos
+    /// panes agora. Quem ENTROU nele com a gaveta aberta em Agentes recolhe
+    /// (a mesma cascata ficaria duas vezes na tela) e volta aqui para o
+    /// chamador emitir. Só a passagem recolhe: a gaveta reaberta à mão fica.
+    /// Não desarma a rodada, como o recolher do fim dela. `generation` é a
+    /// do layout lido: várias threads emitem, e um retrato mais velho que o
+    /// último aplicado é ignorado em vez de inverter a conta.
+    pub fn sync_detail_below(
+        &self,
+        generation: u64,
+        below: &HashSet<SessionId>,
+    ) -> Vec<DrawerState> {
+        let mut last = self.below_generation.lock().expect("below generation lock");
+        if generation < *last {
+            return Vec::new();
+        }
+        *last = generation;
+        let mut sessions = self.sessions.lock().expect("subagents lock");
+        for session in below {
+            sessions.entry(*session).or_default();
+        }
+        let mut collapsed = Vec::new();
+        for (id, entry) in sessions.iter_mut() {
+            let now = below.contains(id);
+            let entered = now && !entry.detail_below;
+            entry.detail_below = now;
+            if entered && entry.drawer_open && entry.drawer_on_agents() {
+                entry.collapse_drawer();
+                collapsed.push(entry.drawer_state(*id));
+            }
+        }
+        collapsed
     }
 
     pub fn drawer_state(&self, session: SessionId) -> DrawerState {
@@ -2202,11 +2267,10 @@ mod tests {
         );
     }
 
-    /// Sem evento nenhum na sessão: o tick do core relê uma vez, passado o
-    /// atraso curto do start. Não repete: quem ficou sem meta espera o
-    /// próximo evento.
+    /// Sem evento nenhum na sessão: o tick do core relê, passado o atraso
+    /// curto do start, e repete até o meta de quem ficou sem ele aparecer.
     #[test]
-    fn the_core_tick_reads_the_parent_once_shortly_after_the_start() {
+    fn the_core_tick_reads_the_parent_until_the_meta_exists() {
         let dir = TempDir::new().unwrap();
         let (app, tracker, session) = family_started_before_the_metas(&dir);
         let sidecar = sidecar_dir(&dir.path().join("main.jsonl"));
@@ -2226,10 +2290,140 @@ mod tests {
         );
         assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_B), None);
 
-        // O meta que faltava chega depois: o tick não tenta de novo.
+        // O meta que faltava chega depois: o tick seguinte o lê.
         write(&late, &late_body);
         tracker.refresh_late_parents(app.handle(), started + 20 * PARENT_RETRY_DELAY_MS);
+        assert_eq!(
+            parent_in(&tracker, session, FAMILY_QUIET_B).as_deref(),
+            Some(FAMILY_CHILD)
+        );
+    }
+
+    /// Meta lido no start sem `parentAgentId`: quem abriu foi o orquestrador,
+    /// e o palpite do pedido (de um subagente do mesmo tipo) não fica.
+    #[test]
+    fn a_meta_without_a_parent_drops_the_guess_at_the_start() {
+        let dir = TempDir::new().unwrap();
+        let app = tauri::test::mock_app();
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        let main = dir.path().join("main.jsonl");
+        write(&main, "{}");
+        let sidecar = sidecar_dir(&main);
+        fs::create_dir_all(&sidecar).unwrap();
+        tracker.register_session(session);
+        tracker.on_spawn_requested_by(
+            app.handle(),
+            session,
+            Some("general-purpose".into()),
+            Some("neto".into()),
+            Some(FAMILY_CHILD.into()),
+        );
+        write(
+            &sidecar.join(format!("agent-{FAMILY_QUIET_A}.meta.json")),
+            r#"{"agentType":"general-purpose","description":"filho direto","spawnDepth":1}"#,
+        );
+        tracker.on_subagent_started(
+            app.handle(),
+            session,
+            FAMILY_QUIET_A.into(),
+            "general-purpose".into(),
+            None,
+            Some(&main),
+        );
+        assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_A), None);
+    }
+
+    /// Quem já terminou sem meta não é relido para sempre pelo tick.
+    #[test]
+    fn the_core_tick_leaves_a_finished_subagent_alone() {
+        let dir = TempDir::new().unwrap();
+        let (app, tracker, session) = family_started_before_the_metas(&dir);
+        let sidecar = sidecar_dir(&dir.path().join("main.jsonl"));
+        let late = sidecar.join(format!("agent-{FAMILY_QUIET_B}.meta.json"));
+        let late_body = fs::read_to_string(&late).unwrap();
+        fs::remove_file(&late).unwrap();
+        tracker.on_subagent_stopped(
+            app.handle(),
+            session,
+            FAMILY_QUIET_B.into(),
+            None,
+            Some("ok".into()),
+        );
+        write(&late, &late_body);
+        tracker.refresh_late_parents(app.handle(), now_ms() + 20 * PARENT_RETRY_DELAY_MS);
         assert_eq!(parent_in(&tracker, session, FAMILY_QUIET_B), None);
+    }
+
+    /// A captura do dono (2026-12-28): 3 filhos pedem 4 netos cada, todos do
+    /// mesmo tipo. O pedido fica pendente mais que o atraso do tick antes de
+    /// o neto começar, o start chega fora de ordem e casa com o pedido de
+    /// OUTRO filho, e o `meta.json` só aparece depois. O tick tem de trocar o
+    /// palpite pelo pai de verdade, e o nome também.
+    #[test]
+    fn the_tick_replaces_a_wrong_guess_once_the_meta_exists() {
+        let dir = TempDir::new().unwrap();
+        let app = tauri::test::mock_app();
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        let main = dir.path().join("main.jsonl");
+        write(&main, "{}");
+        let sidecar = sidecar_dir(&main);
+        fs::create_dir_all(&sidecar).unwrap();
+        tracker.register_session(session);
+        for id in [FAMILY_CHILD, FAMILY_QUIET_A] {
+            tracker.on_subagent_started(
+                app.handle(),
+                session,
+                id.into(),
+                "general-purpose".into(),
+                None,
+                Some(&main),
+            );
+        }
+        // Quem pediu primeiro foi o OUTRO filho.
+        tracker.on_spawn_requested_by(
+            app.handle(),
+            session,
+            Some("general-purpose".into()),
+            Some("neto do outro".into()),
+            Some(FAMILY_QUIET_A.into()),
+        );
+        // O tick passa com o pedido ainda pendente.
+        let requested = now_ms();
+        tracker.refresh_late_parents(app.handle(), requested + 10 * PARENT_RETRY_DELAY_MS);
+
+        tracker.on_subagent_started(
+            app.handle(),
+            session,
+            FAMILY_QUIET_B.into(),
+            "general-purpose".into(),
+            None,
+            Some(&main),
+        );
+        assert_eq!(
+            parent_in(&tracker, session, FAMILY_QUIET_B).as_deref(),
+            Some(FAMILY_QUIET_A),
+            "sem meta, vale o palpite do pedido"
+        );
+
+        // Um tick sem o meta não gasta a vez.
+        tracker.refresh_late_parents(app.handle(), requested + 20 * PARENT_RETRY_DELAY_MS);
+        write(
+            &sidecar.join(format!("agent-{FAMILY_QUIET_B}.meta.json")),
+            &format!(
+                r#"{{"agentType":"general-purpose","description":"neto certo","parentAgentId":"{FAMILY_CHILD}","spawnDepth":2}}"#
+            ),
+        );
+        tracker.refresh_late_parents(app.handle(), requested + 30 * PARENT_RETRY_DELAY_MS);
+        let run = tracker
+            .snapshot(session)
+            .subagents
+            .into_iter()
+            .find(|run| run.agent_id.as_deref() == Some(FAMILY_QUIET_B))
+            .unwrap();
+        assert_eq!(run.parent_agent_id.as_deref(), Some(FAMILY_CHILD));
+        assert_eq!(run.description, "neto certo");
     }
 
     #[test]
@@ -3475,6 +3669,114 @@ mod tests {
                 detail: true
             })
         );
+    }
+
+    /// Rodada rodando, gaveta aberta sozinha (aba da regra: Agentes).
+    fn running_auto_panel(
+        handle: &tauri::AppHandle<tauri::test::MockRuntime>,
+    ) -> (SubagentTracker, SessionId) {
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        tracker.register_session(session);
+        tracker
+            .on_subagent_started(handle, session, "a1".into(), "explorer".into(), None, None)
+            .expect("rodada 1 coordena");
+        tracker.mark_coordinated(session);
+        assert!(tracker.auto_open_drawer(session));
+        (tracker, session)
+    }
+
+    #[test]
+    fn detail_going_below_collapses_the_agents_drawer_once() {
+        let app = tauri::test::mock_app();
+        let (tracker, session) = running_auto_panel(app.handle());
+        let below = HashSet::from([session]);
+        let side = HashSet::new();
+
+        // Painel na lateral: nada recolhe.
+        assert!(tracker.sync_detail_below(0, &side).is_empty());
+        assert!(tracker.drawer_state(session).open);
+
+        // Desceu: recolhe, uma vez.
+        let collapsed = tracker.sync_detail_below(0, &below);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].session_id, session);
+        assert!(!collapsed[0].open);
+        assert!(tracker.sync_detail_below(0, &below).is_empty());
+
+        // Reaberta à mão com o painel ainda embaixo: fica.
+        tracker.open_drawer(session, Some(DrawerTab::Agents));
+        assert!(tracker.sync_detail_below(0, &below).is_empty());
+        assert!(tracker.drawer_state(session).open);
+
+        // Só uma nova descida recolhe de novo.
+        assert!(tracker.sync_detail_below(0, &side).is_empty());
+        assert!(tracker.drawer_state(session).open);
+        assert_eq!(tracker.sync_detail_below(0, &below).len(), 1);
+        assert!(!tracker.drawer_state(session).open);
+    }
+
+    /// Layout lido antes e aplicado depois de um mais novo não vale.
+    #[test]
+    fn a_stale_layout_never_flips_the_detail_below() {
+        let app = tauri::test::mock_app();
+        let (tracker, session) = running_auto_panel(app.handle());
+        let below = HashSet::from([session]);
+
+        // O novo (lateral) chegou primeiro; o velho (embaixo) não recolhe.
+        assert!(tracker.sync_detail_below(7, &HashSet::new()).is_empty());
+        assert!(tracker.sync_detail_below(6, &below).is_empty());
+        assert!(tracker.drawer_state(session).open);
+
+        // O velho também não desfaz o "embaixo": sem falsa descida depois.
+        assert_eq!(tracker.sync_detail_below(8, &below).len(), 1);
+        tracker.open_drawer(session, Some(DrawerTab::Agents));
+        assert!(tracker.sync_detail_below(7, &HashSet::new()).is_empty());
+        assert!(tracker.sync_detail_below(9, &below).is_empty());
+        assert!(tracker.drawer_state(session).open);
+    }
+
+    #[test]
+    fn detail_going_below_leaves_queue_and_turn_tabs_open() {
+        let app = tauri::test::mock_app();
+        for tab in [DrawerTab::Queue, DrawerTab::Turn] {
+            let (tracker, session) = running_auto_panel(app.handle());
+            tracker.set_drawer_tab(session, tab);
+            assert!(tracker
+                .sync_detail_below(0, &HashSet::from([session]))
+                .is_empty());
+            assert!(tracker.drawer_state(session).open);
+        }
+
+        // Sem escolha do dono e rodada assentada, a regra dá Fila.
+        let (tracker, session) = settled_auto_panel(app.handle());
+        assert!(tracker
+            .sync_detail_below(0, &HashSet::from([session]))
+            .is_empty());
+        assert!(tracker.drawer_state(session).open);
+    }
+
+    #[test]
+    fn collapsing_for_the_detail_below_does_not_disarm_the_round() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = running_auto_panel(handle);
+        let other = SessionId::new_v4();
+        tracker.register_session(other);
+        tracker.open_drawer(other, Some(DrawerTab::Agents));
+
+        assert_eq!(
+            tracker
+                .sync_detail_below(0, &HashSet::from([session]))
+                .len(),
+            1
+        );
+        assert!(tracker.drawer_state(other).open, "só a sessão que desceu");
+        tracker.on_subagent_stopped(handle, session, "a1".into(), None, None);
+        let next = tracker
+            .on_subagent_started(handle, session, "b2".into(), "reviewer".into(), None, None)
+            .expect("rodada nova coordena");
+        assert!(!next.panel_disarmed);
     }
 
     #[test]

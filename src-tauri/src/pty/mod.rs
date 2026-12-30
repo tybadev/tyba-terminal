@@ -867,6 +867,21 @@ pub struct ReplayCut {
 /// buraco em vez de juntar as pontas sem aviso.
 pub const TAP_LOST_LINE: &[u8] = "[… saída perdida com o TYBA fechado]\n".as_bytes();
 
+/// A mesma marca no PTY recém-nascido: o `attach` do spawn chegou depois do
+/// prazo em que o daemon segura a leitura (a ligação travou), e o começo da
+/// saída caiu do anel. O app estava aberto: a [`TAP_LOST_LINE`] mentiria.
+pub const TAP_LOST_AT_SPAWN_LINE: &[u8] =
+    "[… começo da saída perdido antes de o TYBA se ligar à sessão]\n".as_bytes();
+
+/// A linha que marca o buraco no começo do tap, se houve perda: a do PTY
+/// religado ([`ReplayCut::lost`]) ou a do recém-nascido (`lost_at_spawn`).
+fn tap_lost_line(replay: Option<ReplayCut>, lost_at_spawn: bool) -> Option<&'static [u8]> {
+    match replay {
+        Some(cut) => cut.lost.then_some(TAP_LOST_LINE),
+        None => lost_at_spawn.then_some(TAP_LOST_AT_SPAWN_LINE),
+    }
+}
+
 /// Como a thread emissora trata um pedaço da saída.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -952,6 +967,25 @@ impl ReplayCursor {
 #[cfg(test)]
 mod replay_cursor_tests {
     use super::{Mode, ReplayCursor, ReplayCut};
+
+    /// A perda no spawn (o `attach` atrasado) ganha a linha dela, que não
+    /// fala em TYBA fechado; a do PTY religado segue com a de sempre, e sem
+    /// perda não há linha.
+    #[test]
+    fn a_perda_no_spawn_tem_a_linha_dela() {
+        use super::{tap_lost_line, TAP_LOST_AT_SPAWN_LINE, TAP_LOST_LINE};
+        let cut = |lost| {
+            Some(ReplayCut {
+                lost,
+                ..Default::default()
+            })
+        };
+        assert_eq!(tap_lost_line(None, true), Some(TAP_LOST_AT_SPAWN_LINE));
+        assert_eq!(tap_lost_line(None, false), None);
+        assert_eq!(tap_lost_line(cut(true), false), Some(TAP_LOST_LINE));
+        assert_eq!(tap_lost_line(cut(false), false), None);
+        assert!(!String::from_utf8_lossy(TAP_LOST_AT_SPAWN_LINE).contains("fechado"));
+    }
 
     #[test]
     fn sem_corte_tudo_e_ao_vivo() {
@@ -2673,6 +2707,17 @@ impl PtyPool {
             .map(|master| master.dropped_flag());
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let host_dropped: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+        // O `attach` do spawn no daemon veio com `lost`: ver
+        // [`TAP_LOST_AT_SPAWN_LINE`].
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let lost_at_spawn = remote.as_ref().is_some_and(|(master, _)| {
+            let master: &dyn MasterPty = &**master;
+            master
+                .downcast_ref::<crate::daemon::client::DaemonMaster>()
+                .is_some_and(|master| master.lost_before_attach())
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let lost_at_spawn = false;
         let (master, child) = match (remote, jail) {
             (Some(pair), _) => pair,
             (None, Some(spawner)) => spawner.spawn_jailed(&cmd, size).map_err(PtyError::Spawn)?,
@@ -3001,11 +3046,12 @@ impl PtyPool {
                 // cartão não recomeçam no boot. O que veio com o app fechado
                 // fica com a hora de agora.
                 let seen_clock = replay.and_then(|cut| cut.started_at_ms);
-                // O que transbordou do anel com o app fechado não volta: o
-                // tap marca o buraco antes do resto.
-                if replay.is_some_and(|cut| cut.lost) {
+                // O que transbordou do anel antes de o app se ligar (fechado,
+                // ou atrasado no spawn) não volta: o tap marca o buraco antes
+                // do resto.
+                if let Some(line) = tap_lost_line(replay, lost_at_spawn) {
                     if let Some(t) = progress.lock().tap.as_mut() {
-                        t.feed(TAP_LOST_LINE);
+                        t.feed(line);
                     }
                 }
                 let mut replay = ReplayCursor::new(replay);

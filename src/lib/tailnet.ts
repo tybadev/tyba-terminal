@@ -79,6 +79,20 @@ export function connectedDevices(devices: TailnetDevice[]): number {
   return devices.filter((d) => !d.needsRepair && d.connectedHere > 0).length;
 }
 
+/**
+ * A direção de um pareamento, daqui (quadro ParearAparelho22, Q4): quem
+ * decide é o core (`access`); a tela só escolhe a etiqueta e a ação.
+ * "Acessa este": ele abre sessões aqui, e é isso que "Revogar" tira.
+ */
+export function accessesThis(d: Pick<TailnetDevice, "access">): boolean {
+  return d.access !== "outgoing";
+}
+
+/** "Este acessa": só esses viram cartão em Conexões (Q4, escolha 12). */
+export function reachableFromHere(d: Pick<TailnetDevice, "access">): boolean {
+  return d.access !== "incoming";
+}
+
 /** O nome a mostrar de um aparelho: o que o dono deu lá (T7b), o do nó, ou o id do nó. */
 export function deviceName(d: Pick<TailnetDevice, "label" | "name" | "stableNodeId">): string {
   return d.label ?? d.name ?? d.stableNodeId;
