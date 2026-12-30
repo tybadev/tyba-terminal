@@ -511,6 +511,10 @@ fn poll_agent_probers(app: &AppHandle) {
         // do restart perdeu o sentido (ou acabou de ser aceito).
         if detected.is_some() {
             state.sessions.clear_shell_resume_offer(app, *session_id);
+        } else {
+            // O agente saiu da árvore do shell, com ou sem `SessionEnd`
+            // (`kill -9`): o aviso de conta diferente da pasta sai com ele.
+            state.sessions.clear_agent_exited(app, *session_id);
         }
         // O binário mudou: a outra entrada da identidade de tela acabou de
         // mudar sem que a tela tenha mexido. Sem esta cutucada, a thread
@@ -20910,6 +20914,7 @@ mod tests {
             profile_hint: None,
             agent_profile_hint: None,
             agent_cwd: None,
+            agent_runs_in: None,
             follows_cd: false,
             profile_born_in: None,
             owner: Default::default(),

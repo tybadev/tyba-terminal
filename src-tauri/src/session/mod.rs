@@ -356,7 +356,7 @@ pub struct Session {
     #[serde(default, skip_deserializing)]
     pub profile_hint: Option<ProfileHintView>,
     /// O agente desta sessão trabalha na pasta de um perfil que não é o da
-    /// conta em que ele roda ([`Self::profile`]): o perfil da pasta. Só
+    /// conta em que ele roda ([`Self::agent_runs_in`]): os dois perfis. Só
     /// memória, como a dica acima.
     #[serde(default, skip_deserializing)]
     pub agent_profile_hint: Option<AgentProfileHint>,
@@ -364,6 +364,12 @@ pub struct Session {
     /// não refazer a conta do aviso a cada ferramenta.
     #[serde(skip)]
     pub agent_cwd: Option<PathBuf>,
+    /// O perfil em que o agente de fato roda (`Some(None)` = Padrão), guardado
+    /// quando ele sobe. Não é [`Self::profile`]: o `claude` digitado num pane
+    /// Automático recebe o perfil da pasta do processo. `None` = não se sabe
+    /// ainda; o primeiro hook com pasta tira uma foto de `profile`, que não muda mais.
+    #[serde(skip)]
+    pub agent_runs_in: Option<Option<String>>,
     /// O shell nasceu com o gancho que segue o `cd` ([`follow_env`]). Fica
     /// no core (o webview não precisa) e vai ao SQLite: o shell religado do
     /// daemon depois de reabrir o app continua com o gancho.
@@ -473,11 +479,13 @@ pub enum ProfileHintView {
     Default { default: bool },
 }
 
-/// O aviso de conta diferente da pasta como o webview o vê: `{ "id": "acme" }`,
-/// o perfil da pasta em que o agente trabalha.
+/// O aviso de conta diferente da pasta como o webview o vê:
+/// `{ "id": "acme", "runs_in": "pessoal" }`. `id` é o perfil da pasta em que o
+/// agente trabalha; `runs_in`, o da conta em que ele roda (`null` = Padrão).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentProfileHint {
     pub id: String,
+    pub runs_in: Option<String>,
 }
 
 impl From<crate::account_profile::follow::ProfileHint> for ProfileHintView {
@@ -1022,11 +1030,22 @@ impl SessionManager {
         Some(session.0)
     }
 
+    /// O agente desta sessão acabou de subir: o perfil em que ele roda
+    /// (`None` = Padrão). A pasta em cache do agente anterior não vale mais.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn set_agent_runs_in(&self, id: SessionId, profile: Option<String>) {
+        if let Some(s) = self.sessions.write().get_mut(&id) {
+            s.agent_runs_in = Some(profile);
+            s.agent_cwd = None;
+        }
+    }
+
     /// A pasta em que o fio principal do agente trabalha, vinda do hook: liga
     /// ou desliga o aviso de conta diferente da pasta
     /// ([`crate::account_profile::follow::agent_folder_profile`]). Roda a cada
     /// evento, então sai cedo quando a pasta é a mesma da última vez, antes de
-    /// ler os perfis.
+    /// ler os perfis. O perfil da pasta toca o disco (e pode rodar `git`):
+    /// resolve sem a trava das sessões, que só entra para comparar e gravar.
     pub fn set_agent_cwd(&self, app: &AppHandle, id: SessionId, cwd: &Path) {
         let unchanged = self
             .sessions
@@ -1042,30 +1061,39 @@ impl SessionManager {
         let Ok(profiles) = self.store.load_account_profiles() else {
             return;
         };
-        if let Some(session) = self.apply_agent_cwd(id, &profiles, cwd, &home) {
+        let folder = crate::account_profile::follow::agent_folder_profile(&profiles, cwd, &home);
+        if let Some(session) = self.apply_agent_cwd(id, cwd, folder) {
             emit_status(app, &session);
         }
     }
 
+    /// `folder` é o perfil da pasta `cwd`, já resolvido fora da trava.
     fn apply_agent_cwd(
         &self,
         id: SessionId,
-        profiles: &[crate::account_profile::AccountProfile],
         cwd: &Path,
-        home: &Path,
+        folder: Option<String>,
     ) -> Option<Session> {
         let mut sessions = self.sessions.write();
         let s = sessions.get_mut(&id)?;
         s.agent_cwd = Some(cwd.to_path_buf());
-        let hint = crate::account_profile::follow::agent_folder_profile(
-            profiles,
-            cwd,
-            home,
-            s.profile.as_ref().map(|p| p.id.as_str()),
-        )
-        // A faixa do shell já diz que a pasta é desse perfil: um aviso só.
-        .filter(|id| s.profile_hint != Some(ProfileHintView::Profile { id: id.clone() }))
-        .map(|id| AgentProfileHint { id });
+        let runs_in = match &s.agent_runs_in {
+            Some(known) => known.clone(),
+            // O core não viu o agente subir (Windows, agente religado): foto
+            // de `profile` no primeiro hook, que não muda mais.
+            None => {
+                let now = s.profile.as_ref().map(|p| p.id.clone());
+                s.agent_runs_in = Some(now.clone());
+                now
+            }
+        };
+        let hint = folder
+            // Pasta sem perfil não pede nada: o aviso é sobre a conta de
+            // outro perfil, não sobre sair de um.
+            .filter(|id| Some(id) != runs_in.as_ref())
+            // A faixa do shell já diz que a pasta é desse perfil: um aviso só.
+            .filter(|id| s.profile_hint != Some(ProfileHintView::Profile { id: id.clone() }))
+            .map(|id| AgentProfileHint { id, runs_in });
         if hint == s.agent_profile_hint {
             return None;
         }
@@ -1073,18 +1101,30 @@ impl SessionManager {
         Some(s.clone())
     }
 
-    /// O agente saiu (`SessionEnd`): o aviso some e a próxima pasta conta de
-    /// novo. Idempotente: sem aviso, não emite nada.
+    /// A conversa acabou (`SessionEnd`): o aviso some e a próxima pasta conta
+    /// de novo. O perfil em que o agente roda fica: no `/clear` o processo é
+    /// o mesmo. Idempotente: sem aviso, não emite nada.
     pub fn clear_agent_cwd(&self, app: &AppHandle, id: SessionId) {
-        if let Some(session) = self.forget_agent_cwd(id) {
+        if let Some(session) = self.forget_agent_cwd(id, false) {
             emit_status(app, &session);
         }
     }
 
-    fn forget_agent_cwd(&self, id: SessionId) -> Option<Session> {
+    /// O agente saiu do shell, com ou sem `SessionEnd` (`kill -9`): além do
+    /// aviso e da pasta, esquece o perfil em que ele rodava.
+    pub fn clear_agent_exited(&self, app: &AppHandle, id: SessionId) {
+        if let Some(session) = self.forget_agent_cwd(id, true) {
+            emit_status(app, &session);
+        }
+    }
+
+    fn forget_agent_cwd(&self, id: SessionId, exited: bool) -> Option<Session> {
         let mut sessions = self.sessions.write();
         let s = sessions.get_mut(&id)?;
         s.agent_cwd = None;
+        if exited {
+            s.agent_runs_in = None;
+        }
         s.agent_profile_hint.take()?;
         Some(s.clone())
     }
@@ -2010,6 +2050,10 @@ impl SessionManager {
                 _ => false,
             })
             .and_then(|s| s.remote_agent.clone());
+        // Sessão de agente: ele roda no perfil do spawn. No shell, quem diz é
+        // o lançamento hospedado (ou a foto no primeiro hook).
+        let agent_runs_in = matches!(kind, SessionKind::Agent { .. })
+            .then(|| mark.profile.as_ref().map(|p| p.id.clone()));
         let session = Session {
             id,
             kind,
@@ -2050,6 +2094,7 @@ impl SessionManager {
             profile_hint: None,
             agent_profile_hint: None,
             agent_cwd: None,
+            agent_runs_in,
             follows_cd,
             profile_born_in,
         };
@@ -4136,6 +4181,7 @@ pub(crate) mod tests {
             profile_hint: None,
             agent_profile_hint: None,
             agent_cwd: None,
+            agent_runs_in: None,
             follows_cd: false,
             profile_born_in: None,
             owner: Default::default(),
@@ -4347,8 +4393,6 @@ pub(crate) mod tests {
     fn agent_cwd_in_another_profile_folder_raises_the_notice() {
         let (manager, tmp) = manager_with_profiles();
         let root = tmp.path().canonicalize().unwrap();
-        let profiles = manager.store.load_account_profiles().unwrap();
-        let home = Path::new("/home/fixture");
         let in_acme = with_mode("acme", ProfileMode::Auto);
         let in_default = Session {
             profile: None,
@@ -4358,39 +4402,50 @@ pub(crate) mod tests {
             manager.sessions.write().insert(s.id, s.clone());
         }
         let pessoal = root.join("pessoal/app");
-        let hint = |id: &str| Some(AgentProfileHint { id: id.into() });
+        let folder = |id: &str| Some(id.to_string());
+        let hint = |id: &str, runs_in: Option<&str>| {
+            Some(AgentProfileHint {
+                id: id.into(),
+                runs_in: runs_in.map(str::to_string),
+            })
+        };
 
         let got = manager
-            .apply_agent_cwd(in_acme.id, &profiles, &pessoal, home)
+            .apply_agent_cwd(in_acme.id, &pessoal, folder("pessoal"))
             .unwrap();
-        assert_eq!(got.agent_profile_hint, hint("pessoal"));
+        assert_eq!(got.agent_profile_hint, hint("pessoal", Some("acme")));
         assert_eq!(
             serde_json::to_value(&got).unwrap()["agent_profile_hint"],
-            serde_json::json!({"id": "pessoal"})
+            serde_json::json!({"id": "pessoal", "runs_in": "acme"})
         );
         // Mesmo lugar de novo: nada muda, nada a avisar.
         assert!(manager
-            .apply_agent_cwd(in_acme.id, &profiles, &pessoal, home)
+            .apply_agent_cwd(in_acme.id, &pessoal, folder("pessoal"))
             .is_none());
         // Pasta sem perfil: o aviso sai.
         let got = manager
-            .apply_agent_cwd(in_acme.id, &profiles, &root.join("solto"), home)
+            .apply_agent_cwd(in_acme.id, &root.join("solto"), None)
             .unwrap();
         assert_eq!(got.agent_profile_hint, None);
         // A pasta do próprio perfil nunca avisa.
         assert!(manager
-            .apply_agent_cwd(in_acme.id, &profiles, &root.join("acme/app"), home)
+            .apply_agent_cwd(in_acme.id, &root.join("acme/app"), folder("acme"))
             .is_none());
 
         // Agente no Padrão, na pasta de um perfil: avisa; ao sair, some.
         let got = manager
-            .apply_agent_cwd(in_default.id, &profiles, &pessoal, home)
+            .apply_agent_cwd(in_default.id, &pessoal, folder("pessoal"))
             .unwrap();
-        assert_eq!(got.agent_profile_hint, hint("pessoal"));
-        let got = manager.forget_agent_cwd(in_default.id).unwrap();
+        assert_eq!(got.agent_profile_hint, hint("pessoal", None));
+        assert_eq!(
+            serde_json::to_value(&got).unwrap()["agent_profile_hint"],
+            serde_json::json!({"id": "pessoal", "runs_in": null})
+        );
+        let got = manager.forget_agent_cwd(in_default.id, true).unwrap();
         assert_eq!(got.agent_profile_hint, None);
         assert_eq!(got.agent_cwd, None);
-        assert!(manager.forget_agent_cwd(in_default.id).is_none());
+        assert_eq!(got.agent_runs_in, None);
+        assert!(manager.forget_agent_cwd(in_default.id, true).is_none());
 
         // A faixa do shell já diz que a pasta é desse perfil: um aviso só.
         manager
@@ -4402,12 +4457,98 @@ pub(crate) mod tests {
             id: "pessoal".into(),
         });
         assert!(manager
-            .apply_agent_cwd(in_default.id, &profiles, &pessoal, home)
+            .apply_agent_cwd(in_default.id, &pessoal, folder("pessoal"))
             .is_none());
         assert_eq!(
             manager.get(in_default.id).unwrap().agent_cwd.as_deref(),
             Some(pessoal.as_path())
         );
+    }
+
+    /// A conta do aviso é a do perfil em que o agente roda, não a de
+    /// `Session.profile`: o `claude` digitado num pane Automático recebe o
+    /// perfil da pasta do processo, e o shell pode trocar de perfil depois.
+    #[test]
+    fn agent_notice_compares_with_the_profile_the_agent_runs_in() {
+        let (manager, tmp) = manager_with_profiles();
+        let root = tmp.path().canonicalize().unwrap();
+        let acme = root.join("acme/app");
+        let pessoal = root.join("pessoal/app");
+        let folder = |id: &str| Some(id.to_string());
+        let insert = || {
+            let s = with_mode("acme", ProfileMode::Auto);
+            manager.sessions.write().insert(s.id, s.clone());
+            s.id
+        };
+
+        // Shell no acme, agente lançado no pessoal (a pasta do processo).
+        let id = insert();
+        manager.set_agent_runs_in(id, Some("pessoal".into()));
+        // Na pasta do pessoal, a conta bate: silêncio, não alarme falso.
+        assert!(manager
+            .apply_agent_cwd(id, &pessoal, folder("pessoal"))
+            .is_none());
+        // Na pasta do acme a conta é outra, e a origem é o pessoal.
+        let got = manager.apply_agent_cwd(id, &acme, folder("acme")).unwrap();
+        assert_eq!(
+            got.agent_profile_hint,
+            Some(AgentProfileHint {
+                id: "acme".into(),
+                runs_in: Some("pessoal".into()),
+            })
+        );
+
+        // Lançado no Padrão (pasta sem perfil) com o shell ainda no acme.
+        let id = insert();
+        manager.set_agent_runs_in(id, None);
+        let got = manager.apply_agent_cwd(id, &acme, folder("acme")).unwrap();
+        assert_eq!(
+            got.agent_profile_hint,
+            Some(AgentProfileHint {
+                id: "acme".into(),
+                runs_in: None,
+            })
+        );
+
+        // Sem lançamento conhecido: foto de `Session.profile` no primeiro
+        // hook, que não acompanha o perfil do shell depois.
+        let id = insert();
+        assert!(manager.apply_agent_cwd(id, &acme, folder("acme")).is_none());
+        manager.sessions.write().get_mut(&id).unwrap().profile =
+            with_profile("pessoal", None).profile;
+        assert!(manager.apply_agent_cwd(id, &acme, folder("acme")).is_none());
+        assert_eq!(
+            manager.get(id).unwrap().agent_runs_in,
+            Some(Some("acme".into()))
+        );
+        let got = manager
+            .apply_agent_cwd(id, &pessoal, folder("pessoal"))
+            .unwrap();
+        assert_eq!(
+            got.agent_profile_hint,
+            Some(AgentProfileHint {
+                id: "pessoal".into(),
+                runs_in: Some("acme".into()),
+            })
+        );
+
+        // `SessionEnd` tira o aviso e guarda o perfil (o `/clear` não troca
+        // de processo); o agente fora da árvore do shell esquece os dois, e
+        // o próximo agente tira a foto de novo.
+        let got = manager.forget_agent_cwd(id, false).unwrap();
+        assert_eq!(got.agent_profile_hint, None);
+        assert_eq!(got.agent_runs_in, Some(Some("acme".into())));
+        manager
+            .apply_agent_cwd(id, &pessoal, folder("pessoal"))
+            .unwrap();
+        let got = manager.forget_agent_cwd(id, true).unwrap();
+        assert_eq!(
+            (got.agent_profile_hint, got.agent_cwd, got.agent_runs_in),
+            (None, None, None)
+        );
+        assert!(manager
+            .apply_agent_cwd(id, &pessoal, folder("pessoal"))
+            .is_none());
     }
 
     /// No `EVENT_CWD_CHANGED`: Automático com gancho troca o perfil efetivo

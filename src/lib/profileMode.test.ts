@@ -4,6 +4,8 @@ import type { ProfileRef } from "./accountProfile";
 import type { Session, Workspace } from "./ipc";
 import {
   AUTO_MODE,
+  agentAccountNotice,
+  agentHintKey,
   checkedChoice,
   choiceMode,
   folderMark,
@@ -13,6 +15,7 @@ import {
   sessionProfileView,
   tabProfileMenuSession,
   tabProfileSession,
+  withoutStaleAgentDismissals,
   workspaceProfileSession,
 } from "./profileMode";
 
@@ -138,6 +141,46 @@ describe("profileHint (faixa do shell sem integração)", () => {
     expect(profileHint(s, "~/work/acme-api", ALL, dismissed)).toBeNull();
     expect(profileHint(s, "~/work/acme-web", ALL, dismissed)).toEqual(ACME);
     expect(profileHint({ ...s, id: "s2" }, "~/work/acme-api", ALL, dismissed)).toEqual(ACME);
+  });
+});
+
+describe("agentAccountNotice (cartão de conta diferente da pasta)", () => {
+  const hinted = (runs_in: string | null) => ({ id: "s1", agent_profile_hint: { id: "acme", runs_in } });
+
+  test("a origem é o perfil em que o agente roda, não o da sessão", () => {
+    expect(agentAccountNotice(hinted("personal"), ALL, new Set())).toEqual({
+      folderId: "acme",
+      runsIn: { name: "Personal", color: "green" },
+      folderOf: { name: "Acme", color: "blue" },
+    });
+    expect(agentAccountNotice(hinted(null), ALL, new Set())?.runsIn).toBeNull();
+  });
+
+  test("sem aviso, ou perfil da pasta fora da lista: nada", () => {
+    expect(agentAccountNotice({ id: "s1" }, ALL, new Set())).toBeNull();
+    expect(agentAccountNotice({ id: "s1", agent_profile_hint: { id: "gone", runs_in: null } }, ALL, new Set())).toBeNull();
+  });
+
+  test("Dispensar vale para aquele perfil naquele pane", () => {
+    const dismissed = new Set([agentHintKey("s1", "acme")]);
+    expect(agentAccountNotice(hinted(null), ALL, dismissed)).toBeNull();
+    expect(agentAccountNotice({ ...hinted(null), id: "s2" }, ALL, dismissed)).not.toBeNull();
+    expect(
+      agentAccountNotice({ id: "s1", agent_profile_hint: { id: "personal", runs_in: null } }, ALL, dismissed),
+    ).not.toBeNull();
+  });
+
+  test("a dispensa cai quando o aviso da sessão some no core", () => {
+    const shell = hintKey("s1", "~/work/acme-api");
+    const dismissed = new Set([agentHintKey("s1", "acme"), agentHintKey("s2", "acme"), shell]);
+    const s2 = { id: "s2", agent_profile_hint: { id: "acme", runs_in: null } };
+    // s1 perdeu o aviso (o agente saiu); s2 segue com ele; a do shell fica.
+    const next = withoutStaleAgentDismissals(dismissed, [{ id: "s1", agent_profile_hint: null }, s2]);
+    expect([...next].sort()).toEqual([agentHintKey("s2", "acme"), shell].sort());
+    // Outro agente no mesmo pane mostra de novo.
+    expect(agentAccountNotice(hinted(null), ALL, next)).not.toBeNull();
+    // Nada a tirar: a mesma referência.
+    expect(withoutStaleAgentDismissals(next, [s2])).toBe(next);
   });
 });
 

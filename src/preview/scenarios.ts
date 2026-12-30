@@ -431,35 +431,46 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     branch: "main",
     workspace: "ws-api",
     tab: "tab-api-claude",
-    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme" } } },
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme", runs_in: null } } },
   },
   "agent-account-profile": {
     profiles: true,
     branch: "main",
     workspace: "ws-api",
     tab: "tab-api-claude",
-    sessions: { [ID.claudeApi]: { profile: PESSOAL, agent_profile_hint: { id: "acme" } } },
+    sessions: { [ID.claudeApi]: { profile: PESSOAL, agent_profile_hint: { id: "acme", runs_in: "pessoal" } } },
   },
   "agent-account-split": {
     profiles: true,
     branch: "main",
     workspace: "ws-api",
     tab: "tab-api-split",
-    sessions: { [ID.claudeSplit]: { agent_profile_hint: { id: "acme" } } },
+    sessions: { [ID.claudeSplit]: { agent_profile_hint: { id: "acme", runs_in: null } } },
   },
   "agent-account-how": {
     profiles: true,
     branch: "main",
     workspace: "ws-api",
     tab: "tab-api-claude",
-    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme" } } },
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme", runs_in: null } } },
   },
   "agent-account-long": {
     profiles: true,
     branch: "main",
     workspace: "ws-api",
     tab: "tab-api-claude",
-    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme" } } },
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme", runs_in: null } } },
+  },
+  // O cartão com uma faixa no mesmo pane: ele desce para baixo dela.
+  "agent-account-with-bar": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: {
+      // Parado: a faixa de login some sozinha quando a sessão volta a rodar.
+      [ID.claudeApi]: { status: { state: "idle", summary: null }, agent_profile_hint: { id: "acme", runs_in: null } },
+    },
   },
   "notice-red": {
     profiles: true,
@@ -691,6 +702,8 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   },
   "notice-red": () =>
     emit("agent://auth-alert", { session_id: ID.claudeApi, phase: "runtime", kind: "TokenExpiredOrRevoked" }),
+  "agent-account-with-bar": () =>
+    emit("agent://auth-alert", { session_id: ID.claudeApi, phase: "runtime", kind: "TokenExpiredOrRevoked" }),
   sidebar: () => {},
   header: () => {},
   "shell-split": () => {},
@@ -775,16 +788,16 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     PREFS["pref.last_session_dir"] = "~/personal/blog";
     return menu("newSession");
   },
-  "new-session-profile-pinned": () => newSessionPick(/^Acme$/),
+  "new-session-profile-pinned": () => newSessionPick(/^Client$/),
   "new-session-profile-default": () => newSessionPick(/^Padrão \(sem perfil\)$/),
   "profile-popover": () => openProfileDot(),
   "profile-popover-pinned": () => openProfileDot(),
   "profile-confirm": async () => {
     await openProfileDot();
-    (await waitFor(() => byText('[role="menuitem"]', /^Pessoal$/))).click();
+    (await waitFor(() => byText('[role="menuitem"]', /^Personal$/))).click();
   },
   "profile-context-menu": async () => {
-    const tab = await waitFor(() => document.querySelector<HTMLElement>('button[title^="~/projetos/api"]'));
+    const tab = await waitFor(() => document.querySelector<HTMLElement>('button[title^="~/tyba-service/api"]'));
     const pill = tab.parentElement as HTMLElement;
     const rect = pill.getBoundingClientRect();
     pill.dispatchEvent(

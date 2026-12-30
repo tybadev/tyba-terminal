@@ -2,7 +2,7 @@
 // manda em `Session.profile_mode` e do perfil efetivo em `Session.profile`.
 // Qual perfil a pasta pega, reabrir o shell, decidir se pergunta: tudo no core.
 
-import type { ProfileRef } from "./accountProfile";
+import type { ProfileColor, ProfileRef } from "./accountProfile";
 import { leafSessions, paneSession, type ProfileMode, type Session, type Workspace } from "./ipc";
 
 export const AUTO_MODE: ProfileMode = { mode: "auto" };
@@ -132,6 +132,49 @@ export function tabProfileMenuSession<S extends Pick<Session, "kind">>(
  *  naquele pane. Outra pasta mostra de novo. */
 export function hintKey(sessionId: string, cwd: string | null | undefined): string {
   return `${sessionId}\u0000${cwd ?? ""}`;
+}
+
+const AGENT_HINT = "agent:";
+
+/** Chave do "Dispensar" do aviso de conta diferente da pasta: aquele perfil,
+ *  naquele pane. */
+export function agentHintKey(sessionId: string, profileId: string): string {
+  return hintKey(sessionId, `${AGENT_HINT}${profileId}`);
+}
+
+/** O que o cartão do aviso de conta mostra, se houver: os dois lados do
+ *  `agent_profile_hint` do core (`runsIn` nulo = Padrão), com o perfil da
+ *  pasta ainda na lista e não dispensado. */
+export function agentAccountNotice(
+  session: Pick<Session, "id" | "agent_profile_hint">,
+  profiles: readonly ProfileRef[],
+  dismissed: ReadonlySet<string>,
+): { folderId: string; runsIn: { name: string; color: ProfileColor } | null; folderOf: { name: string; color: ProfileColor } } | null {
+  const hint = session.agent_profile_hint;
+  const folder = hint ? profiles.find((x) => x.id === hint.id) : null;
+  if (!hint || !folder || dismissed.has(agentHintKey(session.id, folder.id))) return null;
+  const own = hint.runs_in ? profiles.find((x) => x.id === hint.runs_in) : null;
+  return {
+    folderId: folder.id,
+    runsIn: own ? { name: own.name, color: own.color } : null,
+    folderOf: { name: folder.name, color: folder.color },
+  };
+}
+
+/** O aviso de conta saiu no core (o agente saiu, ou saiu da pasta): a
+ *  dispensa daquele pane cai, e outro agente ali mostra de novo. Devolve a
+ *  MESMA referência quando nada muda. */
+export function withoutStaleAgentDismissals(
+  dismissed: ReadonlySet<string>,
+  sessions: readonly Pick<Session, "id" | "agent_profile_hint">[],
+): ReadonlySet<string> {
+  if (dismissed.size === 0) return dismissed;
+  const noticed = new Set(sessions.filter((s) => s.agent_profile_hint).map((s) => s.id));
+  const kept = [...dismissed].filter((key) => {
+    const [sessionId, rest] = key.split("\u0000");
+    return !rest?.startsWith(AGENT_HINT) || noticed.has(sessionId);
+  });
+  return kept.length === dismissed.size ? dismissed : new Set(kept);
 }
 
 /** O perfil que a faixa oferece, se houver: o `profile_hint` do core, ainda

@@ -129,6 +129,19 @@ Sin ningún perfil creado, el shell ni enciende este cambio: quien no usa perfil
 - Con TYBA cerrado, nada cambia.
 - Un proceso que ya estaba corriendo se queda con las cuentas con las que nació; solo el próximo comando sale en el perfil nuevo.
 
+### Aviso: la cuenta no coincide con la carpeta
+
+El `claude` (o el `codex`) corre con la cuenta del perfil en el que se abrió, y sigue en ella aunque pase a trabajar en otra carpeta. Cuando el agente entra en la carpeta de **otro** perfil, aparece una tarjeta en la esquina superior derecha del pane: *Account differs from the folder*, con los dos perfiles lado a lado, por ejemplo *claude in Default → Acme* (la cuenta con la que corre y el perfil de la carpeta).
+
+**How to switch** abre los tres pasos: sal de `claude`, entra en la carpeta del perfil y abre `claude` de nuevo. La **X** descarta el aviso para ese agente y ese perfil en ese pane.
+
+La tarjeta **solo avisa**: TYBA no cambia la cuenta, no reabre el agente y no retiene ningún comando. Desaparece cuando el agente sale. No aparece en una carpeta sin perfil, ni cuando la franja *This folder belongs to the Acme profile* ya está en el pane diciendo lo mismo.
+
+**Límites:**
+
+- El aviso mira la carpeta en la que está el agente. Si edita archivos de otro perfil por la ruta completa, sin entrar en la carpeta, no aparece nada.
+- El `codex` escrito en un pane común no avisa; el `codex` abierto por TYBA sí.
+
 <Note>
 **Los tokens de tu shell no entran en el perfil.** Si tu shell exporta `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` o un `GIT_SSH_COMMAND`, pasarían por encima de la cuenta del perfil, así que TYBA los quita del entorno de las sesiones del perfil. Si el perfil necesita uno, defínelo en **Variable**: solo las sesiones de este perfil lo reciben, y el valor no vuelve a aparecer en pantalla.
 </Note>

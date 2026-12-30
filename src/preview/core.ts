@@ -87,7 +87,7 @@ export const state = {
   profileRunning: null as string | null,
 };
 
-// Quadro Perfis: dados fictícios do próprio quadro (Acme e Pessoal).
+// Quadro Perfis: dados fictícios do próprio quadro (Client e Personal).
 export const PREVIEW_PROFILES: AccountProfileView[] = [
   {
     id: "acme",
@@ -152,7 +152,7 @@ function setSideView(session: unknown, prefix: string): null {
   return null;
 }
 
-const REPO_API = SESSIONS.find((x) => x.id === ID.api)?.repo_root ?? "~/projetos/api";
+const REPO_API = SESSIONS.find((x) => x.id === ID.api)?.repo_root ?? "~/tyba-service/api";
 
 const b64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
 
@@ -453,8 +453,8 @@ const handlers: Record<string, Handler> = {
   permissions_open: () => null,
   permissions_request: () => "granted",
   list_approved_configs: () => [
-    { repo_root: "~/projetos/api", decided_at: "2026-11-02T14:00:00Z", current: true },
-    { repo_root: "~/projetos/site", decided_at: "2026-10-20T09:30:00Z", current: true },
+    { repo_root: "~/tyba-service/api", decided_at: "2026-11-02T14:00:00Z", current: true },
+    { repo_root: "~/tyba-service/site", decided_at: "2026-10-20T09:30:00Z", current: true },
   ],
   claude_plugin_status: () => ({ available: true, installed: true, blocked: null }),
   ssh_typed_prefs: () => ({ detect: true, mode: "ask", denied: [] }),
@@ -477,8 +477,8 @@ const handlers: Record<string, Handler> = {
       ? { outcome: "needs_confirm", running: state.profileRunning }
       : { outcome: "unchanged" },
   account_profile_status: ({ id }) => PROFILE_STATUS[String(id)],
-  account_profile_public_key: () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE Acme (TYBA)",
-  // ⌘T: a pasta padrão do preview pega o Acme; a pessoal, nenhum.
+  account_profile_public_key: () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE Client (TYBA)",
+  // ⌘T: a pasta padrão do preview pega o Client; a pessoal (`~`), nenhum.
   resolve_account_profiles: ({ paths }) =>
     (paths as string[]).map((p) => (p === "~" ? null : { id: "acme", name: "Client", color: "blue" })),
   // O ⌘T (NewSessionPrompt) só mostra os shells com mais de um.
@@ -862,7 +862,7 @@ export function setup(opts: {
   remoteElsewhere?: string[];
   /** Linhas do Inbox só deste cenário, antes das de sempre. */
   notifications?: typeof NOTIFICATIONS;
-  /** Perfis do quadro Perfis (Acme e Pessoal). */
+  /** Perfis do quadro Perfis (Client e Personal). */
   profiles?: boolean;
   /** O processo que roda no pane ao trocar de perfil (prancha 7). */
   profileRunning?: string;

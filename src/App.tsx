@@ -525,7 +525,15 @@ import {
   type ProfileRef,
 } from "./lib/accountProfile";
 import { loginAccountKey, profileStartDir } from "./lib/accountProfileView";
-import { hintKey, profileHint, sessionProfileView, workspaceProfileSession } from "./lib/profileMode";
+import {
+  agentAccountNotice,
+  agentHintKey,
+  hintKey,
+  profileHint,
+  sessionProfileView,
+  withoutStaleAgentDismissals,
+  workspaceProfileSession,
+} from "./lib/profileMode";
 import { ProfileChip } from "./components/ProfileChip";
 import {
   SESSION_FILTER_KEYS,
@@ -4791,6 +4799,11 @@ export default function App() {
   // "Dispensar" da faixa do shell sem integração: aquela pasta naquele pane.
   // Só estado de tela.
   const [dismissedHints, setDismissedHints] = useState<ReadonlySet<string>>(() => new Set());
+  // O aviso de conta do pane saiu no core: a dispensa dele cai junto.
+  useEffect(() => {
+    if (dismissedHints.size === 0) return;
+    setDismissedHints((prev) => withoutStaleAgentDismissals(prev, sessions));
+  }, [sessions, dismissedHints.size]);
 
   /** Troca o perfil de uma aba de shell. O core decide se reabre, se não muda
    *  nada ou se precisa confirmar (algo rodando); aqui só se pergunta e se
@@ -8390,17 +8403,20 @@ export default function App() {
                 : null
             }
             agentAccountNotice={(() => {
-              const id = s.agent_profile_hint?.id;
-              const p = id ? (accountProfiles ?? []).find((x) => x.id === id) : null;
-              if (!p || dismissedHints.has(hintKey(s.id, `agent:${p.id}`))) return null;
-              const own = s.profile ? (accountProfiles ?? []).find((x) => x.id === s.profile?.id) : null;
-              return {
-                agent: s.kind.type === "agent" && s.kind.runner === "codex" ? "codex" : "claude",
-                runsIn: own ? { name: own.name, color: own.color } : null,
-                folderOf: { name: p.name, color: p.color },
-                onDismiss: () =>
-                  setDismissedHints((prev) => new Set(prev).add(hintKey(s.id, `agent:${p.id}`))),
-              };
+              const notice = bare ? null : agentAccountNotice(s, accountProfiles ?? [], dismissedHints);
+              return notice
+                ? {
+                    agent:
+                      runnerLabel(s.kind) ??
+                      (detected ? agentBinaryName(detected.kind) : null) ??
+                      s.observed?.agent ??
+                      "claude",
+                    runsIn: notice.runsIn,
+                    folderOf: notice.folderOf,
+                    onDismiss: () =>
+                      setDismissedHints((prev) => new Set(prev).add(agentHintKey(s.id, notice.folderId))),
+                  }
+                : null;
             })()}
             profileHint={(() => {
               const cwd = sessionCwds[s.id]?.cwd ?? null;

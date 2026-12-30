@@ -197,9 +197,9 @@ export interface Session {
    * `{ id }` para um perfil, `{ default: true }` para o Padrão, `null` sem
    * dica. Só em memória no core. */
   profile_hint?: { id: string } | { default: true } | null;
-  /** O agente trabalha na pasta de um perfil que não é o da conta em que ele
-   * roda: o perfil da pasta. Só em memória no core. */
-  agent_profile_hint?: { id: string } | null;
+  /** O agente trabalha na pasta de um perfil (`id`) que não é o da conta em
+   * que ele roda (`runs_in`; `null` = Padrão). Só em memória no core. */
+  agent_profile_hint?: { id: string; runs_in: string | null } | null;
   /** Perfis: a conta que esta aba de login entra ("claude", "codex", "gh"). */
   login_for?: string | null;
 }

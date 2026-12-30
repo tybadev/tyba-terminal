@@ -274,18 +274,16 @@ pub fn on_cwd_changed(
     }
 }
 
-/// O perfil da pasta em que o agente trabalha, quando ela é de um perfil e
-/// esse perfil não é o da conta em que o agente roda (`runs_in`; `None` é o
-/// Padrão). Pasta sem perfil não pede nada: o aviso é sobre a conta de outro
-/// perfil, não sobre sair de um.
+/// O perfil da pasta em que o agente trabalha, resolvido como o spawn (a pasta
+/// do repo num worktree gerenciado). Só o perfil: o aviso não usa o escopo,
+/// então o `stable_scope` do [`resolve_cwd`] não roda aqui.
 pub fn agent_folder_profile(
     profiles: &[AccountProfile],
     cwd: &Path,
     home: &Path,
-    runs_in: Option<&str>,
 ) -> Option<String> {
-    let folder = resolve_cwd(profiles, cwd, home).profile?;
-    (Some(folder.id.as_str()) != runs_in).then(|| folder.id.clone())
+    let cwd = crate::repo::canonicalize_or(cwd);
+    resolve(profiles, &folder_for(&cwd, None), home).map(|p| p.id.clone())
 }
 
 /// O estado do core para o gancho: o host e o `prepare` com TTL.
@@ -464,20 +462,21 @@ mod tests {
     }
 
     #[test]
-    fn agent_folder_profile_is_the_folder_profile_only_when_it_differs() {
+    fn agent_folder_profile_is_the_profile_of_the_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let home = mkdir(&tmp.path().join("home"));
         let web = mkdir(&home.join("acme/web/src"));
         let outside = mkdir(&home.join("pessoal"));
         let ps = vec![profile("acme", &["~/acme/*"], &[])];
-        let acme = Some("acme".to_string());
-        assert_eq!(agent_folder_profile(&ps, &web, &home, None), acme);
-        assert_eq!(agent_folder_profile(&ps, &web, &home, Some("cli")), acme);
-        assert_eq!(agent_folder_profile(&ps, &web, &home, Some("acme")), None);
-        assert_eq!(agent_folder_profile(&ps, &outside, &home, None), None);
         assert_eq!(
-            agent_folder_profile(&ps, &outside, &home, Some("acme")),
-            None
+            agent_folder_profile(&ps, &web, &home),
+            Some("acme".to_string())
+        );
+        assert_eq!(agent_folder_profile(&ps, &outside, &home), None);
+        // O mesmo perfil que o `resolve_cwd` dá, sem o escopo.
+        assert_eq!(
+            agent_folder_profile(&ps, &web, &home),
+            resolve_cwd(&ps, &web, &home).profile.map(|p| p.id.clone())
         );
     }
 

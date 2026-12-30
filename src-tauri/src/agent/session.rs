@@ -1000,18 +1000,24 @@ fn capture_conversation_id(ctx: &HandlerCtx, event: &HookEvent) {
 /// estar em outra pasta sem o dono ter saído do lugar. Dado do payload: só
 /// entra na comparação com as pastas dos perfis, nunca vira `cd`.
 fn capture_agent_cwd(ctx: &HandlerCtx, event: &HookEvent) {
-    if event.agent_id.is_some() || event.hook_event_name == "SessionEnd" {
-        return;
+    if let Some(cwd) = agent_cwd_of(event) {
+        ctx.sessions.set_agent_cwd(&ctx.app, ctx.session_id, cwd);
     }
-    let cwd = event
+}
+
+/// A pasta de [`capture_agent_cwd`], se for absoluta e puder ser tocada:
+/// share de rede e ponto de montagem que pode pendurar saem aqui, só pelo
+/// texto, antes de qualquer syscall (o core vai canonicalizá-la).
+fn agent_cwd_of(event: &HookEvent) -> Option<&Path> {
+    if event.agent_id.is_some() || event.hook_event_name == "SessionEnd" {
+        return None;
+    }
+    event
         .cwd
         .as_deref()
         .filter(|c| c.len() <= MAX_CONVERSATION_CWD)
         .map(Path::new)
-        .filter(|c| c.is_absolute());
-    if let Some(cwd) = cwd {
-        ctx.sessions.set_agent_cwd(&ctx.app, ctx.session_id, cwd);
-    }
+        .filter(|c| c.is_absolute() && !crate::session::cwd::may_hang_shared_thread(c))
 }
 
 /// O modelo que o agente declara no payload (`model`, extensão do Codex
@@ -2513,13 +2519,19 @@ fn hosted_profile(
     cwd: &Path,
 ) -> Option<crate::account_profile::env::ProfileEnv> {
     let session = ctx.sessions.get(id)?;
+    let effective_id = session.profile.as_ref().map(|p| p.id.as_str());
     if session.profile_mode != crate::session::ProfileMode::Auto {
+        ctx.sessions
+            .set_agent_runs_in(id, effective_id.map(str::to_string));
         return None;
     }
     let target = ctx
         .sessions
         .account_profile_for(&session.profile_mode, &agent_profile_folder(cwd));
-    let effective_id = session.profile.as_ref().map(|p| p.id.as_str());
+    // O perfil em que este agente roda, para o aviso de conta diferente da
+    // pasta: no Automático é o da pasta do processo, não o do shell.
+    ctx.sessions
+        .set_agent_runs_in(id, target.as_ref().map(|p| p.id.clone()));
     if target.as_ref().map(|p| p.id.as_str()) == effective_id {
         return None;
     }
@@ -4693,6 +4705,35 @@ mod build_hosted_command_tests {
             agent_type: None,
             raw,
         }
+    }
+
+    /// A pasta do aviso de conta é dado do agente: só a do fio principal,
+    /// absoluta, e nunca share de rede ou montagem que pode pendurar.
+    #[test]
+    fn agent_cwd_of_drops_what_must_not_be_touched() {
+        let with_cwd = |cwd: &str, name: &str, agent_id: Option<&str>| HookEvent {
+            cwd: Some(cwd.into()),
+            ..hook(serde_json::json!({ "hook_event_name": name }), agent_id)
+        };
+        let of =
+            |cwd: &str| agent_cwd_of(&with_cwd(cwd, "PreToolUse", None)).map(Path::to_path_buf);
+        assert_eq!(
+            of("/home/fixture/tyba-service"),
+            Some(PathBuf::from("/home/fixture/tyba-service"))
+        );
+        for hostile in [
+            "//fixture-host/share/repo",
+            r"\\fixture-host\share\repo",
+            "/Volumes/fixture/repo",
+            "/net/fixture/repo",
+            "/mnt/fixture/repo",
+            "relative/repo",
+        ] {
+            assert_eq!(of(hostile), None, "{hostile}");
+        }
+        let ok = "/home/fixture/tyba-service";
+        assert!(agent_cwd_of(&with_cwd(ok, "PreToolUse", Some("sub-1"))).is_none());
+        assert!(agent_cwd_of(&with_cwd(ok, "SessionEnd", None)).is_none());
     }
 
     #[test]

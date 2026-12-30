@@ -1,4 +1,5 @@
 import { ArrowRight } from "@phosphor-icons/react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import i18n from "../i18n";
 import type { ProfileColor } from "../lib/accountProfile";
@@ -27,6 +28,20 @@ export interface AgentAccountNoticeProps {
  * o terminal escreve, fica livre.
  */
 export function AgentAccountNotice({ rect, agent, runsIn, folderOf, onDismiss }: AgentAccountNoticeProps) {
+  // As faixas do pane (`SessionNoticeBar`) ocupam o mesmo topo: o cartão
+  // desce para baixo da mais alta. Sem deps: faixa entra e sai a cada render.
+  const root = useRef<HTMLDivElement>(null);
+  const [barHeight, setBarHeight] = useState(0);
+  useLayoutEffect(() => {
+    const bars = [
+      ...(root.current?.parentElement?.querySelectorAll<HTMLElement>(':scope > [data-slot="session-notice"]') ?? []),
+    ];
+    const measure = () => setBarHeight(Math.max(0, ...bars.map((b) => b.offsetHeight)));
+    measure();
+    const observer = new ResizeObserver(measure);
+    bars.forEach((b) => observer.observe(b));
+    return () => observer.disconnect();
+  });
   const how = (className: string) => (
     <Popover>
       <PopoverTrigger asChild>
@@ -48,9 +63,17 @@ export function AgentAccountNotice({ rect, agent, runsIn, folderOf, onDismiss }:
   );
   return (
     <div
+      ref={root}
       data-slot="agent-account-notice"
       className={`${PANE_NOTICE_LAYER} @container pointer-events-none flex justify-end p-2`}
-      style={{ position: "absolute", left: `${rect.left}%`, top: `${rect.top}%`, width: `${rect.width}%` }}
+      style={{
+        position: "absolute",
+        left: `${rect.left}%`,
+        top: `${rect.top}%`,
+        width: `${rect.width}%`,
+        // A faixa e o cartão têm 8px de folga cada: uma só entre os dois.
+        marginTop: barHeight ? barHeight - 8 : 0,
+      }}
     >
       <ToastProvider duration={Infinity} swipeThreshold={100000}>
         <Toast
@@ -58,7 +81,7 @@ export function AgentAccountNotice({ rect, agent, runsIn, folderOf, onDismiss }:
           onOpenChange={(open) => {
             if (!open) onDismiss();
           }}
-          className="w-auto max-w-full min-w-0 border-tyba-border bg-tyba-overlay py-2 pr-1.5 pl-3.5 @max-[340px]:pl-2.5"
+          className="w-auto max-w-full min-w-0 border-tyba-border bg-tyba-overlay py-2 pr-1.5 pl-3.5 data-[swipe=end]:translate-x-0 data-[swipe=move]:translate-x-0 @max-[340px]:pl-2.5"
         >
           <div className="flex min-w-0 items-center gap-2 @max-[340px]:items-start @max-[340px]:gap-1">
             <div className="min-w-0 flex-1">

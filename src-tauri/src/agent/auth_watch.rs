@@ -224,6 +224,7 @@ mod tests {
             profile_hint: None,
             agent_profile_hint: None,
             agent_cwd: None,
+            agent_runs_in: None,
             follows_cd: false,
             profile_born_in: None,
             owner: Default::default(),
