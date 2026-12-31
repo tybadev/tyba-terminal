@@ -79,7 +79,7 @@ sudo dnf install ./Tyba-2.2.0-1.x86_64.rpm  # Fedora
 
 Arch and derivatives: use the `.AppImage` — there is no AUR package.
 
-`bubblewrap` is required. TYBA runs inside it the `git` it uses itself (status, diff, review) and the file panel's language servers; without it, those features don't work. Agents don't depend on it: they run free, like in your terminal. The `.deb`/`.rpm` packages pull it in for you; with the AppImage, install it yourself (`apt install bubblewrap`, or `pacman -S bubblewrap` on Arch). If your distro ships unprivileged user namespaces disabled (some hardened kernels, Debian with `kernel.unprivileged_userns_clone=0`), those same features fail with a message explaining why — the jail never degrades silently.
+`bubblewrap` is required. TYBA runs inside it the `git` it uses itself (status, diff, review) and the file panel's language servers. Without it, the language servers don't start, and git is refused on any repository whose config makes git execute commands. Agents don't depend on it: they run free, like in your terminal. The `.deb`/`.rpm` packages pull it in for you; with the AppImage, install it yourself (`apt install bubblewrap`, or `pacman -S bubblewrap` on Arch). If your distro ships unprivileged user namespaces disabled (some hardened kernels, Debian with `kernel.unprivileged_userns_clone=0`), the same happens, with a message explaining why — the jail never degrades silently.
 
 **Windows** — download the `.exe` (installer) or `.msi` (managed install) from the [download page](https://www.tyba.dev/en/download). The binary is not signed yet: SmartScreen will warn — *More info → Run anyway*. Some features exist only on macOS and Linux; [the platform docs](https://docs.tyba.dev/en/security/platforms) list them.
 
