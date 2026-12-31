@@ -587,8 +587,9 @@ jobs:
           # tag. A versão é a dos manifestos (a do bundler), não a string da
           # tag — vale igual em `v*`, `dry-v*` e dispatch.
           scripts/check-package-names.sh "$bundle" "$(jq -r .version src-tauri/tauri.conf.json)"
-          # bubblewrap precisa vir declarado: sem ele o spawn de agente é recusado
-          # fail-closed, e o usuário só descobriria isso na primeira sessão.
+          # bubblewrap precisa vir declarado: sem ele o git de repositório cuja
+          # configuração manda executar comando e o LSP gerenciado são recusados
+          # fail-closed, e o usuário só descobriria isso no primeiro uso.
           deb=$(find "$bundle/deb" -name '*.deb' | head -1)
           dpkg-deb -f "$deb" Depends | grep -q bubblewrap \
             || { echo "::error::o .deb não declara bubblewrap"; exit 1; }
@@ -768,9 +769,11 @@ jobs:
           tgz=$(name_of '\.tar\.gz$')
 
           {
-            echo "O TYBA é um terminal orientado a agentes: sessões de agente em git"
-            echo "worktrees isolados, cada uma dentro de uma jaula do sistema, com toda"
-            echo "ação de risco passando por uma inbox de aprovação."
+            echo "O TYBA é um terminal orientado a agentes: o agente (Claude Code, Codex)"
+            echo "roda livre, como num terminal comum, e o TYBA acompanha — histórico da"
+            echo "conversa, subagentes, aviso quando o agente precisa de você, review de"
+            echo "diff local e worktrees para rodar vários em paralelo. Push de agente"
+            echo "para main/master é recusado."
             echo
             echo "**O que mudou:** https://tyba.dev/pt-br/changelog"
             echo "**Baixar:** https://tyba.dev/pt-br/download"
@@ -813,10 +816,11 @@ jobs:
               echo
             fi
             echo
-            echo "> O \`.deb\` e o \`.rpm\` declaram **bubblewrap** como dependência: sem ele o"
-            echo "> core recusa a sessão de agente em vez de rodar sem jaula. Com o AppImage"
-            echo "> ou o tarball, instale \`bubblewrap\` pelo gerenciador da sua distro — senão"
-            echo "> o TYBA abre e a sessão de agente é recusada."
+            echo "> O \`.deb\` e o \`.rpm\` declaram **bubblewrap** como dependência. O agente"
+            echo "> roda sem ele; quem precisa é o git de repositório cuja configuração manda"
+            echo "> executar comandos e os servidores de LSP gerenciados, que só rodam dentro"
+            echo "> de jaula. Com o AppImage ou o tarball, instale \`bubblewrap\` pelo"
+            echo "> gerenciador da sua distro — sem ele, esses dois são recusados."
             echo
             echo "## Verificar o que você baixou"
             echo
