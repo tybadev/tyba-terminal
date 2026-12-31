@@ -835,6 +835,26 @@ fn revocation_drops_the_live_bridge_at_once() {
     assert_eq!(r.pairings.live_count(&r.peer_key.public()), 0);
 }
 
+/// A ponte confere a revogação antes de repassar cada quadro: com a conexão
+/// já marcada, o pedido seguinte do par não chega ao daemon e a ponte fecha,
+/// mesmo sem o socket ter sido encerrado.
+#[test]
+fn a_revoked_connection_forwards_nothing_more_to_the_daemon() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    p.hello();
+    r.pairings.mark_live_revoked(&r.peer_key.public());
+    let seq = p.seq();
+    p.send(spawn(seq, Uuid::new_v4(), vec![], vec![], None));
+    assert_eq!(join(h), End::Revoked);
+    assert!(
+        d.seen().iter().all(|r| matches!(r, Request::Hello { .. })),
+        "{:?}",
+        d.seen()
+    );
+}
+
 /// EOF limpo entre quadros (`Closed`) é queda, não fim proposital: a ponte
 /// fecha e a sessão segue viva no daemon.
 #[test]

@@ -744,6 +744,15 @@ impl Pairings {
         close_all(conns);
     }
 
+    /// Marca as conexões vivas daquele aparelho como revogadas sem chamar o
+    /// fechador: o que a ponte faz só com a marca, sem contar com o socket.
+    #[cfg(test)]
+    pub(crate) fn mark_live_revoked(&self, key: &PublicKey) {
+        for c in self.shared.inner().live.iter().filter(|c| c.key == *key) {
+            c.revoked.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Quantas conexões vivas daquele aparelho **neste portão** (`In`: o
     /// "quem está aqui" da T7). As que este aparelho abriu para ele não
     /// contam.
