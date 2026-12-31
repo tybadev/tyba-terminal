@@ -233,6 +233,24 @@ A CLI passa pelo mesmo guarda-corpo dos agentes:
 Qualquer programa rodando como o seu usuário pode chamar a CLI, inclusive um agente em outro pane. Ele lê os panes, já redigidos, e abre abas. O guarda-corpo acima é o que impede essas chamadas de virar merge ou push na main.
 </Warning>
 
+## Instalar o comando no sistema
+
+Fora dos panes, o `tyba` só existe depois de instalado. Em **Configurações → CLI**, a linha *Comando tyba no sistema* cuida disso, no macOS e no Linux:
+
+- **Instalar no PATH** grava o comando em `~/.local/bin/tyba`, sem senha de administrador, e o estado passa a *Instalado em ~/.local/bin*. Daí em diante ele funciona em qualquer terminal, sempre falando com o TYBA aberto.
+- **Fora do PATH** aparece quando o seu shell não procura comandos em `~/.local/bin`. A tela mostra a linha a acrescentar e em qual arquivo, com **Copiar**; o TYBA não edita a configuração do seu shell. Acrescente a linha e abra um terminal novo:
+
+  ```bash
+  export PATH="$HOME/.local/bin:$PATH"   # zsh (~/.zshrc), bash (~/.bashrc; ~/.bash_profile on macOS)
+  fish_add_path ~/.local/bin             # fish (~/.config/fish/config.fish)
+  ```
+
+- **Remover** apaga o comando. **Reinstalar** aparece quando ele chama outro TYBA (*Chama outro TYBA*) ou um que não existe mais (*Quebrado*), e faz o comando chamar este app.
+- Um `tyba` em `~/.local/bin` que não foi o TYBA que pôs nunca é trocado nem apagado: a tela diz *Outro tyba já está em ~/.local/bin*, e para instalar você apaga ou renomeia esse arquivo.
+- No macOS, com o app aberto direto do DMG, a tela diz *Fora de Aplicativos*: mova o TYBA para Aplicativos antes de instalar.
+
+No Windows a instalação no sistema ainda não existe (*Ainda não no Windows*): o `tyba` segue só dentro dos panes.
+
 ## Ensinar o agente a usar
 
 ```bash
@@ -242,6 +260,8 @@ tyba skill install
 O Claude Code e o Codex que rodam num pane do TYBA já começam a sessão sabendo disso: o TYBA diz a eles qual é o pane e que o `tyba whoami` e a skill existem.
 
 `tyba skill install` instala a skill no Claude Code e no Codex que estiverem na máquina (`~/.claude/skills/tyba` e `~/.codex/skills/tyba`, ou `CLAUDE_CONFIG_DIR` e `CODEX_HOME`). Rode de novo depois de atualizar o TYBA, para a skill acompanhar a versão. Um `SKILL.md` que você mesmo escreveu ali não é sobrescrito. `tyba skill` só imprime a skill.
+
+O botão faz o mesmo: em **Configurações → CLI**, a linha *Skill para Claude Code e Codex* mostra *Instalada* ou *Não instalada* e tem **Instalar** (**Reinstalar**, com ela já instalada).
 
 ## Códigos de saída
 

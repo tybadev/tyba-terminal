@@ -18,27 +18,34 @@ Clicking the pill opens the drawer, with three tabs:
 | **Agents** | The orchestrator and the session's subagents. Only shows when there is a subagent. |
 | **Turn** | What the last turn changed. Only shows after the first turn. |
 
-{/* PRINT: gaveta-agentes — agent session with the drawer open on the Agents tab: orchestrator "in progress" and three fictitious subagents (two finished, one running with the NOW · Bash · npm test box), pill "Queue · 0 | Agents 2/3" in the corner
+{/* PRINT: gaveta-agentes — agent session with the drawer open on the Agents tab: orchestrator "in progress" and the round as a cascade, with the time ruler on top: a fictitious group with two children folded into "2 done" and one running, with "Bash npm test" under its name, pill "Queue · 0 | Agents 2/3" in the corner
 <Frame>![The session drawer on the Agents tab](/images/v2/gaveta-agentes.png)</Frame> */}
 
-The drawer **opens on its own** when a round of subagents starts, and the [detail](#the-subagent-detail) opens with it in the side panel. When the round ends, drawer and detail **close on their own 3 seconds later**, even if you touched them. They only wait while you're in one of them: the mouse moving over it or keyboard focus inside, with the TYBA window active. Opened by hand outside a round, the drawer stays until you close it. **Collapse** closes it.
+The drawer **opens on its own** when a round of subagents starts, and the [detail](#the-subagent-detail) opens with it in the side panel. With the session's tab split into two or more panes, only the detail opens, below the panes: it already carries the round's cascade, and the drawer stays collapsed. If it is open on the Agents tab when the detail moves down, it collapses; reopened by hand, it stays. When the round ends, drawer and detail **close on their own 3 seconds later**, even if you touched them. They only wait while you're in one of them: the mouse moving over it or keyboard focus inside, with the TYBA window active. Opened by hand outside a round, the drawer stays until you close it. **Collapse** closes it.
 
 ## The Agents tab
 
-At the root is the **orchestrator** — the session itself —, with session time and context usage. Below it, the round's subagents, each with:
+At the root is the **orchestrator** — the session itself —, with session time and context usage. Below it, the current round shows as a **cascade**: one group per subagent the agent spawned, and the subagents that one spawned right under it, joined by a wire. At the top, **N running** — or **Round finished** — and how long the round has lasted.
 
-| Field | What it shows |
+| What | How it shows |
 | --- | --- |
-| Type and task | Which subagent it is and what it was asked to do |
-| State | **starting**, **running**, **done**, **stopped** or **interrupted** |
-| Time | How long it's taking — or took |
-| **NOW** | While it runs: the current tool and command |
+| Name | The task the subagent was given, or its type when there is no description. In a group with children, `2/3` counts how many have finished |
+| State | The color of the dot: green **running**, amber **starting**, dimmed **done**, red **interrupted**, amber outline **stopped** |
+| Time ruler | All on the same ruler: the bar shows when each one started and how long it ran. On the right, the duration |
+| Command | Under the name of whoever is running: the current tool and command |
+| Finished ones | Two or more finished children fold into one line (**2 done**), which opens with a click. A group that is all finished becomes a single line |
 
-Earlier rounds are grouped below (*Round N*).
+The list scrolls when the round doesn't fit. Older rounds fold into **Earlier rounds**; once open, each *Round N* opens separately, as plain rows, with the **NOW** box showing the tool and command of whoever is still running. A subagent still running in an older round stays in view, outside the fold.
+
+Subagents in progress also show on the agent's card in the sidebar: up to four lines, the rest under **+N subagents**, and **stopped** in amber for one that stopped. Clicking a line jumps to the session and opens that subagent's detail.
 
 ## The subagent detail
 
-The detail **follows the round**: it opens on its own on the subagent that started last and, when another one starts or the one it follows finishes, it moves to the newest one still running. It only opens on its own when the side panel is free — it never pushes a diff or Files out of the way. **Clicking a subagent pins the detail to it** until the round ends; outside a round, the click opens that subagent's detail and it stays.
+The detail **follows the round**: it opens on its own on the subagent that started last and, when another one starts or the one it follows finishes, it moves to the newest one still running. It only opens on its own when the side panel is free — it never pushes a diff or Files out of the way. **Clicking a subagent pins the detail to it** until the round ends; outside a round, the click opens that subagent's detail and it stays. In the header, the **Previous subagent** and **Next subagent** arrows step through the round's subagents, in the cascade's order.
+
+In a tab with no split, the detail is the side panel, on the right; drag its left edge to change the width. With the tab split, it moves below the panes, full width, and the top edge changes the height. Both sizes are saved.
+
+Below the panes, the detail gets a column on the left with the round's cascade, the same one as the drawer, and the steps sit on the right. Clicking a line in the column switches the subagent. The column goes away when the panel is narrower than 720 px or the round has a single subagent.
 
 {/* PRINT: subagente-detalhe — detail of a fictional subagent in ~/tyba-service: context line (model, worktree, branch tyba/fix-retry, "3 files changed so far"), All · Commands only · Edits only filter, a ⏺ Bash(bun test) with the test list (✗ 1 on top, "+ 4 green files") and a ⏺ Update with a numbered diff
 <Frame>![The subagent detail](/images/v2/subagente-detalhe.png)</Frame> */}
@@ -51,6 +58,8 @@ It reads like Claude's own terminal:
 | **Output** | The last 6 lines in view; the rest under **+ N lines**, which opens in place. Read shows **Read N lines**; no output shows **(no output)**. |
 | **Edit** | Shows as `Update`, with the diff of the hunk: line number, `+` in green, `−` in red, the `+a −r` count and up to 6 lines before **+ N lines**. |
 | **What the subagent says** | The whole text, with the same `⏺`. |
+| **A child's report** | When the subagent spawns other subagents: one **report from *name*** card per child. To the right of the title, the seal with how it ended and how long it took: `✓ done · 48s`. |
+| **Child with no report** | One line, no card: `✓ code-review finished · 31s`. The icon changes with the ending: a red `✗` for **failed**, an amber square for **was stopped** and **is blocked**. |
 
 At the top, **All · Commands only · Edits only** filters the steps, next to the tool count. Right under the title, the context line says where and with what it works: the **model**, the **worktree** or **folder**, the **branch** (read by git in the subagent's folder, not the session's) and **N files changed** — *so far*, while it runs.
 
@@ -58,7 +67,7 @@ The folder and branch follow **where the subagent works**, not where it started:
 
 The scroll follows the end like `tail -f`: scroll up to read something that went by, and it stops following until you're back at the end. The footer says **Follows the end on its own** while the subagent runs; when it finishes, **Result delivered to the main claude** and **Copy result**, which copies its last message (or the report it handed back). The **Summary** of what it did is highlighted.
 
-**Expand** (`⤢`) takes the detail to the whole pane area, with the trail `claude › Agents › task`. **Back to terminal** (`←`) or `Esc` go back to the terminal; **Reduce** (`⤡`) puts the detail back in the side panel.
+**Expand** (`⤢`) takes the detail to the whole pane area, with the trail `claude › Agents › task`. **Back to terminal** (`←`) or `Esc` go back to the terminal; **Reduce** (`⤡`) puts the detail back where it lives: the side panel or, in a split tab, below the panes.
 
 ### Tests as ✓ and ✗
 

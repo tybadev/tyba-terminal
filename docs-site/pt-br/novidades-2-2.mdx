@@ -1,7 +1,7 @@
 ---
 title: "O que há de novo no 2.2"
 sidebarTitle: "Novidades do 2.2"
-description: "A porta de entrada da versão 2.2: atualização que baixa sozinha e só instala no seu clique, colar imagem e arquivos, modo diagnóstico, perfil na aba, SSH com passphrase e a janelinha nova das permissões do Mac."
+description: "A porta de entrada da versão 2.2: atualização que baixa sozinha e só instala no seu clique, colar imagem e arquivos, modo diagnóstico, perfil na aba e perfil isolado, janelas com sessões próprias, subagentes em cascata, a CLI fora dos panes, SSH com passphrase e a janelinha nova das permissões do Mac."
 ---
 
 Cada parágrafo abaixo resume uma novidade do 2.2 e leva para a página que explica do começo ao fim. Para o que entrou no 2.1, ver [Novidades do 2.1](/pt-br/novidades-2-1).
@@ -22,6 +22,34 @@ Para o problema que só acontece na sua máquina: **Configurações → Sobre �
 
 Com algum perfil criado, toda aba de shell local tem o ponto de perfil (vazado quando a aba está sem perfil), e o clique troca. O cartão da área de trabalho mostra o perfil da aba ativa. Uma aba fixada que entra na pasta de outro perfil ganha a faixa *Esta pasta é do perfil X*, com **Voltar ao Automático**. Ver [Perfis](/pt-br/agente/perfis).
 
+## Perfil isolado
+
+O perfil passa a nascer vazio: nenhuma instrução, skill, hook, plugin nem configuração do Claude, do Codex ou do `gh` vem da sua conta principal. **Quem vem da 2.1:** a primeira sessão de um perfil criado lá abre sem os hooks, as permissões, os plugins ligados, o modelo e o tema que vinham da sua config pessoal. Nada é apagado, e o que você quiser no perfil se configura de novo dentro dele. Ao criar um perfil (macOS e Linux), o TYBA já instala nele o plugin do TYBA para o Claude Code. E quando o agente passa a trabalhar na pasta de outro perfil, o pane mostra o cartão *Conta diferente da pasta*, com **Como trocar**; ele só avisa. Ver [Perfis](/pt-br/agente/perfis).
+
+## Janelas com sessões próprias
+
+Cada janela passa a ter os seus workspaces: a lateral lista só os dela, e `⌘⇧N` / `Ctrl+Alt+Shift+N` abre uma janela vazia. **Mover para janela**, no menu do workspace, leva um deles para outra janela ou para uma **Nova janela**. Com duas ou mais janelas, cada uma mostra o próprio nome (*Janela 2*), que o duplo clique renomeia. Fechar uma janela que ainda tem sessões pergunta antes: movê-las para outra janela ou encerrá-las. Ver [Abas e workspaces](/pt-br/interface/abas-e-workspaces).
+
+## Subagentes: cascata, árvore e detalhe
+
+- **Gaveta em cascata:** na aba **Agentes** da gaveta, cada subagente aparece debaixo de quem o abriu, todos numa régua de tempo comum; os concluídos dobram numa linha.
+- **Árvore na lateral:** o cartão do agente mostra os subagentes que ainda rodam, cada um abaixo de quem o abriu, e o resto como *+N subagentes*. Clicar numa linha abre aquele subagente.
+- **Detalhe embaixo dos panes:** numa aba dividida, o detalhe do subagente desce para baixo dos panes, na largura toda, com a cascata da rodada à esquerda e o passo a passo à direita.
+
+Ver [Subagentes](/pt-br/agente/subagentes).
+
+## CLI: mais comandos, e fora dos panes
+
+- **`tyba split`, `tyba new-tab` e `tyba rename`:** dividir um pane, abrir uma aba e dar nome a um pane, a uma aba ou a uma sessão.
+- **Configurações → CLI:** instala o `tyba` em `~/.local/bin`, para usar em qualquer terminal (macOS e Linux), e a skill para o Claude Code e o Codex.
+- **De dentro de uma sessão remota:** numa sessão que o TYBA abriu em outra máquina, por SSH ou pelo tailnet, o `tyba` digitado lá fala com o TYBA que está mostrando a sessão. Por padrão, só alcança os panes daquela máquina.
+
+Ver [CLI do TYBA](/pt-br/agente/cli).
+
+## Tailnet: pareamento com direção
+
+Com `[experimental] tailnet = true`, **Parear aparelho** começa pela pergunta *Quem vai abrir sessões em quem?*: só o aparelho que pediu abre sessões no que deixou, e parear também no outro sentido libera os dois. Em **Configurações → Integrações → Aparelhos pareados**, cada aparelho traz a direção: *acessa este*, *este acessa* ou *os dois*. Ver [Seus aparelhos pelo Tailscale](/pt-br/tailnet/aparelhos).
+
 ## SSH: chave com passphrase e servidor fora de alcance
 
 - **Chave com passphrase fora do agente:** o pane pede a passphrase ao conectar, em vez de ficar parado em *conectando…*. O TYBA não faz mais conexão de fundo nesse host antes do login, para o servidor não bloquear você por tentativas recusadas.
@@ -35,4 +63,8 @@ A tela segue o visual das outras Configurações, com os estados **Ligado**, **D
 
 ## Mais à mão
 
+- **Arrastar sessões:** com a lateral aberta, arraste um workspace para mudar a posição dele dentro do grupo. A ordem fica gravada. Ver [Abas e workspaces](/pt-br/interface/abas-e-workspaces).
+- **Desfazer o fechamento:** fechar um pane ou uma aba de shell local mostra *Painel fechado* (ou *Aba fechada*) com **Desfazer** por 60 segundos, e ele volta no mesmo lugar, com o mesmo processo. macOS e Linux; no Windows fecha na hora. Ver [Split de painéis](/pt-br/interface/split-de-paineis).
+- **Mermaid no Markdown:** na tela de Arquivos, um bloco de código `mermaid` de um `.md` aparece desenhado como diagrama em **Visualizar**. Ver [Painel de Arquivos](/pt-br/arquivos/painel).
+- **Tema do Claude Code:** o `claude` aberto num pane sobe no claro ou no escuro conforme o TYBA, se você não escolheu um tema no Claude Code. Ver [Modo claro e escuro](/pt-br/temas/modo-e-slots).
 - **Subagente:** a pasta e a branch no detalhe seguem onde o subagente trabalha (um `cd` para outro worktree, um arquivo editado em outro repositório), não a pasta onde ele começou. Ver [Subagentes](/pt-br/agente/subagentes).
