@@ -108,6 +108,8 @@ An AppImage in a folder you can't write to can't be replaced: in that case TYBA 
 
 The card's bottom line changes to *Version X is out* and a notice shows up in the corner of the window, with **See what changed**. TYBA doesn't download anything in these cases: update through your package manager or the [download page](https://www.tyba.dev/en/download).
 
+For the `.deb` and the `.rpm` there is an install from the notice itself, experimental and off by default: the `update_packages` key in the `[experimental]` section, described in the [user config](/en/reference/user-config).
+
 <Warning>
 **Coming from 2.1, you download 2.2 by hand, once.** Automatic updates arrived in 2.2: earlier versions only know how to tell you. From then on, on Windows and AppImage, the next version arrives through the notice.
 </Warning>

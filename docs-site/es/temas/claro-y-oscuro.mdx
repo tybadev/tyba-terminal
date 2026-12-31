@@ -48,6 +48,14 @@ Debajo del selector, Appearance muestra una terminal de verdad pintada con el te
 
 Estás en oscuro y eliges *Use GitHub Light theme* en la paleta. TYBA graba GitHub Light en el slot claro **y pasa el modo a Light**. Eso vale también saliendo de **System**: el modo deja de ser System y pasa a Light fijo. Para volver a seguir el sistema, elige **System** de nuevo en Color mode.
 
+## Claude Code acompaña
+
+El `claude` abierto en un panel arranca con su paleta clara u oscura según el modo que está en pantalla en TYBA (en **System**, el del sistema operativo). Sin esto, dibujaría la paleta oscura sobre un tema claro.
+
+- **Solo si no elegiste un tema en Claude Code.** Con un `theme` elegido en su config (el `.claude.json` o el `settings.json`; los del perfil, en una pestaña con [perfil](/es/agente/perfiles)), vale el tuyo. `auto` cuenta como no elegido. TYBA no graba nada en esos archivos.
+- **Vale a partir del próximo `claude`.** Cambiar el modo de TYBA con un `claude` ya abierto no cambia el que está abierto.
+- **No vale en sesión remota** (SSH o tailnet), ni en un `claude` abierto desde dentro de otro `claude`.
+
 ## Qué queda guardado
 
 El modo y los dos slots viven en `~/.tyba/config.toml`, en la sección `[theme]`:

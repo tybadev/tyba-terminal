@@ -88,6 +88,12 @@ impl LineRedactor {
         self.0.line(line, redact)
     }
 
+    /// Depois de um buraco no fluxo: ver
+    /// [`tyba_redact::LineRedactor::assume_open_key`].
+    pub fn assume_open_key(&mut self) {
+        self.0.assume_open_key();
+    }
+
     /// A linha fecha uma chave cujo começo este redator não viu (o teto de
     /// linhas cortou a cabeça do bloco). Quem tem as linhas anteriores redige
     /// para trás as que parecem corpo.

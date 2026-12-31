@@ -18,27 +18,34 @@ Clicar na pílula abre a gaveta, com três abas:
 | **Agentes** | O orquestrador e os subagentes da sessão. Só aparece quando há subagente. |
 | **Turno** | O que o último turno mudou. Só aparece depois do primeiro turno. |
 
-{/* PRINT: gaveta-agentes — sessão de agente com a gaveta aberta na aba Agentes: orquestrador "em andamento" e três subagentes fictícios (dois concluídos, um rodando com a caixa AGORA · Bash · npm test), pílula "Fila · 0 | Agentes 2/3" no canto
+{/* PRINT: gaveta-agentes — sessão de agente com a gaveta aberta na aba Agentes: orquestrador "em andamento" e a rodada em cascata, com a régua de tempo no topo: um grupo fictício com dois filhos dobrados em "2 concluídos" e um rodando, com "Bash npm test" sob o nome, pílula "Fila · 0 | Agentes 2/3" no canto
 <Frame>![A gaveta da sessão na aba Agentes](/images/v2/gaveta-agentes.png)</Frame> */}
 
-A gaveta **abre sozinha** quando uma rodada de subagentes começa, e o [detalhe](#o-detalhe-do-subagente) abre junto no painel lateral. Quando a rodada termina, gaveta e detalhe **fecham sozinhos 3 segundos depois**, mesmo que você tenha mexido neles. Só esperam enquanto você está num dos dois: o mouse mexendo em cima ou o foco do teclado dentro, com a janela do TYBA ativa. Aberta à mão fora de uma rodada, a gaveta fica até você fechar. **Recolher** fecha.
+A gaveta **abre sozinha** quando uma rodada de subagentes começa, e o [detalhe](#o-detalhe-do-subagente) abre junto no painel lateral. Com a aba da sessão dividida em dois ou mais panes, só o detalhe abre, embaixo dos panes: ele já traz a cascata da rodada, e a gaveta fica recolhida. Se ela estiver aberta na aba Agentes quando o detalhe desce, recolhe; reaberta à mão, fica. Quando a rodada termina, gaveta e detalhe **fecham sozinhos 3 segundos depois**, mesmo que você tenha mexido neles. Só esperam enquanto você está num dos dois: o mouse mexendo em cima ou o foco do teclado dentro, com a janela do TYBA ativa. Aberta à mão fora de uma rodada, a gaveta fica até você fechar. **Recolher** fecha.
 
 ## A aba Agentes
 
-Na raiz está o **orquestrador** — a própria sessão —, com o tempo de sessão e o uso de contexto. Abaixo, os subagentes da rodada, cada um com:
+Na raiz está o **orquestrador** — a própria sessão —, com o tempo de sessão e o uso de contexto. Abaixo, a rodada atual aparece em **cascata**: um grupo por subagente que o agente abriu, e os subagentes que ele próprio abriu logo abaixo, ligados por um fio. No topo, **N rodando** — ou **Rodada concluída** — e quanto a rodada já durou.
 
-| Campo | O que mostra |
+| O quê | Como aparece |
 | --- | --- |
-| Tipo e tarefa | Que subagente é e o que foi pedido a ele |
-| Estado | **iniciando**, **rodando**, **concluído**, **parado** ou **interrompido** |
-| Tempo | Quanto está levando — ou levou |
-| **AGORA** | Enquanto roda: a ferramenta e o comando do momento |
+| Nome | A tarefa pedida ao subagente, ou o tipo dele quando não há descrição. No grupo com filhos, `2/3` conta quantos já terminaram |
+| Estado | A cor do ponto: verde **rodando**, âmbar **iniciando**, apagado **concluído**, vermelho **interrompido**, contorno âmbar **parado** |
+| Régua de tempo | Todos na mesma régua: a barra mostra quando cada um começou e por quanto tempo rodou. À direita, a duração |
+| Comando | Sob o nome de quem roda: a ferramenta e o comando do momento |
+| Concluídos | Dois ou mais filhos concluídos dobram numa linha (**2 concluídos**), que abre com um clique. Grupo inteiro concluído vira uma linha só |
 
-Rodadas anteriores ficam agrupadas embaixo (*Rodada N*).
+A lista rola quando a rodada não cabe. Rodadas antigas dobram em **Rodadas anteriores**; aberta, cada *Rodada N* abre à parte, em linhas simples, com a caixa **AGORA** mostrando a ferramenta e o comando de quem ainda roda. Quem ainda roda numa rodada antiga continua à vista, fora da dobra.
+
+Os subagentes em curso também aparecem no cartão do agente, na sidebar: até quatro linhas, o resto em **+N subagentes**, e **parado** em âmbar para quem parou. Clicar numa linha leva à sessão e abre o detalhe daquele subagente.
 
 ## O detalhe do subagente
 
-O detalhe **acompanha a rodada**: abre sozinho no subagente que começou por último e, quando começa outro ou o acompanhado termina, passa para o mais novo que ainda roda. Ele só abre sozinho com o painel lateral livre — nunca tira um diff ou os Arquivos da frente. **Clicar num subagente fixa o detalhe nele** até a rodada acabar; fora de rodada, o clique abre o detalhe daquele subagente e ele fica.
+O detalhe **acompanha a rodada**: abre sozinho no subagente que começou por último e, quando começa outro ou o acompanhado termina, passa para o mais novo que ainda roda. Ele só abre sozinho com o painel lateral livre — nunca tira um diff ou os Arquivos da frente. **Clicar num subagente fixa o detalhe nele** até a rodada acabar; fora de rodada, o clique abre o detalhe daquele subagente e ele fica. No cabeçalho, as setas **Subagente anterior** e **Próximo subagente** passam pelos subagentes da rodada, na ordem da cascata.
+
+Na aba sem divisão, o detalhe é o painel lateral, à direita; arraste a borda esquerda dele para mudar a largura. Com a aba dividida, ele desce para baixo dos panes, na largura toda, e a borda de cima muda a altura. As duas medidas ficam salvas.
+
+Embaixo dos panes, o detalhe ganha uma coluna à esquerda com a cascata da rodada, a mesma da gaveta, e os passos ficam à direita. Clicar numa linha da coluna troca o subagente. A coluna some quando o painel tem menos de 720 px de largura ou a rodada tem um subagente só.
 
 {/* PRINT: subagente-detalhe — detalhe de um subagente fictício em ~/tyba-service: linha de contexto (modelo, worktree, branch tyba/fix-retry, "3 arquivos mudados até agora"), filtro Tudo · Só comandos · Só edições, um ⏺ Bash(bun test) com a lista de testes (✗ 1 em cima, "+ 4 arquivos verdes") e um ⏺ Update com diff numerado
 <Frame>![O detalhe do subagente](/images/v2/subagente-detalhe.png)</Frame> */}
@@ -51,6 +58,8 @@ Ele se lê como o terminal do Claude:
 | **Saída** | As últimas 6 linhas à vista; o resto em **+ N linhas**, que abre no lugar. O Read mostra **Leu N linhas**; sem saída, **(sem saída)**. |
 | **Edição** | Aparece como `Update`, com o diff do trecho: número da linha, `+` em verde, `−` em vermelho, a contagem `+a −r` e até 6 linhas antes do **+ N linhas**. |
 | **Fala do subagente** | O texto inteiro, com o mesmo `⏺`. |
+| **Relatório de um filho** | Quando o subagente abre outros subagentes: um cartão **relatório de *nome*** por filho. À direita do título, o selo de como ele terminou e quanto levou: `✓ concluído · 48s`. |
+| **Filho sem relatório** | Uma linha, sem cartão: `✓ code-review terminou · 31s`. O ícone muda com o fim: `✗` vermelho em **falhou**, um quadrado âmbar em **foi interrompido** e **ficou parado**. |
 
 No topo, **Tudo · Só comandos · Só edições** filtra os passos, ao lado da contagem de ferramentas. Logo abaixo do título, a linha de contexto diz onde e com quê ele trabalha: o **modelo**, o **worktree** ou a **pasta**, a **branch** (lida pelo git na pasta do subagente, não a da sessão) e **N arquivos mudados** — *até agora*, enquanto ele roda.
 
@@ -58,7 +67,7 @@ A pasta e a branch seguem **onde o subagente trabalha**, não onde ele começou:
 
 O scroll acompanha o fim como um `tail -f`: role para cima para ler algo que passou, e ele para de seguir até você voltar ao fim. O rodapé diz **Segue o fim sozinho** enquanto o subagente roda; quando termina, **Resultado entregue ao claude principal** e **Copiar resultado**, que copia a última fala dele (ou o relatório que ele entregou). O **Resumo** do que ele fez fica em destaque.
 
-**Ampliar** (`⤢`) leva o detalhe para a área inteira do pane, com a trilha `claude › Agentes › tarefa`. **Voltar ao terminal** (`←`) ou `Esc` voltam ao terminal; **Reduzir** (`⤡`) devolve o detalhe à lateral.
+**Ampliar** (`⤢`) leva o detalhe para a área inteira do pane, com a trilha `claude › Agentes › tarefa`. **Voltar ao terminal** (`←`) ou `Esc` voltam ao terminal; **Reduzir** (`⤡`) devolve o detalhe ao lugar dele: a lateral ou, na aba dividida, embaixo dos panes.
 
 ### Testes em ✓ e ✗
 

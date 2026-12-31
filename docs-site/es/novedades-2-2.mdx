@@ -1,7 +1,7 @@
 ---
 title: "Qué hay de nuevo en 2.2"
 sidebarTitle: "Novedades de 2.2"
-description: "La puerta de entrada de la versión 2.2: actualizaciones que se descargan solas y solo se instalan con tu clic, pegar imágenes y archivos, modo diagnóstico, el perfil en la pestaña, claves SSH con passphrase y la nueva ventanita de los permisos del Mac."
+description: "La puerta de entrada de la versión 2.2: actualizaciones que se descargan solas y solo se instalan con tu clic, pegar imágenes y archivos, modo diagnóstico, el perfil en la pestaña y el perfil aislado, ventanas con sesiones propias, subagentes en cascada, la CLI fuera de los paneles, claves SSH con passphrase y la nueva ventanita de los permisos del Mac."
 ---
 
 Cada sección resume una novedad de 2.2 y lleva a la página que la explica de principio a fin. Para lo que llegó en 2.1, ver [Novedades de 2.1](/es/novedades-2-1).
@@ -22,6 +22,34 @@ Para el problema que solo pasa en tu máquina: **Settings → About → Diagnost
 
 Con algún perfil creado, toda pestaña de shell local tiene el punto de perfil (hueco cuando la pestaña no tiene perfil), y el clic lo cambia. La tarjeta del espacio de trabajo muestra el perfil de la pestaña activa. Una pestaña fijada que entra en la carpeta de otro perfil recibe la franja *This folder belongs to the X profile*, con **Back to Automatic**. Ver [Perfiles](/es/agente/perfiles).
 
+## Perfil aislado
+
+El perfil ahora nace vacío: ninguna instrucción, skill, hook, plugin ni configuración de Claude, de Codex o de `gh` viene de tu cuenta principal. **Si vienes de la 2.1:** la primera sesión de un perfil creado ahí abre sin los hooks, los permisos, los plugins activados, el modelo y el tema que venían de tu config personal. Nada se borra, y lo que quieras en el perfil se configura de nuevo dentro de él. Al crear un perfil (macOS y Linux), TYBA ya instala en él el plugin de TYBA para Claude Code. Y cuando el agente pasa a trabajar en la carpeta de otro perfil, el panel muestra la tarjeta *Account differs from the folder*, con **How to switch**; solo avisa. Ver [Perfiles](/es/agente/perfiles).
+
+## Ventanas con sesiones propias
+
+Cada ventana ahora tiene sus workspaces: la sidebar lista solo los de ella, y `⌘⇧N` / `Ctrl+Alt+Shift+N` abre una ventana vacía. **Move to window**, en el menú del workspace, lleva uno de ellos a otra ventana o a una **New window**. Con dos o más ventanas, cada una muestra su propio nombre (*Janela 2* por defecto), que el doble clic renombra. Cerrar una ventana que todavía tiene sesiones pregunta antes: moverlas a otra ventana o terminarlas. Ver [Pestañas y workspaces](/es/interfaz/pestanas-y-workspaces).
+
+## Subagentes: cascada, árbol y detalle
+
+- **Cajón en cascada:** en la pestaña **Agents** del cajón, cada subagente aparece debajo de quien lo abrió, todos en una regla de tiempo común; los terminados se pliegan en una línea.
+- **Árbol en la sidebar:** la tarjeta del agente muestra los subagentes que siguen corriendo, cada uno debajo de quien lo abrió, y el resto como *+N subagents*. Hacer clic en una línea abre ese subagente.
+- **Detalle debajo de los paneles:** en una pestaña dividida, el detalle del subagente baja debajo de los paneles, a todo el ancho, con la cascada de la ronda a la izquierda y el paso a paso a la derecha.
+
+Ver [Subagentes](/es/agente/subagentes).
+
+## CLI: más comandos, y fuera de los paneles
+
+- **`tyba split`, `tyba new-tab` y `tyba rename`:** dividir un panel, abrir una pestaña y darle nombre a un panel, a una pestaña o a una sesión.
+- **Settings → CLI:** instala `tyba` en `~/.local/bin`, para usarlo en cualquier terminal (macOS y Linux), y la skill para Claude Code y Codex.
+- **Desde dentro de una sesión remota:** en una sesión que TYBA abrió en otra máquina, por SSH o por el tailnet, el `tyba` escrito ahí habla con el TYBA que está mostrando la sesión. Por defecto solo alcanza los paneles de esa máquina.
+
+Ver [CLI de TYBA](/es/agente/cli).
+
+## Tailnet: emparejamiento con dirección
+
+Con `[experimental] tailnet = true`, **Pair device** empieza por la pregunta *Who will open sessions on whom?*: solo el dispositivo que pidió abre sesiones en el que lo permitió, y emparejar también en el otro sentido habilita los dos. En **Settings → Integrations → Paired devices**, cada dispositivo trae la dirección: *accesses this one*, *this one accesses* o *both*. Ver [Tus dispositivos por Tailscale](/es/tailnet/dispositivos).
+
 ## SSH: claves con passphrase y servidores inalcanzables
 
 - **Clave con passphrase que no está en el agente:** el pane pide la passphrase al conectar, en lugar de quedarse en *connecting…*. TYBA ya no hace conexiones de fondo a ese host antes del login, para que el servidor no te bloquee por intentos rechazados.
@@ -35,4 +63,8 @@ La pantalla sigue el estilo del resto de Settings, con los estados **On**, **Off
 
 ## Más a mano
 
+- **Arrastrar sesiones:** con la sidebar abierta, arrastra un workspace para cambiar su posición dentro del grupo. El orden queda guardado. Ver [Pestañas y workspaces](/es/interfaz/pestanas-y-workspaces).
+- **Deshacer el cierre:** cerrar un panel o una pestaña de shell local muestra *Pane closed* (o *Tab closed*) con **Undo** durante 60 segundos, y vuelve al mismo lugar, con el mismo proceso. macOS y Linux; en Windows se cierra al instante. Ver [División de paneles](/es/interfaz/division-de-paneles).
+- **Mermaid en el Markdown:** en la pantalla de Archivos, un bloque de código `mermaid` de un `.md` aparece dibujado como diagrama en **Preview**. Ver [Panel de Archivos](/es/archivos/panel).
+- **Tema de Claude Code:** el `claude` abierto en un panel arranca en claro u oscuro según TYBA, si no elegiste un tema en Claude Code. Ver [Modo claro y oscuro](/es/temas/claro-y-oscuro).
 - **Subagente:** la carpeta y la branch en el detalle siguen donde trabaja el subagente (un `cd` a otro worktree, un archivo editado en otro repositorio), no la carpeta donde empezó. Ver [Subagentes](/es/agente/subagentes).
