@@ -121,3 +121,24 @@ describe("buildMenuSpec", () => {
     expect(help?.items.every((item) => item.kind === "action")).toBe(true);
   });
 });
+
+describe("Renomear janela (item 21)", () => {
+  const ids = (spec: ReturnType<typeof buildMenuSpec>) =>
+    spec.submenus.flatMap((s) => s.items).flatMap((i) => (i.kind === "action" ? [i.id] : []));
+
+  it("só aparece com a janela separada", () => {
+    expect(ids(buildMenuSpec(t, MAC_BINDINGS))).not.toContain("menu:renameWindow");
+    expect(ids(buildMenuSpec(t, MAC_BINDINGS, { renameWindow: true }))).toContain(
+      "menu:renameWindow",
+    );
+  });
+
+  it("mora no menu Janela e é um extra do front", () => {
+    const spec = buildMenuSpec(t, MAC_BINDINGS, { renameWindow: true });
+    const window = spec.submenus.find((s) => s.label === "menuWindow");
+    expect(window?.items.some((i) => i.kind === "action" && i.id === "menu:renameWindow")).toBe(
+      true,
+    );
+    expect(isMenuExtraId("menu:renameWindow")).toBe(true);
+  });
+});

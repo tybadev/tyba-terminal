@@ -395,6 +395,15 @@ pub fn link(
     let link = links
         .connect_tailnet(host_id, Arc::new(dial))
         .map_err(|e| e.to_app_error())?;
+    // A CLI remota das sessões deste aparelho (fatia 7), como no SSH
+    // (`remote::flow`): antes de qualquer `attach` pelo link, que vai com
+    // `relay: true` a partir daqui. Repetir num link já de pé só troca o
+    // sink por outro igual.
+    link.client().set_relay_sink(crate::remote::relay::sink(
+        crate::relay_backend(app),
+        host_id.to_string(),
+        Arc::downgrade(link.client()),
+    ));
     Ok((link, name.unwrap_or_else(|| "tailnet".into())))
 }
 

@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { highlightBlock, langForFence, langForFile, type TokenSpan } from "@/lib/highlight";
 import { isRemoteUrl, safeMarkdownUrl } from "@/lib/markdownUrl";
+import { isMermaidFence, renderMermaid, type MermaidResult } from "@/lib/mermaid";
 
 function useTokens(lines: string[], lang: string | null, dark: boolean) {
   const [tokens, setTokens] = useState<TokenSpan[][] | null>(null);
@@ -49,6 +51,47 @@ function MarkdownCode({ code, lang, dark }: { code: string; lang: string | null;
 }
 
 /**
+ * Bloco ```mermaid desenhado. Enquanto a lib carrega, e quando o diagrama não
+ * pode ser desenhado (sintaxe, tamanho), fica o bloco de código de sempre.
+ */
+function MermaidBlock({ code, dark }: { code: string; dark: boolean }) {
+  const { t } = useTranslation();
+  const id = `tyba-mermaid-${useId().replace(/[^\w-]/g, "")}`;
+  const [result, setResult] = useState<MermaidResult | null>(null);
+  useEffect(() => {
+    let alive = true;
+    // A fonte entra na config para a lib medir o texto com a mesma do desenho.
+    const font = getComputedStyle(document.documentElement)
+      .getPropertyValue("--tyba-font-sans")
+      .trim();
+    void renderMermaid(id, code, dark, font || undefined).then((r) => {
+      if (alive) setResult(r);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [id, code, dark]);
+  if (result?.ok) {
+    return (
+      <div className="files-md-mermaid">
+        {/* SVG da lib, já passado por `inertSvg` (src/lib/mermaid.ts). */}
+        <div style={{ width: result.width }} dangerouslySetInnerHTML={{ __html: result.svg }} />
+      </div>
+    );
+  }
+  return (
+    <>
+      <MarkdownCode code={code} lang={null} dark={dark} />
+      {result && (
+        <p className="files-md-mermaid-note">
+          {t(result.reason === "too-large" ? "filesMermaidTooLarge" : "filesMermaidInvalid")}
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
  * Markdown renderizado (GFM). Imagem remota não carrega; link não navega,
  * a não ser que `onLink` decida o que fazer com ele.
  */
@@ -56,12 +99,15 @@ export function MarkdownView({
   text,
   dark,
   compact = false,
+  mermaid = false,
   onLink,
 }: {
   text: string;
   dark: boolean;
   /** Sem o respiro do editor e com títulos menores (PR, comentário). */
   compact?: boolean;
+  /** Desenha os blocos ```mermaid (só o preview da tela de Arquivos liga). */
+  mermaid?: boolean;
   /** Clique num link (o `href` como está no texto). */
   onLink?: (href: string) => void;
 }) {
@@ -99,12 +145,15 @@ export function MarkdownView({
         if (!match && !code.includes("\n")) {
           return <code className="files-md-inline">{children}</code>;
         }
+        if (mermaid && isMermaidFence(match?.[1])) {
+          return <MermaidBlock code={code.replace(/\n+$/, "")} dark={dark} />;
+        }
         return (
           <MarkdownCode code={code} lang={match ? langForFence(match[1]) : null} dark={dark} />
         );
       },
     }),
-    [dark, onLink],
+    [dark, mermaid, onLink],
   );
   return (
     <div className={compact ? "files-markdown tyba-md-compact" : "files-markdown"}>

@@ -13,6 +13,7 @@ pub mod link;
 pub mod locate;
 pub mod open;
 pub mod previous;
+pub mod relay;
 pub mod spawn;
 pub mod state;
 

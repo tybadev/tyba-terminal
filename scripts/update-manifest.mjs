@@ -14,7 +14,9 @@
 //   do arquivo, "trusted comment: timestamp:…\tfile:<nome>" e a assinatura
 //   global (64) sobre assinatura ‖ comentário confiável.
 // - `latest.json`: { version, notes, pub_date, platforms: { "<os>-<arch>":
-//   { signature: <conteúdo do .sig>, url } } }.
+//   { signature: <conteúdo do .sig>, url } } }. O .deb e o .rpm têm chave
+//   própria, `linux-<arch>-deb` e `linux-<arch>-rpm` (`linux-<arch>` é a
+//   AppImage).
 //
 // Uso:
 //   update-manifest.mjs build  --tag vX --dir D --pubkey P --asset plat=nome …
@@ -22,6 +24,9 @@
 //   update-manifest.mjs applies --tag vX   (imprime "sim" ou "não"; tag fora do
 //                                          formato sai com erro, nunca "não")
 //   update-manifest.mjs previous --tag vX --tags lista.txt   (release anterior)
+//   update-manifest.mjs package-name --tag vX --platform linux-x86_64-deb
+//                                          (nome exato do pacote; chave que o
+//                                          verificador não conhece sai com erro)
 //   update-manifest.mjs keycheck --pubkey P [--conf tauri.conf.json] [--prev P0]
 //                                [--rotated-from M] --allow-rotation 0|1
 
@@ -33,7 +38,20 @@ export const REPO = "tybadev/tyba-terminal";
 export const NOTES = "O que mudou: https://tyba.dev/pt-br/changelog";
 // Plataformas que todo release com updater tem de trazer. O macOS entra aqui
 // quando o certificado da Apple chegar.
-export const REQUIRED_PLATFORMS = ["linux-x86_64", "windows-x86_64"];
+export const REQUIRED_PLATFORMS = [
+  "linux-x86_64",
+  "linux-x86_64-deb",
+  "linux-x86_64-rpm",
+  "windows-x86_64",
+];
+// O pacote de cada chave de pacote, pelo nome exato que o bundler dá e que o
+// app exige no comentário confiável (`signed_name_fits` em
+// src-tauri/src/update/package.rs): o que entra por estas chaves instala
+// como root. Só as arquiteturas que o release builda.
+const PACKAGE_NAMES = {
+  "linux-x86_64-deb": (version) => `Tyba_${version}_amd64.deb`,
+  "linux-x86_64-rpm": (version) => `Tyba-${version}-1.x86_64.rpm`,
+};
 // A trava vale a partir da primeira versão com updater.
 export const FIRST_GATED = [2, 2, 0];
 
@@ -41,6 +59,11 @@ export const MISSING_KEY_MSG =
   "chave pública de update ausente: o dono gera o par fora do TYBA " +
   "(docs/SECURITY.md, \"Canal de atualização\"), guarda a privada só no 1Password " +
   "e versiona só o .pub em src-tauri/update-key.pub";
+
+/** Nome exato do pacote de uma chave de pacote nesta versão, ou undefined. */
+export function packageName(platform, version) {
+  return Object.hasOwn(PACKAGE_NAMES, platform) ? PACKAGE_NAMES[platform](version) : undefined;
+}
 
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 
@@ -262,6 +285,23 @@ export function checkManifest(manifest, { tag, pubB64, assetNames, readAsset, re
       errors.push(`${where}: nome de asset inesperado (${name})`);
       continue;
     }
+    // Chave de pacote só aceita o pacote desta versão, por igualdade; pacote
+    // só entra por chave de pacote. A assinatura é conferida contra esse
+    // mesmo nome logo abaixo.
+    if (/-(deb|rpm)$/.test(platform)) {
+      const expected = packageName(platform, expectedVersion);
+      if (expected === undefined) {
+        errors.push(`${where}: plataforma de pacote desconhecida`);
+        continue;
+      }
+      if (name !== expected) {
+        errors.push(`${where}: ${name} não é o pacote desta versão (esperado ${expected})`);
+        continue;
+      }
+    } else if (/\.(deb|rpm)$/i.test(name)) {
+      errors.push(`${where}: ${name} é pacote e só vale em chave de pacote`);
+      continue;
+    }
     if (assetNames && !assetNames.includes(name)) {
       errors.push(`${where}: ${name} não é asset deste release`);
       continue;
@@ -332,6 +372,12 @@ function main(argv) {
     if (prev) console.log(prev);
     return 0;
   }
+  if (cmd === "package-name") {
+    const name = packageName(o.platform, versionOfTag(o.tag));
+    if (name === undefined) throw new Error(`chave de pacote desconhecida: ${o.platform}`);
+    console.log(name);
+    return 0;
+  }
   if (cmd === "keycheck") {
     if (!o.pubkey) throw new Error("falta --pubkey");
     if (o["allow-rotation"] !== "0" && o["allow-rotation"] !== "1") {
@@ -355,7 +401,7 @@ function main(argv) {
     return 0;
   }
   if (cmd !== "build" && cmd !== "verify") {
-    console.error("uso: update-manifest.mjs build|verify|applies|previous|keycheck …");
+    console.error("uso: update-manifest.mjs build|verify|applies|previous|package-name|keycheck …");
     return 2;
   }
   for (const k of ["tag", "dir", "pubkey"]) {

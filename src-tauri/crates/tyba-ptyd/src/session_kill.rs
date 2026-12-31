@@ -218,6 +218,90 @@ pub fn kill_session(sid: u32) {
 #[cfg(not(unix))]
 pub fn kill_session(_sid: u32) {}
 
+/// Para (`SIGSTOP`) ou retoma (`SIGCONT`) cada process group da sessão
+/// `sid`: o shell do pane e o `claude` (ou outro job) que roda na frente
+/// dele, cada um no próprio grupo. É o "Desfazer" do fechamento: fechado, o
+/// agente não segue agindo escondido.
+///
+/// Para: o grupo do líder (o shell) primeiro, e os jobs só quando ele já
+/// está parado — parado, ele não vê o job parar e não toma o terminal de
+/// volta ("Stopped"). Sem a espera, o `wait4` em que o shell dorme acorda
+/// pelo sinal, acha o job já parado antes de o shell parar e o relata na
+/// volta (o dash do Linux tomava o terminal assim). Retoma: os jobs
+/// primeiro, o shell por último; quando ele acorda o job já está rodando e
+/// não há parada a relatar.
+#[cfg(unix)]
+pub fn signal_session(sid: u32, stop: bool) {
+    let Ok(sid) = libc::pid_t::try_from(sid) else {
+        return;
+    };
+    if sid <= 1 || sid == unsafe { libc::getsid(0) } {
+        return;
+    }
+    let sig = if stop { libc::SIGSTOP } else { libc::SIGCONT };
+    let own_group = unsafe { libc::getpgid(0) };
+    if stop {
+        unsafe { libc::killpg(sid, sig) };
+        wait_stopped(sid);
+    }
+    // Duas passadas: um job pode ter aberto grupo entre a lista e o sinal.
+    for _ in 0..2 {
+        for group in groups_in_session(sid, own_group)
+            .into_iter()
+            .filter(|g| *g != sid)
+        {
+            unsafe { libc::killpg(group, sig) };
+        }
+    }
+    if !stop {
+        unsafe { libc::killpg(sid, sig) };
+    }
+}
+
+#[cfg(not(unix))]
+pub fn signal_session(_sid: u32, _stop: bool) {}
+
+/// Espera `pid` parar, até um teto curto: passado dele, segue (pid morto ou
+/// sem leitura também seguem).
+#[cfg(unix)]
+fn wait_stopped(pid: libc::pid_t) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while is_stopped(pid) == Some(false) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// O processo está parado? `T`/`t` no `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn is_stopped(pid: libc::pid_t) -> Option<bool> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
+    Some(matches!(state, "T" | "t"))
+}
+
+/// O processo está parado? `SSTOP` (4, de `<sys/proc.h>`) no `pbi_status`.
+#[cfg(target_os = "macos")]
+fn is_stopped(pid: libc::pid_t) -> Option<bool> {
+    const SSTOP: u32 = 4;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    (got == size).then_some(info.pbi_status == SSTOP)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn is_stopped(_pid: libc::pid_t) -> Option<bool> {
+    None
+}
+
 /// Os grupos dos processos vivos cuja sessão é `sid`, nunca 0, 1 nem o do app.
 #[cfg(unix)]
 fn groups_in_session(sid: libc::pid_t, own_group: libc::pid_t) -> Vec<libc::pid_t> {
@@ -262,4 +346,108 @@ fn all_pids() -> Vec<libc::pid_t> {
         .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
         .filter(|p| *p > 1)
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// O estado do processo como o `ps` mostra (`T` = parado).
+    fn stat(pid: libc::pid_t) -> String {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Um shell líder de sessão (como o do pane) com um job em grupo próprio
+    /// (como o `claude` digitado): parar pega os dois grupos, retomar solta
+    /// os dois, e o `killpg` de sempre derruba tudo depois. O job abre o
+    /// grupo dele com `setpgrp`: o `set -m` do dash (o `/bin/sh` do Linux)
+    /// sem tty desliga o controle de jobs e deixa o job no grupo do líder.
+    #[test]
+    fn signal_session_stops_and_resumes_every_group_of_the_session() {
+        let mut leader = unsafe {
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 300 & echo $!; sleep 300",
+                ])
+                .stdout(Stdio::piped())
+                .pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                })
+                .spawn()
+                .unwrap()
+        };
+        let sid = leader.id();
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let job: libc::pid_t = line.trim().parse().unwrap();
+        until("o shell e os dois sleeps na sessão", || {
+            pids_in_session(sid).len() >= 3
+        });
+        // O `$!` sai antes de o perl abrir o grupo.
+        until("o job no grupo dele", || {
+            (unsafe { libc::getpgid(job) }) != sid as libc::pid_t
+        });
+
+        signal_session(sid, true);
+        until("todos parados (T)", || {
+            pids_in_session(sid)
+                .iter()
+                .all(|p| stat(*p).starts_with('T'))
+        });
+
+        signal_session(sid, false);
+        until("todos rodando de novo", || {
+            pids_in_session(sid)
+                .iter()
+                .all(|p| !stat(*p).starts_with('T'))
+        });
+
+        kill_session(sid);
+        let _ = leader.wait();
+        until("a sessão inteira morreu", || {
+            pids_in_session(sid).is_empty()
+        });
+    }
+
+    /// Parado e morto pelo caminho de sempre (`killpg` com SIGKILL): o
+    /// prazo que vence não precisa retomar antes.
+    #[test]
+    fn a_stopped_group_dies_by_killpg() {
+        let mut leader = unsafe {
+            Command::new("sleep")
+                .arg("300")
+                .pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                })
+                .spawn()
+                .unwrap()
+        };
+        let pid = leader.id();
+        signal_session(pid, true);
+        until("parado (T)", || stat(pid as libc::pid_t).starts_with('T'));
+        crate::process_group::kill_process_group(pid).unwrap();
+        let status = leader.wait().unwrap();
+        assert!(!status.success());
+    }
 }

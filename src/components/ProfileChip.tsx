@@ -18,16 +18,19 @@ export function ProfileChip({
   color,
   small = false,
   pinned = false,
+  truncate = false,
 }: {
   name: string;
   color: ProfileColor | null;
   small?: boolean;
   pinned?: boolean;
+  /** A etiqueta encolhe e corta o nome, em vez de empurrar a linha. */
+  truncate?: boolean;
 }) {
   const fill = fillOf(color);
   return (
     <span
-      className={`inline-flex shrink-0 items-center rounded-full font-sans whitespace-nowrap text-tyba-text ${
+      className={`inline-flex ${truncate ? "min-w-0" : "shrink-0"} items-center rounded-full font-sans whitespace-nowrap text-tyba-text ${
         small ? "h-[17px] gap-1 px-1.5 text-[10.5px] font-medium" : "h-[22px] gap-1.5 px-2 text-[12px] font-semibold"
       }`}
       style={{
@@ -40,7 +43,7 @@ export function ProfileChip({
         className={`block shrink-0 rounded-full ${small ? "size-[5px]" : "size-[7px]"}`}
         style={{ background: fill }}
       />
-      {name}
+      {truncate ? <span className="truncate">{name}</span> : name}
       {pinned && (
         <PushPin
           aria-hidden

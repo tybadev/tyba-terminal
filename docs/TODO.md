@@ -28,9 +28,9 @@ Runs, jobs e checks dentro do app. Fica de fora, com motivo:
 
 Introduzir isso junto com o primeiro release, na correria, é exatamente como se erra. Entra na v0.2, com a chave gerada e guardada com calma.
 
-**E no Linux ele mal se aplica**: `.deb` e `.rpm` pertencem ao gerenciador de pacotes — a app não pode (nem deve) se sobrescrever por cima do `apt`. Só o AppImage se auto-atualiza. Ou seja, mesmo com auto-update, a maioria dos usuários Linux receberia... uma notificação. Que é o item 1.
+**E no Linux ele mal se aplica**: `.deb` e `.rpm` pertencem ao gerenciador de pacotes — a app não pode (nem deve) se sobrescrever por cima do `apt`. Por padrão, só o AppImage se auto-atualiza, e a maioria dos usuários Linux recebe... uma notificação. Que é o item 1. **Estado atual (item 23 da 2.2):** atrás da flag experimental `[experimental] update_packages`, desligada por padrão, o app atualiza `.deb` e `.rpm` entregando o pacote conferido ao próprio `dpkg`/`rpm` (com `pkexec`), que mantém o banco de pacotes coerente — não sobrescreve nada por conta própria. Ver "Canal de atualização" em `docs/SECURITY.md`.
 
-Regra: **notificar sempre; auto-instalar só onde faz sentido** (`.dmg` e AppImage), nunca por cima do gerenciador de pacotes.
+Regra: **notificar sempre; auto-instalar só onde faz sentido** (`.dmg` e AppImage), nunca por cima do gerenciador de pacotes — em `.deb`/`.rpm`, só através dele (`dpkg -i`/`rpm -U`) e atrás da flag experimental.
 
 ## Distribuição
 

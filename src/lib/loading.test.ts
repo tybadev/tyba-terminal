@@ -138,12 +138,31 @@ describe("Loader do primeiro prompt", () => {
     expect(showsBootLoader({ ...base, kind: { type: "shell" } })).toBe(true);
   });
 
+  test("agente rodando no pane: sem Loader, mesmo sem os marcadores do shell", () => {
+    expect(showsBootLoader({ ...base, kind: { type: "shell" }, agentRunning: true })).toBe(false);
+  });
+
+  test("sessão religada (o core não tem shell subindo): sem Loader, mesmo sem prompt nem bloco", () => {
+    const shell = { ...base, kind: { type: "shell" } as const };
+    expect(showsBootLoader({ ...shell, boot: null })).toBe(false);
+    // O core ainda não respondeu, ou respondeu com o shell que sobe: Loader.
+    expect(showsBootLoader({ ...shell, boot: undefined })).toBe(true);
+    expect(
+      showsBootLoader({
+        ...shell,
+        boot: { shell: "zsh", rc: "~/.zshrc", started_at_ms: 1_000 },
+      }),
+    ).toBe(true);
+  });
+
   test("SSH integrada esperando o prompt mostra o Loader, como antes", () => {
     expect(
       showsBootLoader({
         ...base,
         kind: { type: "ssh", host_id: "h1" },
         integration: { state: "integrated", reason: "ok", persistence: "unknown" },
+        // No remoto o core nunca sabe o shell: `null` não tira o Loader.
+        boot: null,
       }),
     ).toBe(true);
   });

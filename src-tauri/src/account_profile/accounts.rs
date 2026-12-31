@@ -505,17 +505,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_runs_in_the_given_env_and_missing_is_not_an_error() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let fake = bin.join("claude");
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = /perfil/claude ]; then\n  printf '{\"loggedIn\":true,\"email\":\"fixture@example.invalid\"}'\nelse\n  printf '{\"loggedIn\":false}'\nfi\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&fake, 0o755, "#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = /perfil/claude ]; then\n  printf '{\"loggedIn\":true,\"email\":\"fixture@example.invalid\"}'\nelse\n  printf '{\"loggedIn\":false}'\nfi\n",);
         let env: HashMap<String, String> = [
             ("PATH".to_string(), bin.to_string_lossy().into_owned()),
             (
@@ -553,11 +547,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_that_never_answers_is_unknown() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let fake = tmp.path().join("gh");
-        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&fake, 0o755, "#!/bin/sh\nexec sleep 30\n");
         let env: HashMap<String, String> = [(
             "PATH".to_string(),
             tmp.path().to_string_lossy().into_owned(),

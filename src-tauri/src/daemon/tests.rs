@@ -307,6 +307,7 @@ impl Client {
                 rows: 24,
                 meta: None,
                 sweep,
+                relay: false,
             },
             vec![],
         );
@@ -319,7 +320,14 @@ impl Client {
     /// O anel devolvido no `attach`.
     fn attach(&mut self, id: Uuid) -> Vec<u8> {
         let seq = self.seq();
-        self.send(Request::Attach { seq, id }, vec![]);
+        self.send(
+            Request::Attach {
+                seq,
+                id,
+                relay: false,
+            },
+            vec![],
+        );
         let frame = self.frame().expect("attach respondido");
         match frame.header {
             Reply::Attached { exited, .. } => self.exited_at_attach = exited,
@@ -666,7 +674,14 @@ fn killing_a_pty_whose_process_already_exited_signals_nobody() {
     client.spawn(id, &["/bin/sh", "-c", "exit 3"], &[PATH]);
     // Saiu antes do `attach`: o código vem no `Attached` e não há `Exit`.
     let seq = client.seq();
-    client.send(Request::Attach { seq, id }, vec![]);
+    client.send(
+        Request::Attach {
+            seq,
+            id,
+            relay: false,
+        },
+        vec![],
+    );
     let code = match client.next() {
         Reply::Attached {
             exited: Some(code), ..
@@ -739,6 +754,7 @@ fn the_same_id_cannot_be_spawned_twice() {
             rows: 24,
             meta: None,
             sweep: Sweep::Never,
+            relay: false,
         },
         vec![],
     );
@@ -770,6 +786,24 @@ fn sh(script: &str) -> CommandBuilder {
 
 /// Lê do `Read` do master até `needle` aparecer (numa thread, com teto).
 fn read_until(reader: Box<dyn std::io::Read + Send>, needle: &'static str) -> String {
+    read_until_and(reader, needle, false)
+}
+
+/// O [`read_until`] para quem confere o código de saída depois: a thread
+/// segue lendo até o fim da saída em vez de largar o leitor. Largado, o
+/// próximo `Output` não tem a quem ir, o cliente fecha a conexão do PTY sem
+/// esperar o `Exit` e o `wait` devolve 1 no lugar do código. No Linux o
+/// master às vezes entrega a linha em duas leituras (o texto e depois o
+/// `\r\n`), e a segunda é esse `Output`.
+fn read_until_and_drain(reader: Box<dyn std::io::Read + Send>, needle: &'static str) -> String {
+    read_until_and(reader, needle, true)
+}
+
+fn read_until_and(
+    reader: Box<dyn std::io::Read + Send>,
+    needle: &'static str,
+    drain: bool,
+) -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = reader;
@@ -785,6 +819,7 @@ fn read_until(reader: Box<dyn std::io::Read + Send>, needle: &'static str) -> St
             }
         }
         let _ = tx.send(String::from_utf8_lossy(&seen).into_owned());
+        while drain && matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
     });
     rx.recv_timeout(Duration::from_secs(10))
         .unwrap_or_else(|_| panic!("sem {needle:?} a tempo"))
@@ -917,7 +952,7 @@ fn output_written_before_the_attach_comes_back_from_the_ring() {
             None,
         )
         .unwrap();
-    let seen = read_until(master.try_clone_reader().unwrap(), "cedo");
+    let seen = read_until_and_drain(master.try_clone_reader().unwrap(), "cedo");
     assert!(seen.contains("cedo"));
     assert_eq!(child.wait().unwrap().exit_code(), 0);
 }
@@ -1014,7 +1049,7 @@ fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
         .unwrap();
 
     // Ninguém lê a enchente, e a outra aba segue inteira até o `Exit`.
-    let calm_out = read_until(calm.try_clone_reader().unwrap(), "dois");
+    let calm_out = read_until_and_drain(calm.try_clone_reader().unwrap(), "dois");
     assert!(calm_out.contains("um"), "{calm_out:?}");
     assert_eq!(calm_child.wait().unwrap().exit_code(), 0);
 
@@ -1138,7 +1173,14 @@ fn the_open_files_limit_goes_up_and_never_down() {
 /// `attach` cru devolvendo também o `seen`.
 fn attach_seen(client: &mut Client, id: Uuid) -> (u64, Vec<u8>) {
     let seq = client.seq();
-    client.send(Request::Attach { seq, id }, vec![]);
+    client.send(
+        Request::Attach {
+            seq,
+            id,
+            relay: false,
+        },
+        vec![],
+    );
     match client.frame().expect("attach respondido") {
         Frame {
             header: Reply::Attached { seen, .. },
@@ -1227,7 +1269,14 @@ fn received_um_dois(first: &mut Client, id: Uuid) -> u64 {
         &[PATH],
     );
     let seq = first.seq();
-    first.send(Request::Attach { seq, id }, vec![]);
+    first.send(
+        Request::Attach {
+            seq,
+            id,
+            relay: false,
+        },
+        vec![],
+    );
     let (start, ring) = match first.frame().expect("attach respondido") {
         Frame {
             header: Reply::Attached { start, .. },
@@ -1480,6 +1529,7 @@ fn the_tab_label_comes_back_in_the_list_and_a_bad_one_is_dropped() {
                 meta: None,
                 sweep: Sweep::Never,
                 label: Some(long),
+                relay: false,
             },
             vec![],
         );

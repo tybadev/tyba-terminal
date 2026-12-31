@@ -7,8 +7,8 @@ description: Use the `tyba` command when running inside a TYBA pane (env `TYBA_P
 # TYBA CLI
 
 Only works inside the open TYBA (`TYBA_PANE` in the env). Outside it, the CLI
-exits with code 4. Every command takes `--json`; `tyba <command> --help` shows
-the details.
+exits with code 4 (a remote session is the exception, see below). Every command
+takes `--json`; `tyba <command> --help` shows the details.
 
 ```bash
 tyba whoami    # your pane: id, session, tab, folder; exits 3 if it is gone
@@ -68,9 +68,31 @@ read-only (`"source": "host"` and `"host": {"id", "name"}`, the device that
 answered, in the JSON; panes have no label or agent, kind `unknown`).
 `tyba capture <pane> -S <device>`, `tyba wait <pane> -S <device>` and
 `tyba events -S <device>` read a pane or the changes over there the same way
-(read-only: `run` and `send` never cross the tailnet). `events -S` has no agent
-state and rereads the other device every 2 s. `-S` needs TYBA open on
-both.
+(read-only: `-S` never takes `run`, `send` or the layout commands). `events -S`
+has no agent state and rereads the other device every 2 s. `-S` needs TYBA open
+on both.
+
+## Inside a remote session (SSH or tailnet)
+
+In a session TYBA opened on another machine, `tyba` talks to the TYBA that is
+showing that session (`TYBA_PANE` is not set there). It only sees and touches
+the panes of that same machine:
+
+- Work: `ls` (and `session ls`, `tab ls`, `pane ls`), `whoami`, `capture`,
+  `wait` and `send`, for panes of the same machine only; `split` and `new-tab`,
+  which open the new pane on that machine (no `--cwd`).
+- Refused (exit 1): `run`, `focus`, `close`, `resize`, `zoom`, `swap`, `move`,
+  `rename`, `hosts`, `events`, `skill install` and `-S`.
+
+A pane of another machine reads as a missing one (exit 3). TYBA has 30 s to
+answer each command, so a long `wait` does not fit. Exit 4 means no TYBA is
+showing the session, or it was opened before this existed (reopen it).
+
+The person can turn on `[experimental] remote_cli_full` (off by default) for a
+paired tailnet device. Then every pane of that TYBA is listed, `capture`,
+`wait` and `send` reach them, and `focus`, `close`, `resize`, `zoom`, `swap`
+and `move` work; `run`, `rename`, `hosts`, `events`, `skill install` and `-S`
+stay refused, and `split`/`new-tab` only open next to a pane of your machine.
 
 ## Follow changes
 
@@ -92,13 +114,18 @@ tyba send <pane> 'run the tests and tell me if they pass'
 Only delivers to a Claude Code or Codex that is **idle waiting**. Exits with 1
 if the agent is working, at a permission prompt, or if the pane is a shell.
 
-Going to repeat a `run` or `send` (timeout, dropped connection)? Pass
-`--idempotency-key <key>` both times: with the same key and the same request,
-the second call returns the first answer instead of running again.
+Going to repeat a `run`, `send`, `split` or `new-tab` (timeout, dropped
+connection)? Pass `--idempotency-key <key>` both times: with the same key and
+the same request, the second call returns the first answer instead of running
+again.
 
 ## Arrange panes
 
 ```bash
+tyba split --down        # split your pane (below; --right is the default), empty shell
+tyba split api -- bun dev   # split pane `api` and run a command in the new pane
+tyba new-tab -s web      # a tab with a shell in session `web` (also takes -- <command>)
+tyba rename <pane> build # rename a pane; -t <tab> <name> or -s <session> <name>
 tyba focus <pane>        # take the person to the pane
 tyba resize <pane> 30    # the pane takes 30% of its split (10–90)
 tyba close <pane>        # close it, like the × in the app
@@ -114,13 +141,19 @@ zoom <pane>` only marks the pane as maximized in the app's state (again undoes
 it): the screen does not draw the zoom yet, so do not count on the person
 seeing it.
 
+`split` and `new-tab` print the new pane's id; `split` leaves the focus where
+it was. Their `-- <command>` goes through the same guardrail as `run`. `split`
+refuses SSH and container panes. `rename -t <tab> ""` clears a tab's name;
+`rename` refuses names of digits only or that read as an id (they would
+capture other commands' targets).
+
 `close` refuses a pane whose agent is running or waiting for the person: ask
 them.
 
 ## Limits (do not try to get around them)
 
-- `run` and `send` refuse merging and approving PRs, `--no-verify`, touching
-  `core.hooksPath`/`GIT_CONFIG_*`. The `run` shell has the hook that blocks
+- `run`, `split`, `new-tab` and `send` refuse merging and approving PRs, `--no-verify`, touching
+  `core.hooksPath`/`GIT_CONFIG_*`. Their shells have the hook that blocks
   pushes to main. The refusal is final: tell the person instead of looking for
   another way.
 - `send` does not take text starting with `!` or `/`, nor `exit`/`quit`, and

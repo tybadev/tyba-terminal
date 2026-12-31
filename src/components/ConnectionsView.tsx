@@ -74,7 +74,7 @@ import { TailnetPairDialog } from "@/components/settings/TailnetPair";
 import { TailnetOpenDialog } from "@/components/TailnetOpenDialog";
 import { TailnetRevokeDialog } from "@/components/settings/TailnetSection";
 import { useTailnetHere } from "@/lib/useTailnetHere";
-import { deviceAction, deviceName } from "@/lib/tailnet";
+import { accessesThis, deviceAction, deviceName, reachableFromHere } from "@/lib/tailnet";
 import {
   ColorPicker,
   FormField,
@@ -281,7 +281,8 @@ function useTailnetDevices(running: boolean): TailnetDevice[] {
     let alive = true;
     const load = () =>
       void tailnetDevices()
-        .then((list) => alive && setDevices(list))
+        // Só vira cartão o aparelho que este acessa (quadro ParearAparelho22, Q4c).
+        .then((list) => alive && setDevices(list.filter(reachableFromHere)))
         .catch(() => alive && setDevices([]));
     load();
     const off = onTailnetDevices(load);
@@ -666,7 +667,7 @@ export function ConnectionsView({
               {/* O mesmo diálogo das Configurações: nomeia o que fecha. */}
               <DropdownMenuItem variant="destructive" onSelect={() => setRevoking(d)}>
                 <Trash />
-                {t("tailnetRevoke")}
+                {t(accessesThis(d) ? "tailnetRevoke" : "tailnetRemove")}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -863,7 +864,7 @@ export function ConnectionsView({
           {tailnet && (
             <Button size="sm" variant="outline" onClick={() => setPairing(true)}>
               <Devices />
-              {t("tailnetPairDeviceShort")}
+              {t("tailnetPairDevice")}
             </Button>
           )}
           <Button
@@ -882,10 +883,13 @@ export function ConnectionsView({
       </header>
       {pairing && tailnet && (
         <TailnetPairDialog
-          side="initiate"
+          // O "Parear" de um cartão já vem em "Acessar outro computador" (2.2 Q4);
+          // o botão da barra abre a pergunta da direção (Q2).
+          side={repairing !== null ? "initiate" : undefined}
           selfName={tailnet}
           node={tailnet}
           host={repairing ?? ""}
+          onOpenSession={onOpenRemote ? setOpening : undefined}
           onClose={() => {
             setPairing(false);
             setRepairing(null);

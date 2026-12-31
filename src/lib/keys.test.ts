@@ -396,8 +396,8 @@ describe("tabBackRoute", () => {
 });
 
 describe("nos-2: com o Orbit aberto, o teclado é dele", () => {
-  it("ações que mexem na grade escondida não valem (⌘W, ⌘L, ⌘T, abas, panes)", () => {
-    for (const a of ["closePane", "clear", "newTab", "nextTab", "splitRight", "paneLeft", "newSession"] as const) {
+  it("ações que mexem na grade escondida não valem (⌘L, ⌘T, abas, panes)", () => {
+    for (const a of ["clear", "newTab", "nextTab", "splitRight", "paneLeft", "newSession"] as const) {
       expect(allowedUnderOrbit(a)).toBe(false);
     }
   });
@@ -406,6 +406,10 @@ describe("nos-2: com o Orbit aberto, o teclado é dele", () => {
     for (const a of ["copy", "paste", "selectAll", "search"] as const) {
       expect(allowedUnderOrbit(a)).toBe(false);
     }
+  });
+
+  it("⌘W vale: no Orbit fecha a janela, não o pane escondido", () => {
+    expect(allowedUnderOrbit("closePane")).toBe(true);
   });
 
   it("nova janela segue valendo", () => {

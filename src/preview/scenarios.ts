@@ -8,7 +8,7 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { NotificationEntry, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
-import { PERMISSIONS, PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
+import { CLI_INSTALL, PERMISSIONS, PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
@@ -254,8 +254,22 @@ async function remoteDetail() {
   byText("h2", /^Hosts SSH$/)?.scrollIntoView({ block: "start" });
 }
 
-const ACME = { id: "acme", name: "Acme", color: "blue" as const };
-const PESSOAL = { id: "pessoal", name: "Pessoal", color: "green" as const };
+const ACME = { id: "acme", name: "Client", color: "blue" as const };
+const PESSOAL = { id: "pessoal", name: "Personal", color: "green" as const };
+
+/** Saída longa, de ponta a ponta, por baixo do cartão do aviso de conta. */
+function longOutput() {
+  const files = ["orders/order", "orders/refund", "billing/invoice", "billing/discount", "billing/tax", "users/session", "users/profile", "catalog/product", "catalog/price", "shipping/rate", "shipping/label", "webhooks/payment"];
+  const lines = ["\u001b[2J\u001b[H\u276f bun test --coverage"];
+  files.forEach((f, i) => {
+    lines.push(`\u001b[32m\u2713\u001b[0m src/${f}.test.ts > keeps the total stable when the discount is applied after tax and the currency is rounded half up  \u001b[90m[${(i * 7 + 3) % 40}.${i}0ms]\u001b[0m`);
+    lines.push(`\u001b[32m\u2713\u001b[0m src/${f}.test.ts > rejects a payload without an idempotency key and answers 422 with the field list in the body  \u001b[90m[${(i * 5 + 1) % 30}.${i}0ms]\u001b[0m`);
+  });
+  lines.push("", " 24 pass", " 0 fail", " 61 expect() calls", "Ran 24 tests across 12 files. [1.42s]");
+  const text = lines.join("\r\n");
+  const data = btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+  setTimeout(() => void emit(`pty://output/${ID.claudeApi}`, { data }), 600);
+}
 
 /** Estado inicial do core falso por cenário (antes do app montar). */
 export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
@@ -283,6 +297,86 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     tab: "tab-api-claude",
     drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
   },
+  // O painel lateral de agentes com a lista (quadro PainelAgentesLista22).
+  "agents-side": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  "agents-side-many": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  // O aviso de fim de filho no detalhe (quadro CartaoFimDeFilho22).
+  "child-end": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  // Os quatro estados do aviso de fim, em cartão com selo e em linha.
+  "child-end-states": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    side: `agents:${ID.claudeApi}`,
+  },
+  // A rodada na gaveta como linha do tempo (o main.tsx semeia a rodada).
+  "agents-waterfall": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-waterfall-ask": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-waterfall-done": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  // A gaveta com oito rodadas antigas atrás da atual.
+  "agents-rounds": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    drawer: { session_id: ID.claudeApi, open: true, tab: "agents", outcome_seen: false },
+  },
+  "agents-side-split": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
+  // O painel embaixo com a família da rodada (quadro DetalheHorizontal22).
+  "agents-side-split-family": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
+  // Um filho pede aprovação: a coluna marca o grupo.
+  "agents-side-split-family-ask": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
+  // O painel na altura mínima: a coluna rola.
+  "agents-side-split-family-short": {
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    side: `agents:${ID.claudeSplit}`,
+  },
   handoff: { workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
   "focus-hud-paused": { branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
@@ -308,6 +402,9 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   // Quadro Perfis: P1, P2, P3 e P4.
   "settings-profiles": { profiles: true },
   "settings-profiles-new": { profiles: true },
+  // Quadro ParearAparelho22, Q4a (a lista com a direção) e Q4c (Conexões).
+  "settings-tailnet-devices": { tailnet: true },
+  "connections-tailnet": { tailnet: true, branch: "main" },
   "profile-login": {
     profiles: true,
     workspace: "ws-api",
@@ -350,6 +447,62 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
       [ID.claudeSplit]: { profile: ACME, profile_mode: { mode: "manual", id: "acme" } },
       [ID.dev]: { profile: PESSOAL, profile_mode: { mode: "manual", id: "pessoal" } },
     },
+  },
+  // O aviso de conta diferente da pasta (quadro AvisoContaPerfil22).
+  "agent-account-before": { profiles: true, branch: "main", workspace: "ws-api", tab: "tab-api-claude" },
+  "agent-account-default": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme", runs_in: null } } },
+  },
+  "agent-account-profile": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: { [ID.claudeApi]: { profile: PESSOAL, agent_profile_hint: { id: "acme", runs_in: "pessoal" } } },
+  },
+  "agent-account-split": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-split",
+    sessions: { [ID.claudeSplit]: { agent_profile_hint: { id: "acme", runs_in: null } } },
+  },
+  "agent-account-how": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme", runs_in: null } } },
+  },
+  "agent-account-long": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: { [ID.claudeApi]: { agent_profile_hint: { id: "acme", runs_in: null } } },
+  },
+  // O cartão com uma faixa no mesmo pane: ele desce para baixo dela.
+  "agent-account-with-bar": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    sessions: {
+      // Parado: a faixa de login some sozinha quando a sessão volta a rodar.
+      [ID.claudeApi]: { status: { state: "idle", summary: null }, agent_profile_hint: { id: "acme", runs_in: null } },
+    },
+  },
+  "notice-red": {
+    profiles: true,
+    branch: "main",
+    workspace: "ws-api",
+    tab: "tab-api-claude",
+    // Parado: a faixa de login some sozinha quando a sessão volta a rodar.
+    sessions: { [ID.claudeApi]: { status: { state: "idle", summary: null } } },
   },
   "profile-hint": { profiles: true, branch: "main", sessions: { [ID.dev]: { profile_hint: { id: "acme" } } } },
   "profile-hint-pinned": {
@@ -434,6 +587,15 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
         status: { dirty: true, changed: 4, insertions: 42, deletions: 7 },
       },
     ],
+  },
+  "files-markdown": {
+    workspace: "ws-tyba-terminal",
+    files: {
+      section: "files",
+      tabs: [{ view: `editor:${ID.tyba}:CLAUDE.md`, preview: true }],
+      active: `editor:${ID.tyba}:CLAUDE.md`,
+      recent: [],
+    },
   },
 };
 
@@ -553,6 +715,19 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   "focus-hud": () => focusTurn(false),
   "focus-hud-paused": () => focusTurn(true),
   main: () => {},
+  "agent-account-long": longOutput,
+  "agent-account-how": async () => {
+    // Há dois gatilhos (o do pane estreito fica escondido): o visível.
+    const visible = () =>
+      [...document.querySelectorAll<HTMLElement>("button")].find(
+        (b) => /^Como trocar$/.test(b.textContent ?? "") && b.offsetParent !== null,
+      ) ?? null;
+    (await waitFor(visible)).click();
+  },
+  "notice-red": () =>
+    emit("agent://auth-alert", { session_id: ID.claudeApi, phase: "runtime", kind: "TokenExpiredOrRevoked" }),
+  "agent-account-with-bar": () =>
+    emit("agent://auth-alert", { session_id: ID.claudeApi, phase: "runtime", kind: "TokenExpiredOrRevoked" }),
   sidebar: () => {},
   header: () => {},
   "shell-split": () => {},
@@ -584,6 +759,12 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
       effects: EditorView.scrollIntoView(l40.from, { y: "start", yMargin: 9 }),
     });
   },
+  // O preview de um `.md` com blocos mermaid (dois desenhados, um inválido).
+  "files-markdown": async () => {
+    await openFilesPanel(ID.tyba);
+    (await waitFor(() => byText("button", /^Visualizar$/))).click();
+    await waitFor(() => document.querySelector(".files-md-mermaid svg"), 8000);
+  },
   docker: async () => {
     await openDockerPanel(ID.claudeApi);
     await dockerScreenSelect("ws-api", "c-postgres18");
@@ -608,6 +789,25 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     remove.click();
   },
   "new-session-remote": () => menu("newSession"),
+  // Quadro "Configurações › CLI · 2.2": S1, S2 e S3 (S4 é o S3 no tema escuro).
+  "settings-cli": () => settingsPage("CLI"),
+  "settings-cli-installed": () => {
+    Object.assign(CLI_INSTALL, { command: { kind: "installed" }, on_path: true, skill: "installed" });
+    return settingsPage("CLI");
+  },
+  "settings-cli-path": () => {
+    Object.assign(CLI_INSTALL, { command: { kind: "installed" }, on_path: false, skill: "installed" });
+    return settingsPage("CLI");
+  },
+  "settings-tailnet-devices": async () => {
+    await settingsPage("Integrações");
+    const title = await waitFor(() => byText("h2", /^Aparelhos pareados$/));
+    title.scrollIntoView({ block: "start" });
+  },
+  "connections-tailnet": async () => {
+    const button = await waitFor(() => byText("button", /^Conexões( SSH)?$/));
+    button.click();
+  },
   "settings-profiles": async () => {
     await settingsPage("Perfis");
     (await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Abrir o detalhe do perfil"]'))).click();
@@ -621,16 +821,16 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     PREFS["pref.last_session_dir"] = "~/personal/blog";
     return menu("newSession");
   },
-  "new-session-profile-pinned": () => newSessionPick(/^Acme$/),
+  "new-session-profile-pinned": () => newSessionPick(/^Client$/),
   "new-session-profile-default": () => newSessionPick(/^Padrão \(sem perfil\)$/),
   "profile-popover": () => openProfileDot(),
   "profile-popover-pinned": () => openProfileDot(),
   "profile-confirm": async () => {
     await openProfileDot();
-    (await waitFor(() => byText('[role="menuitem"]', /^Pessoal$/))).click();
+    (await waitFor(() => byText('[role="menuitem"]', /^Personal$/))).click();
   },
   "profile-context-menu": async () => {
-    const tab = await waitFor(() => document.querySelector<HTMLElement>('button[title^="~/projetos/api"]'));
+    const tab = await waitFor(() => document.querySelector<HTMLElement>('button[title^="~/tyba-service/api"]'));
     const pill = tab.parentElement as HTMLElement;
     const rect = pill.getBoundingClientRect();
     pill.dispatchEvent(

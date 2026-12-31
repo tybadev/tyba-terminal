@@ -6,6 +6,7 @@ import { groupPermissions, inviteRows, newlyGranted, permissionAction } from "./
 const report = (states: Partial<Record<PermissionId, PermissionState>>): PermissionsReport => ({
   items: Object.entries(states).map(([id, state]) => ({ id: id as PermissionId, state: state! })),
   local_signature: false,
+  onepassword: false,
   stale_panes: [],
 });
 

@@ -12,18 +12,28 @@ import {
   ArrowLeft,
   ArrowsInSimple,
   ArrowsOutSimple,
+  CaretDown,
+  CaretUp,
   Check,
   Copy,
   FolderSimple,
   GitBranch,
+  Stop,
   X,
 } from "@phosphor-icons/react";
 
+import {
+  AGENTS_BELOW_FAMILY_WIDTH,
+  nestRows,
+  showsFamilyColumn,
+} from "@/lib/subagentList";
 import { AgentIcon } from "./icons/AgentIcon";
 import { Button } from "./ui/button";
 import { LoadingState } from "./ui/loading";
+import { RoundWaterfall } from "./RoundWaterfall";
 
 import type {
+  ApprovalRequest,
   SessionId,
   SubagentContext,
   SubagentRun,
@@ -37,7 +47,7 @@ import {
   subagentContext,
   subagentTranscript,
 } from "@/lib/ipc";
-import { formatElapsed, runLabelKey } from "@/lib/agentTree";
+import { buildAgentTree, formatElapsed, runLabelKey } from "@/lib/agentTree";
 import { ownerHover, ownerPresent } from "@/lib/agentsDrawer";
 import { useWindowActive } from "@/lib/useWindowActive";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -53,11 +63,13 @@ import {
   testTone,
   visibleLines,
   visibleOutput,
+  type ChildEnd,
   type StepFilter,
   type SubagentStep,
 } from "@/lib/subagentSteps";
 
 const MAX_ENTRIES = 1000;
+const NO_APPROVALS: ApprovalRequest[] = [];
 
 function useLiveClock(active: boolean): number {
   const [now, setNow] = useState(() => Date.now());
@@ -401,11 +413,69 @@ function StepBody({
   );
 }
 
+const CHILD_END_LINE = {
+  done: "subagentChildDone",
+  failed: "subagentChildFailed",
+  stopped: "subagentChildStopped",
+  blocked: "subagentChildBlocked",
+} as const;
+const CHILD_END_SEAL = {
+  done: "subagentSealDone",
+  failed: "subagentSealFailed",
+  stopped: "subagentSealStopped",
+  blocked: "subagentSealBlocked",
+} as const;
+
+function ChildEndIcon({ state }: { state: ChildEnd["state"] }) {
+  const cls = "relative top-[1.5px] shrink-0";
+  if (state === "done") return <Check size={11} weight="bold" className={`${cls} text-tyba-green`} />;
+  if (state === "failed") return <X size={11} weight="bold" className={`${cls} text-tyba-red`} />;
+  return <Stop size={9} weight="fill" className={`${cls} mx-px text-tyba-amber`} />;
+}
+
+/** O aviso de fim do filho, no cabeçalho do cartão do relatório dele. */
+function ChildEndSeal({ end }: { end: ChildEnd }) {
+  const { t } = useTranslation();
+  return (
+    <span className="flex shrink-0 items-baseline gap-1">
+      <ChildEndIcon state={end.state} />
+      {t(CHILD_END_SEAL[end.state])}
+      {end.durationMs != null && ` · ${formatElapsed(end.durationMs)}`}
+    </span>
+  );
+}
+
 function StepRow({ step, live }: { step: SubagentStep; live: boolean }) {
+  const { t } = useTranslation();
   if (step.kind === "prompt")
     return (
       <div className="whitespace-pre-wrap break-words rounded-[5px] bg-tyba-text/[.02] px-2.5 py-1.5 shadow-[inset_0_0_0_1px_var(--tyba-border)]">
         <span className="text-tyba-text-faint">&gt;</span> {step.text}
+      </div>
+    );
+
+  if (step.kind === "report")
+    return (
+      <div className="whitespace-pre-wrap break-words rounded-[5px] bg-tyba-text/[.02] px-2.5 py-1.5 shadow-[inset_0_0_0_1px_var(--tyba-border)]">
+        <div className="mb-1 flex items-baseline justify-between gap-3 text-tyba-text-faint">
+          <span className="min-w-0">
+            {step.from ? t("subagentReportFrom", { who: step.from }) : t("subagentReport")}
+          </span>
+          {step.end && <ChildEndSeal end={step.end} />}
+        </div>
+        {step.text}
+      </div>
+    );
+
+  if (step.kind === "child_end")
+    return (
+      <div className="flex items-baseline gap-1.5 break-words text-tyba-text-faint">
+        <ChildEndIcon state={step.end.state} />
+        <span className="min-w-0">
+          <span className="text-tyba-text-muted">{step.from ?? t("subagentChildUnnamed")}</span>{" "}
+          {t(CHILD_END_LINE[step.end.state])}
+          {step.end.durationMs != null && ` · ${formatElapsed(step.end.durationMs)}`}
+        </span>
       </div>
     );
 
@@ -631,12 +701,33 @@ function Chip({
 }
 
 /** "Onde e com quê": modelo, pasta ou worktree, branch e arquivos mudados. */
-function ContextRow({ ctx, live }: { ctx: SubagentContext; live: boolean }) {
+function ContextRow({
+  ctx,
+  live,
+  inline = false,
+  narrowOnly = false,
+}: {
+  ctx: SubagentContext;
+  live: boolean;
+  /** Painel embaixo com 720px ou mais: os chips na linha do filtro, sem
+   *  quebrar; só o último encolhe. */
+  inline?: boolean;
+  /** Painel embaixo: a linha própria dos chips só abaixo de 720px. */
+  narrowOnly?: boolean;
+}) {
   const { t } = useTranslation();
   if (!ctx.model && !ctx.folder && !ctx.branch && ctx.changed_files == null)
     return null;
   return (
-    <div className="flex shrink-0 flex-wrap gap-1.5 px-4 pt-2.5 text-[11px]">
+    <div
+      className={
+        inline
+          ? "hidden min-w-0 gap-1.5 overflow-hidden text-[11px] @min-[720px]:flex [&>*:not(:last-child)]:shrink-0"
+          : `flex shrink-0 flex-wrap gap-1.5 px-4 pt-2.5 text-[11px]${
+              narrowOnly ? " @min-[720px]:hidden" : ""
+            }`
+      }
+    >
       {ctx.model && <Chip label={t("subagentCtxModel")}>{ctx.model}</Chip>}
       {ctx.folder && (
         <Chip
@@ -671,6 +762,57 @@ const FILTERS: { id: StepFilter; key: string }[] = [
   { id: "commands", key: "subagentFilterCommands" },
   { id: "edits", key: "subagentFilterEdits" },
 ];
+
+/** A coluna marca quem pede aprovação, mas o cartão com os botões fica só
+ *  na gaveta e no toast: aqui o clique leva ao subagente. */
+const NO_INLINE_APPROVALS: ReadonlyMap<string, ApprovalRequest> = new Map();
+
+/**
+ * A família da rodada, só no painel embaixo (aba dividida): a mesma cascata
+ * da gaveta do rodapé, numa coluna. Clicar troca o detalhe ao lado.
+ */
+function FamilyColumn({
+  sessionId,
+  runs,
+  approvals,
+  selectedId,
+  onSelect,
+}: {
+  sessionId: SessionId;
+  runs: SubagentRun[];
+  approvals: ApprovalRequest[];
+  selectedId: string | null;
+  onSelect?: (agentId: string) => void;
+}) {
+  const now = useLiveClock(runs.some((r) => r.status !== "done"));
+  const rows = useMemo(
+    () => buildAgentTree(sessionId, runs, approvals, now).rows,
+    [sessionId, runs, approvals, now],
+  );
+  const boxRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    boxRef.current
+      ?.querySelector('[aria-pressed="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [selectedId]);
+  return (
+    <aside
+      ref={boxRef}
+      style={{ width: AGENTS_BELOW_FAMILY_WIDTH }}
+      className="hidden min-h-0 max-w-[45%] shrink-0 flex-col px-3 pb-2 shadow-[inset_-1px_0_0_var(--tyba-line)] @min-[720px]:flex"
+    >
+      <RoundWaterfall
+        column
+        rows={rows}
+        now={now}
+        inline={NO_INLINE_APPROVALS}
+        selectedId={selectedId}
+        onSelect={(id) => onSelect?.(id)}
+        renderApproval={() => null}
+      />
+    </aside>
+  );
+}
 
 /**
  * Mouse em cima ou foco de teclado dentro do detalhe: o core não o fecha no
@@ -725,11 +867,21 @@ export function SubagentDetail({
   sessionId,
   snapshot,
   expanded,
+  below = false,
+  approvals = NO_APPROVALS,
   onToggleExpand,
   onClose,
+  onStep,
 }: {
   sessionId: SessionId;
   snapshot: SubagentSnapshot | null;
+  /** Painel embaixo dos panes (aba dividida): a família entra numa coluna à
+   *  esquerda (quadro DetalheHorizontal22). Na lateral nada muda. */
+  below?: boolean;
+  /** Pedidos pendentes: a coluna marca o subagente que pede aprovação. */
+  approvals?: ApprovalRequest[];
+  /** Troca o subagente em foco (as setas do cabeçalho). */
+  onStep?: (agentId: string) => void;
   expanded: boolean;
   onToggleExpand: () => void;
   onClose: () => void;
@@ -741,6 +893,31 @@ export function SubagentDetail({
     () => snapshot?.subagents.find((s) => s.agent_id === focusedId) ?? null,
     [snapshot, focusedId],
   );
+  // Os vizinhos na rodada, na ordem da cascata da gaveta: quem navega pelas
+  // setas vê a mesma sequência que vê lá.
+  const roundRuns = useMemo(
+    () =>
+      run
+        ? (snapshot?.subagents ?? []).filter(
+            (s) => s.round === run.round && s.agent_id != null,
+          )
+        : [],
+    [snapshot, run],
+  );
+  const [prevId, nextId] = useMemo(() => {
+    if (!run) return [null, null] as const;
+    const order = nestRows(
+      [...roundRuns]
+        .sort((a, b) => a.started_at_ms - b.started_at_ms)
+        .map((s) => ({ run: s })),
+    ).map((entry) => entry.row.run.agent_id as string);
+    const at = order.indexOf(run.agent_id as string);
+    return [order[at - 1] ?? null, order[at + 1] ?? null] as const;
+  }, [roundRuns, run]);
+  // O desenho do painel embaixo (filtro colado no passo a passo) e, com
+  // família para mostrar, a coluna da cascata.
+  const family = below && !expanded;
+  const column = showsFamilyColumn({ below, expanded, roundSize: roundRuns.length });
   const live = run != null && run.status !== "done";
   const now = useLiveClock(live);
   const loaded = useSubagentEntries(sessionId, run);
@@ -761,7 +938,27 @@ export function SubagentDetail({
     "inline-flex size-6 shrink-0 items-center justify-center rounded-[5px] text-tyba-text-faint hover:text-tyba-text";
 
   const detail = (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col" {...(expanded ? {} : presence)}>
+    // A presença do dono fica na caixa de fora, que não é recriada: o detalhe
+    // de dentro troca de chave a cada subagente e perderia o `pointerleave`.
+    // A lista (`aside`) conta como "em cima" junto com o detalhe.
+    <div
+      className={`flex min-h-0 min-w-0 flex-1${family ? " @container" : ""}`}
+      {...(expanded ? {} : presence)}
+    >
+    {column && (
+      <FamilyColumn
+        sessionId={sessionId}
+        runs={roundRuns}
+        approvals={approvals}
+        selectedId={focusedId}
+        onSelect={onStep}
+      />
+    )}
+    <div
+      // Chave pelo subagente: trocar de linha na lista toca a entrada de novo.
+      key={focusedId ?? "none"}
+      className="flex min-h-0 min-w-0 flex-1 flex-col motion-safe:animate-tyba-detail-swap"
+    >
       <header className="flex h-10 shrink-0 items-center gap-2 pl-4 pr-3 text-[12px] shadow-[inset_0_-1px_0_var(--tyba-line)]">
         {expanded && (
           <button
@@ -802,6 +999,30 @@ export function SubagentDetail({
             {formatElapsed((run.ended_at_ms ?? now) - run.started_at_ms)}
           </span>
         )}
+        {onStep && (prevId || nextId) && (
+          <>
+            <button
+              type="button"
+              disabled={!prevId}
+              onClick={() => prevId && onStep(prevId)}
+              aria-label={t("subagentPrev")}
+              title={t("subagentPrev")}
+              className={`${iconBtn} disabled:opacity-35 disabled:hover:text-tyba-text-faint`}
+            >
+              <CaretUp size={13} />
+            </button>
+            <button
+              type="button"
+              disabled={!nextId}
+              onClick={() => nextId && onStep(nextId)}
+              aria-label={t("subagentNext")}
+              title={t("subagentNext")}
+              className={`${iconBtn} disabled:opacity-35 disabled:hover:text-tyba-text-faint`}
+            >
+              <CaretDown size={13} />
+            </button>
+          </>
+        )}
         <button
           type="button"
           onClick={onToggleExpand}
@@ -820,14 +1041,18 @@ export function SubagentDetail({
           <X size={13} />
         </button>
       </header>
-      {run && ctx && <ContextRow ctx={ctx} live={live} />}
+      {run && ctx && <ContextRow ctx={ctx} live={live} narrowOnly={family} />}
       {run && (
         <div className="flex shrink-0 items-center gap-2 px-4 pb-1.5 pt-2.5 text-[10.5px] text-tyba-text-faint">
-          <span>{t("subagentToolCount", { count: toolCount(steps) })}</span>
-          <span className="flex-1" />
+          {!family && (
+            <>
+              <span>{t("subagentToolCount", { count: toolCount(steps) })}</span>
+              <span className="flex-1" />
+            </>
+          )}
           <span
             role="radiogroup"
-            className="inline-flex gap-0.5 rounded-[6px] p-0.5 shadow-[inset_0_0_0_1px_var(--tyba-border)]"
+            className="inline-flex shrink-0 gap-0.5 rounded-[6px] p-0.5 shadow-[inset_0_0_0_1px_var(--tyba-border)]"
           >
             {FILTERS.map((f) => (
               <button
@@ -846,6 +1071,15 @@ export function SubagentDetail({
               </button>
             ))}
           </span>
+          {family && (
+            <>
+              <span className="shrink-0">
+                {t("subagentToolCount", { count: toolCount(steps) })}
+              </span>
+              <span className="flex-1" />
+              {ctx && <ContextRow ctx={ctx} live={live} inline />}
+            </>
+          )}
         </div>
       )}
       <TranscriptView
@@ -857,7 +1091,7 @@ export function SubagentDetail({
         scrollClassName="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 pb-3 pt-1.5"
       />
       {run && (live || delivered || result) && (
-        <footer className="flex shrink-0 items-center gap-2 px-3.5 py-2 text-[11px] shadow-[inset_0_1px_0_var(--tyba-line)]">
+        <footer className="flex h-9 shrink-0 items-center gap-2 px-3.5 text-[11px] shadow-[inset_0_1px_0_var(--tyba-line)]">
           <span className="text-tyba-text-faint">
             {live ? t("subagentFollowsEnd") : delivered ? t("subagentDelivered") : null}
           </span>
@@ -876,6 +1110,7 @@ export function SubagentDetail({
           )}
         </footer>
       )}
+    </div>
     </div>
   );
 

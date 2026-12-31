@@ -947,15 +947,14 @@ mod tests {
                     home.path().display()
                 )
             });
-            std::fs::write(
+            crate::test_exec::write_exec(
                 &script,
+                0o755,
                 format!(
                     "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}/argv'\n{body}\n",
                     record.path().display()
                 ),
-            )
-            .unwrap();
-            chmod(&script, 0o755);
+            );
             Self {
                 home,
                 record,

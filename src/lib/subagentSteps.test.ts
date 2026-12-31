@@ -103,6 +103,143 @@ test("toolLabel segue o Claude: Edit aparece como Update", () => {
   expect(toolLabel("Bash")).toBe("Bash");
 });
 
+describe("relatório de subagente", () => {
+  test("vira passo próprio, com o nome de quem devolveu, e não prompt", () => {
+    const steps = groupSteps([
+      e("user_text", { text: "build the report" }),
+      e("user_text", {
+        text: "numbers match",
+        report: { agent_id: "a2222222222222222", name: "check the numbers" },
+      }),
+      e("user_text", { text: "done", report: { agent_id: null, name: null } }),
+    ]);
+    expect(steps).toEqual([
+      { kind: "prompt", key: expect.any(String), text: "build the report" },
+      { kind: "report", key: expect.any(String), text: "numbers match", from: "check the numbers" },
+      { kind: "report", key: expect.any(String), text: "done", from: null },
+    ]);
+    expect(stepMatches(steps[1], "commands")).toBe(false);
+  });
+
+  // O aviso de fim como o core manda: sem duração, o campo não vem.
+  const end = (agent_id: string | null, name: string, status: string, duration_ms?: number) =>
+    e("user_text", {
+      text: `Agent "${name}" finished · ${status}`,
+      report: { agent_id, name, kind: "finished", status, ...(duration_ms != null && { duration_ms }) },
+    });
+
+  test("aviso de fim de quem entregou relatório vira selo no cartão, nas duas ordens", () => {
+    const steps = groupSteps([
+      e("user_text", { text: "two endpoints", report: { agent_id: "a1", name: "document webhooks" } }),
+      end("a1", "document webhooks", "completed", 92_000),
+      end("a2", "map retry policy", "completed", 48_000),
+      e("user_text", { text: "three retries", report: { agent_id: "a2", name: "map retry policy" } }),
+    ]);
+    expect(steps).toEqual([
+      { kind: "report", key: expect.any(String), text: "two endpoints", from: "document webhooks", end: { state: "done", durationMs: 92_000 } },
+      { kind: "report", key: expect.any(String), text: "three retries", from: "map retry policy", end: { state: "done", durationMs: 48_000 } },
+    ]);
+  });
+
+  test("aviso de fim sem relatório vira uma linha, com o estado", () => {
+    const steps = groupSteps([
+      end("a3", "list signing keys", "completed", 31_000),
+      end("a4", "audit rate limits", "killed"),
+      end(null, "check headers", "failed"),
+      end("a5", "wait for approval", "blocked"),
+    ]);
+    expect(steps).toEqual([
+      { kind: "child_end", key: expect.any(String), from: "list signing keys", end: { state: "done", durationMs: 31_000 } },
+      { kind: "child_end", key: expect.any(String), from: "audit rate limits", end: { state: "stopped", durationMs: null } },
+      { kind: "child_end", key: expect.any(String), from: "check headers", end: { state: "failed", durationMs: null } },
+      { kind: "child_end", key: expect.any(String), from: "wait for approval", end: { state: "blocked", durationMs: null } },
+    ]);
+    expect(stepMatches(steps[0], "edits")).toBe(false);
+  });
+
+  // O aviso de fim de quem não entregou por handback: o texto é o relatório.
+  const endReport = (agent_id: string | null, name: string, status: string, text: string, duration_ms?: number) =>
+    e("user_text", {
+      text,
+      report: { agent_id, name, kind: "finished_report", status, ...(duration_ms != null && { duration_ms }) },
+    });
+
+  test("filho sem handback: o aviso com o relatório vira um cartão com selo", () => {
+    const steps = groupSteps([
+      endReport("b1", "check totals", "failed", "totals do not match", 17_000),
+      endReport(null, "count rows", "completed", "42 rows"),
+    ]);
+    expect(steps).toEqual([
+      { kind: "report", key: expect.any(String), text: "totals do not match", from: "check totals", end: { state: "failed", durationMs: 17_000 } },
+      { kind: "report", key: expect.any(String), text: "42 rows", from: "count rows", end: { state: "done", durationMs: null } },
+    ]);
+  });
+
+  test("avisos repetidos do mesmo filho: uma linha só, o último vence", () => {
+    const steps = groupSteps([
+      end("c1", "warm the cache", "completed", 31_000),
+      end("c2", "audit rate limits", "completed", 12_000),
+      end("c1", "warm the cache", "killed", 44_000),
+    ]);
+    expect(steps).toEqual([
+      { kind: "child_end", key: expect.any(String), from: "warm the cache", end: { state: "stopped", durationMs: 44_000 } },
+      { kind: "child_end", key: expect.any(String), from: "audit rate limits", end: { state: "done", durationMs: 12_000 } },
+    ]);
+  });
+
+  test("avisos repetidos do mesmo filho, com relatório: um cartão só", () => {
+    const steps = groupSteps([
+      // Dois avisos com relatório: fica o último.
+      endReport("d1", "check totals", "completed", "first pass", 10_000),
+      endReport("d1", "check totals", "completed", "second pass", 25_000),
+      // Aviso seco antes e depois do aviso com relatório.
+      end("d2", "count rows", "completed", 5_000),
+      endReport("d2", "count rows", "completed", "42 rows", 8_000),
+      end("d2", "count rows", "failed", 9_000),
+      // Handback e dois avisos secos.
+      e("user_text", { text: "two endpoints", report: { agent_id: "d3", name: "list endpoints" } }),
+      end("d3", "list endpoints", "completed", 60_000),
+      end("d3", "list endpoints", "completed", 61_000),
+      // Filho diferente, mesmo nome: não se funde.
+      end("d4", "count rows", "completed", 3_000),
+    ]);
+    expect(steps).toEqual([
+      { kind: "report", key: expect.any(String), text: "second pass", from: "check totals", end: { state: "done", durationMs: 25_000 } },
+      { kind: "report", key: expect.any(String), text: "42 rows", from: "count rows", end: { state: "failed", durationMs: 9_000 } },
+      { kind: "report", key: expect.any(String), text: "two endpoints", from: "list endpoints", end: { state: "done", durationMs: 61_000 } },
+      { kind: "child_end", key: expect.any(String), from: "count rows", end: { state: "done", durationMs: 3_000 } },
+    ]);
+  });
+
+  test("relatório por handback não é trocado por aviso posterior com outro relatório", () => {
+    const steps = groupSteps([
+      e("user_text", { text: "two endpoints", report: { agent_id: "f1", name: "list endpoints" } }),
+      endReport("f1", "list endpoints", "completed", "also a third one", 70_000),
+    ]);
+    expect(steps.map((s) => s.kind === "report" && [s.text, s.end?.state])).toEqual([
+      ["two endpoints", undefined],
+      ["also a third one", "done"],
+    ]);
+  });
+
+  test("aviso sem `kind` (status que o core não conhece) segue como relatório, com o texto inteiro", () => {
+    const steps = groupSteps([
+      e("user_text", {
+        text: 'Agent "sync fixtures" finished · paused',
+        report: { agent_id: "a6", name: "sync fixtures", status: "paused", duration_ms: 9_000 },
+      }),
+      e("user_text", {
+        text: 'Agent "check totals" finished · paused\n\ntotals do not match',
+        report: { agent_id: "a7", name: "check totals", status: "paused" },
+      }),
+    ]);
+    expect(steps).toEqual([
+      { kind: "report", key: expect.any(String), text: 'Agent "sync fixtures" finished · paused', from: "sync fixtures" },
+      { kind: "report", key: expect.any(String), text: 'Agent "check totals" finished · paused\n\ntotals do not match', from: "check totals" },
+    ]);
+  });
+});
+
 describe("system-reminder", () => {
   test("sai do texto do prompt e da fala", () => {
     expect(

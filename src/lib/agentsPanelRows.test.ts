@@ -4,6 +4,7 @@ import type { ApprovalRequest, SubagentRun } from "./ipc";
 import {
   agentsPanelActionableIds,
   subagentInlineApprovals,
+  plainLine,
   subagentLine,
 } from "./agentsPanel";
 import { hiddenApprovalIds } from "./notifications";
@@ -32,6 +33,16 @@ const approval = (over: Partial<ApprovalRequest> = {}): ApprovalRequest => ({
   requested_at_ms: 100,
   agent_id: "a1",
   ...over,
+});
+
+describe("plainLine", () => {
+  test("tira os marcadores de markdown e deixa o texto", () => {
+    expect(plainLine("## Entrega (segunda rodada)")).toBe("Entrega (segunda rodada)");
+    expect(plainLine("- **Quadro** em `mockups/`")).toBe("Quadro em mockups/");
+    expect(plainLine("> 1. primeiro")).toBe("1. primeiro");
+    expect(plainLine("  texto comum  ")).toBe("texto comum");
+    expect(plainLine("---")).toBe("---");
+  });
 });
 
 describe("subagentLine", () => {

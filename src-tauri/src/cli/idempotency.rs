@@ -7,6 +7,10 @@
 //! repetido é recusado (nunca roda em paralelo). Só em memória: some com o
 //! app, com o prazo ([`TTL`]) ou quando a lista enche ([`MAX_KEYS`], sai a
 //! mais velha já respondida).
+//!
+//! Cada chave pertence a uma origem ([`Origin`]): o `tyba` daqui ou a CLI
+//! de uma sessão remota (`relay:<host_id>:`). Uma origem nunca lê a chave de
+//! outra, e a remota só expulsa as próprias quando a lista enche.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -18,6 +22,9 @@ use super::{ControlRequest, ControlResponse, EXIT_FAILURE, EXIT_USAGE};
 
 pub const MAX_KEY_LEN: usize = 128;
 pub const MAX_KEYS: usize = 256;
+/// Chaves de um mesmo host remoto: um host não enche a lista dos outros
+/// (revisão do ede81d94, B5). Cheia, ele expulsa só as próprias.
+pub const MAX_KEYS_PER_HOST: usize = 64;
 pub const TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Uma chave aceitável: 1–128 caracteres de `[A-Za-z0-9._:-]` (um UUID, um
@@ -49,9 +56,31 @@ impl Entry {
     }
 }
 
+/// Quem pediu: o espaço de chaves do pedido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin<'a> {
+    /// O `tyba` desta máquina (`control.sock`).
+    Local,
+    /// A CLI de uma sessão remota do host `host_id`, pelo relay.
+    Relay { host_id: &'a str },
+}
+
+impl Origin<'_> {
+    /// O prefixo das chaves da origem: vazio para a local, `relay:<host>:`
+    /// para a remota.
+    fn prefix(&self) -> String {
+        match self {
+            Origin::Local => String::new(),
+            Origin::Relay { host_id } => format!("relay:{host_id}:"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Cache {
-    entries: Mutex<HashMap<String, Entry>>,
+    /// (prefixo da origem, `op\0chave`) → entrada. A origem fica fora do
+    /// texto da chave: nenhum `op` ou `host_id` forja a chave de outra.
+    entries: Mutex<HashMap<(String, String), Entry>>,
 }
 
 static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
@@ -71,7 +100,7 @@ fn fingerprint(request: &ControlRequest) -> String {
 /// Tira a marca de "rodando" se o pedido não chegou ao fim (pânico).
 struct RunningGuard<'a> {
     cache: &'a Cache,
-    slot: String,
+    slot: (String, String),
     finished: bool,
 }
 
@@ -84,17 +113,28 @@ impl Drop for RunningGuard<'_> {
 }
 
 impl Cache {
-    /// Roda `f` uma vez por chave. Sem chave, só roda.
+    /// Roda `f` uma vez por chave do `tyba` local. Sem chave, só roda.
     pub fn run(
         &self,
         request: &ControlRequest,
         f: impl FnOnce() -> ControlResponse,
     ) -> ControlResponse {
-        self.run_at(request, Instant::now(), f)
+        self.run_for(Origin::Local, request, f)
+    }
+
+    /// [`Cache::run`] no espaço de chaves de `origin`.
+    pub fn run_for(
+        &self,
+        origin: Origin<'_>,
+        request: &ControlRequest,
+        f: impl FnOnce() -> ControlResponse,
+    ) -> ControlResponse {
+        self.run_at(origin, request, Instant::now(), f)
     }
 
     fn run_at(
         &self,
+        origin: Origin<'_>,
         request: &ControlRequest,
         now: Instant,
         f: impl FnOnce() -> ControlResponse,
@@ -110,7 +150,8 @@ impl Cache {
                 ),
             );
         }
-        let slot = format!("{}\0{key}", request.op);
+        let prefix = origin.prefix();
+        let slot = (prefix.clone(), format!("{}\0{key}", request.op));
         let print = fingerprint(request);
         {
             let mut entries = self.entries.lock();
@@ -133,9 +174,14 @@ impl Cache {
                     ),
                 };
             }
-            if entries.len() >= MAX_KEYS {
+            let own = |owner: &String| *owner == prefix;
+            let full_for_host = origin != Origin::Local
+                && entries.keys().filter(|(owner, _)| own(owner)).count() >= MAX_KEYS_PER_HOST;
+            if full_for_host || entries.len() >= MAX_KEYS {
+                // A local expulsa qualquer uma; a remota, só as próprias.
                 let oldest = entries
                     .iter()
+                    .filter(|((owner, _), _)| origin == Origin::Local || own(owner))
                     .filter_map(|(k, e)| match e {
                         Entry::Done { at, .. } => Some((k.clone(), *at)),
                         Entry::Running { .. } => None,
@@ -281,14 +327,23 @@ mod tests {
         let cache = Cache::default();
         let start = Instant::now();
         let req = request("run", Some("velha"), "make");
-        cache.run_at(&req, start, || ok(1));
+        cache.run_at(Origin::Local, &req, start, || ok(1));
         let later = start + TTL + Duration::from_secs(1);
-        assert_eq!(cache.run_at(&req, later, || ok(2)), ok(2), "expirou");
+        assert_eq!(
+            cache.run_at(Origin::Local, &req, later, || ok(2)),
+            ok(2),
+            "expirou"
+        );
 
         for i in 0..MAX_KEYS + 10 {
             let key = format!("k{i}");
             let at = later + Duration::from_millis(i as u64);
-            cache.run_at(&request("run", Some(&key), "make"), at, || ok(0));
+            cache.run_at(
+                Origin::Local,
+                &request("run", Some(&key), "make"),
+                at,
+                || ok(0),
+            );
         }
         assert!(cache.entries.lock().len() <= MAX_KEYS);
     }
@@ -302,5 +357,111 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(cache.run(&req, || ok(1)), ok(1));
+    }
+
+    const HOST: Origin<'static> = Origin::Relay {
+        host_id: "tailnet:00aa",
+    };
+
+    #[test]
+    fn a_relay_key_never_reads_a_local_entry() {
+        let cache = Cache::default();
+        let req = request("run", Some("k"), "make");
+        assert_eq!(cache.run(&req, || ok(1)), ok(1));
+        // A mesma chave e o mesmo pedido, vindos do remoto: roda de novo, no
+        // espaço dele, sem ver a resposta local.
+        assert_eq!(cache.run_for(HOST, &req, || ok(2)), ok(2));
+        assert_eq!(cache.run_for(HOST, &req, || ok(3)), ok(2));
+        assert_eq!(cache.run(&req, || ok(4)), ok(1));
+        // Outro host é outro espaço também.
+        let other = Origin::Relay {
+            host_id: "tailnet:00bb",
+        };
+        assert_eq!(cache.run_for(other, &req, || ok(5)), ok(5));
+        // E a local segue com o próprio pedido guardado.
+        let changed = request("run", Some("k"), "rm -rf build");
+        assert_eq!(cache.run(&changed, || ok(6)).code, Some(EXIT_USAGE));
+    }
+
+    #[test]
+    fn a_relay_origin_cannot_forge_a_local_slot() {
+        let cache = Cache::default();
+        let req = request("run", Some("k"), "make");
+        cache.run(&req, || ok(1));
+        // Um host cujo id imita o formato da chave local não alcança a local.
+        for host_id in ["", "run\0k", ":"] {
+            let origin = Origin::Relay { host_id };
+            assert_eq!(cache.run_for(origin, &req, || ok(7)), ok(7), "{host_id:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_list_makes_the_relay_evict_only_its_own_entries() {
+        let cache = Cache::default();
+        let start = Instant::now();
+        for i in 0..MAX_KEYS {
+            let at = start + Duration::from_millis(i as u64);
+            let key = format!("l{i}");
+            cache.run_at(
+                Origin::Local,
+                &request("run", Some(&key), "make"),
+                at,
+                || ok(0),
+            );
+        }
+        let later = start + Duration::from_secs(1);
+        // Lista cheia só de chaves locais: o remoto é recusado, nada sai.
+        let refused = cache.run_at(HOST, &request("run", Some("r"), "make"), later, || ok(1));
+        assert_eq!(refused.code, Some(EXIT_FAILURE));
+        assert_eq!(cache.entries.lock().len(), MAX_KEYS);
+        assert!(cache
+            .entries
+            .lock()
+            .contains_key(&(String::new(), "run\0l0".into())));
+
+        // Com uma chave própria na lista, o remoto expulsa essa, não a local.
+        let cache = Cache::default();
+        cache.run_at(HOST, &request("run", Some("r0"), "make"), start, || ok(0));
+        for i in 1..MAX_KEYS {
+            let at = start + Duration::from_millis(i as u64);
+            let key = format!("l{i}");
+            cache.run_at(
+                Origin::Local,
+                &request("run", Some(&key), "make"),
+                at,
+                || ok(0),
+            );
+        }
+        let fresh = cache.run_at(HOST, &request("run", Some("r1"), "make"), later, || ok(9));
+        assert_eq!(fresh, ok(9));
+        let entries = cache.entries.lock();
+        assert_eq!(entries.len(), MAX_KEYS);
+        assert!(!entries.contains_key(&("relay:tailnet:00aa:".into(), "run\0r0".into())));
+        assert!(entries.contains_key(&(String::new(), "run\0l1".into())));
+    }
+
+    #[test]
+    fn a_relay_host_keeps_at_most_its_quota_of_keys() {
+        let cache = Cache::default();
+        let start = Instant::now();
+        let other = Origin::Relay { host_id: "h-outro" };
+        cache.run_at(other, &request("run", Some("o"), "make"), start, || ok(0));
+        for i in 0..MAX_KEYS_PER_HOST + 10 {
+            let at = start + Duration::from_millis(1 + i as u64);
+            let key = format!("r{i}");
+            assert_eq!(
+                cache.run_at(HOST, &request("run", Some(&key), "make"), at, || ok(1)),
+                ok(1)
+            );
+        }
+        let entries = cache.entries.lock();
+        let mine = entries
+            .keys()
+            .filter(|(owner, _)| owner == "relay:tailnet:00aa:")
+            .count();
+        assert_eq!(mine, MAX_KEYS_PER_HOST);
+        // As mais velhas dele saíram; a do outro host ficou.
+        assert!(!entries.contains_key(&("relay:tailnet:00aa:".into(), "run\0r0".into())));
+        assert!(entries.contains_key(&("relay:h-outro:".into(), "run\0o".into())));
     }
 }

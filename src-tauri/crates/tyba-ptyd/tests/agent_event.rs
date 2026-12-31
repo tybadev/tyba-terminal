@@ -122,6 +122,7 @@ impl Conn {
             meta: None,
             sweep: Sweep::Never,
             label: None,
+            relay: false,
         });
         assert!(matches!(self.next(), Reply::Spawned { .. }));
     }
@@ -130,7 +131,11 @@ impl Conn {
     /// sem esperar (o estado do agente, se houver).
     fn attach(&mut self, id: Uuid) -> Vec<Reply> {
         let seq = self.seq();
-        self.send(Request::Attach { seq, id });
+        self.send(Request::Attach {
+            seq,
+            id,
+            relay: false,
+        });
         assert!(matches!(self.next(), Reply::Attached { .. }));
         self.fence(id)
     }

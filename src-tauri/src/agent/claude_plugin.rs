@@ -2,8 +2,9 @@
 //! TYBA observa).
 //!
 //! O claude que o usuário roda num pane pede permissão pelo prompt dele
-//! mesmo; o plugin, instalado só por ação explícita do usuário, não nega
-//! ferramenta nenhuma. Ele faz duas coisas:
+//! mesmo; o plugin, instalado por ação explícita do usuário (e sozinho só
+//! no perfil recém-criado, `account_profile::install_claude_plugin`), não
+//! nega ferramenta nenhuma. Ele faz duas coisas:
 //!
 //! - Fora do TYBA (sem `TYBA_PANE_TOKEN`) o hook sai na hora com 0: um `sh`
 //!   puro, sem `jq` e sem spawn de binário nenhum.
@@ -282,7 +283,8 @@ fn suggest_in(config: &Path, managed: Option<&Value>) -> bool {
 }
 
 /// Roda os comandos do Claude Code em sequência, parando no primeiro que
-/// falha. Só por clique do usuário (Configurações → Integrações).
+/// falha. Só por clique do usuário (Configurações → Integrações, chip do
+/// pane); a criação de um perfil usa o [`install_with`].
 /// `config_dir`: o `CLAUDE_CONFIG_DIR` do claude do pane (chip); `None`
 /// herda o do TYBA (Configurações).
 pub fn run_commands(commands: &[Vec<OsString>], config_dir: Option<&str>) -> Result<(), String> {
@@ -320,6 +322,22 @@ pub fn install(marketplace_dir: &Path, config_dir: Option<&str>) -> Result<(), S
         });
     write_marketplace(marketplace_dir, legacy).map_err(|e| format!("arquivos do plugin: {e}"))?;
     run_commands(&install_commands(&claude, marketplace_dir), config_dir)
+}
+
+/// O [`install`] para a pasta de um perfil: os mesmos passos, com cada
+/// comando do `claude` rodado por `run` (o env do perfil, com prazo), que
+/// devolve a saída padrão.
+pub fn install_with(
+    claude: &Path,
+    marketplace_dir: &Path,
+    run: &dyn Fn(&[OsString]) -> Result<String, String>,
+) -> Result<(), String> {
+    let legacy = run(&[claude.into(), "--version".into()])
+        .is_ok_and(|out| tyba_ptyd::hook_events::needs_legacy_events(&out));
+    write_marketplace(marketplace_dir, legacy).map_err(|e| format!("arquivos do plugin: {e}"))?;
+    install_commands(claude, marketplace_dir)
+        .iter()
+        .try_for_each(|argv| run(argv).map(|_| ()))
 }
 
 pub fn uninstall() -> Result<(), String> {
@@ -623,24 +641,26 @@ mod tests {
         );
     }
 
+    /// Grava o `claude` falso por um `sh` filho — ver [`crate::test_exec`].
+    fn write_fake(path: &std::path::Path, body: &str) {
+        crate::test_exec::write_exec(path, 0o755, body);
+    }
+
     /// O instalador roda os comandos como argv, em ordem, e para no primeiro
     /// que falha — com um `claude` falso num HOME temporário, nunca o de
     /// verdade desta máquina.
     #[test]
     fn run_commands_runs_in_order_and_stops_at_the_first_failure() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv.log");
         let fake = dir.path().join("claude");
-        std::fs::write(
+        write_fake(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s|' \"$@\" >> '{log}'\necho >> '{log}'\n[ \"$2\" = install ] && {{ echo 'falhou token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789' >&2; exit 3; }}\nexit 0\n",
                 log = log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mkt = dir.path().join("mkt dir");
 
         let err = run_commands(&install_commands(&fake, &mkt), None).unwrap_err();
@@ -671,19 +691,16 @@ mod tests {
     /// claude do pane.
     #[test]
     fn run_commands_passes_the_pane_config_dir() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("env.log");
         let fake = dir.path().join("claude");
-        std::fs::write(
+        write_fake(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"${{CLAUDE_CONFIG_DIR:-}}\" >> '{log}'\n",
                 log = log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         run_commands(&uninstall_commands(&fake), Some("/tmp/cfg-do-pane")).unwrap();
         let seen = std::fs::read_to_string(&log).unwrap();
         assert!(seen.lines().all(|l| l == "/tmp/cfg-do-pane"), "{seen}");
@@ -898,19 +915,15 @@ mod tests {
     /// Roda o `hook.sh` de verdade num `sh`, com um `tyba` falso que registra
     /// se foi chamado. Os três casos de env do M6-B.
     fn run_hook(envs: &[(&str, &str)]) -> (i32, bool) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("hook.sh");
-        std::fs::write(&script, HOOK_SCRIPT).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_fake(&script, HOOK_SCRIPT);
         let log = dir.path().join("called");
         let fake = dir.path().join("tyba");
-        std::fs::write(
+        write_fake(
             &fake,
-            format!("#!/bin/sh\necho \"$@\" > '{}'\n", log.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$@\" > '{}'\n", log.display()),
+        );
         let mut cmd = std::process::Command::new(&script);
         cmd.env_clear().env("PATH", "/usr/bin:/bin");
         for (k, v) in envs {

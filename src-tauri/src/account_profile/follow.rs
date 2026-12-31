@@ -274,6 +274,18 @@ pub fn on_cwd_changed(
     }
 }
 
+/// O perfil da pasta em que o agente trabalha, resolvido como o spawn (a pasta
+/// do repo num worktree gerenciado). Só o perfil: o aviso não usa o escopo,
+/// então o `stable_scope` do [`resolve_cwd`] não roda aqui.
+pub fn agent_folder_profile(
+    profiles: &[AccountProfile],
+    cwd: &Path,
+    home: &Path,
+) -> Option<String> {
+    let cwd = crate::repo::canonicalize_or(cwd);
+    resolve(profiles, &folder_for(&cwd, None), home).map(|p| p.id.clone())
+}
+
 /// O estado do core para o gancho: o host e o `prepare` com TTL.
 pub struct ProfileFollow {
     host: Box<dyn FollowHost>,
@@ -447,6 +459,25 @@ mod tests {
         let outside = mkdir(&home.join("pessoal"));
         assert_eq!(resolve_cwd(&ps, &outside, &home).profile, None);
         assert_eq!(resolve_cwd(&ps, &outside, &home).scope, None);
+    }
+
+    #[test]
+    fn agent_folder_profile_is_the_profile_of_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = mkdir(&tmp.path().join("home"));
+        let web = mkdir(&home.join("acme/web/src"));
+        let outside = mkdir(&home.join("pessoal"));
+        let ps = vec![profile("acme", &["~/acme/*"], &[])];
+        assert_eq!(
+            agent_folder_profile(&ps, &web, &home),
+            Some("acme".to_string())
+        );
+        assert_eq!(agent_folder_profile(&ps, &outside, &home), None);
+        // O mesmo perfil que o `resolve_cwd` dá, sem o escopo.
+        assert_eq!(
+            agent_folder_profile(&ps, &web, &home),
+            resolve_cwd(&ps, &web, &home).profile.map(|p| p.id.clone())
+        );
     }
 
     #[test]
@@ -887,7 +918,6 @@ mod shell_tests {
     }
 
     fn bed() -> Bed {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let mk = |p: PathBuf| {
@@ -960,17 +990,16 @@ mod shell_tests {
 
         let log = root.join("calls.log");
         let fake = root.join("fake-tyba");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &fake,
+            0o755,
             "#!/bin/sh\n\
              printf 'call %s\\n' \"$1\" >> \"$FAKE_LOG\"\n\
              [ -f \"$FAKE_PAYLOADS/STOP\" ] && exec cat \"$FAKE_PAYLOADS/stop-reply\"\n\
              f=\"$FAKE_PAYLOADS/$(basename \"$(pwd -P)\")\"\n\
              [ -f \"$f\" ] || exit 1\n\
              cat \"$f\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let gen = root.join("profiles.gen");
         std::fs::write(&gen, "0\n").unwrap();
         Bed {

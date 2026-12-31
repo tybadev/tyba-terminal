@@ -134,6 +134,7 @@ fn remote_spawn(script: &str) -> RemoteSpawn {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         cwd: None,
+        relay: false,
     }
 }
 
@@ -151,8 +152,11 @@ fn kind() -> SessionKind {
     }
 }
 
+/// Teto folgado, aqui e no [`wait_until`]: o que se espera vem de um `sh` de
+/// teste, e sob carga as 40 linhas do corte no meio da saída chegavam a
+/// mais da metade dos 10 s de antes.
 fn wait_screen(pool: &PtyPool, id: PtyId, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let lines = pool.screen_lines(id, 24).unwrap_or_default().join("\n");
         if lines.contains(what) {
@@ -164,7 +168,7 @@ fn wait_screen(pool: &PtyPool, id: PtyId, what: &str) {
 }
 
 fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -522,7 +526,7 @@ fn spawn_and_drop(
     pool.attach(app.handle(), "main", id).expect("o pane anexa");
     drop_ssh(&links);
     exit_seen
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(60))
         .expect("a queda chega");
     assert!(pool.release_dropped(id).is_some(), "caiu sem Exit");
     id

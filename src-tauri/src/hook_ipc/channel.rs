@@ -189,7 +189,12 @@ fn current_uid() -> u32 {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct ChannelServer {
     socket_path: PathBuf,
+    /// `(dev, ino)` do arquivo de socket que ESTE servidor criou: o `stop`
+    /// só apaga o path enquanto ele ainda for este arquivo.
+    socket_id: Option<(u64, u64)>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Ponta que acorda a accept-thread (`accept_loop::wake`).
+    wake: Option<std::os::unix::net::UnixStream>,
     accept_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -210,7 +215,7 @@ impl ChannelServer {
         profile_env: Option<ProfileEnvHandler>,
     ) -> std::io::Result<ChannelServer> {
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
+        use std::os::unix::net::{UnixListener, UnixStream};
 
         let parent = socket_path.parent().ok_or_else(|| {
             std::io::Error::new(
@@ -226,6 +231,9 @@ impl ChannelServer {
         }
         let listener = UnixListener::bind(socket_path)?;
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        let socket_id = crate::accept_loop::socket_id(socket_path);
+        let (wake, wake_rx) = UnixStream::pair()?;
 
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let accept_shutdown = shutdown.clone();
@@ -236,20 +244,20 @@ impl ChannelServer {
             limiter: std::sync::Arc::new(TokenLimiter::default()),
         };
         let accept_handle = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if accept_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                match stream {
-                    Ok(stream) => dispatch(stream, &handlers, &inflight),
-                    Err(_) => break,
-                }
-            }
+            let incoming = crate::accept_loop::Incoming {
+                listener,
+                wake: wake_rx,
+            };
+            crate::accept_loop::serve(incoming, &accept_shutdown, |stream| {
+                dispatch(stream, &handlers, &inflight)
+            });
         });
 
         Ok(ChannelServer {
             socket_path: socket_path.to_path_buf(),
+            socket_id,
             shutdown,
+            wake: Some(wake),
             accept_handle: Some(accept_handle),
         })
     }
@@ -261,11 +269,21 @@ impl ChannelServer {
     fn stop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
+        // Como o `HookServer::stop`: o aviso não passa pelo path (um
+        // `connect` nele falhava com o arquivo apagado, ou acordava o
+        // servidor que religou no mesmo path, e o `join` ficava preso), e o
+        // arquivo só sai se ainda for o deste servidor.
+        if let Some(id) = self.socket_id.take() {
+            if crate::accept_loop::socket_id(&self.socket_path) == Some(id) {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+        }
+        if let Some(wake) = self.wake.take() {
+            crate::accept_loop::wake(wake);
+        }
         if let Some(handle) = self.accept_handle.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -701,12 +719,18 @@ pub fn profile_env_records(
     let mut payload = serde_json::to_vec(&request).ok()?;
     payload.push(b'\n');
     stream.set_write_timeout(Some(left()?)).ok()?;
+    // O prazo de leitura entra antes do pedido: no macOS, `setsockopt` num
+    // socket que o outro lado já fechou devolve `EINVAL`, e o servidor fecha
+    // logo depois de responder.
+    stream.set_read_timeout(Some(left()?)).ok()?;
     stream.write_all(&payload).ok()?;
 
     let mut reply = Vec::new();
     let mut chunk = [0u8; 8192];
     while !reply.contains(&b'\n') {
-        stream.set_read_timeout(Some(left()?)).ok()?;
+        // Falha aqui é o outro lado já fechado (a leitura não bloqueia) e
+        // vale o prazo de antes.
+        let _ = stream.set_read_timeout(Some(left()?));
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
             return None;
@@ -943,8 +967,11 @@ fn run_codex_client(socket_path: Option<&Path>, args: &[String]) -> i32 {
             cwd,
         } = resolve_agent_outcome(socket_path, "codex", args)
         {
-            if let Some((program, rest)) = argv.split_first() {
-                let child_env = hosted_child_env(std::env::vars_os(), &env_remove, &env);
+            let child_env = hosted_child_env(std::env::vars_os(), &env_remove, &env);
+            // Nunca pelo nome: o PATH do pane devolve o wrapper do TYBA, que
+            // voltaria aqui e recusaria os `--config` que o próprio TYBA pôs.
+            let real = real_hosted_codex(&child_env, is_executable_file);
+            if let (Some(program), Some((_, rest))) = (real, argv.split_first()) {
                 // O codex filtra o env dos comandos que roda: o hook pre-push
                 // vai também em `shell_environment_policy.set.*`, como no
                 // `tyba _codex`. O guarda-corpo por texto (`--guard-only`)
@@ -970,6 +997,28 @@ fn run_codex_client(socket_path: Option<&Path>, args: &[String]) -> i32 {
         }
     }
     crate::agent::codex_shim::exec_free_codex(args)
+}
+
+/// O codex de verdade no env do codex hospedado, fora da pasta do wrapper —
+/// a mesma regra do `tyba _codex` ([`crate::agent::codex_shim::real_codex`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn real_hosted_codex(
+    child_env: &[(std::ffi::OsString, std::ffi::OsString)],
+    is_executable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let get = |key: &str| {
+        child_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_os_str() == key)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+    };
+    crate::agent::codex_shim::real_codex(
+        get("TYBA_REAL_CODEX").as_deref(),
+        get("PATH").as_deref(),
+        get("TYBA_WRAPPER_DIR").map(PathBuf::from).as_deref(),
+        is_executable,
+    )
 }
 
 /// `exec` do `claude` de verdade com os args intactos (argv, nunca shell).
@@ -1017,6 +1066,44 @@ mod client_tests {
         let path = dir.path().join("channel.sock");
         let server = ChannelServer::bind(&path, handler).unwrap();
         (dir, path, server)
+    }
+
+    fn drop_must_return(server: ChannelServer, when: &str) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(server);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "o canal não parou {when}: a accept-thread não acordou"
+        );
+    }
+
+    #[test]
+    fn the_channel_stops_when_the_socket_file_is_gone() {
+        let (_dir, path, server) =
+            bound_server(std::sync::Arc::new(|_pid, _req| ChannelResponse::Plugin));
+        std::fs::remove_file(&path).unwrap();
+        drop_must_return(server, "com o arquivo de socket apagado");
+    }
+
+    #[test]
+    fn the_channel_stops_when_another_took_the_path_and_leaves_its_socket() {
+        let handler =
+            || -> ChannelHandler { std::sync::Arc::new(|_pid, _req| ChannelResponse::Plugin) };
+        let (_dir, path, old) = bound_server(handler());
+        let new = ChannelServer::bind(&path, handler()).unwrap();
+
+        drop_must_return(old, "com o path religado por outro servidor");
+
+        assert!(path.exists(), "o stop do antigo apagou o socket do novo");
+        assert!(
+            std::os::unix::net::UnixStream::connect(&path).is_ok(),
+            "o canal novo ficou surdo"
+        );
+        drop(new);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1816,5 +1903,32 @@ mod protocol_tests {
             let value = serde_json::to_value(&resp).unwrap();
             assert_eq!(value, json!({"status": "refused", "reason": wire}));
         }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_hosted_codex_is_never_the_tyba_wrapper() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+            pairs.iter().map(|(k, v)| (k.into(), v.into())).collect()
+        };
+        let exists = |p: &Path| p == Path::new("/w/codex") || p == Path::new("/real/codex");
+        // O PATH do pane tem a pasta do wrapper na frente.
+        let pane = env(&[("PATH", "/w:/real"), ("TYBA_WRAPPER_DIR", "/w")]);
+        assert_eq!(
+            real_hosted_codex(&pane, exists),
+            Some(PathBuf::from("/real/codex"))
+        );
+        // O caminho que o core resolveu ao abrir o pane vence o PATH.
+        let pinned = env(&[
+            ("PATH", "/w"),
+            ("TYBA_WRAPPER_DIR", "/w"),
+            ("TYBA_REAL_CODEX", "/real/codex"),
+        ]);
+        assert_eq!(
+            real_hosted_codex(&pinned, exists),
+            Some(PathBuf::from("/real/codex"))
+        );
+        // Só o wrapper no PATH: nada a executar, cai no codex livre.
+        let only_wrapper = env(&[("PATH", "/w"), ("TYBA_WRAPPER_DIR", "/w")]);
+        assert_eq!(real_hosted_codex(&only_wrapper, exists), None);
     }
 }

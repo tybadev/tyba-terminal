@@ -73,7 +73,12 @@ impl Drop for InflightGuard {
 
 pub struct ControlServer {
     socket_path: PathBuf,
+    /// `(dev, ino)` do arquivo de socket que ESTE servidor criou: o `stop`
+    /// só apaga o path enquanto ele ainda for este arquivo.
+    socket_id: Option<(u64, u64)>,
     shutdown: Arc<AtomicBool>,
+    /// Ponta que acorda a accept-thread (`accept_loop::wake`).
+    wake: Option<UnixStream>,
     accept_handle: Option<JoinHandle<()>>,
 }
 
@@ -105,29 +110,48 @@ impl ControlServer {
         }
         let listener = UnixListener::bind(socket_path)?;
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        let socket_id = crate::accept_loop::socket_id(socket_path);
+        let (wake, wake_rx) = UnixStream::pair()?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let accept_shutdown = shutdown.clone();
         let inflight = Arc::new(AtomicUsize::new(0));
         let accept_handle = std::thread::spawn(move || {
-            crate::accept_loop::serve(listener.incoming(), &accept_shutdown, |stream| {
+            let incoming = crate::accept_loop::Incoming {
+                listener,
+                wake: wake_rx,
+            };
+            crate::accept_loop::serve(incoming, &accept_shutdown, |stream| {
                 dispatch(stream, &handler, &events, &inflight, &accept_shutdown)
             });
         });
         Ok(ControlServer {
             socket_path: socket_path.to_path_buf(),
+            socket_id,
             shutdown,
+            wake: Some(wake),
             accept_handle: Some(accept_handle),
         })
     }
 
     fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.socket_path);
+        // Como o `HookServer::stop`: o aviso não passa pelo path (um
+        // `connect` nele falhava com o arquivo apagado, ou acordava o
+        // servidor que religou no mesmo path, e o `join` ficava preso), e o
+        // arquivo só sai se ainda for o deste servidor.
+        if let Some(id) = self.socket_id.take() {
+            if crate::accept_loop::socket_id(&self.socket_path) == Some(id) {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+        }
+        if let Some(wake) = self.wake.take() {
+            crate::accept_loop::wake(wake);
+        }
         if let Some(handle) = self.accept_handle.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 

@@ -4,7 +4,7 @@
 
 import { emit } from "@tauri-apps/api/event";
 
-import type { DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
+import type { CliInstallReport, DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
 import type { Graph, Run } from "../lib/orbit";
 import type { AccountProfileView, AccountStatus } from "../lib/accountProfile";
 import type { Template } from "../lib/orbitTemplate";
@@ -53,7 +53,13 @@ import {
   PR_PAGE,
   RUN_LOG,
   SUBAGENTS,
+  SUBAGENT_FOCUS,
+  SUBAGENT_TRANSCRIPTS,
+  TAILNET_DEVICES,
+  TAILNET_HERE,
+  TAILNET_STATUS,
   TURN_PANEL_GUTTER,
+  MARKDOWN_SRC,
   TURN_PANEL_SRC,
   WORKFLOW_JOBS,
   WORKFLOW_RUNS,
@@ -82,24 +88,26 @@ export const state = {
   /** Perfil na sessão: o que roda no pane ao trocar de perfil (a confirmação
    *  da prancha 7); nulo, reabre direto. */
   profileRunning: null as string | null,
+  /** Tailscale de pé com os aparelhos do quadro ParearAparelho22 (Q4). */
+  tailnet: false,
 };
 
-// Quadro Perfis: dados fictícios do próprio quadro (Acme e Pessoal).
+// Quadro Perfis: dados fictícios do próprio quadro (Client e Personal).
 export const PREVIEW_PROFILES: AccountProfileView[] = [
   {
     id: "acme",
-    name: "Acme",
+    name: "Client",
     color: "blue",
     folders: ["~/acme/*", "~/clients/acme-*"],
     git_access: "https_gh",
     git_name: "Dev",
-    git_email: "dev@acme.example",
+    git_email: "dev@client.example",
     vars: [],
     dir: "~/.tyba/profiles/acme",
   },
   {
     id: "pessoal",
-    name: "Pessoal",
+    name: "Personal",
     color: "green",
     folders: ["~/personal/*"],
     git_access: "https_gh",
@@ -111,7 +119,7 @@ export const PREVIEW_PROFILES: AccountProfileView[] = [
 ];
 const PROFILE_STATUS: Record<string, AccountStatus> = {
   acme: {
-    claude: { state: "in", who: "dev@acme.example" },
+    claude: { state: "in", who: "dev@client.example" },
     codex: { state: "out", who: null },
     gh: { state: "in", who: "acme-dev" },
     git: { state: "in", who: null },
@@ -149,7 +157,7 @@ function setSideView(session: unknown, prefix: string): null {
   return null;
 }
 
-const REPO_API = SESSIONS.find((x) => x.id === ID.api)?.repo_root ?? "~/projetos/api";
+const REPO_API = SESSIONS.find((x) => x.id === ID.api)?.repo_root ?? "~/tyba-service/api";
 
 const b64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
 
@@ -188,6 +196,8 @@ const themeState = () => ({
 });
 
 // O quadro mostra o Docker no header (o dono liga o ícone nas Configurações).
+/** Pedidos de aprovação pendentes: a tela semeia. */
+export const APPROVALS: unknown[] = [];
 export const PREFS: Record<string, string> = { "pref.code.show_containers": "on" };
 
 /** Quadro Permissões do Mac 2.2, P1: o estado lido do sistema. O cenário da M4 troca
@@ -203,7 +213,15 @@ export const PERMISSIONS = {
     { id: "developer_tools", state: "unknown" },
   ],
   local_signature: true,
+  onepassword: true,
   stale_panes: [] as string[],
+};
+/** Quadro "Configurações › CLI · 2.2": S1 de partida; os cenários S2 e S3 trocam. */
+export const CLI_INSTALL: CliInstallReport = {
+  command: { kind: "not_installed" },
+  on_path: false,
+  path_hint: { shell: "zsh", line: 'export PATH="$HOME/.local/bin:$PATH"', rc_file: "~/.zshrc" },
+  skill: "not_installed",
 };
 const LSP_READY = { state: "ready", server: "typescript", diagnostics: 0, truncated: false };
 
@@ -424,11 +442,24 @@ const handlers: Record<string, Handler> = {
   // Quadro SettingsSpecimen: "Permitidos." e "Dois aprovados."
   notification_permission: () => "granted",
   permissions_status: () => structuredClone(PERMISSIONS),
+  cli_install_status: () => structuredClone(CLI_INSTALL),
+  cli_install_command: () => {
+    CLI_INSTALL.command = { kind: "installed" };
+    return null;
+  },
+  cli_uninstall_command: () => {
+    CLI_INSTALL.command = { kind: "not_installed" };
+    return null;
+  },
+  cli_install_skill: () => {
+    CLI_INSTALL.skill = "installed";
+    return null;
+  },
   permissions_open: () => null,
   permissions_request: () => "granted",
   list_approved_configs: () => [
-    { repo_root: "~/projetos/api", decided_at: "2026-11-02T14:00:00Z", current: true },
-    { repo_root: "~/projetos/site", decided_at: "2026-10-20T09:30:00Z", current: true },
+    { repo_root: "~/tyba-service/api", decided_at: "2026-11-02T14:00:00Z", current: true },
+    { repo_root: "~/tyba-service/site", decided_at: "2026-10-20T09:30:00Z", current: true },
   ],
   claude_plugin_status: () => ({ available: true, installed: true, blocked: null }),
   ssh_typed_prefs: () => ({ detect: true, mode: "ask", denied: [] }),
@@ -444,17 +475,20 @@ const handlers: Record<string, Handler> = {
   config_warnings: () => [],
   list_hosts: () => HOSTS,
   // T4g: ninguém do tailnet aqui (sem a lista, o app caía no boot).
-  tailnet_here: () => [],
+  tailnet_here: () => (state.tailnet ? TAILNET_HERE : []),
+  tailnet_status: () => (state.tailnet ? TAILNET_STATUS : null),
+  tailnet_devices: () => (state.tailnet ? TAILNET_DEVICES : []),
+  tailnet_label: () => (state.tailnet ? "studio-mac" : null),
   list_account_profiles: () => state.profiles,
   set_session_profile: ({ force }) =>
     state.profileRunning && !force
       ? { outcome: "needs_confirm", running: state.profileRunning }
       : { outcome: "unchanged" },
   account_profile_status: ({ id }) => PROFILE_STATUS[String(id)],
-  account_profile_public_key: () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE Acme (TYBA)",
-  // ⌘T: a pasta padrão do preview pega o Acme; a pessoal, nenhum.
+  account_profile_public_key: () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE Client (TYBA)",
+  // ⌘T: a pasta padrão do preview pega o Client; a pessoal (`~`), nenhum.
   resolve_account_profiles: ({ paths }) =>
-    (paths as string[]).map((p) => (p === "~" ? null : { id: "acme", name: "Acme", color: "blue" })),
+    (paths as string[]).map((p) => (p === "~" ? null : { id: "acme", name: "Client", color: "blue" })),
   // O ⌘T (NewSessionPrompt) só mostra os shells com mais de um.
   list_shells: () => [],
   // Listas que o Inbox e o boot leem: vazias no preview (null derrubava o Inbox).
@@ -473,7 +507,7 @@ const handlers: Record<string, Handler> = {
   },
   list_host_groups: () => HOST_GROUPS,
   list_recent_folders: () => [],
-  list_approvals: () => [],
+  list_approvals: () => APPROVALS,
   notifications_list: () => NOTIFICATIONS,
   // O pedido do codex aparece pelo status da sessão; o toast de "pedindo
   // algo" não está em nenhum quadro.
@@ -523,7 +557,23 @@ const handlers: Record<string, Handler> = {
     const branch = id === ID.claudeApi || id === ID.tyba ? BRANCH : "main";
     return { root: s.repo_root, branch, dirty: id !== ID.site };
   },
-  list_subagents: ({ sessionId }) => ({ focused: null, following: false, subagents: SUBAGENTS[String(sessionId)] ?? [] }),
+  subagent_transcript: ({ agentId }) => {
+    const entries = SUBAGENT_TRANSCRIPTS[String(agentId)] ?? [];
+    return { entries, cursor: entries.length, complete: true };
+  },
+  subagent_context: () => ({ model: "opus 5.5", cwd: "~/tyba-service", folder: "tyba-service", is_worktree: false, branch: "fix/discount-order", changed_files: null }),
+  focus_subagent: ({ sessionId, agentId }) => {
+    SUBAGENT_FOCUS[String(sessionId)] = String(agentId);
+    const snapshot = { focused: String(agentId), following: false, subagents: SUBAGENTS[String(sessionId)] ?? [] };
+    // Como o core: o foco novo chega pelo evento, não pela resposta.
+    void emit("subagents://changed", { session_id: String(sessionId), ...snapshot });
+    return snapshot;
+  },
+  list_subagents: ({ sessionId }) => ({
+    focused: SUBAGENT_FOCUS[String(sessionId)] ?? null,
+    following: false,
+    subagents: SUBAGENTS[String(sessionId)] ?? [],
+  }),
   handoff_targets: () => HANDOFF_TARGETS,
   session_handoff_preview: ({ note }) => {
     const body = [
@@ -564,7 +614,10 @@ const handlers: Record<string, Handler> = {
   files_unwatch_dir: () => null,
   files_decorations: () => DECORATIONS,
   files_gutter: ({ path }) => (String(path).endsWith("TurnPanel.tsx") ? TURN_PANEL_GUTTER : []),
-  files_edit_begin: ({ path }) => ({ text: String(path).endsWith(".tsx") ? TURN_PANEL_SRC : "", hash: "preview" }),
+  files_edit_begin: ({ path }) => ({
+    text: String(path).endsWith(".tsx") ? TURN_PANEL_SRC : String(path).endsWith(".md") ? MARKDOWN_SRC : "",
+    hash: "preview",
+  }),
   lsp_status: () => LSP_READY,
   lsp_open: () => LSP_READY,
   lsp_symbol_path: ({ line }) => (Number(line) >= 39 ? ["TurnPanel"] : []),
@@ -573,14 +626,10 @@ const handlers: Record<string, Handler> = {
   lsp_close_doc: () => null,
   lsp_did_change: () => null,
   lsp_change: () => null,
-  files_read: () => ({
-    kind: "text",
-    text: TURN_PANEL_SRC,
-    offset: 0,
-    next_offset: TURN_PANEL_SRC.length,
-    total: TURN_PANEL_SRC.length,
-    truncated: false,
-  }),
+  files_read: ({ path }) => {
+    const text = String(path).endsWith(".md") ? MARKDOWN_SRC : TURN_PANEL_SRC;
+    return { kind: "text", text, offset: 0, next_offset: text.length, total: text.length, truncated: false };
+  },
 
   // Docker
   docker_available: () => true,
@@ -806,6 +855,8 @@ export function setup(opts: {
   workspace?: string;
   tab?: string;
   drawer?: DrawerState;
+  /** `side_view` do workspace ativo (ex.: `agents:<sessão>`). */
+  side?: string;
   files?: Workspace["screens"]["files"];
   branch?: string;
   booting?: string[];
@@ -819,11 +870,14 @@ export function setup(opts: {
   remoteElsewhere?: string[];
   /** Linhas do Inbox só deste cenário, antes das de sempre. */
   notifications?: typeof NOTIFICATIONS;
-  /** Perfis do quadro Perfis (Acme e Pessoal). */
+  /** Perfis do quadro Perfis (Client e Personal). */
   profiles?: boolean;
   /** O processo que roda no pane ao trocar de perfil (prancha 7). */
   profileRunning?: string;
+  /** Quadro ParearAparelho22 (Q4): o nó de pé e três aparelhos pareados. */
+  tailnet?: boolean;
 }): void {
+  if (opts.tailnet) state.tailnet = true;
   if (opts.profiles) state.profiles = PREVIEW_PROFILES;
   if (opts.profileRunning) state.profileRunning = opts.profileRunning;
   if (opts.remoteElsewhere) REMOTE_ELSEWHERE.push(...opts.remoteElsewhere);
@@ -844,6 +898,7 @@ export function setup(opts: {
   if (opts.tab) activeWorkspace().active_tab = opts.tab;
   if (opts.files) activeWorkspace().screens.files = opts.files;
   if (opts.drawer) state.drawers = [opts.drawer];
+  if (opts.side) activeWorkspace().side_view = opts.side;
 }
 
 export function handle(cmd: string, args: Args = {}): unknown {

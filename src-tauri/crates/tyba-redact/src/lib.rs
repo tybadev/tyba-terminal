@@ -284,6 +284,15 @@ impl LineRedactor {
         out
     }
 
+    /// O que vem a seguir pode ser o corpo de uma chave cujo começo se perdeu
+    /// (buraco no fluxo): segue como se o bloco estivesse aberto — as linhas
+    /// com cara de corpo viram marca até o fim do bloco ou até a primeira que
+    /// não parece corpo. Para quem grava em fluxo e não tem como redigir para
+    /// trás ([`Self::closes_unseen`]).
+    pub fn assume_open_key(&mut self) {
+        self.in_key = true;
+    }
+
     /// A linha fecha uma chave cujo começo este redator não viu (o teto de
     /// linhas cortou a cabeça do bloco). Quem tem as linhas anteriores redige
     /// para trás as que parecem corpo.
@@ -760,6 +769,23 @@ mod tests {
             assert!(out.iter().all(|l| !l.contains(&secret)), "{out:?}");
             assert_eq!(out.last().unwrap(), "$ ls");
         }
+    }
+
+    #[test]
+    fn assumed_open_key_redacts_the_headless_body_and_closes() {
+        let lines = pem_lines();
+        // Sem o BEGIN: o corpo e o END.
+        let mut r = LineRedactor::default();
+        r.assume_open_key();
+        for l in &lines[1..] {
+            assert_eq!(r.line(l, redact), REDACTION_MARK, "{l}");
+        }
+        assert_eq!(r.line("$ ls", redact), "$ ls");
+        // A primeira linha que não parece corpo encerra.
+        let mut r = LineRedactor::default();
+        r.assume_open_key();
+        assert_eq!(r.line("src/a.rs:1: x", redact), "src/a.rs:1: x");
+        assert_eq!(r.line(&lines[1], redact), lines[1].as_str());
     }
 
     #[test]

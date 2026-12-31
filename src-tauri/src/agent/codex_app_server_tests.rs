@@ -4,7 +4,6 @@
 //! reais: o `claude` do PATH isolado sai com 97.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 
 const APPROVAL_CMD_ID: &str = "srv-approval-cmd";
@@ -235,8 +234,7 @@ fn fixture(exit_code: i32) -> Fixture {
         ("claude", "#!/bin/sh\nexit 97\n"),
     ] {
         let p = bin.join(name);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&p, 0o755, body);
     }
     Fixture {
         _dir: dir,

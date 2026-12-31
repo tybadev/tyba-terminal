@@ -16,6 +16,8 @@
 //!   o hook do claude aninhado.
 //! - `tyba-ptyd _jail -- <args>` / `_codex -- <args>` — o `claude`/`codex`
 //!   digitado numa sessão remota ([`tyba_ptyd::jail`]).
+//! - `tyba-ptyd _cli [--] <args>` — o `tyba` dentro de uma sessão remota:
+//!   pede ao TYBA que mostra a sessão ([`tyba_ptyd::relay`]).
 //!
 //! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_sockets`]).
 //! Com `--socket`, o caminho é absoluto e a pasta já é privada.
@@ -49,6 +51,14 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
     match words.first() {
         Some(Some("_jail")) => return tyba_ptyd::jail::run_jail(&args[1..]),
         Some(Some("_codex")) => return tyba_ptyd::jail::run_codex(&args[1..]),
+        Some(Some("_cli")) => {
+            return tyba_ptyd::relay::run_cli(
+                &args[1..],
+                |k| std::env::var_os(k),
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            )
+        }
         _ => {}
     }
     if let [Some("_hook"), Some("--guard-only")] = words.as_slice() {
@@ -180,7 +190,7 @@ fn usage() -> i32 {
         "uso: tyba-ptyd _daemon [--socket <caminho>] | _remote ensure [--socket <caminho>] \
          | _remote bridge --socket <caminho> | _remote previous \
          | _remote end-previous --socket <caminho> --ids <uuid,...> | _hook --observe | _hook --guard-only \
-         | _jail -- <args> | _codex -- <args>"
+         | _jail -- <args> | _codex -- <args> | _cli [--] <args>"
     );
     2
 }

@@ -18,6 +18,8 @@ import "@xterm/xterm/css/xterm.css";
 import i18n from "../i18n";
 import { CanoStatus } from "./CanoStatus";
 import { SessionNoticeBar } from "./SessionNoticeBar";
+import { AgentAccountNotice } from "./AgentAccountNotice";
+import type { ProfileColor } from "../lib/accountProfile";
 import { ApprovalPanel } from "./ApprovalPanel";
 import type { AgentRunner, ApprovalRequest, RemoteInstall } from "../lib/ipc";
 
@@ -97,6 +99,7 @@ import {
 } from "../lib/keys";
 import { getTerminalTheme, onTerminalThemeChange } from "../theme";
 import { MIN_CONTRAST, transparentOf } from "../lib/contrast";
+import { ColorQueryTerminators, colorQueryReply } from "../lib/colorQueryReply";
 import { nodeFontSize, nodeGrid, nodeLiveClip, nodeZoomStyle, type Cell } from "../lib/nodeTerminal";
 
 export const RELAYOUT_EVENT = "tyba:relayout";
@@ -409,6 +412,14 @@ interface Props {
    * de outro perfil. A faixa oferece reabrir nele ou dispensar. */
   /** `pinned`: a aba fixada noutro perfil; a ação volta ao Automático. */
   profileHint?: { name: string; pinned: boolean; onReopen: () => void; onDismiss: () => void } | null;
+  /** O agente roda na conta de um perfil (`runsIn`; null = Padrão) e trabalha
+   * na pasta de outro (`folderOf`). */
+  agentAccountNotice?: {
+    agent: string;
+    runsIn: { name: string; color: ProfileColor } | null;
+    folderOf: { name: string; color: ProfileColor };
+    onDismiss: () => void;
+  } | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -547,6 +558,7 @@ export function TerminalView({
   onOpenSettings,
   profileLogin = null,
   profileHint = null,
+  agentAccountNotice = null,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -679,6 +691,9 @@ export function TerminalView({
     // carrega o RGB do papel, para o contraste mínimo medir contra ele.
     const initial = getTerminalTheme();
     const theme = { ...initial, background: transparentOf(initial.background) };
+    // O papel de verdade, para responder `OSC 10/11;?` (ver o handler abaixo).
+    let paper = initial;
+    const terminators = new ColorQueryTerminators();
     const term = new Terminal({
       theme,
       allowTransparency: true,
@@ -752,10 +767,22 @@ export function TerminalView({
               }),
             ),
       ),
+      // Fora do controle, `OSC 10/11;?` recebe a cor do papel do tema: é por
+      // ela que o Claude Code com tema "auto" escolhe claro ou escuro. Sai pelo
+      // `onData`, o mesmo caminho da resposta do próprio xterm. O resto (OSC 4,
+      // 12, lista de cores) continua com o xterm.
       ...COLOR_QUERY_OSC.map((ident) =>
-        term.parser.registerOscHandler(ident, (data) =>
-          silenceOscReply({ transport: transportRef.current, ident, data }),
-        ),
+        term.parser.registerOscHandler(ident, (data) => {
+          const asks = (ident === 10 || ident === 11) && data === "?";
+          const terminator = asks ? terminators.next() : "st";
+          if (silenceOscReply({ transport: transportRef.current, ident, data })) {
+            return true;
+          }
+          const reply = colorQueryReply({ ident, data, colors: paper, terminator });
+          if (reply === null) return false;
+          term.input(reply, false);
+          return true;
+        }),
       ),
     ];
 
@@ -793,6 +820,7 @@ export function TerminalView({
 
     el.style.backgroundColor = theme.background ?? "";
     const offTheme = onTerminalThemeChange((next) => {
+      paper = next;
       const themed = { ...next, background: transparentOf(next.background) };
       term.options.theme = themed;
       el.style.backgroundColor = themed.background;
@@ -930,6 +958,7 @@ export function TerminalView({
       addUnlistener(
         await onPtyOutput(sessionId, (bytes) => {
           if (disposed) return;
+          terminators.feed(bytes);
           if (held) held.push(bytes);
           else term.write(bytes);
         }),
@@ -1536,6 +1565,15 @@ export function TerminalView({
         onAction={profileHint.onReopen}
         dismissLabel={i18n.t("profileHintDismiss")}
         onDismiss={profileHint.onDismiss}
+      />
+    )}
+    {agentAccountNotice && rect && visible && !exited && (
+      <AgentAccountNotice
+        rect={rect}
+        agent={agentAccountNotice.agent}
+        runsIn={agentAccountNotice.runsIn}
+        folderOf={agentAccountNotice.folderOf}
+        onDismiss={agentAccountNotice.onDismiss}
       />
     )}
     {remoteHost && remoteElsewhere && rect && visible && !exited && (

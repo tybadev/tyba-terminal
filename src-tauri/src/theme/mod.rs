@@ -448,6 +448,36 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 pub type SharedThemes = Arc<ThemeManager>;
 
+/// O tema que vale agora: o modo salvo; em "Sistema", o do sistema — o
+/// mesmo `prefers-color-scheme` que o front segue, sem ele não há luz (escuro,
+/// o padrão do front também).
+fn effective_base(mode: ThemeMode, system: impl FnOnce() -> Option<ThemeBase>) -> ThemeBase {
+    match mode {
+        ThemeMode::Dark => ThemeBase::Dark,
+        ThemeMode::Light => ThemeBase::Light,
+        ThemeMode::System => system().unwrap_or(ThemeBase::Dark),
+    }
+}
+
+/// O TYBA está no claro agora? Em "Sistema", pergunta à janela principal
+/// (o tema dela segue o do sistema; o TYBA nunca força um). Sem estado ou
+/// sem janela: escuro.
+pub fn tyba_is_light(app: &AppHandle) -> bool {
+    use tauri::Manager;
+    let Some(state) = app.try_state::<crate::AppState>() else {
+        return false;
+    };
+    let system = || {
+        app.get_webview_window("main")
+            .and_then(|w| w.theme().ok())
+            .map(|t| match t {
+                tauri::Theme::Light => ThemeBase::Light,
+                _ => ThemeBase::Dark,
+            })
+    };
+    effective_base(state.themes.state().mode, system) == ThemeBase::Light
+}
+
 #[cfg(unix)]
 fn same_entry(from: &Path, to: &Path) -> bool {
     use crate::config::fsguard::entry_id;
@@ -733,6 +763,18 @@ impl ThemeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_base_asks_the_system_only_in_system_mode() {
+        let never = || -> Option<ThemeBase> { panic!("não devia perguntar ao sistema") };
+        assert_eq!(effective_base(ThemeMode::Light, never), ThemeBase::Light);
+        assert_eq!(effective_base(ThemeMode::Dark, never), ThemeBase::Dark);
+        assert_eq!(
+            effective_base(ThemeMode::System, || Some(ThemeBase::Light)),
+            ThemeBase::Light
+        );
+        assert_eq!(effective_base(ThemeMode::System, || None), ThemeBase::Dark);
+    }
 
     #[test]
     fn splash_tyba_builtins_keep_the_css_defaults() {

@@ -350,6 +350,7 @@ fn a_new_daemon_serves_the_registry_while_the_old_one_lives() {
             meta: None,
             sweep: Sweep::Never,
             label: None,
+            relay: false,
         },
         Vec::new(),
     );

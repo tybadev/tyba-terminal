@@ -152,6 +152,16 @@ export function agentsPanelActionableIds(
   return ids;
 }
 
+/** Uma linha de markdown como texto corrido: sem `##`, lista, citação, negrito
+ *  nem crase. O resumo do subagente vai numa linha só, e os marcadores crus
+ *  ("## Entrega **Quadro…") só sujavam. */
+export function plainLine(line: string): string {
+  return line
+    .replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/, "")
+    .replace(/\*\*|__|`/g, "")
+    .trim();
+}
+
 /** A segunda linha de um subagente: o que faz agora, ou como terminou. */
 export type SubagentLine =
   | { kind: "run"; detail: string }
@@ -165,7 +175,7 @@ export function subagentLine(run: SubagentRun): SubagentLine {
     if (run.interrupted) return { kind: "interrupted" };
     const first = run.summary
       ?.split("\n")
-      .map((line) => line.trim())
+      .map(plainLine)
       .find((line) => line.length > 0);
     return first ? { kind: "result", text: first } : null;
   }

@@ -147,4 +147,13 @@ describe("searchSidebarGroups", () => {
     const groups = [g("a", ["api"])];
     expect(searchSidebarGroups(groups, "  ")).toEqual(groups);
   });
+  test("acha pela pasta viva que o card mostra, não só pelo nome de quando abriu", () => {
+    // Abriu em ~ (nome "~", sem repo) e fez `cd` para o projeto: o card
+    // mostra "shop", então a busca por "shop" tem de achar.
+    const w = { name: "~", repo_root: null, id: "w1" };
+    const groups = [{ key: "a", list: [w] }];
+    const cwdOf = (x: { id: string }) => (x.id === "w1" ? "/home/dev/tyba-service/shop" : null);
+    expect(searchSidebarGroups(groups, "shop", cwdOf).map((x) => x.key)).toEqual(["a"]);
+    expect(searchSidebarGroups(groups, "shop")).toEqual([]);
+  });
 });

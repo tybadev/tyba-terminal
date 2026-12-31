@@ -11276,13 +11276,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_runs_with_the_owner_login_path_not_the_app_path() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin do dono");
         std::fs::create_dir(&bin).unwrap();
         let tool = bin.join("tyba-fixture-tool");
-        std::fs::write(&tool, "#!/bin/sh\necho achei\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&tool, 0o755, "#!/bin/sh\necho achei\n");
         let login_path = format!("{}:/usr/bin:/bin", bin.display());
 
         let (in_dir, out_dir) = (dir.path().join("in"), dir.path().join("out"));
@@ -12139,8 +12137,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (runs, host, _app) = pty_runs(dir.path().join("runs"));
         *host.ports.lock() = vec![24678, 5173];
+        // O processo só acaba quando o teste manda (o arquivo `go`): a porta
+        // só sai na 2ª varredura (~2 s), e sob carga um `sleep 3` acabava
+        // antes de a url chegar ao browser.
+        let go = dir.path().join("go");
+        let wait_go = format!("while [ ! -e '{}' ]; do sleep 0.1; done", go.display());
         let g = graph(
-            vec![process("p", "sleep 3"), browser("b", "")],
+            vec![process("p", &wait_go), browser("b", "")],
             vec![edge("e1", "p", "b", EdgeKind::Url)],
         );
         let run = runs.start_now(g, vec![]).unwrap();
@@ -12150,6 +12153,7 @@ mod tests {
         assert_eq!(mid.nodes["b"].url.as_deref(), Some("http://localhost:5173"));
         let url = std::fs::read_to_string(&mid.nodes["p"].outputs[&EdgeKind::Url]).unwrap();
         assert_eq!(url, "http://localhost:5173");
+        std::fs::write(&go, b"").unwrap();
         let done = wait_finished(&runs, &run.id);
         assert_eq!(done.status, RunStatus::Done, "{done:?}");
     }
@@ -17598,7 +17602,15 @@ mod tests {
             std::fs::read_to_string(out.join("url.txt")).unwrap(),
             "http://localhost:5998"
         );
-        let stored = runs.store.get_orbit_run(&run.id).unwrap().unwrap();
+        // O banco é gravado depois da memória (`publish_current`): espera.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let stored = loop {
+            let stored = runs.store.get_orbit_run(&run.id).unwrap().unwrap();
+            if stored.nodes["p"].url.is_some() || Instant::now() >= deadline {
+                break stored;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert_eq!(
             stored.nodes["p"].url.as_deref(),
             Some("http://localhost:5998")

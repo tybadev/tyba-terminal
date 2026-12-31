@@ -34,6 +34,22 @@
 //! guarda-corpo por texto (princípio 5). Sem a pasta do agente, não há
 //! sessão, como sem o `pre-push`.
 //!
+//! ## CLI remota
+//! A sessão que o portão abre nasce com `relay` (o daemon põe o
+//! `TYBA_RELAY_TOKEN` no env dela) e a pasta do agente tem o shim `tyba`: o
+//! `tyba` digitado ali pergunta ao TYBA do aparelho que mostra a sessão. O
+//! `RelayAsk` do daemon chega pela conexão da ponte que se ligou com
+//! `relay` e só sai para o par se o [`filter`] deixar (id do `Known`) e se
+//! couber no teto do aparelho ([`limit::RelayRids`]). Só responde à CLI
+//! remota de uma sessão o aparelho que a ABRIU pelo portão
+//! ([`Gate::relay_attach`]): o `Known` é do portão inteiro, e sem isso outro
+//! aparelho pareado se ligaria por último com `relay` e passaria a receber
+//! (e responder) os pedidos de uma sessão alheia. O `rid` fica preso
+//! ao aparelho e à ponte, e só o `RelayReply` deles, uma vez, vai ao
+//! daemon. Nada disto é logado (o `argv` e o stdout são do usuário). O que
+//! o pedido pode fazer é decidido do outro lado, por quem responde
+//! (`cli::relay_policy`).
+//!
 //! ## Sessões do portão
 //! O portão guarda o aparelho de cada sessão que abriu ([`Gate::sessions`],
 //! o "aparelho X nesta sessão" da T7), com teto no total e por aparelho
@@ -85,7 +101,7 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -94,13 +110,14 @@ use sha2::{Digest, Sha256};
 use tyba_ptyd::protocol::{
     read_frame, read_frame_within, write_frame, Frame, Reply, Request, Sweep,
 };
+use tyba_ptyd::woken::{wait_readable, WokenRead};
 
 use self::filter::{Known, NewSession, Pending, Verdict};
-use self::limit::{Full, KeySlots, Rate, RateLimit, Sessions, Slot};
+use self::limit::{Full, KeySlots, Rate, RateLimit, RelayRids, Sessions, Slot};
 use super::identity::{DeviceKey, PublicKey};
 use super::noise::{self, Binding, Receiver, Sender, Transport, MAX_PLAINTEXT};
 use super::pairing::flow::Until;
-use super::pairing::{check_peer, Direction, Pairings, Refusal, VerifiedPeer};
+use super::pairing::{check_peer, Direction, Live, Pairings, Refusal, VerifiedPeer};
 use super::state::{NodeState, PeerInfo, SelfInfo};
 use crate::remote::spawn::{agent_vars, guarded_spawn, RemotePasswd};
 
@@ -148,6 +165,11 @@ pub struct Limits {
     /// Sessões abertas pelo portão, no total e por aparelho.
     pub max_sessions: usize,
     pub max_sessions_per_device: usize,
+    /// Pedidos da CLI remota repassados e ainda sem resposta, por aparelho
+    /// e no total. O daemon já limita (4 em voo por PTY, 32 nele todo);
+    /// acima daqui o `RelayAsk` não sai para o par (sem fila).
+    pub max_relays_per_device: usize,
+    pub max_relays: usize,
     pub node_rate: Rate,
     pub global_rate: Rate,
     /// Cabeçalho de um quadro do par (sem env nem argv, um pedido é pequeno).
@@ -184,6 +206,8 @@ impl Default for Limits {
             peer_backlog_frames: 1024,
             max_sessions: 16,
             max_sessions_per_device: 8,
+            max_relays_per_device: 16,
+            max_relays: 32,
             node_rate: Rate {
                 burst: 32.0,
                 per_sec: 2.0,
@@ -341,6 +365,9 @@ pub const SESSION_TAKEN: &str = "sessão já em uso";
 
 /// Prazo de cada conversa do portão com o daemon (matar, listar).
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(5);
+/// Quanto um `rid` da CLI remota vale no portão: o prazo do daemon e folga.
+const RELAY_RID_TTL: Duration =
+    Duration::from_secs(tyba_ptyd::relay::RELAY_DEADLINE.as_secs() + 10);
 /// Quanto o fim da ponte espera a resposta dos `Spawn` em voo.
 const SPAWN_DRAIN: Duration = Duration::from_secs(10);
 
@@ -370,6 +397,8 @@ pub struct Gate {
     /// A escrita ao par de cada ponte viva, para o "Derrubar" dizer o motivo
     /// antes de fechar ([`Gate::drop_device`]).
     peers: Mutex<Vec<(u64, PublicKey, PeerWriter)>>,
+    /// Os `rid` da CLI remota repassados e ainda sem resposta.
+    relays: RelayRids,
 }
 
 type PeerWriter = Arc<Mutex<NoiseWrite<UnixStream>>>;
@@ -385,6 +414,11 @@ impl Gate {
         }
         let rate = RateLimit::new(cfg.limits.node_rate, cfg.limits.global_rate);
         let read_rate = RateLimit::new(cfg.limits.read_rate, cfg.limits.global_read_rate);
+        let relays = RelayRids::new(
+            cfg.limits.max_relays,
+            cfg.limits.max_relays_per_device,
+            RELAY_RID_TTL,
+        );
         let store = owners::Owners::open(&cfg.base)?;
         let loaded = store.load()?;
         let checked = !loaded.is_empty();
@@ -415,6 +449,7 @@ impl Gate {
             reads: Default::default(),
             device_reads: Default::default(),
             peers: Mutex::new(Vec::new()),
+            relays,
         };
         // As de antes que o daemon não tem mais saem. Sem daemon agora,
         // ficam: matar um id que já não existe não faz mal.
@@ -766,7 +801,7 @@ impl Gate {
                 deadline: Instant::now() + lim.handshake_timeout,
             };
             noise::accept(&self.cfg.key, &b, &mut io, |k| {
-                self.cfg.pairings.authorize(k, peer)
+                self.cfg.pairings.authorize(k, peer, Direction::In)
             })
         };
         drop(handshaking);
@@ -790,7 +825,7 @@ impl Gate {
             Err(e) => return End::Admit(e),
         };
         self.conns_changed();
-        let end = self.bridge(stream, transport, key);
+        let end = self.bridge(stream, transport, key, &live);
         let revoked = live.revoked();
         // A conexão sai da contagem antes do aviso: quem relê vê o número novo.
         drop(live);
@@ -807,6 +842,7 @@ impl Gate {
         stream: UnixStream,
         transport: Transport,
         device: PublicKey,
+        live: &Live,
     ) -> End {
         let lim = &self.cfg.limits;
         let conn = self
@@ -818,6 +854,13 @@ impl Gate {
             return End::Dropped;
         };
         let _ = stream.set_write_timeout(Some(lim.write_timeout));
+        // O `Hello` lê com o prazo do socket; só depois dele a leitura do par
+        // passa a esperar no `poll` (ver [`PeerRead`]).
+        let untimed = Arc::new(AtomicBool::new(false));
+        let rx_io = PeerRead {
+            io: rx_io,
+            untimed: untimed.clone(),
+        };
         let (rx, tx) = transport.split(rx_io, tx_io);
         let mut from_peer = NoiseRead::new(rx);
         let to_peer = Arc::new(Mutex::new(NoiseWrite(tx)));
@@ -834,6 +877,11 @@ impl Gate {
             }
         };
         let _ = stream.set_read_timeout(None);
+        untimed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if live.revoked() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return End::Revoked;
+        }
 
         let Ok(daemon) = (self.cfg.daemon)() else {
             let _ = stream.shutdown(Shutdown::Both);
@@ -890,7 +938,9 @@ impl Gate {
                     let mut input = BufReader::new(daemon_in);
                     // Segue lendo depois de o par cair: o `Spawned` de um
                     // `Spawn` em voo ainda tem de chegar (ver o fim da ponte).
-                    while let Ok(Some(f)) = read_frame::<Reply>(&mut input) {
+                    // Pelo `poll`: quem a encerra é o `shutdown` do fim da
+                    // ponte, que o `recv` puro do macOS pode perder.
+                    while let Ok(Some(f)) = read_frame::<Reply>(&mut WokenRead(&mut input)) {
                         let mut born = Vec::new();
                         let spawned = |id, ok| {
                             gate.spawn_resolved(id, ok);
@@ -911,6 +961,17 @@ impl Gate {
                         {
                             if !queue.is_gone() {
                                 gate.attach(conn, device, *id);
+                            }
+                        }
+                        // CLI remota: o `rid` fica preso a este aparelho e a
+                        // esta ponte antes de o pedido sair. Sem vaga (ou
+                        // com o par já fora), não sai: o daemon o encerra
+                        // no prazo dele.
+                        if let Reply::RelayAsk { rid, .. } = &f.header {
+                            if queue.is_gone()
+                                || !gate.relays.issue(rid, &device, conn, Instant::now())
+                            {
+                                continue;
                             }
                         }
                         let exit = match &f.header {
@@ -940,8 +1001,15 @@ impl Gate {
         while let Ok(Some(frame)) =
             read_frame_within::<Request>(&mut from_peer, lim.max_header, lim.max_body)
         {
+            // A marca vem antes do fechamento do socket (`pairing::close_all`),
+            // e é ela que vale: revogada ou derrubada, a conexão não repassa
+            // mais nada, nem o que o socket ainda entregar.
+            if live.revoked() {
+                break;
+            }
             let sent = match filter::request(frame, &self.known, &pending) {
                 Verdict::Forward(f) => {
+                    let f = self.relay_attach(f, &device);
                     match &f.header {
                         Request::Detach { id, .. } => self.detach(conn, Some(*id)),
                         // Digitar, redimensionar ou matar sem `Attach` também
@@ -955,6 +1023,20 @@ impl Gate {
                     write_frame(&mut daemon_out, &f)
                 }
                 Verdict::Refuse(r) => write_frame(&mut *lock(&to_peer), &r),
+                // Só a resposta do aparelho (e da ponte) que recebeu o
+                // `RelayAsk`, uma vez: qualquer outra não chega ao daemon.
+                Verdict::Answer { seq, rid, frame } => {
+                    if self.relays.redeem(&rid, &device, conn, Instant::now()) {
+                        write_frame(&mut daemon_out, &frame)
+                    } else {
+                        pending.cancel_ack(seq);
+                        let r = Reply::Error {
+                            seq,
+                            message: filter::RELAY_UNKNOWN.into(),
+                        };
+                        write_frame(&mut *lock(&to_peer), &Frame::new(r))
+                    }
+                }
                 Verdict::Registry(seq) => {
                     let r = self.registry_reply(seq, &device);
                     write_frame(&mut *lock(&to_peer), &r)
@@ -997,6 +1079,8 @@ impl Gate {
         let _ = writer.join();
         // Um `Attached` que entrou entre o fim da ponte e o fim das respostas.
         self.detach(conn, None);
+        // Os `rid` desta ponte não voltam mais.
+        self.relays.forget_conn(conn);
         let orphans = std::mem::take(&mut *lock(&undelivered));
         self.kill(orphans.clone());
         let forgot = !orphans.is_empty();
@@ -1012,6 +1096,17 @@ impl Gate {
             self.sessions.cancel(id);
         }
         End::Dropped
+    }
+
+    /// O `Attach` como vai ao daemon: o `relay` só fica para o aparelho que
+    /// abriu a sessão pelo portão. Para qualquer outro (ou sessão da grade,
+    /// que não nasceu pelo portão), o `attach` segue, sem `relay`: ele vê a
+    /// sessão e digita nela, mas não responde ao `tyba` de lá.
+    fn relay_attach(&self, mut frame: Frame<Request>, device: &PublicKey) -> Frame<Request> {
+        if let Request::Attach { id, relay, .. } = &mut frame.header {
+            *relay = *relay && self.sessions.opened_by(*id, device);
+        }
+        frame
     }
 
     /// Um `Spawn` do portão se resolveu no daemon. Aberto sem a reserva (o
@@ -1077,6 +1172,9 @@ impl Gate {
             meta: None,
             sweep: Sweep::Never,
             label: s.label.clone(),
+            // CLI remota: o daemon põe o `TYBA_RELAY_TOKEN` no env da
+            // sessão; quem responde é o par que se ligar com `relay`.
+            relay: true,
         })
     }
 }
@@ -1305,6 +1403,26 @@ impl PeerQueue {
     fn close(&self) {
         lock(&self.state).closed = true;
         self.ready.notify_all();
+    }
+}
+
+/// O socket do par na ponte. Com prazo (o `Hello`) lê direto: o prazo é o
+/// `set_read_timeout` do socket, que um `poll` sem prazo na frente anularia.
+/// Depois do `Hello` a leitura não tem prazo e espera no `poll` antes do
+/// `recv`: quem a encerra é um `shutdown` neste mesmo socket, feito de outra
+/// thread (revogar, derrubar, o fim das respostas, a escrita que falhou), e o
+/// `recv` puro do macOS pode perdê-lo (ver [`tyba_ptyd::woken`]).
+struct PeerRead {
+    io: UnixStream,
+    untimed: Arc<AtomicBool>,
+}
+
+impl Read for PeerRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.untimed.load(std::sync::atomic::Ordering::SeqCst) {
+            wait_readable(&self.io);
+        }
+        self.io.read(buf)
     }
 }
 

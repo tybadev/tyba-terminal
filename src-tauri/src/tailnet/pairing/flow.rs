@@ -38,6 +38,13 @@
 //! para a tela: nada acaba calado. `Closed` (EOF entre quadros) **não** é fim
 //! proposital (pode ser um intermediário cortando): vira falha de canal.
 //!
+//! **Direção (mão única).** Quem disca ([`initiate`]) pediu acesso e grava o
+//! outro como [`Access::Outgoing`]; quem atende na janela ([`respond`])
+//! deixou e grava [`Access::Incoming`]. A direção sai do papel deste lado,
+//! que a pessoa escolheu daqui (discar ou abrir a janela), e não vai no
+//! protocolo: o par não tem como pedir outra. Um lado de antes da mão única
+//! grava `Both` lá, mas cada lado só confere a própria lista.
+//!
 //! Se a conexão cai depois de um lado gravar e antes de o outro receber a
 //! última confirmação, só um lado fica pareado; o outro mostra a falha e a
 //! pessoa pareia de novo (o novo substitui o antigo).
@@ -68,7 +75,7 @@ use std::time::{Duration, Instant};
 use super::super::identity::DeviceKey;
 use super::super::noise::{self, Binding, Paired, PairingWindow, Sas};
 use super::super::state::{PeerInfo, SelfInfo};
-use super::{check_peer, device_label, Device, Pairings, Refusal, VerifiedPeer};
+use super::{check_peer, device_label, Access, Device, Pairings, Refusal, VerifiedPeer};
 
 /// Quanto a janela fica aberta.
 pub const WINDOW: Duration = Duration::from_secs(120);
@@ -611,7 +618,8 @@ pub fn respond<C: Conn>(
             });
         }
     };
-    match confirm(ctx, conn, paired, peer, sas_by, on_sas) {
+    // Quem deixou: o outro abre sessões aqui, e este não abre lá.
+    match confirm(ctx, conn, paired, peer, Access::Incoming, sas_by, on_sas) {
         // Derrubada pela janela: não é o outro lado que sumiu.
         Err(_) if window.cancelled() => Err(Failure::Cancelled),
         r => r,
@@ -636,7 +644,8 @@ pub fn initiate<C: Conn>(
         deadline: sas_by,
     };
     let paired = noise::pair_initiate(ctx.key, &b, &mut io).map_err(Failure::Handshake)?;
-    confirm(ctx, conn, paired, peer, sas_by, on_sas)
+    // Quem pediu: este abre sessões lá, e o outro não abre aqui.
+    confirm(ctx, conn, paired, peer, Access::Outgoing, sas_by, on_sas)
 }
 
 fn confirm<C: Conn>(
@@ -644,6 +653,7 @@ fn confirm<C: Conn>(
     conn: C,
     paired: Paired,
     peer: VerifiedPeer,
+    access: Access,
     sas_by: Instant,
     on_sas: impl FnOnce(Sas, &Met, Control),
 ) -> Result<Device, Failure> {
@@ -777,7 +787,7 @@ fn confirm<C: Conn>(
     let _ = pump.join();
     result?;
     ctx.store
-        .pair_labeled(&remote, &peer, peer_label)
+        .pair_labeled(&remote, &peer, peer_label, access)
         .map_err(Failure::Store)
 }
 

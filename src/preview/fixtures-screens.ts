@@ -17,11 +17,13 @@ import type {
   RunLog,
   Session,
   SubagentRun,
+  TranscriptEntry,
   WorkflowJob,
   WorkflowRun,
 } from "../lib/ipc";
 import type { Graph, NodeRun, Run } from "../lib/orbit";
 import type { Template } from "../lib/orbitTemplate";
+import type { TailnetDevice, TailnetHere, TailnetStatus } from "../lib/ipc";
 import { ID, REPO } from "./fixtures";
 
 const NOW = Date.now();
@@ -363,6 +365,49 @@ export const DECORATIONS: FileDecoration[] = [
  * cenário apaga (aba com alteração não salva, como no quadro). Sem quebra de
  * linha no fim: o quadro termina na 55.
  */
+/** Um `.md` com diagramas, para o preview de Markdown (`files-markdown`). */
+export const MARKDOWN_SRC = [
+  "# Request flow",
+  "",
+  "How a request moves through `tyba-service`.",
+  "",
+  "```mermaid",
+  "flowchart TD",
+  "  A[Client request] --> B{Cached?}",
+  "  B -- yes --> C[Return cached response]",
+  "  B -- no --> D[Call the service]",
+  "  D --> E[(Database)]",
+  "  E --> F[Store in cache]",
+  "  F --> C",
+  "```",
+  "",
+  "## Handshake",
+  "",
+  "```mermaid",
+  "sequenceDiagram",
+  "  participant Client",
+  "  participant Gateway",
+  "  participant Service",
+  "  Client->>Gateway: GET /health",
+  "  Gateway->>Service: forward",
+  "  Service-->>Gateway: 200 OK",
+  "  Gateway-->>Client: 200 OK",
+  "  Note over Gateway,Service: retried once on 503",
+  "```",
+  "",
+  "Any other block stays as code:",
+  "",
+  "```ts",
+  "export const retries = 1;",
+  "```",
+  "",
+  "```mermaid",
+  "flowchart TD",
+  "  A --> --> B",
+  "```",
+  "",
+].join("\n");
+
 export const TURN_PANEL_SRC = `import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -535,6 +580,242 @@ export const SUBAGENTS: Record<string, SubagentRun[]> = {
   ],
   [ID.tyba]: [{ ...sub("sa-explore", "achar o TurnPanel", "Grep", "TurnPanel", 40), agent_type: "Explore" }],
 };
+
+/** A árvore do cartão da lateral (quadro AgentesLateral22): subagente que
+ *  abre subagente, três níveis, e mais linhas do que cabem. */
+const leaf = (id: string, agent_type: string, description: string, secs: number, parent?: string): SubagentRun => ({
+  ...sub(id, description, "Read", "src/auth/mod.rs", secs),
+  agent_type,
+  parent_agent_id: parent ?? null,
+});
+export const TREE_ROUND: SubagentRun[] = [
+  leaf("sa-auth", "Explore", "map the auth module", 48),
+  leaf("sa-migr", "general-purpose", "write migration tests", 70),
+  leaf("sa-fixt", "Explore", "find test fixtures", 21, "sa-migr"),
+  leaf("sa-seed", "Explore", "read seed files", 6, "sa-fixt"),
+  leaf("sa-plan", "Plan", "split the rollout", 62),
+  leaf("sa-flags", "Explore", "list feature flags", 12),
+];
+/** A rodada da gaveta (quadro PainelAgentesLista22): cinco subagentes, três
+ *  deles abrindo mais quatro cada (17), em estados misturados. */
+const kid = (id: string, description: string, secs: number, parent: string, detail: string): SubagentRun => ({
+  ...leaf(id, "Explore", description, secs, parent),
+  activity_detail: detail,
+});
+const finished = (run: SubagentRun, ranSecs: number, summary: string): SubagentRun => ({
+  ...run,
+  status: "done",
+  ended_at_ms: run.started_at_ms + ranSecs * 1000,
+  summary,
+  activity_tool: null,
+  activity_detail: null,
+});
+export const GLANCE_ROUND: SubagentRun[] = [
+  { ...leaf("g-bill", "general-purpose", "migrate billing tables", 103), activity_tool: "Agent", activity_detail: "run migration tests", activity_at_ms: NOW - 30_000 },
+  finished(kid("g-bill-1", "read current schema", 97, "g-bill", "db/schema.sql"), 14, "12 tables, 3 with money columns."),
+  finished(kid("g-bill-2", "write up migration", 80, "g-bill", "db/migrations/0043_up.sql"), 31, "0043_up.sql written."),
+  { ...kid("g-bill-3", "write down migration", 46, "g-bill", "db/migrations/0043_down.sql"), activity_at_ms: NOW - 9000 },
+  { ...kid("g-bill-4", "run migration tests", 27, "g-bill", "bun test migrations --bail --timeout 20000"), activity_tool: "Bash", activity_at_ms: NOW - 1000 },
+  { ...leaf("g-auth", "general-purpose", "audit auth module", 101), activity_tool: "Write", activity_detail: "docs/auth-audit.md", activity_at_ms: NOW - 4000 },
+  finished(kid("g-auth-1", "map token flow", 95, "g-auth", "src/auth/token.rs"), 22, "Tokens rotate on refresh only."),
+  finished(kid("g-auth-2", "list session stores", 94, "g-auth", "src/auth/store.rs"), 17, "Two stores: memory and redis."),
+  finished(kid("g-auth-3", "check password hashing", 93, "g-auth", "src/auth/hash.rs"), 41, "argon2id, sane parameters."),
+  finished(kid("g-auth-4", "find unguarded routes", 92, "g-auth", "src/routes"), 58, "No unguarded routes found."),
+  { ...leaf("g-docs", "general-purpose", "update API docs", 99), activity_tool: "Agent", activity_detail: "document webhooks", activity_at_ms: NOW - 15_000 },
+  finished(kid("g-docs-1", "document orders", 90, "g-docs", "docs/api/orders.md"), 36, "orders.md updated."),
+  { ...kid("g-docs-2", "document invoices", 52, "g-docs", "docs/api/invoices.md"), activity_at_ms: NOW - 6000 },
+  { ...kid("g-docs-3", "document refunds", 50, "g-docs", "docs/api/refunds.md"), activity_at_ms: NOW - 7000 },
+  { ...kid("g-docs-4", "document webhooks", 15, "g-docs", "docs/api/webhooks.md"), activity_at_ms: NOW - 3000 },
+  finished(leaf("g-flags", "Explore", "list feature flags", 98), 25, "7 flags, 2 unused."),
+  { ...leaf("g-ci", "Explore", "check CI config", 96), activity_detail: ".github/workflows/ci.yml", activity_at_ms: NOW - 12_000 },
+];
+/** Estados: um parado e um rodando. */
+export const TREE_STUCK_ROUND: SubagentRun[] = [
+  {
+    ...leaf("sa-ledger", "general-purpose", "reconcile ledger", 300),
+    status: "done",
+    blocked: true,
+    ended_at_ms: NOW - 60_000,
+    activity_tool: null,
+    activity_detail: null,
+  },
+  leaf("sa-hooks", "Explore", "trace webhook retries", 33),
+];
+
+/** Transcripts sintéticos da rodada aninhada, por subagente (escritos à mão). */
+const diff = (added: number, removed: number, lines: string[]) => ({ lines, total: lines.length, added, removed });
+export const SUBAGENT_TRANSCRIPTS: Record<string, unknown[]> = {
+  "sa-migr": [
+    { seq: 1, kind: "user_text", text: "Write migration tests for the users table: up, down and a rollback after a partial backfill." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "m1", text: "db/migrations/0042_users_email.sql", detail: "db/migrations/0042_users_email.sql" },
+    { seq: 3, kind: "tool_result", tool_use_id: "m1", text: "31 lines", output_total: 31 },
+    { seq: 4, kind: "tool_use", tool_name: "Edit", tool_use_id: "m2", text: "tests/migrations/users.test.ts", detail: "tests/migrations/users.test.ts",
+      diff: diff(34, 0, ["+describe(\"0042 users email\", () => {", "+  it(\"migrates up\", async () => {", "+    await migrate(\"0042\");"]) },
+    { seq: 5, kind: "tool_result", tool_use_id: "m2", text: "ok" },
+    { seq: 6, kind: "assistant_text", text: "I need the fixtures the old suite used before writing the rollback test." },
+    { seq: 7, kind: "tool_use", tool_name: "Agent", tool_use_id: "m3", text: "find test fixtures", detail: "find test fixtures" },
+  ],
+  "sa-fixt": [
+    { seq: 1, kind: "user_text", text: "Find the fixtures the old migration suite used and where they are loaded." },
+    { seq: 2, kind: "tool_use", tool_name: "Grep", tool_use_id: "x1", text: "loadFixture", detail: "loadFixture" },
+    { seq: 3, kind: "tool_result", tool_use_id: "x1", text: "3 matches", output_lines: ["tests/helpers/db.ts:12", "tests/fixtures/index.ts:4", "tests/legacy/users.test.ts:9"], output_total: 3 },
+    { seq: 4, kind: "tool_use", tool_name: "Read", tool_use_id: "x2", text: "tests/fixtures/index.ts", detail: "tests/fixtures/index.ts" },
+    { seq: 5, kind: "tool_result", tool_use_id: "x2", text: "22 lines", output_total: 22 },
+    { seq: 6, kind: "assistant_text", text: "Fixtures live in tests/fixtures; the seeds are loaded from db/seeds." },
+    { seq: 7, kind: "tool_use", tool_name: "Read", tool_use_id: "x3", text: "src/auth/mod.rs", detail: "src/auth/mod.rs" },
+  ],
+  "sa-seed": [
+    { seq: 1, kind: "user_text", text: "Read the seed files and list the tables each one fills." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "e1", text: "db/seeds/users.sql", detail: "db/seeds/users.sql" },
+  ],
+  // O filho em foco no painel embaixo (quadro DetalheHorizontal22).
+  "g-bill-4": [
+    { seq: 1, kind: "user_text", text: "Run the migration tests for 0043 against a fresh database and report what fails." },
+    { seq: 2, kind: "tool_use", tool_name: "Read", tool_use_id: "b1", text: "db/migrations/0043_up.sql", detail: "db/migrations/0043_up.sql" },
+    { seq: 3, kind: "tool_result", tool_use_id: "b1", text: "48 lines", output_total: 48 },
+    { seq: 4, kind: "tool_use", tool_name: "Bash", tool_use_id: "b2", text: "bun run db:reset --env test", detail: "bun run db:reset --env test" },
+    { seq: 5, kind: "tool_result", tool_use_id: "b2", text: "ok", output_lines: ["dropped 12 tables", "applied 42 migrations in 1.8s"], output_total: 2 },
+    { seq: 6, kind: "assistant_text", text: "The test database is clean. The down test still expects the old column name, so I fix it before running the suite." },
+    { seq: 7, kind: "tool_use", tool_name: "Edit", tool_use_id: "b3", text: "tests/migrations/0043.test.ts", detail: "tests/migrations/0043.test.ts",
+      diff: diff(2, 1, ["-  expect(cols).toContain(\"total\");", "+  expect(cols).toContain(\"total_cents\");", "+  expect(cols).not.toContain(\"total\");"]) },
+    { seq: 8, kind: "tool_result", tool_use_id: "b3", text: "ok" },
+    { seq: 9, kind: "tool_use", tool_name: "Bash", tool_use_id: "b4", text: "bun test migrations --bail --timeout 20000", detail: "bun test migrations --bail --timeout 20000" },
+  ],
+};
+
+// --- Sub do sub ---------------------------------------------------------------
+// Rodadas sintéticas, escritas à mão: um subagente que abre outro, três
+// níveis, e uma rodada cheia.
+const nestDone: SubagentRun = {
+  ...leaf("sa-plan", "Plan", "split the rollout", 95),
+  status: "done",
+  ended_at_ms: NOW - 40_000,
+  summary: "Three steps: ship the schema behind a flag, backfill in batches, then flip the read path.",
+  activity_tool: null,
+  activity_detail: null,
+};
+const nestParent: SubagentRun = {
+  ...leaf("sa-migr", "general-purpose", "write migration tests", 70),
+  activity_tool: "Agent",
+  activity_detail: "find test fixtures",
+  activity_at_ms: NOW - 21_000,
+};
+const nestChild = leaf("sa-fixt", "Explore", "find test fixtures", 21, "sa-migr");
+/** Filho de filho: `find test fixtures` abriu `read seed files`. */
+export const NEST_ROUND_2: SubagentRun[] = [
+  leaf("sa-auth", "Explore", "map the auth module", 48),
+  nestParent,
+  { ...nestChild, activity_tool: "Agent", activity_detail: "read seed files", activity_at_ms: NOW - 6000 },
+  { ...leaf("sa-seed", "Explore", "read seed files", 6, "sa-fixt"), activity_detail: "db/seeds/users.sql" },
+  nestDone,
+];
+/** Rodada cheia: treze subagentes, duas famílias, um filho parado. */
+export const NEST_ROUND_MANY: SubagentRun[] = [
+  ...NEST_ROUND_2,
+  leaf("sa-flags", "Explore", "list feature flags", 80),
+  { ...leaf("sa-lint", "general-purpose", "fix lint warnings", 210), activity_tool: "Agent", activity_detail: "read eslint rules" },
+  { ...leaf("sa-rules", "Explore", "read eslint rules", 190, "sa-lint"), activity_tool: "Bash", activity_detail: "rg -n no-floating ../", activity_at_ms: NOW - 150_000 },
+  leaf("sa-docs", "general-purpose", "update the changelog", 90),
+  leaf("sa-bench", "general-purpose", "run the benchmarks", 120),
+  leaf("sa-types", "Explore", "check the public types", 100),
+  leaf("sa-deps", "Explore", "audit the dependencies", 110),
+  leaf("sa-ci", "Explore", "read the CI config", 75),
+];
+
+// --- Aviso de fim de filho (quadro CartaoFimDeFilho22) -----------------------
+// Um subagente com cinco filhos: dois entregaram relatório e depois veio o
+// aviso de fim, um terminou sem handback (o relatório vem no próprio aviso),
+// um só o aviso, um foi interrompido. Escrito à mão.
+export const CHILD_END_ROUND: SubagentRun[] = [
+  { ...leaf("ce-docs", "general-purpose", "document the webhook API", 228), activity_tool: "Write", activity_detail: "docs/webhooks.md", activity_at_ms: NOW - 3000 },
+  finished(leaf("ce-ep", "Explore", "list webhook endpoints", 214, "ce-docs"), 92, "Two endpoints."),
+  finished(leaf("ce-retry", "Explore", "map retry policy", 212, "ce-docs"), 48, "Five attempts."),
+  finished(leaf("ce-keys", "general-purpose", "warm the docs cache", 210, "ce-docs"), 31, ""),
+  { ...finished(leaf("ce-rate", "Explore", "audit rate limits", 208, "ce-docs"), 125, ""), interrupted: true },
+  finished(leaf("ce-sig", "Explore", "check signature header", 206, "ce-docs"), 17, "HMAC-SHA256."),
+];
+/** O aviso de fim como o core manda (`task_notifications`). */
+const childEnd = (
+  seq: number,
+  agent_id: string,
+  name: string,
+  status: string,
+  duration_ms: number | undefined,
+  verb = "finished",
+): TranscriptEntry => ({
+  seq,
+  kind: "user_text",
+  text: `Agent "${name}" ${verb} · ${status}`,
+  report: { agent_id, name, kind: "finished", status, duration_ms },
+});
+export const CHILD_END_TRANSCRIPT: TranscriptEntry[] = [
+  { seq: 1, kind: "user_text", text: "Document the webhook API in docs/webhooks.md: endpoints, retry policy and rate limits." },
+  { seq: 2, kind: "tool_use", tool_name: "Agent", tool_use_id: "c1", text: "list webhook endpoints", detail: "list webhook endpoints" },
+  { seq: 3, kind: "tool_use", tool_name: "Agent", tool_use_id: "c2", text: "map retry policy", detail: "map retry policy" },
+  { seq: 4, kind: "tool_use", tool_name: "Agent", tool_use_id: "c3", text: "warm the docs cache", detail: "warm the docs cache" },
+  { seq: 5, kind: "tool_use", tool_name: "Agent", tool_use_id: "c4", text: "audit rate limits", detail: "audit rate limits" },
+  { seq: 6, kind: "tool_result", tool_use_id: "c1", text: "Launched in the background." },
+  { seq: 7, kind: "tool_result", tool_use_id: "c2", text: "Launched in the background." },
+  { seq: 8, kind: "tool_result", tool_use_id: "c3", text: "Launched in the background." },
+  { seq: 9, kind: "tool_result", tool_use_id: "c4", text: "Launched in the background." },
+  childEnd(10, "ce-keys", "warm the docs cache", "completed", 31_000),
+  { seq: 11, kind: "user_text", report: { agent_id: "ce-retry", name: "map retry policy" },
+    text: "Five attempts with exponential backoff (1s, 5s, 30s, 5m, 1h), then the delivery is marked failed. Source: src/webhooks/retry.ts:18." },
+  childEnd(12, "ce-retry", "map retry policy", "completed", 48_000),
+  { seq: 13, kind: "user_text", report: { agent_id: "ce-ep", name: "list webhook endpoints" },
+    text: "Two endpoints: POST /webhooks (register) and POST /webhooks/:id/test (send a sample event). Both require the X-Signature header." },
+  childEnd(14, "ce-ep", "list webhook endpoints", "completed", 92_000),
+  // Terminou sem handback: o relatório vem no `<result>` do aviso.
+  { seq: 15, kind: "user_text",
+    report: { agent_id: "ce-sig", name: "check signature header", kind: "finished_report", status: "completed", duration_ms: 17_000 },
+    text: "X-Signature is an HMAC-SHA256 of the raw body, hex encoded, keyed by the endpoint secret. Verified in ~/tyba-service/src/webhooks/verify.ts:9." },
+  childEnd(16, "ce-rate", "audit rate limits", "killed", 125_000, "was stopped"),
+  { seq: 17, kind: "assistant_text", text: "Endpoints and retries are covered. The rate-limit audit was stopped, so I will leave that section as a TODO." },
+  { seq: 18, kind: "tool_use", tool_name: "Write", tool_use_id: "c5", text: "docs/webhooks.md", detail: "docs/webhooks.md",
+    diff: diff(41, 0, ["+# Webhooks", "+", "+## Endpoints", "+- `POST /webhooks` registers a URL."]) },
+];
+
+// --- Os quatro estados do aviso de fim, nas duas formas ---------------------
+// Sem quadro próprio: é o `child-end` com um filho por estado (`completed`,
+// `failed`, `killed`, `blocked`), em cartão com selo (o aviso traz o
+// relatório) e em linha (só o aviso). Escrito à mão.
+export const CHILD_END_STATES_ROUND: SubagentRun[] = [
+  { ...leaf("cs-audit", "general-purpose", "audit the billing service", 300), activity_tool: "Read", activity_detail: "src/billing/invoice.ts", activity_at_ms: NOW - 3000 },
+  finished(leaf("cs-routes", "Explore", "list payment routes", 290, "cs-audit"), 42, "Three routes."),
+  finished(leaf("cs-migr", "general-purpose", "run the migration tests", 288, "cs-audit"), 65, ""),
+  { ...finished(leaf("cs-query", "Explore", "profile the invoice query", 286, "cs-audit"), 130, ""), interrupted: true },
+  finished(leaf("cs-key", "general-purpose", "rotate the staging key", 284, "cs-audit"), 12, ""),
+  finished(leaf("cs-cache", "general-purpose", "warm the price cache", 282, "cs-audit"), 31, ""),
+  finished(leaf("cs-lint", "general-purpose", "fix lint warnings", 280, "cs-audit"), 8, ""),
+  { ...finished(leaf("cs-bench", "general-purpose", "run the benchmarks", 278, "cs-audit"), 244, ""), interrupted: true },
+  finished(leaf("cs-seed", "general-purpose", "compare the refund totals against the ledger export for every currency", 276, "cs-audit"), 19, ""),
+];
+const endCard = (seq: number, agent_id: string, name: string, status: string, text: string, duration_ms?: number): TranscriptEntry => ({
+  seq,
+  kind: "user_text",
+  text,
+  report: { agent_id, name, kind: "finished_report", status, duration_ms },
+});
+export const CHILD_END_STATES_TRANSCRIPT: TranscriptEntry[] = [
+  { seq: 1, kind: "user_text", text: "Audit the billing service in ~/tyba-service before the release." },
+  endCard(2, "cs-routes", "list payment routes", "completed",
+    "Three routes: POST /payments, POST /payments/:id/refund and GET /payments/:id. All of them check the tenant id.", 42_000),
+  // Sem `<usage>`: o aviso de quem falhou ou foi morto não traz duração.
+  endCard(3, "cs-migr", "run the migration tests", "failed",
+    "Stopped at 0043_up.sql: column invoices.total_cents already exists. Nothing was rolled back."),
+  endCard(4, "cs-query", "profile the invoice query", "killed",
+    "Partial: the query does a sequential scan on invoices (41k rows). The index check did not run.", 130_000),
+  endCard(5, "cs-key", "rotate the staging key", "blocked",
+    "Waiting for approval: rotating the key needs the STAGING_ADMIN role, which this session does not have.", 12_000),
+  childEnd(6, "cs-cache", "warm the price cache", "completed", 31_000),
+  childEnd(7, "cs-lint", "fix lint warnings", "failed", undefined, "failed"),
+  childEnd(8, "cs-bench", "run the benchmarks", "killed", 244_000, "was stopped"),
+  childEnd(9, "cs-seed", "compare the refund totals against the ledger export for every currency", "blocked", 19_000, "is blocked"),
+  { seq: 10, kind: "assistant_text", text: "Routes are fine. The migration fails on 0043 and the key rotation is waiting for a role." },
+];
+
+/** O subagente em foco por sessão (o `focused` do core), semeado pela tela. */
+export const SUBAGENT_FOCUS: Record<string, string> = {};
 
 export const HANDOFF_TARGETS: HandoffTarget[] = [
   { agent: "codex", label: "Codex", available: true, reason: null },
@@ -948,3 +1229,78 @@ export const ORBIT_GROUP_RUN_G5: Run = {
     Object.entries(ORBIT_GROUP_RUN.nodes).filter(([id]) => id !== "g-d"),
   ),
 };
+
+// Quadro ParearAparelho22 (Q4), em studio-mac: work-laptop acessa este, com
+// duas sessões abertas aqui; home-linux, os dois; old-macbook é acessado por
+// este e precisa parear de novo. Tudo fictício, do próprio quadro.
+const TAILNET_KEY = (c: string) => `tailnet:${c.repeat(64)}`;
+const TAILNET_NOW = Math.floor(Date.now() / 1000);
+
+export const TAILNET_STATUS: TailnetStatus = {
+  enabled: true,
+  serving: "listening",
+  node: {
+    state: "running",
+    me: {
+      login: "alex@example.com",
+      userId: 1,
+      stableNodeId: "nStudio1",
+      dnsName: "tyba-k3x9.example.ts.net.",
+      ips: ["100.64.0.1"],
+      keyExpiry: null,
+    },
+  },
+  hostname: "tyba-k3x9",
+  relogin: false,
+  pairingsError: null,
+};
+
+export const TAILNET_DEVICES: TailnetDevice[] = [
+  {
+    id: TAILNET_KEY("a"),
+    name: "tyba-p2w7",
+    label: "work-laptop",
+    stableNodeId: "nWork1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 30,
+    lastUsedAt: TAILNET_NOW,
+    needsRepair: false,
+    connectedHere: 1,
+    access: "incoming",
+  },
+  {
+    id: TAILNET_KEY("b"),
+    name: "tyba-m4c8",
+    label: "home-linux",
+    stableNodeId: "nHome1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 30,
+    lastUsedAt: TAILNET_NOW - 86_400,
+    needsRepair: false,
+    connectedHere: 0,
+    access: "both",
+  },
+  {
+    id: TAILNET_KEY("c"),
+    name: "tyba-r8d2",
+    label: "old-macbook",
+    stableNodeId: "nOld1",
+    login: "alex@example.com",
+    createdAt: TAILNET_NOW - 86_400 * 60,
+    lastUsedAt: TAILNET_NOW - 86_400 * 44,
+    needsRepair: true,
+    connectedHere: 0,
+    access: "outgoing",
+  },
+];
+
+export const TAILNET_HERE: TailnetHere[] = ["api", "worker"].map((label, i) => ({
+  sessionId: `tailnet-here-${i}`,
+  device: TAILNET_KEY("a"),
+  name: "work-laptop",
+  login: "alex@example.com",
+  label,
+  opened: true,
+  here: i === 0,
+  since: i === 0 ? TAILNET_NOW - 600 : null,
+}));

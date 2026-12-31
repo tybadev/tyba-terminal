@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SendError, SyncSender, TrySendError};
 use std::sync::Arc;
 
@@ -21,6 +21,28 @@ use crate::session_kill::{self, Leader};
 pub const RING_BYTES: usize = 1024 * 1024;
 const READ_BUF: usize = 8 * 1024;
 const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// Quanto a leitura de um PTY que encheu o anel espera pelo primeiro
+/// `attach` de um app (ver [`wait_first_attach`]). Entre o `Spawned` e a
+/// chegada do `Attach` o app abre a conexão de dados (conecta e faz o
+/// `hello`, que tem até 2 s no local e até 20 s no remoto, pelo SSH) e manda
+/// o pedido. O relógio daqui só começa quando o anel enche, não no `Spawn`:
+/// o prazo dá folga a esse caminho, sem garantir que o cobre. Vencido, vale
+/// o de antes: o anel transborda e o `attach` informa o `lost`.
+const FIRST_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const FIRST_ATTACH_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+/// De quanto em quanto a entrega a uma fila cheia tenta de novo e confere se
+/// o PTY foi morto ([`deliver`]).
+const DELIVER_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+/// Quanto a fila cheia de um assinante pode ficar sem abrir uma vaga, com o
+/// PTY já morto, até ele ser dado como travado ([`deliver`]). Quem lê abre
+/// vaga em milissegundos, até atrasado; meio segundo parado (250 voltas de
+/// [`DELIVER_POLL`]) é de quem não lê, com folga para uma pausa do leitor
+/// sob carga. É também o que um assinante travado soma ao `kill` no macOS,
+/// uma décima parte do prazo em que o cliente desiste dele.
+const DELIVER_STALL: std::time::Duration = std::time::Duration::from_millis(500);
+/// De quanto em quanto o `Exit` tenta de novo as filas cheias
+/// ([`send_exit`]).
+const EXIT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 /// Escritas na fila de um PTY. A conexão é uma só para todas as abas: um
 /// PTY que não lê a entrada não pode travar a escrita (nem o kill) das outras.
 const INPUT_QUEUE: usize = 256;
@@ -43,6 +65,30 @@ const AGENT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 /// desistir: shell → claude → `sh -c` do hook → hook cabe com folga.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const AGENT_TREE_DEPTH: usize = 64;
+/// Teto de taxa do `Relay` por PTY (CLI remota), no estilo do
+/// [`AGENT_BURST`]: até [`RELAY_BURST`] pedidos por janela fixa de
+/// [`RELAY_WINDOW`]. Acima disso, recusa na hora — sem fila: o `tyba`
+/// dentro do PTY é um processo esperando, e um laço dele não pode encher o
+/// TYBA de pedidos.
+pub const RELAY_BURST: u32 = 8;
+pub const RELAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// `Relay` em voo (perguntado ao TYBA, sem resposta) por PTY.
+pub const MAX_RELAY_IN_FLIGHT_PER_PTY: usize = 4;
+/// `Relay` em voo no daemon inteiro.
+pub const MAX_RELAY_IN_FLIGHT: usize = 32;
+/// A recusa de quem pediu além dos tetos.
+pub const RELAY_BUSY: &str = "TYBA is busy with other commands from this session; try again";
+pub const RELAY_NO_VIEWER: &str = "no TYBA is showing this session";
+pub const RELAY_OLD_VIEWER: &str =
+    "the TYBA showing this session is too old for the remote CLI (update it)";
+pub const RELAY_UNKNOWN: &str = "this session is not linked to a TYBA (reopen it)";
+pub const RELAY_TIMEOUT: &str = "TYBA did not answer in time";
+pub const RELAY_GONE: &str = "the TYBA showing this session disconnected";
+pub const RELAY_ENDED: &str = "the session ended";
+/// De quanto em quanto o `Relay` em espera confere se o `_cli` ainda está
+/// lá e se o PTY ainda vive: um `_cli` morto (Ctrl-C, `timeout`) ou um PTY
+/// que saiu soltam a vaga em voo em vez de segurá-la até o prazo.
+const RELAY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Quem recebe a saída: a fila de saída de uma conexão, com teto em quadros
 /// (cheia, `send` espera e `try_send` devolve `Full`) e em bytes à espera
@@ -128,6 +174,10 @@ struct Output {
     exited: Option<Option<i32>>,
     /// Bytes que o PTY já escreveu desde que nasceu: a posição do fim do anel.
     written: u64,
+    /// Um app já se ligou (o `Observe` não conta): daí em diante o anel pode
+    /// transbordar com o app fechado. Antes, a leitura espera por ele
+    /// ([`wait_first_attach`]).
+    app_attached_once: bool,
     /// Até onde (em `written`) a saída já foi entregue a quem desligou (D4):
     /// o app que volta reprocessa isso sem gravar nem avisar de novo.
     seen: u64,
@@ -153,8 +203,8 @@ struct AgentState {
 }
 
 /// Quem está ligado: a fila e até onde (em `written`) ela já recebeu. O lock
-/// do `delivered` cobre o envio inteiro: quem desliga espera o pedaço em
-/// curso e lê a posição exata do último que entrou na fila.
+/// do `delivered` cobre cada tentativa de envio: quem desliga lê a posição
+/// exata do último pedaço que entrou na fila.
 struct Subscriber {
     outbox: Outbox,
     delivered: Arc<Mutex<Delivery>>,
@@ -165,6 +215,11 @@ struct Subscriber {
     /// Ligado pelo `Observe` (só leitura): ao sair, não mexe no
     /// [`Output::seen`], nem no `Detach` nem na queda (T8).
     observe: bool,
+    /// Ligado com `Attach { relay: true }`: responde à CLI remota. O
+    /// `Observe` nunca.
+    relay: bool,
+    /// A ordem do `attach` no daemon: o `Relay` vai ao maior.
+    order: u64,
 }
 
 /// Até onde a fila recebeu e se ela ainda recebe. Fechada pelo
@@ -175,20 +230,91 @@ struct Subscriber {
 struct Delivery {
     pos: u64,
     open: bool,
+    /// Dado como travado depois do kill ([`DELIVER_STALL`]): daí em diante
+    /// todo `Output` é descartado para ele, sem esperar e sem buraco no meio.
+    stalled: bool,
 }
 
-/// Põe `frame` na fila se ela ainda recebe. `false` só quando a fila caiu
-/// (a conexão fechou): quem chama desliga o assinante.
-fn deliver(delivery: &Mutex<Delivery>, outbox: &Outbox, frame: Frame<Reply>, end: u64) -> bool {
-    let mut delivery = delivery.lock();
-    if !delivery.open {
-        return true;
+/// Um assinante que ainda não recebeu o pedaço em curso.
+struct Pending {
+    conn: u64,
+    outbox: Outbox,
+    delivered: Arc<Mutex<Delivery>>,
+    frame: Option<Frame<Reply>>,
+    /// Desde quando a fila está cheia com o PTY já morto.
+    full_since: Option<std::time::Instant>,
+}
+
+/// Entrega o pedaço que acaba em `end` a cada assinante cuja fila ainda
+/// recebe, esperando vaga. Devolve as conexões cuja fila caiu: quem chama
+/// desliga esses assinantes.
+///
+/// PTY vivo: contrapressão, a entrega espera a vaga de cada um e nada se
+/// perde. PTY morto (`killed`): quem lê segue recebendo tudo; a fila que
+/// fica [`DELIVER_STALL`] sem abrir uma vaga é de quem não lê, e esse
+/// assinante passa a ter todo `Output` descartado (o pedaço em curso e os
+/// seguintes, na hora). Sem isso, no macOS, o `wait` do [`kill_tree`] (que
+/// só volta com a saída pendente do terminal lida) ficaria preso atrás de um
+/// assinante que não lê.
+///
+/// A espera é em voltas de [`DELIVER_POLL`] sobre todos os pendentes, e não
+/// num `send` que bloqueia um por vez: enxerga o `killed`, e o prazo de
+/// vários travados corre junto em vez de se somar.
+fn deliver(
+    id: Uuid,
+    chunk: &[u8],
+    end: u64,
+    subscribers: Vec<(u64, Outbox, Arc<Mutex<Delivery>>)>,
+    killed: &AtomicBool,
+) -> Vec<u64> {
+    let mut pending: Vec<Pending> = subscribers
+        .into_iter()
+        .map(|(conn, outbox, delivered)| Pending {
+            conn,
+            outbox,
+            delivered,
+            frame: Some(Frame::with_body(Reply::Output { id }, chunk.to_vec())),
+            full_since: None,
+        })
+        .collect();
+    let mut gone = Vec::new();
+    loop {
+        let killed = killed.load(Ordering::SeqCst);
+        pending.retain_mut(|sub| {
+            let mut delivery = sub.delivered.lock();
+            let Some(frame) = sub.frame.take() else {
+                return false;
+            };
+            if !delivery.open || delivery.stalled {
+                return false;
+            }
+            match sub.outbox.try_send(frame) {
+                Ok(()) => {
+                    delivery.pos = end;
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    gone.push(sub.conn);
+                    false
+                }
+                Err(TrySendError::Full(back)) => {
+                    if killed {
+                        let since = *sub.full_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= DELIVER_STALL {
+                            delivery.stalled = true;
+                            return false;
+                        }
+                    }
+                    sub.frame = Some(back);
+                    true
+                }
+            }
+        });
+        if pending.is_empty() {
+            return gone;
+        }
+        std::thread::sleep(DELIVER_POLL);
     }
-    let sent = outbox.send(frame).is_ok();
-    if sent {
-        delivery.pos = end;
-    }
-    sent
 }
 
 /// Fecha a entrega e diz até onde ela foi: daqui em diante nada mais entra.
@@ -231,6 +357,54 @@ struct Pty {
     /// e aí nenhum evento é deste PTY.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     started: Option<u64>,
+    /// O token da CLI remota (só com `Spawn { relay: true }`): só em
+    /// memória, nunca no `PtyInfo`, no `meta`, no `List` nem em log.
+    relay: Option<RelayGate>,
+    /// O kill começou. Fora do lock do filho: no macOS o `wait` do
+    /// [`kill_tree`] só volta depois de a saída pendente do terminal ser
+    /// lida, e quem lê ([`wait_first_attach`]) não pode esperar esse lock.
+    killed: AtomicBool,
+}
+
+/// O token de um PTY com relay e a janela do teto de taxa dele.
+struct RelayGate {
+    token: [u8; crate::relay::TOKEN_BYTES],
+    /// Começo da janela de [`RELAY_WINDOW`] e quantos entraram nela.
+    rate: Mutex<(Option<std::time::Instant>, u32)>,
+}
+
+impl RelayGate {
+    /// Conta um pedido na janela; `false` acima de [`RELAY_BURST`].
+    fn admit(&self, now: std::time::Instant) -> bool {
+        let mut rate = self.rate.lock();
+        match rate.0 {
+            Some(start) if now.duration_since(start) < RELAY_WINDOW => {}
+            _ => *rate = (Some(now), 0),
+        }
+        if rate.1 >= RELAY_BURST {
+            return false;
+        }
+        rate.1 += 1;
+        true
+    }
+}
+
+/// O que o TYBA respondeu a um `Relay`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayAnswer {
+    pub code: i32,
+    pub stderr: String,
+    pub stdout: Vec<u8>,
+}
+
+type RelayResult = Result<RelayAnswer, String>;
+
+/// Um `RelayAsk` sem resposta: de qual PTY, a qual conexão foi e quem
+/// espera (o `Relay` na conexão do `_cli`).
+struct PendingRelay {
+    pty: Uuid,
+    conn: u64,
+    done: SyncSender<RelayResult>,
 }
 
 impl Pty {
@@ -239,9 +413,26 @@ impl Pty {
     }
 }
 
-#[derive(Default)]
 pub struct Host {
     ptys: Mutex<HashMap<Uuid, Arc<Pty>>>,
+    /// Os `RelayAsk` em voo (`rid` → quem espera). Lock depois do da saída
+    /// de um PTY, nunca antes.
+    relays: Mutex<HashMap<String, PendingRelay>>,
+    /// A ordem dos `attach`: o `Relay` vai a quem se ligou por último.
+    attach_order: AtomicU64,
+    /// [`FIRST_ATTACH_WAIT`]; só os testes trocam.
+    first_attach_wait: std::time::Duration,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            ptys: Mutex::default(),
+            relays: Mutex::default(),
+            attach_order: AtomicU64::default(),
+            first_attach_wait: FIRST_ATTACH_WAIT,
+        }
+    }
 }
 
 /// Por que um `spawn` não deu certo.
@@ -264,6 +455,8 @@ pub struct SpawnSpec {
     pub meta: Option<Opaque>,
     pub sweep: Sweep,
     pub label: Option<String>,
+    /// CLI remota: gera o token e o põe em `TYBA_RELAY_TOKEN` no filho.
+    pub relay: bool,
 }
 
 fn not_found(id: Uuid) -> String {
@@ -286,11 +479,23 @@ impl Host {
         }
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
-        // O env é o que o app mandou, inteiro. O do daemon não vaza.
+        // O env é o que o app mandou, inteiro. O do daemon não vaza. O
+        // `TYBA_RELAY_TOKEN` só vem daqui: um herdado (de uma sessão de fora)
+        // não passa.
         cmd.env_clear();
         for (k, v) in &spec.env {
-            cmd.env(k, v);
+            if k != crate::relay::TOKEN_ENV {
+                cmd.env(k, v);
+            }
         }
+        let relay = if spec.relay {
+            let token = crate::relay::new_token()
+                .map_err(|e| SpawnError::Refused(format!("token da CLI remota: {e}")))?;
+            cmd.env(crate::relay::TOKEN_ENV, crate::relay::hex(&token));
+            Some(token)
+        } else {
+            None
+        };
         if let Some(cwd) = &spec.cwd {
             cmd.cwd(cwd);
         }
@@ -317,6 +522,7 @@ impl Host {
             spec.meta,
             spec.sweep,
             crate::protocol::clean_label(spec.label),
+            relay,
         )
     }
 
@@ -334,6 +540,7 @@ impl Host {
         meta: Option<Opaque>,
         sweep: Sweep,
         label: Option<String>,
+        relay: Option<[u8; crate::relay::TOKEN_BYTES]>,
     ) -> Result<Option<u32>, SpawnError> {
         let pid = child.process_id();
         let sid = pid
@@ -367,6 +574,7 @@ impl Host {
                 subscribers: HashMap::new(),
                 exited: None,
                 written: 0,
+                app_attached_once: false,
                 seen: 0,
                 agent: AgentState::default(),
             }),
@@ -375,6 +583,11 @@ impl Host {
             label: Mutex::new(label),
             sid,
             started: pid.and_then(leader_started),
+            relay: relay.map(|token| RelayGate {
+                token,
+                rate: Mutex::new((None, 0)),
+            }),
+            killed: AtomicBool::new(false),
         });
         {
             let mut ptys = self.ptys.lock();
@@ -386,13 +599,14 @@ impl Host {
             ptys.insert(id, Arc::clone(&pty));
         }
         let pumped = Arc::clone(&pty);
+        let first_attach_wait = self.first_attach_wait;
         let spawned = std::thread::Builder::new()
             .name(format!("daemon-in-{id}"))
             .spawn(move || feed(writer, queue))
             .and_then(|_| {
                 std::thread::Builder::new()
                     .name(format!("daemon-pty-{id}"))
-                    .spawn(move || pump(id, &pumped, reader))
+                    .spawn(move || pump(id, &pumped, reader, first_attach_wait))
             });
         if let Err(e) = spawned {
             self.ptys.lock().remove(&id);
@@ -450,6 +664,7 @@ impl Host {
     pub fn kill(&self, id: Uuid) -> Result<(), String> {
         let pty = self.ptys.lock().remove(&id).ok_or_else(|| not_found(id))?;
         kill_tree(&pty);
+        self.fail_relays_with(RELAY_ENDED, |p| p.pty == id);
         Ok(())
     }
 
@@ -459,6 +674,7 @@ impl Host {
         for pty in all {
             kill_tree(&pty);
         }
+        self.fail_relays_with(RELAY_ENDED, |_| true);
     }
 
     pub fn list(&self) -> Vec<PtyInfo> {
@@ -497,6 +713,29 @@ impl Host {
         conn: u64,
         outbox: &Outbox,
         observe: bool,
+    ) -> Result<(), String> {
+        self.subscribe(id, seq, conn, outbox, observe, false)
+    }
+
+    /// O `attach` de quem responde à CLI remota (`Attach { relay: true }`).
+    pub fn attach_relay(
+        &self,
+        id: Uuid,
+        seq: u64,
+        conn: u64,
+        outbox: &Outbox,
+    ) -> Result<(), String> {
+        self.subscribe(id, seq, conn, outbox, false, true)
+    }
+
+    fn subscribe(
+        &self,
+        id: Uuid,
+        seq: u64,
+        conn: u64,
+        outbox: &Outbox,
+        observe: bool,
+        relay: bool,
     ) -> Result<(), String> {
         let pty = self.get(id)?;
         let mut output = pty.output.lock();
@@ -541,7 +780,9 @@ impl Host {
             let delivered = Arc::new(Mutex::new(Delivery {
                 pos: output.written,
                 open: true,
+                stalled: false,
             }));
+            output.app_attached_once |= !observe;
             output.subscribers.insert(
                 conn,
                 Subscriber {
@@ -549,6 +790,8 @@ impl Host {
                     delivered,
                     agent_due,
                     observe,
+                    relay: relay && !observe,
+                    order: self.attach_order.fetch_add(1, Ordering::SeqCst),
                 },
             );
             if agent_due.is_some() {
@@ -565,6 +808,7 @@ impl Host {
         if let Ok(pty) = self.get(id) {
             unsubscribe(&pty, conn, processed);
         }
+        self.fail_relays(|p| p.conn == conn && p.pty == id);
     }
 
     /// A conexão caiu: sai de todo PTY em que estava ligada. O que a fila
@@ -575,6 +819,10 @@ impl Host {
         for pty in all {
             unsubscribe(&pty, conn, None);
         }
+        // Depois de desligar: um `Relay` que escolheu esta conexão já pôs o
+        // `rid` no mapa (sob o lock da saída) e falha aqui; um que vem
+        // depois não a acha mais.
+        self.fail_relays(|p| p.conn == conn);
     }
 
     /// Grupo em primeiro plano do terminal e se o terminal ecoa a linha.
@@ -599,6 +847,191 @@ impl Host {
 
     pub fn is_empty(&self) -> bool {
         self.ptys.lock().is_empty()
+    }
+
+    /// Falha na hora os `RelayAsk` em voo que `which` escolhe (o app que
+    /// os recebeu se desligou).
+    fn fail_relays(&self, which: impl Fn(&PendingRelay) -> bool) {
+        self.fail_relays_with(RELAY_GONE, which);
+    }
+
+    fn fail_relays_with(&self, message: &str, which: impl Fn(&PendingRelay) -> bool) {
+        let mut relays = self.relays.lock();
+        let gone: Vec<String> = relays
+            .iter()
+            .filter(|(_, p)| which(p))
+            .map(|(rid, _)| rid.clone())
+            .collect();
+        for rid in gone {
+            if let Some(p) = relays.remove(&rid) {
+                let _ = p.done.try_send(Err(message.into()));
+            }
+        }
+    }
+
+    /// O PTY dono de `token`: compara com todos, em tempo constante.
+    fn relay_owner(&self, token: &str) -> Option<(Uuid, Arc<Pty>)> {
+        let token = crate::relay::parse_token(token)?;
+        let mut found = None;
+        for (id, pty) in self.ptys.lock().iter() {
+            if let Some(gate) = &pty.relay {
+                if crate::relay::ct_eq(&gate.token, &token) && found.is_none() {
+                    found = Some((*id, Arc::clone(pty)));
+                }
+            }
+        }
+        found
+    }
+
+    /// Um `Relay` do `tyba` dentro de um PTY (`peer`: o pid do kernel).
+    /// Pergunta ao app que se ligou por último com `relay` e espera a
+    /// resposta até [`crate::relay::RELAY_DEADLINE`]. `Err` é a mensagem
+    /// para o `_cli` (nunca com o token nem o `argv`). `caller_alive`: o
+    /// `_cli` ainda espera (o socket dele não fechou); conferido a cada
+    /// [`RELAY_POLL`], com o PTY vivo, para soltar a vaga em voo cedo.
+    pub fn relay(
+        &self,
+        peer: Option<u32>,
+        token: &str,
+        argv: Vec<String>,
+        caller_alive: &dyn Fn() -> bool,
+    ) -> Result<RelayAnswer, String> {
+        self.relay_within(
+            peer,
+            token,
+            argv,
+            crate::relay::RELAY_DEADLINE,
+            caller_alive,
+        )
+    }
+
+    fn relay_within(
+        &self,
+        peer: Option<u32>,
+        token: &str,
+        argv: Vec<String>,
+        deadline: std::time::Duration,
+        caller_alive: &dyn Fn() -> bool,
+    ) -> Result<RelayAnswer, String> {
+        crate::protocol::check_relay_argv(&argv)?;
+        let (id, pty) = self.relay_owner(token).ok_or(RELAY_UNKNOWN)?;
+        // Defesa em profundidade (Linux): o processo que conectou é da
+        // árvore deste PTY. Fora do Linux, só o token.
+        #[cfg(target_os = "linux")]
+        {
+            let peer = peer.ok_or(RELAY_UNKNOWN)?;
+            let leaders: HashMap<u32, (Uuid, u64)> = pty
+                .pid
+                .zip(pty.started)
+                .map(|(pid, started)| (pid, (id, started)))
+                .into_iter()
+                .collect();
+            if owner_of(peer, &leaders, proc_stat) != Some(id) {
+                return Err(RELAY_UNKNOWN.into());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = peer;
+        let gate = pty.relay.as_ref().ok_or(RELAY_UNKNOWN)?;
+        if !gate.admit(std::time::Instant::now()) {
+            return Err(RELAY_BUSY.into());
+        }
+        let rid = crate::relay::new_rid().map_err(|_| RELAY_BUSY.to_string())?;
+        let (done, wait) = std::sync::mpsc::sync_channel::<RelayResult>(1);
+        {
+            // Sob o lock da saída: quem se desliga sai dos assinantes sob
+            // ele, e só depois falha os `rid` dele ([`Host::drop_connection`]).
+            let output = pty.output.lock();
+            if output.exited.is_some() {
+                return Err(RELAY_NO_VIEWER.into());
+            }
+            let Some((conn, outbox)) = output
+                .subscribers
+                .iter()
+                .filter(|(_, s)| s.relay)
+                .max_by_key(|(_, s)| s.order)
+                .map(|(conn, s)| (*conn, s.outbox.clone()))
+            else {
+                let old = output.subscribers.values().any(|s| !s.observe);
+                return Err(if old {
+                    RELAY_OLD_VIEWER
+                } else {
+                    RELAY_NO_VIEWER
+                }
+                .into());
+            };
+            {
+                let mut relays = self.relays.lock();
+                if relays.len() >= MAX_RELAY_IN_FLIGHT
+                    || relays.values().filter(|p| p.pty == id).count()
+                        >= MAX_RELAY_IN_FLIGHT_PER_PTY
+                {
+                    return Err(RELAY_BUSY.into());
+                }
+                relays.insert(
+                    rid.clone(),
+                    PendingRelay {
+                        pty: id,
+                        conn,
+                        done,
+                    },
+                );
+            }
+            let ask = Frame::new(Reply::RelayAsk {
+                id,
+                rid: rid.clone(),
+                argv,
+            });
+            if let Err(e) = outbox.try_send(ask) {
+                self.relays.lock().remove(&rid);
+                return Err(match e {
+                    TrySendError::Full(_) => RELAY_BUSY,
+                    TrySendError::Disconnected(_) => RELAY_NO_VIEWER,
+                }
+                .into());
+            }
+        }
+        let until = std::time::Instant::now() + deadline;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let ended = match wait.recv_timeout(left.min(RELAY_POLL)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => RELAY_GONE,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if left.is_zero() => RELAY_TIMEOUT,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if pty.output.lock().exited.is_some() {
+                        RELAY_ENDED
+                    } else if !caller_alive() {
+                        // Ninguém lê a resposta: só solta a vaga.
+                        RELAY_GONE
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            self.relays.lock().remove(&rid);
+            // Uma resposta que chegou junto com a decisão vale.
+            return wait.try_recv().unwrap_or_else(|_| Err(ended.into()));
+        }
+    }
+
+    /// `Relay` em voo agora (para os testes e o diagnóstico).
+    pub fn relays_in_flight(&self) -> usize {
+        self.relays.lock().len()
+    }
+
+    /// A resposta do app (`RelayReply`) na conexão `conn`: só o `rid` que
+    /// foi a ela, uma vez.
+    pub fn relay_reply(&self, conn: u64, rid: &str, answer: RelayAnswer) -> Result<(), String> {
+        crate::protocol::check_relay_output(&answer.stdout, &answer.stderr)?;
+        let mut relays = self.relays.lock();
+        if relays.get(rid).is_none_or(|p| p.conn != conn) {
+            return Err("rid desconhecido".into());
+        }
+        let pending = relays.remove(rid).expect("conferido acima");
+        drop(relays);
+        let _ = pending.done.try_send(Ok(answer));
+        Ok(())
     }
 
     /// Um `AgentEvent` do processo `peer` (o pid do kernel, `SO_PEERCRED`).
@@ -830,8 +1263,8 @@ fn lost_before(output: &Output, len: usize) -> u64 {
     start.saturating_sub(output.seen)
 }
 
-/// Fora do lock da saída enquanto espera o envio em curso: o `pump` que
-/// falha no envio pega esse lock para desligar o assinante. `processed` nunca
+/// Fora do lock da saída ao fechar a entrega: o `pump` que falha no envio
+/// pega esse lock para desligar o assinante. `processed` nunca
 /// passa do que foi entregue nem recua o visto de um app anterior.
 fn unsubscribe(pty: &Pty, conn: u64, processed: Option<u64>) {
     let Some(subscriber) = pty.output.lock().subscribers.remove(&conn) else {
@@ -861,6 +1294,7 @@ fn abort(pid: Option<u32>, slot: &mut ChildSlot) {
 }
 
 fn kill_tree(pty: &Pty) {
+    pty.killed.store(true, Ordering::SeqCst);
     // O lock segura a colheita: enquanto ele está preso aqui e `reaped` é
     // falso, o processo é no mínimo um zumbi e o pid ainda é dele.
     let mut slot = pty.child.lock();
@@ -955,18 +1389,45 @@ fn push_ring(output: &mut Output, chunk: &[u8]) {
     }
 }
 
-/// Lê o PTY até fechar e entrega cada pedaço a quem está ligado, ESPERANDO
-/// vaga na fila de cada um — nada se perde, e quem não dá conta segura a
-/// leitura deste PTY (o processo para de escrever, como num terminal comum).
-/// O app tem uma conexão por PTY, então a espera de uma aba nunca segura a
-/// saída de outra. Fila que fechou (conexão caiu) desliga o assinante.
+/// Lê o PTY até fechar e entrega cada pedaço a quem está ligado
+/// ([`deliver`]). Com o PTY vivo a entrega ESPERA vaga na fila de cada um —
+/// nada se perde, e quem não dá conta segura a leitura deste PTY (o processo
+/// para de escrever, como num terminal comum). Com o PTY morto pelo kill,
+/// quem está lendo ainda recebe tudo até o fim, e quem não lê tem o resto da
+/// saída descartado: não há mais processo a segurar, e a leitura precisa
+/// chegar ao fim. O `Exit` nunca se descarta. O app tem uma conexão por PTY,
+/// então a espera de uma aba nunca segura a saída de outra. Fila que fechou
+/// (conexão caiu) desliga o assinante.
 ///
 /// A espera acontece FORA do lock da saída: `attach`, `list` e o resto
 /// seguem andando enquanto um assinante lento segura este PTY. Quem se liga
 /// depois do recorte recebe o pedaço pelo anel, e não de novo aqui.
-fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
+///
+/// Antes do primeiro `attach` quem guarda a saída é o anel. Se ele enche
+/// nessa janela (o `Spawn` e o `Attach` do app são dois pedidos, em duas
+/// conexões), a leitura espera o app em vez de descartar o começo da saída.
+fn pump(
+    id: Uuid,
+    pty: &Pty,
+    mut reader: Box<dyn Read + Send>,
+    first_attach_wait: std::time::Duration,
+) {
     let mut buf = [0u8; READ_BUF];
+    let mut unattached = true;
     loop {
+        if unattached {
+            let (attached, full) = {
+                let output = pty.output.lock();
+                let full = output.written + READ_BUF as u64 > RING_BYTES as u64;
+                (output.app_attached_once, full)
+            };
+            if attached || full {
+                unattached = false;
+            }
+            if full && !attached {
+                wait_first_attach(pty, first_attach_wait);
+            }
+        }
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -983,11 +1444,8 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
                 .collect();
             (output.written, subscribers)
         };
-        for (conn, outbox, delivered) in subscribers {
-            let frame = Frame::with_body(Reply::Output { id }, buf[..n].to_vec());
-            if !deliver(&delivered, &outbox, frame, end) {
-                pty.output.lock().subscribers.remove(&conn);
-            }
+        for conn in deliver(id, &buf[..n], end, subscribers, &pty.killed) {
+            pty.output.lock().subscribers.remove(&conn);
         }
     }
     let code = reap(pty);
@@ -1000,8 +1458,44 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
             .map(|(_, sub)| sub.outbox)
             .collect()
     };
-    for outbox in subscribers {
-        let _ = outbox.send(Frame::new(Reply::Exit { id, code }));
+    send_exit(id, code, subscribers);
+}
+
+/// Manda o `Exit` a cada fila, em voltas: quem tem vaga recebe na primeira,
+/// e cada fila cheia recebe assim que abre vaga, sem esperar atrás de outra.
+/// O `Exit` não se descarta: o de quem não lê fica tentando até a vaga ou a
+/// queda da conexão. Isso segura só a thread do `pump`, que não tem mais o
+/// que ler — e, com ela, o `Arc<Pty>` (o fd do master e o anel) e o fd de
+/// leitura.
+fn send_exit(id: Uuid, code: Option<i32>, mut pending: Vec<Outbox>) {
+    loop {
+        pending.retain(|outbox| {
+            let exit = Frame::new(Reply::Exit { id, code });
+            matches!(outbox.try_send(exit), Err(TrySendError::Full(_)))
+        });
+        if pending.is_empty() {
+            return;
+        }
+        std::thread::sleep(EXIT_RETRY);
+    }
+}
+
+/// Espera o primeiro `attach` de um app, até `limit`. `false` se ele não
+/// veio: o PTY foi morto (o app que não consegue se ligar mata) ou o prazo
+/// venceu (o app caiu entre o `Spawn` e o `Attach`) — aí a leitura segue e o
+/// anel transborda, como com o app fechado. Enquanto espera, o processo para
+/// de escrever quando o buffer do terminal enche, como com um leitor lento;
+/// nada é colhido nem morto aqui.
+fn wait_first_attach(pty: &Pty, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if pty.output.lock().app_attached_once {
+            return true;
+        }
+        if pty.killed.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(FIRST_ATTACH_POLL);
     }
 }
 
@@ -1150,6 +1644,7 @@ mod tests {
             None,
             Sweep::Never,
             None,
+            None,
         );
 
         assert!(matches!(result, Err(SpawnError::Aborted(_))), "{result:?}");
@@ -1164,27 +1659,43 @@ mod tests {
         }
     }
 
+    fn delivery(pos: u64) -> Arc<Mutex<Delivery>> {
+        Arc::new(Mutex::new(Delivery {
+            pos,
+            open: true,
+            stalled: false,
+        }))
+    }
+
+    /// O [`deliver`] de um pedaço a um assinante só: `false` se a fila caiu.
+    fn deliver_one(
+        delivery: &Arc<Mutex<Delivery>>,
+        outbox: &Outbox,
+        chunk: &[u8],
+        end: u64,
+        killed: bool,
+    ) -> bool {
+        let subscribers = vec![(1, outbox.clone(), Arc::clone(delivery))];
+        deliver(
+            Uuid::new_v4(),
+            chunk,
+            end,
+            subscribers,
+            &AtomicBool::new(killed),
+        )
+        .is_empty()
+    }
+
     /// D6 fatia 3: o `pump` pegou o assinante antes do `detach` e só chega
     /// ao envio depois. O pedaço não pode ir à fila: o `detach` já disse até
     /// onde ela foi, e o que entrasse agora voltaria como não visto.
     #[test]
     fn a_chunk_late_for_a_closed_delivery_does_not_reach_the_queue() {
         let (outbox, queue) = channel(4);
-        let delivery = Mutex::new(Delivery { pos: 3, open: true });
-        let id = Uuid::new_v4();
-        assert!(deliver(
-            &delivery,
-            &outbox,
-            Frame::with_body(Reply::Output { id }, b"um".to_vec()),
-            5
-        ));
+        let delivery = delivery(3);
+        assert!(deliver_one(&delivery, &outbox, b"um", 5, false));
         assert_eq!(close_delivery(&delivery), 5);
-        assert!(deliver(
-            &delivery,
-            &outbox,
-            Frame::with_body(Reply::Output { id }, b"dois".to_vec()),
-            9
-        ));
+        assert!(deliver_one(&delivery, &outbox, b"dois", 9, false));
         assert_eq!(
             queue.try_iter().count(),
             1,
@@ -1197,10 +1708,119 @@ mod tests {
     fn a_queue_that_fell_drops_the_subscriber() {
         let (outbox, queue) = channel(4);
         drop(queue);
-        let delivery = Mutex::new(Delivery { pos: 0, open: true });
-        let frame = Frame::with_body(Reply::Output { id: Uuid::new_v4() }, b"x".to_vec());
-        assert!(!deliver(&delivery, &outbox, frame, 1));
+        let delivery = delivery(0);
+        assert!(!deliver_one(&delivery, &outbox, b"x", 1, false));
         assert_eq!(delivery.lock().pos, 0);
+    }
+
+    /// Sem kill, a fila cheia segura a entrega (contrapressão): o pedaço
+    /// espera a vaga e chega, nada é descartado.
+    #[test]
+    fn a_full_queue_holds_the_delivery_until_there_is_room() {
+        let (outbox, queue) = channel(1);
+        let id = Uuid::new_v4();
+        outbox
+            .send(Frame::with_body(Reply::Output { id }, b"um".to_vec()))
+            .unwrap();
+        let delivery = delivery(2);
+        let sender = {
+            let delivery = Arc::clone(&delivery);
+            std::thread::spawn(move || deliver_one(&delivery, &outbox, b"dois", 6, false))
+        };
+        let wait = std::time::Duration::from_secs(20);
+        assert_eq!(queue.recv_timeout(wait).unwrap().body, b"um");
+        assert_eq!(queue.recv_timeout(wait).unwrap().body, b"dois");
+        assert!(sender.join().unwrap());
+        assert_eq!(delivery.lock().pos, 6);
+    }
+
+    /// Com o PTY morto, a fila cheia que não anda só segura a leitura por
+    /// [`DELIVER_STALL`]: o pedaço é descartado (não conta como entregue) e
+    /// o assinante segue ligado. Daí em diante ele não recebe mais `Output`,
+    /// nem com vaga na fila — senão ficaria um buraco na saída — e o
+    /// descarte é na hora.
+    #[test]
+    fn a_queue_stuck_after_the_kill_gets_no_more_output() {
+        let (outbox, queue) = channel(1);
+        let id = Uuid::new_v4();
+        outbox
+            .send(Frame::with_body(Reply::Output { id }, b"um".to_vec()))
+            .unwrap();
+        let delivery = delivery(2);
+        let waiting = std::time::Instant::now();
+        assert!(deliver_one(&delivery, &outbox, b"dois", 6, true));
+        assert!(
+            waiting.elapsed() >= DELIVER_STALL,
+            "desistiu da fila cheia sem esperar por ela"
+        );
+        assert_eq!(delivery.lock().pos, 2);
+        assert_eq!(queue.try_iter().count(), 1, "só o que já estava na fila");
+        // A fila esvaziou: o pedaço seguinte teria vaga.
+        assert!(deliver_one(&delivery, &outbox, b"tres", 10, true));
+        assert_eq!(queue.try_iter().count(), 0, "pedaço depois do descarte");
+        assert_eq!(delivery.lock().pos, 2);
+        // O `Exit` não é `Output`: chega.
+        send_exit(id, Some(0), vec![outbox]);
+        assert!(matches!(
+            queue.try_recv().map(|frame| frame.header),
+            Ok(Reply::Exit { .. })
+        ));
+    }
+
+    /// Com o PTY morto e a fila cheia, quem está lendo ainda recebe: o
+    /// pedaço espera a vaga em vez de ser descartado.
+    #[test]
+    fn a_full_queue_that_moves_after_the_kill_gets_the_chunk() {
+        let (outbox, queue) = channel(1);
+        let id = Uuid::new_v4();
+        outbox
+            .send(Frame::with_body(Reply::Output { id }, b"um".to_vec()))
+            .unwrap();
+        let delivery = delivery(2);
+        // O leitor não espera nada: tira o que houver. A fila está cheia
+        // quando a entrega começa ou ele já abriu a vaga; nos dois casos o
+        // pedaço tem de chegar.
+        let reader = std::thread::spawn(move || {
+            let wait = std::time::Duration::from_secs(20);
+            let first = queue.recv_timeout(wait).map(|frame| frame.body);
+            let second = queue.recv_timeout(wait).map(|frame| frame.body);
+            (first, second)
+        });
+        assert!(deliver_one(&delivery, &outbox, b"dois", 6, true));
+        let (first, second) = reader.join().unwrap();
+        assert_eq!(first.unwrap(), b"um");
+        assert_eq!(second.unwrap(), b"dois");
+        assert_eq!(delivery.lock().pos, 6);
+    }
+
+    /// O `Exit` de quem não lê não segura o de quem só estava com a fila
+    /// cheia naquele instante: o travado vem primeiro na lista e, mesmo
+    /// assim, o outro recebe o `Exit` assim que abre vaga.
+    #[test]
+    fn a_stuck_subscriber_does_not_hold_the_exit_of_another() {
+        let id = Uuid::new_v4();
+        let filler = || Frame::new(Reply::Ok { seq: 0 });
+        let (stuck_outbox, stuck) = channel(1);
+        stuck_outbox.send(filler()).unwrap();
+        let (busy_outbox, busy) = channel(1);
+        busy_outbox.send(filler()).unwrap();
+        // O último da lista, com vaga: o `Exit` dele prova que a primeira
+        // volta já passou pelos outros dois, ambos de fila cheia.
+        let (free_outbox, free) = channel(1);
+        let sending = std::thread::spawn(move || {
+            send_exit(id, Some(0), vec![stuck_outbox, busy_outbox, free_outbox])
+        });
+        let wait = std::time::Duration::from_secs(20);
+        let next = |queue: &Queue| queue.recv_timeout(wait).map(|frame| frame.header);
+        assert!(matches!(next(&free), Ok(Reply::Exit { .. })));
+        assert!(matches!(next(&busy), Ok(Reply::Ok { .. })));
+        let exit = next(&busy);
+        // O do travado não se descarta: espera a vaga.
+        assert!(matches!(next(&stuck), Ok(Reply::Ok { .. })));
+        let late = next(&stuck);
+        sending.join().unwrap();
+        assert!(matches!(exit, Ok(Reply::Exit { .. })), "{exit:?}");
+        assert!(matches!(late, Ok(Reply::Exit { .. })), "{late:?}");
     }
 
     #[test]
@@ -1211,6 +1831,7 @@ mod tests {
             subscribers: HashMap::new(),
             exited: None,
             written: 0,
+            app_attached_once: false,
             seen: 0,
             agent: AgentState::default(),
         };
@@ -1301,6 +1922,7 @@ mod tests {
             meta: None,
             sweep: Sweep::Never,
             label: None,
+            relay: false,
         })
         .unwrap();
         let pty = host.get(id).unwrap();
@@ -1339,6 +1961,7 @@ mod tests {
             meta: None,
             sweep: Sweep::Never,
             label: None,
+            relay: false,
         })
         .unwrap();
         let (outbox, queue) = channel(64);
@@ -1364,6 +1987,359 @@ mod tests {
         host.drop_connection(5);
         assert!(seen_on_attach(&host, id, 6) > 0, "a queda da aba conta");
         host.kill(id).unwrap();
+    }
+
+    /// Um PTY que escreve `bytes` vezes `a` e sai, sem ninguém ligado.
+    fn flooding_pty(bytes: usize) -> (Host, Uuid, Arc<Pty>) {
+        flooding_pty_within(bytes, FIRST_ATTACH_WAIT)
+    }
+
+    /// O [`flooding_pty`] com outro prazo de espera pelo primeiro `attach`.
+    fn flooding_pty_within(
+        bytes: usize,
+        first_attach_wait: std::time::Duration,
+    ) -> (Host, Uuid, Arc<Pty>) {
+        let host = Host {
+            first_attach_wait,
+            ..Host::default()
+        };
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("head -c {bytes} /dev/zero | tr '\\0' a"),
+            ],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+            relay: false,
+        })
+        .unwrap();
+        let pty = host.get(id).unwrap();
+        (host, id, pty)
+    }
+
+    /// Espera o anel encher (daí a leitura espera o app) e diz quanto o PTY
+    /// escreveu até ali. Só volta no limiar: uma pausa do processo antes
+    /// dele não passa por anel cheio.
+    fn written_at_full_ring(pty: &Pty) -> u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let written = pty.output.lock().written;
+            if written + READ_BUF as u64 > RING_BYTES as u64 {
+                return written;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "o anel não encheu: {written}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Lê a ligação de um app até o `Exit`: o `lost` e o `start` do
+    /// `Attached`, os bytes recebidos (anel e saída) e o código de saída.
+    fn drained(queue: &Queue) -> (u64, Option<u64>, usize, Option<i32>) {
+        let mut attached = None;
+        let mut count = 0;
+        loop {
+            let frame = queue
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("a saída chega ao fim");
+            match frame.header {
+                Reply::Attached {
+                    lost,
+                    start,
+                    exited,
+                    ..
+                } => {
+                    attached = Some((lost, start));
+                    count += frame.body.len();
+                    if let Some(code) = exited {
+                        let (lost, start) = attached.unwrap();
+                        return (lost, start, count, code);
+                    }
+                }
+                Reply::Output { .. } => count += frame.body.len(),
+                Reply::Exit { code, .. } => {
+                    let (lost, start) = attached.expect("o `Attached` vem primeiro");
+                    return (lost, start, count, code);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Um PTY que escreve sem parar até ser morto.
+    fn endless_pty() -> (Host, Uuid, Arc<Pty>) {
+        shell_pty("yes aaaaaaaa")
+    }
+
+    fn shell_pty(script: &str) -> (Host, Uuid, Arc<Pty>) {
+        let host = Host::new();
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+            relay: false,
+        })
+        .unwrap();
+        let pty = host.get(id).unwrap();
+        (host, id, pty)
+    }
+
+    /// O `kill` com `stuck` assinantes que não leem: a fila de cada um (uma
+    /// vaga, já com o `Attached`) está cheia desde o primeiro pedaço, então
+    /// a leitura do PTY para na entrega. No macOS o `wait` do líder só volta
+    /// com a saída pendente lida: sem a leitura soltar a entrega depois do
+    /// `killed`, o `kill` ficaria preso (e, com ele, a conexão de controle
+    /// do app). Devolve quanto o `kill` levou.
+    fn kill_with_subscribers_that_never_read(stuck: u64) -> std::time::Duration {
+        let (host, id, pty) = endless_pty();
+        let stuck: Vec<Queue> = (0..stuck)
+            .map(|conn| {
+                let (outbox, queue) = channel(1);
+                host.attach(id, conn, conn, &outbox, false).unwrap();
+                queue
+            })
+            .collect();
+        let (live_outbox, live) = channel(64);
+        host.attach(id, 100, 100, &live_outbox, false).unwrap();
+        // Com saída escrita, a leitura já está (ou vai estar, no primeiro
+        // pedaço) parada na fila cheia.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while pty.output.lock().written == 0 {
+            assert!(std::time::Instant::now() < deadline, "o PTY não escreveu");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Quem lê a própria fila, como a conexão de um app saudável.
+        let exit = std::thread::spawn(move || loop {
+            match live.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(frame) => {
+                    if let Reply::Exit { .. } = frame.header {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        });
+        let host = Arc::new(host);
+        let (done, killed) = std::sync::mpsc::channel();
+        let killer = Arc::clone(&host);
+        let killing = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let _ = done.send((killer.kill(id), killing.elapsed()));
+        });
+        // O cliente desiste do `Kill` em 5 s (`REPLY_TIMEOUT`).
+        let outcome = killed.recv_timeout(std::time::Duration::from_secs(5));
+        if outcome.is_err() {
+            // Solta a leitura (as filas caem) para o `kill` preso acabar.
+            drop(stuck);
+            panic!("o kill ficou preso atrás de quem não lê");
+        }
+        let (result, took) = outcome.unwrap();
+        result.unwrap();
+        assert!(pty.child.lock().reaped, "o filho foi colhido");
+        assert!(exit.join().unwrap(), "o `Exit` chega a quem está lendo");
+        // O `Exit` de quem não lia espera a vaga, não se perde.
+        for queue in stuck {
+            let mut last = None;
+            while let Ok(frame) = queue.recv_timeout(std::time::Duration::from_secs(20)) {
+                let exit = matches!(frame.header, Reply::Exit { .. });
+                last = Some(frame.header);
+                if exit {
+                    break;
+                }
+            }
+            assert!(matches!(last, Some(Reply::Exit { .. })), "{last:?}");
+        }
+        took
+    }
+
+    #[test]
+    fn a_kill_returns_with_a_subscriber_that_never_reads() {
+        kill_with_subscribers_that_never_read(1);
+    }
+
+    /// O prazo de vários travados corre junto: oito, um depois do outro,
+    /// somariam 4 s.
+    #[test]
+    fn a_kill_does_not_add_up_the_stall_of_each_stuck_subscriber() {
+        let took = kill_with_subscribers_that_never_read(8);
+        assert!(took < 4 * DELIVER_STALL, "o kill levou {took:?}");
+    }
+
+    /// O `kill` com um assinante atrasado, mas lendo: a fila dele está cheia
+    /// na hora do kill e mesmo assim ele recebe a saída inteira, até o último
+    /// byte que o daemon leu, sem buraco. O processo conta (`seq`), então a
+    /// posição de cada byte se confere pelo conteúdo.
+    #[test]
+    fn a_kill_keeps_the_whole_output_for_a_slow_reader() {
+        let (host, id, pty) = shell_pty("seq 1 2000000000");
+        let (outbox, queue) = channel(16);
+        host.attach(id, 1, 1, &outbox, false).unwrap();
+        let (reading, read_some) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut frames = 0;
+            loop {
+                let frame = queue
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("a saída chega ao fim");
+                match frame.header {
+                    Reply::Attached { .. } | Reply::Output { .. } => got.extend(frame.body),
+                    Reply::Exit { .. } => return got,
+                    other => panic!("{other:?}"),
+                }
+                frames += 1;
+                // A leitura do PTY é muito mais rápida que isto: a esta
+                // altura a fila já encheu e a entrega espera vaga.
+                if frames == 50 {
+                    let _ = reading.send(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        });
+        read_some
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("o leitor andou");
+        host.kill(id).unwrap();
+        let got = reader.join().unwrap();
+        // O `Exit` só sai depois do EOF: `written` já é o total lido.
+        let written = pty.output.lock().written;
+        assert_eq!(got.len() as u64, written, "faltou saída no leitor lento");
+        let text: Vec<u8> = got.into_iter().filter(|b| *b != b'\r').collect();
+        let mut expected = Vec::with_capacity(text.len() + 16);
+        let mut n = 1u64;
+        while expected.len() < text.len() {
+            expected.extend(format!("{n}\n").bytes());
+            n += 1;
+        }
+        expected.truncate(text.len());
+        let hole = text.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(hole, None, "buraco na saída do leitor lento");
+    }
+
+    /// O `Spawn` e o `Attach` do app são dois pedidos: o que o processo
+    /// escreve entre um e outro não pode cair do anel antes de o app chegar.
+    #[test]
+    fn a_flood_before_the_first_attach_waits_for_it_instead_of_overflowing_the_ring() {
+        const FLOOD: usize = 3 * RING_BYTES;
+        let (host, id, pty) = flooding_pty(FLOOD);
+        let written = written_at_full_ring(&pty);
+        assert!(written <= RING_BYTES as u64, "leu {written} sem app");
+
+        let (outbox, queue) = channel(64);
+        host.attach(id, 1, 1, &outbox, false).unwrap();
+        assert_eq!(drained(&queue), (0, Some(0), FLOOD, Some(0)));
+    }
+
+    /// A espera pelo app não segura o kill: ele volta logo (no macOS o
+    /// `wait` dele só volta com a saída pendente lida, e quem lê é quem
+    /// espera), a leitura fecha e o PTY é dado por encerrado sem esperar o
+    /// prazo.
+    #[test]
+    fn a_kill_ends_the_wait_for_the_first_attach() {
+        let (host, id, pty) = flooding_pty(8 * RING_BYTES);
+        let written = written_at_full_ring(&pty);
+        assert!(written <= RING_BYTES as u64, "leu {written} sem app");
+        let killing = std::time::Instant::now();
+        host.kill(id).unwrap();
+        let took = killing.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "o kill esperou a leitura: {took:?}"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pty.output.lock().exited.is_none() {
+            assert!(std::time::Instant::now() < deadline, "a leitura não fechou");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Sem app (ele caiu entre o `Spawn` e o `Attach`), a espera desiste no
+    /// prazo; o `Observe` não é o app.
+    #[test]
+    fn the_wait_for_the_first_attach_gives_up_and_ignores_an_observe() {
+        let (host, id, pty) = sleeping_pty();
+        let short = std::time::Duration::from_millis(50);
+        assert!(!wait_first_attach(&pty, short));
+        let (outbox, _queue) = channel(64);
+        host.attach(id, 1, 1, &outbox, true).unwrap();
+        assert!(!wait_first_attach(&pty, short));
+        host.attach(id, 2, 2, &outbox, false).unwrap();
+        assert!(wait_first_attach(&pty, short));
+        host.kill(id).unwrap();
+    }
+
+    /// Prazo vencido sem app: a leitura segue até o fim e o anel transborda,
+    /// como com o app fechado. A espera é uma só: de novo a cada leitura, o
+    /// resto da saída (ao menos 256 leituras) levaria mais de 50 s.
+    #[test]
+    fn a_flood_past_the_first_attach_deadline_overflows_the_ring_and_waits_no_more() {
+        const FLOOD: usize = 3 * RING_BYTES;
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+        let spawning = std::time::Instant::now();
+        let (host, id, pty) = flooding_pty_within(FLOOD, WAIT);
+        let deadline = spawning + std::time::Duration::from_secs(20);
+        while pty.output.lock().exited.is_none() {
+            assert!(std::time::Instant::now() < deadline, "a leitura não seguiu");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(spawning.elapsed() >= WAIT, "a leitura não esperou o app");
+        assert_eq!(pty.output.lock().written, FLOOD as u64);
+
+        let (outbox, queue) = channel(64);
+        host.attach(id, 1, 1, &outbox, false).unwrap();
+        let (lost, start, count, code) = drained(&queue);
+        assert!(count <= RING_BYTES, "o anel guardou {count}");
+        assert_eq!(lost, (FLOOD - count) as u64);
+        assert_eq!(start, Some(lost));
+        assert_eq!(code, Some(0));
+    }
+
+    /// O `Observe` que se liga com a leitura à espera não é o app: ela segue
+    /// parada. O `Attach` do app a solta e recebe a saída desde o primeiro
+    /// byte.
+    #[test]
+    fn an_observe_does_not_end_the_wait_for_the_first_attach_and_the_app_does() {
+        const FLOOD: usize = 3 * RING_BYTES;
+        // Prazo longo: o que solta a leitura aqui é o app, nunca o relógio.
+        let (host, id, pty) = flooding_pty_within(FLOOD, std::time::Duration::from_secs(120));
+        let written = written_at_full_ring(&pty);
+        assert!(written <= RING_BYTES as u64, "leu {written} sem app");
+
+        let (observer, observed) = channel(64);
+        host.attach(id, 1, 1, &observer, true).unwrap();
+        match observed.recv().unwrap().header {
+            Reply::Attached { .. } => {}
+            other => panic!("{other:?}"),
+        }
+        // Dezenas de voltas do `FIRST_ATTACH_POLL`: uma espera que o
+        // `Observe` tivesse encerrado já teria lido mais.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(pty.output.lock().written, written);
+        assert!(observed.try_recv().is_err(), "o `Observe` soltou a leitura");
+        // Sai antes de o app chegar: a fila dele, sem leitor, seguraria a
+        // leitura.
+        host.detach(id, 1, None);
+
+        let (outbox, queue) = channel(64);
+        host.attach(id, 2, 2, &outbox, false).unwrap();
+        assert_eq!(drained(&queue), (0, Some(0), FLOOD, Some(0)));
     }
 
     fn agent(n: u32) -> AgentEvent {
@@ -1494,6 +2470,102 @@ mod tests {
             agents_in(&queue, id, std::time::Duration::from_millis(200)),
             vec![("n1".to_string(), true), ("n2".to_string(), false)]
         );
+        host.kill(id).unwrap();
+    }
+
+    /// Um PTY com relay rodando `script`, um app ligado com relay e um
+    /// `Relay` em voo (numa thread, com `alive` dizendo se o `_cli` vive):
+    /// devolve o host, o id e o fim do pedido.
+    fn pending_relay(
+        script: &str,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        Arc<Host>,
+        Uuid,
+        Queue,
+        std::thread::JoinHandle<Result<RelayAnswer, String>>,
+    ) {
+        let host = Arc::new(Host::new());
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+            relay: true,
+        })
+        .unwrap();
+        let pty = host.get(id).unwrap();
+        let token = crate::relay::hex(&pty.relay.as_ref().unwrap().token);
+        // O próprio líder: no Linux, a árvore dele é a do PTY.
+        let peer = pty.pid;
+        let (outbox, queue) = channel(64);
+        host.attach_relay(id, 1, 1, &outbox).unwrap();
+        let asking = Arc::clone(&host);
+        let waiting = std::thread::spawn(move || {
+            let alive = move || alive.load(Ordering::SeqCst);
+            asking.relay_within(
+                peer,
+                &token,
+                vec!["pane".into()],
+                std::time::Duration::from_secs(30),
+                &alive,
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match queue.recv_timeout(left).expect("RelayAsk").header {
+                Reply::RelayAsk { .. } => break,
+                _ => continue,
+            }
+        }
+        assert_eq!(host.relays_in_flight(), 1);
+        std::mem::forget(outbox);
+        (host, id, queue, waiting)
+    }
+
+    /// Termina em bem menos que o prazo de 30 s, sem vaga presa.
+    fn ends_fast(
+        host: &Host,
+        waiting: std::thread::JoinHandle<Result<RelayAnswer, String>>,
+    ) -> String {
+        let started = std::time::Instant::now();
+        let result = waiting.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(host.relays_in_flight(), 0, "a vaga foi solta");
+        result.unwrap_err()
+    }
+
+    /// L2: o PTY morto com um `Relay` em voo solta a vaga na hora.
+    #[test]
+    fn killing_the_pty_frees_its_relay_slot() {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (host, id, _queue, waiting) = pending_relay("sleep 30", alive);
+        host.kill(id).unwrap();
+        assert_eq!(ends_fast(&host, waiting), RELAY_ENDED);
+    }
+
+    /// L2: o PTY que sai sozinho também.
+    #[test]
+    fn a_pty_that_exits_frees_its_relay_slot() {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (host, _id, _queue, waiting) = pending_relay("sleep 1", alive);
+        assert_eq!(ends_fast(&host, waiting), RELAY_ENDED);
+    }
+
+    /// L2: o `_cli` que morre (Ctrl-C, `timeout`) solta a vaga.
+    #[test]
+    fn a_caller_that_hangs_up_frees_its_relay_slot() {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (host, id, _queue, waiting) = pending_relay("sleep 30", Arc::clone(&alive));
+        alive.store(false, Ordering::SeqCst);
+        assert_eq!(ends_fast(&host, waiting), RELAY_GONE);
         host.kill(id).unwrap();
     }
 

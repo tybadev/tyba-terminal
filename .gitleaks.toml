@@ -35,4 +35,8 @@ regexes = [
   # o corpo é "SYNTHETICFAKE…", ou montado fora do literal, não uma chave.
   '''-----BEGIN PRIVATE KEY-----"\.to_string\(\)\];''',
   '''PRIVATE KEY-----\\nSYNTHETICFAKE''',
+  # Nomes de pacote dos testes do latest.json (scripts/update-manifest.test.ts):
+  # a regra genérica dispara porque a constante ao lado se chama *_KEY (a chave
+  # de plataforma do manifesto). É nome de arquivo .deb/.rpm, não um segredo.
+  '''Tyba[_-]\d+\.\d+\.\d+[-_.0-9A-Za-z]*\.(deb|rpm)''',
 ]

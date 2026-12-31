@@ -53,8 +53,9 @@ impl HookServerRegistry {
     /// tempo de vida do `MutexGuard` temporário até o FIM do `if let` — o
     /// `shutdown()` (que faz `join()` bloqueante na accept-thread antiga)
     /// corre com o Mutex de `servers` AINDA TRANCADO. Se esse `join()`
-    /// travar (ver `stop()` em `hook_ipc/server.rs` — `UnixStream::connect`
-    /// só acorda a accept-loop antiga se o path ainda for DELA), todo o
+    /// travar (travava: o `stop()` de `hook_ipc/server.rs` acordava a
+    /// accept-loop antiga por um `connect` no path, que só chegava nela se
+    /// o path ainda fosse DELA; hoje o aviso não passa pelo path), todo o
     /// resto do registry — `insert`/`shutdown` de QUALQUER outra sessão —
     /// trava atrás do mesmo Mutex, para sempre. Solta o guard ANTES de
     /// chamar `shutdown()`: mesmo que o `join()` demore ou trave, o Mutex
@@ -158,16 +159,21 @@ struct HandlerCtx {
     orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
 }
 
-fn main_window_focused(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .and_then(|w| w.is_focused().ok())
-        .unwrap_or(false)
+/// A janela de layout em foco, se alguma. Item 21 (janela separada): toda
+/// janela conta, não só a `main` — o aviso de uma sessão vista na Janela 2
+/// em foco também se cala.
+fn focused_layout_window(app: &AppHandle) -> Option<String> {
+    app.webview_windows()
+        .into_iter()
+        .find(|(label, w)| crate::is_layout_window(label) && w.is_focused().unwrap_or(false))
+        .map(|(label, _)| label)
 }
 
-/// A sessão que o dono está olhando agora: o painel em foco do workspace ativo.
-fn viewed_session(app: &AppHandle) -> Option<SessionId> {
+/// A sessão que o dono está olhando agora na janela `window`: o painel em
+/// foco da sessão que ela mostra.
+fn viewed_session(app: &AppHandle, window: &str) -> Option<SessionId> {
     app.try_state::<crate::AppState>()
-        .and_then(|state| state.layout.active_session())
+        .and_then(|state| state.layout.focused_session_in(window))
 }
 
 /// O aviso só se cala quando o dono já está vendo a sessão. Com o TYBA em
@@ -405,8 +411,13 @@ pub(crate) fn notify_native_shown(
     headline: Option<&str>,
     body: &str,
 ) -> bool {
-    let focused = main_window_focused(app);
-    let viewed = viewed_session(app);
+    let window = focused_layout_window(app);
+    let focused = window.is_some();
+    let viewed = window.as_deref().and_then(|w| viewed_session(app, w));
+    // Fechado e guardado para o "Desfazer": parado, não precisa de ninguém.
+    if crate::parked::holds(id) {
+        return false;
+    }
     if notify_suppressed(focused, viewed, id) {
         eprintln!("[tyba] aviso {kind:?} de {id} calado: a sessão está na tela");
         return false;
@@ -795,11 +806,12 @@ fn on_pre_tool_use(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
         description,
     } = &normalized.action
     {
-        ctx.subagents.on_spawn_requested(
+        ctx.subagents.on_spawn_requested_by(
             &ctx.app,
             ctx.session_id,
             agent_type.clone(),
             description.clone(),
+            event.agent_id.clone(),
         );
         Some((agent_type.clone(), description.clone()))
     } else {
@@ -982,6 +994,31 @@ fn capture_conversation_id(ctx: &HandlerCtx, event: &HookEvent) {
         ctx.sessions
             .set_agent_conversation_id(&ctx.app, ctx.session_id, &id, cwd);
     }
+}
+
+/// A pasta em que o fio principal trabalha (`cwd` do payload), para o aviso de
+/// conta diferente da pasta. Evento com `agent_id` é de subagente, que pode
+/// estar em outra pasta sem o dono ter saído do lugar. Dado do payload: só
+/// entra na comparação com as pastas dos perfis, nunca vira `cd`.
+fn capture_agent_cwd(ctx: &HandlerCtx, event: &HookEvent) {
+    if let Some(cwd) = agent_cwd_of(event) {
+        ctx.sessions.set_agent_cwd(&ctx.app, ctx.session_id, cwd);
+    }
+}
+
+/// A pasta de [`capture_agent_cwd`], se for absoluta e puder ser tocada:
+/// share de rede e ponto de montagem que pode pendurar saem aqui, só pelo
+/// texto, antes de qualquer syscall (o core vai canonicalizá-la).
+fn agent_cwd_of(event: &HookEvent) -> Option<&Path> {
+    if event.agent_id.is_some() || event.hook_event_name == "SessionEnd" {
+        return None;
+    }
+    event
+        .cwd
+        .as_deref()
+        .filter(|c| c.len() <= MAX_CONVERSATION_CWD)
+        .map(Path::new)
+        .filter(|c| c.is_absolute() && !crate::session::cwd::may_hang_shared_thread(c))
 }
 
 /// O modelo que o agente declara no payload (`model`, extensão do Codex
@@ -1167,11 +1204,12 @@ fn on_observed_tool_use(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
         description,
     } = &normalized.action
     {
-        ctx.subagents.on_spawn_requested(
+        ctx.subagents.on_spawn_requested_by(
             &ctx.app,
             ctx.session_id,
             agent_type.clone(),
             description.clone(),
+            event.agent_id.clone(),
         );
     }
     if let Some(agent_id) = event.agent_id.as_deref() {
@@ -1487,6 +1525,7 @@ fn handle_event(ctx: &HandlerCtx, event: HookEvent) -> HookAction {
     });
     let signal = signal_for(&event.hook_event_name, event.notification_type.as_deref());
     capture_model(ctx, &event);
+    capture_agent_cwd(ctx, &event);
     if event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none() {
         begin_turn(ctx, &event);
     }
@@ -1582,6 +1621,7 @@ fn handle_event(ctx: &HandlerCtx, event: HookEvent) -> HookAction {
             if session_end_ends_subagents(&event.raw) {
                 ctx.subagents.on_session_ended(&ctx.app, ctx.session_id);
             }
+            ctx.sessions.clear_agent_cwd(&ctx.app, ctx.session_id);
             // Claude hospedado num shell: o pane continua depois que ele sai,
             // e o painel não pode seguir mostrando o custo de uma conversa
             // que acabou. O `/clear` também zera — o próximo `statusLine`
@@ -2341,6 +2381,9 @@ fn hosted_plan_from(
 /// `runner`: `Codex` só chega aqui com `orbit_tools` (o `codex` digitado no
 /// nó Terminal, [`build_hosted_codex_command`]); o resto é o `claude`.
 ///
+/// `claude_config_dir`: o `CLAUDE_CONFIG_DIR` do env do `_jail` (o do shell
+/// do pane, perfil incluso) — só para achar o tema que a pessoa escolheu.
+///
 /// Devolve o caminho do plano escrito (0600 via [`crate::session::write_private_bytes`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn prepare_hosted_agent(
@@ -2350,6 +2393,7 @@ pub fn prepare_hosted_agent(
     args: &[String],
     runner: AgentRunnerKind,
     orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
+    claude_config_dir: Option<&str>,
 ) -> Result<PathBuf, String> {
     let runtime = runtime_dir(id)?;
     let socket_path = runtime.join(HOOK_SOCKET_FILE);
@@ -2379,9 +2423,14 @@ pub fn prepare_hosted_agent(
         _ => {
             let claude = build_runner(&AgentRunnerKind::ClaudeCode)?;
             let hook_cmd = observer_hook_command(&exe);
-            let settings = observer_session_settings(
-                &hook_cmd,
-                session_statusline(&exe, &user_env, &[&cwd, &main_repo_root(&cwd)]),
+            let settings = with_tyba_theme(
+                &ctx.app,
+                observer_session_settings(
+                    &hook_cmd,
+                    session_statusline(&exe, &user_env, &[&cwd, &main_repo_root(&cwd)]),
+                ),
+                claude_config_dir,
+                agent_home(&user_env),
             );
             let settings_body = serde_json::to_string_pretty(&settings)
                 .map_err(|e| format!("settings de hooks: {e}"))?;
@@ -2440,8 +2489,10 @@ pub fn prepare_hosted_agent(
     // ser avisado: o `UnixStream::connect` do `stop()` do antigo acordaria o
     // listener NOVO (mesmo path, inode diferente), nunca a accept-loop antiga
     // — que travaria para sempre em `accept()`, e o `join()` de `stop()` nunca
-    // retornaria. Derrubar antes garante que o `connect` ainda acorda o dono
-    // certo do path.
+    // retornaria. Derrubar antes garantia que o `connect` ainda acordava o
+    // dono certo do path. O `stop()` já não depende disso (acorda a
+    // accept-thread por um par de sockets próprio), mas a ordem fica: nunca
+    // há dois servidores vivos no mesmo path.
     ctx.servers.shutdown(id);
     let server = HookServer::bind(
         &socket_path,
@@ -2471,13 +2522,19 @@ fn hosted_profile(
     cwd: &Path,
 ) -> Option<crate::account_profile::env::ProfileEnv> {
     let session = ctx.sessions.get(id)?;
+    let effective_id = session.profile.as_ref().map(|p| p.id.as_str());
     if session.profile_mode != crate::session::ProfileMode::Auto {
+        ctx.sessions
+            .set_agent_runs_in(id, effective_id.map(str::to_string));
         return None;
     }
     let target = ctx
         .sessions
         .account_profile_for(&session.profile_mode, &agent_profile_folder(cwd));
-    let effective_id = session.profile.as_ref().map(|p| p.id.as_str());
+    // O perfil em que este agente roda, para o aviso de conta diferente da
+    // pasta: no Automático é o da pasta do processo, não o do shell.
+    ctx.sessions
+        .set_agent_runs_in(id, target.as_ref().map(|p| p.id.clone()));
     if target.as_ref().map(|p| p.id.as_str()) == effective_id {
         return None;
     }
@@ -2981,9 +3038,14 @@ pub fn spawn_free_agent(
         }
     }
     if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
-        let settings = observer_session_settings(
-            &hook_cmd,
-            session_statusline(&exe, &env, &[&spec.cwd, &main_repo_root(&spec.cwd)]),
+        let settings = with_tyba_theme(
+            &ctx.app,
+            observer_session_settings(
+                &hook_cmd,
+                session_statusline(&exe, &env, &[&spec.cwd, &main_repo_root(&spec.cwd)]),
+            ),
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            agent_home(&env),
         );
         let settings_body = serde_json::to_string_pretty(&settings)
             .map_err(|e| format!("settings de hooks: {e}"))?;
@@ -3282,6 +3344,26 @@ fn session_statusline(
     crate::agent::statusline::statusline_settings(exe, user.as_ref())
 }
 
+/// O `--settings` do claude com o tema efetivo do TYBA, quando a pessoa não
+/// escolheu um no Claude Code ([`crate::agent::hooks_settings::claude_theme`]).
+/// Os hooks ficam exatamente os mesmos: o tema é só uma chave a mais.
+fn with_tyba_theme(
+    app: &AppHandle,
+    settings: serde_json::Value,
+    config_dir: Option<&str>,
+    home: Option<PathBuf>,
+) -> serde_json::Value {
+    let Some(home) = home.or_else(crate::ssh::home_dir) else {
+        return settings;
+    };
+    // Relativo ou vazio: o claude não usaria contra o cwd do core; vale `~`
+    // (o mesmo filtro de `credentials::claude_config_dir`).
+    let config_dir = config_dir.map(Path::new).filter(|p| p.is_absolute());
+    let light = crate::theme::tyba_is_light(app);
+    let theme = crate::agent::hooks_settings::claude_theme(config_dir, &home, light);
+    crate::agent::hooks_settings::with_claude_theme(settings, theme)
+}
+
 fn agent_home(env: &HashMap<String, String>) -> Option<PathBuf> {
     env.get("HOME")
         .map(PathBuf::from)
@@ -3520,19 +3602,6 @@ fn spawn_prepared(
     } else {
         hook_command(&exe)
     };
-    if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
-        let status_line =
-            session_statusline(&exe, &std::env::vars().collect(), &[&worktree.path, &root]);
-        let settings = if free {
-            observer_session_settings(&hook_cmd, status_line)
-        } else {
-            claude_session_settings(&hook_cmd, status_line)
-        };
-        let settings_body = serde_json::to_string_pretty(&settings)
-            .map_err(|e| format!("settings de hooks: {e}"))?;
-        crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
-            .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
-    }
     let hook_setup = HookSetup {
         settings_path: runtime.join(HOOK_SETTINGS_FILE),
         hook_command: hook_cmd,
@@ -3581,6 +3650,27 @@ fn spawn_prepared(
         apply_git_overrides(&mut env);
         env
     };
+    // O `--settings` vem depois do env: o tema do TYBA olha o
+    // `CLAUDE_CONFIG_DIR` que o claude vai receber (o do perfil, se houver).
+    if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
+        let status_line =
+            session_statusline(&exe, &std::env::vars().collect(), &[&worktree.path, &root]);
+        let settings = if free {
+            observer_session_settings(&hook_setup.hook_command, status_line)
+        } else {
+            claude_session_settings(&hook_setup.hook_command, status_line)
+        };
+        let settings = with_tyba_theme(
+            &ctx.app,
+            settings,
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            agent_home(&env),
+        );
+        let settings_body = serde_json::to_string_pretty(&settings)
+            .map_err(|e| format!("settings de hooks: {e}"))?;
+        crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
+            .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
+    }
     if matches!(runner.kind(), AgentRunnerKind::Opencode) {
         crate::agent::opencode_hooks::prepare(&mut env, &exe)?;
     }
@@ -3863,46 +3953,42 @@ mod hook_server_registry_tests {
         );
     }
 
-    /// A metade que a reprodução acima não alcança: quando ALGUÉM (uma
-    /// chamada errada, um caminho futuro que não segue a disciplina
-    /// shutdown-antes-do-bind) trava um `shutdown()` de verdade — path
-    /// roubado por um bind concorrente, o cenário exato do achado —, esse
-    /// travamento tem que ficar CONTIDO na sessão travada, nunca vazar para
-    /// o registry inteiro. Reproduz a ORDEM ERRADA de propósito (bind do
-    /// novo servidor ANTES de avisar o registry) para travar o
-    /// `old.shutdown()` por dentro do `insert` — aceito e esperado nesta
-    /// prova — e confere que uma sessão DIFERENTE, no MESMO registry,
-    /// continua funcionando. A thread travada nunca é joinada (não tem como
-    /// — é o próprio bug sendo provado); o processo do teste a descarta ao
-    /// sair.
+    /// A metade que a reprodução acima não alcança: o `insert` solta o
+    /// Mutex de `servers` ANTES de desligar o servidor antigo. Se um
+    /// `shutdown()` demorar ou travar, isso fica CONTIDO naquela sessão,
+    /// nunca vaza para o registry inteiro.
+    ///
+    /// O `shutdown()` de verdade hoje volta na hora (o `stop()` de
+    /// `hook_ipc/server.rs` acorda a accept-thread sem depender do path), e
+    /// não há mais como prendê-lo por fora. Por isso o teste o segura com
+    /// `hold_shutdown`: o `old.shutdown()` do `insert` fica parado, a prova
+    /// roda com ele parado — uma sessão DIFERENTE, no MESMO registry, tem de
+    /// funcionar —, e só então é liberado. Com o guard do Mutex vivo durante
+    /// o `shutdown()`, a outra sessão não passa e o teste falha.
     #[test]
     fn a_stuck_shutdown_never_blocks_the_registry_for_other_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let socket_path = dir.path().join("hook.sock");
         let registry = Arc::new(HookServerRegistry::default());
         let stuck_id = SessionId::new_v4();
 
-        let server1 = HookServer::bind(&socket_path, no_op_handler()).expect("bind 1");
-        registry.insert(stuck_id, server1);
-        // Rouba o path ANTES de avisar o registry — a ordem que
-        // `prepare_hosted_agent` tinha antes do fix. O `insert` abaixo vai
-        // disparar `old.shutdown()` sobre um servidor cujo path já não é
-        // mais dele: o `join()` nunca retorna.
-        let server2 =
-            HookServer::bind(&socket_path, no_op_handler()).expect("bind 2 (rouba o path)");
+        let mut old = HookServer::bind(&dir.path().join("old.sock"), no_op_handler())
+            .expect("bind do antigo");
+        let (entered, release) = old.hold_shutdown();
+        registry.insert(stuck_id, old);
+        let new =
+            HookServer::bind(&dir.path().join("new.sock"), no_op_handler()).expect("bind do novo");
 
         let stuck_registry = Arc::clone(&registry);
-        std::thread::spawn(move || {
-            stuck_registry.insert(stuck_id, server2);
-        });
-        // Tempo para o `insert` acima começar e travar dentro do
-        // `old.shutdown()`.
-        std::thread::sleep(Duration::from_millis(200));
+        let stuck = std::thread::spawn(move || stuck_registry.insert(stuck_id, new));
+        assert!(
+            entered.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "o insert não chegou a desligar o servidor antigo"
+        );
 
+        // O `old.shutdown()` está parado dentro do `insert` acima.
         let other_id = SessionId::new_v4();
-        let other_dir = tempfile::tempdir().unwrap();
-        let other_path = other_dir.path().join("hook.sock");
-        let other_server = HookServer::bind(&other_path, no_op_handler()).expect("bind 3");
+        let other_server = HookServer::bind(&dir.path().join("other.sock"), no_op_handler())
+            .expect("bind da outra sessão");
         let (tx, rx) = mpsc::channel();
         let other_registry = Arc::clone(&registry);
         std::thread::spawn(move || {
@@ -3910,13 +3996,18 @@ mod hook_server_registry_tests {
             other_registry.shutdown(other_id);
             let _ = tx.send(());
         });
+        let other_went_through = rx.recv_timeout(Duration::from_secs(5)).is_ok();
 
+        // Libera antes de cobrar: a thread do `insert` nunca fica para trás.
+        drop(release);
+        stuck.join().expect("o insert da sessão parada");
         assert!(
-            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "uma sessão travada no shutdown travou o registry inteiro — o \
-             Mutex ficou preso atrás de um join() bloqueante (achado \
-             bloqueante do review round 1)"
+            other_went_through,
+            "uma sessão parada no shutdown travou o registry inteiro — o \
+             Mutex ficou preso atrás do shutdown() do servidor antigo \
+             (achado bloqueante do review round 1)"
         );
+        registry.shutdown(stuck_id);
     }
 }
 
@@ -4618,6 +4709,35 @@ mod build_hosted_command_tests {
             agent_type: None,
             raw,
         }
+    }
+
+    /// A pasta do aviso de conta é dado do agente: só a do fio principal,
+    /// absoluta, e nunca share de rede ou montagem que pode pendurar.
+    #[test]
+    fn agent_cwd_of_drops_what_must_not_be_touched() {
+        let with_cwd = |cwd: &str, name: &str, agent_id: Option<&str>| HookEvent {
+            cwd: Some(cwd.into()),
+            ..hook(serde_json::json!({ "hook_event_name": name }), agent_id)
+        };
+        let of =
+            |cwd: &str| agent_cwd_of(&with_cwd(cwd, "PreToolUse", None)).map(Path::to_path_buf);
+        assert_eq!(
+            of("/home/fixture/tyba-service"),
+            Some(PathBuf::from("/home/fixture/tyba-service"))
+        );
+        for hostile in [
+            "//fixture-host/share/repo",
+            r"\\fixture-host\share\repo",
+            "/Volumes/fixture/repo",
+            "/net/fixture/repo",
+            "/mnt/fixture/repo",
+            "relative/repo",
+        ] {
+            assert_eq!(of(hostile), None, "{hostile}");
+        }
+        let ok = "/home/fixture/tyba-service";
+        assert!(agent_cwd_of(&with_cwd(ok, "PreToolUse", Some("sub-1"))).is_none());
+        assert!(agent_cwd_of(&with_cwd(ok, "SessionEnd", None)).is_none());
     }
 
     #[test]

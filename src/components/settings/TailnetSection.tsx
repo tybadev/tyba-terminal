@@ -7,22 +7,30 @@ import {
   Clock,
   Copy,
   Devices,
+  DotsThree,
   FileX,
   Info,
   Key,
   Laptop,
   LinkBreak,
   PencilSimple,
-  Plus,
   Prohibit,
   ShieldCheck,
+  SignIn,
   SignOut,
+  Trash,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
 
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { PLATE, PLATE_ACRYLIC, PLATE_LINE } from "@/components/plate";
@@ -40,6 +48,7 @@ import {
   tailnetStart,
   tailnetStatus,
   tailnetStop,
+  type TailnetAccess,
   type TailnetDevice,
   type TailnetHere,
   type TailnetStatus,
@@ -49,6 +58,7 @@ import { translateError } from "../../lib/errors";
 import {
   LABEL_MAX,
   MAX_DEVICES,
+  accessesThis,
   connectedDevices,
   daysUntil,
   deviceName,
@@ -74,6 +84,33 @@ function ExperimentalChip() {
   return (
     <span className="ml-2 inline-flex h-5 items-center rounded-[5px] px-2 align-[2px] text-[11px] font-medium text-tyba-amber shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-amber-fill)_45%,transparent)]">
       {t("tailnetExperimental")}
+    </span>
+  );
+}
+
+/**
+ * Para que lado vai o acesso, daqui (quadro ParearAparelho22, Q4a: `.chip.acc`
+ * embaixo do estado). Azul quando o aparelho tem acesso a este computador.
+ */
+const ACCESS: Record<TailnetAccess, { icon: React.ElementType; label: string; reaches: boolean }> = {
+  incoming: { icon: SignIn, label: "tailnetAccessIncoming", reaches: true },
+  outgoing: { icon: SignOut, label: "tailnetAccessOutgoing", reaches: false },
+  both: { icon: Devices, label: "tailnetAccessBoth", reaches: true },
+};
+
+function AccessChip({ access }: { access: TailnetAccess }) {
+  const { t } = useTranslation();
+  const { icon: Icon, label, reaches } = ACCESS[access];
+  return (
+    <span
+      className={`inline-flex h-5 items-center gap-[5px] rounded-[5px] px-2 text-[11px] whitespace-nowrap ${
+        reaches
+          ? "text-tyba-blue shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-blue)_40%,transparent)]"
+          : "text-tyba-text-muted shadow-[inset_0_0_0_1px_var(--tyba-border-field)]"
+      }`}
+    >
+      <Icon size={12} />
+      {t(label)}
     </span>
   );
 }
@@ -160,14 +197,16 @@ function ConfirmDialog({
         <DialogDescription asChild>
           <div className="grid gap-2.5 text-[13px] leading-5 text-tyba-text-muted">
             <p className="m-0">{body}</p>
-            <ul className="m-0 grid list-none gap-1.5 p-0 text-[12.5px] leading-[18px]">
-              {items.map(({ icon: I, text }, i) => (
-                <li key={i} className="flex items-start gap-2">
-                  <I size={14} className="mt-0.5 shrink-0 text-tyba-text-faint" />
-                  <span>{text}</span>
-                </li>
-              ))}
-            </ul>
+            {items.length > 0 && (
+              <ul className="m-0 grid list-none gap-1.5 p-0 text-[12.5px] leading-[18px]">
+                {items.map(({ icon: I, text }, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <I size={14} className="mt-0.5 shrink-0 text-tyba-text-faint" />
+                    <span>{text}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </DialogDescription>
         <div className="mt-2 flex justify-end gap-2">
@@ -211,6 +250,21 @@ export function TailnetRevokeDialog({
   // As que caem: as que ele abriu aqui, pelo nome (gate do T7a).
   const closing = revokedSessions(here, device.id);
   const named = closing.flatMap((h) => (h.label ? [h.label] : []));
+  // Quem este só acessa não tem o que revogar aqui: sai da lista (Q4, escolha 11).
+  if (!accessesThis(device)) {
+    return (
+      <ConfirmDialog
+        icon={Trash}
+        title={t("tailnetRemoveTitle", { name: deviceName(device) })}
+        body={t("tailnetRemoveBody")}
+        busy={busy}
+        confirm={t("tailnetRemove")}
+        onCancel={onCancel}
+        onConfirm={onConfirm}
+        items={[]}
+      />
+    );
+  }
   return (
     <ConfirmDialog
       icon={Prohibit}
@@ -564,7 +618,7 @@ export function TailnetSection() {
                 title={devices.length >= MAX_DEVICES ? t("tailnetDevicesFull") : undefined}
               >
                 <SettingButton
-                  icon={<Plus size={14} />}
+                  icon={<Devices size={14} />}
                   disabled={devices.length >= MAX_DEVICES}
                   onClick={() => setDialog("pair")}
                 >
@@ -620,7 +674,7 @@ export function TailnetSection() {
                         (h, i) => (
                           <th
                             key={i}
-                            className={`border-b border-[var(--tyba-line)] pb-1.5 text-left text-[11.5px] font-medium text-tyba-text-faint ${i === 0 ? "w-[180px]" : i === 2 ? "w-[110px]" : ""}`}
+                            className={`border-b border-[var(--tyba-line)] pr-2 pb-1.5 text-left last:pr-0 text-[11.5px] font-medium text-tyba-text-faint ${i === 0 ? "w-[180px]" : i === 2 ? "w-[110px]" : ""}`}
                           >
                             {h}
                           </th>
@@ -635,7 +689,7 @@ export function TailnetSection() {
                       const name = deviceName(d);
                       return (
                         <tr key={d.id} className="[&>td]:border-b [&>td]:border-[var(--tyba-border-soft)] [&:last-child>td]:border-b-0">
-                          <td className="py-[9px]">
+                          <td className="py-[9px] pr-2">
                             <span className="inline-flex items-center gap-[9px] font-semibold text-tyba-text">
                               <span
                                 className={`grid size-[26px] place-items-center rounded-[8px] ${st === "connected" ? "bg-[color-mix(in_srgb,var(--tyba-primary)_14%,transparent)] text-[var(--tyba-primary)]" : "bg-[color-mix(in_srgb,var(--tyba-text)_6%,transparent)] text-tyba-text-muted"}`}
@@ -645,9 +699,10 @@ export function TailnetSection() {
                               {name}
                             </span>
                           </td>
-                          <td className="py-[9px] font-mono text-[12px] whitespace-nowrap text-tyba-text-muted">{d.login}</td>
-                          <td className="py-[9px] whitespace-nowrap text-tyba-text-muted">{when(d.lastUsedAt, t)}</td>
-                          <td className="py-[9px] whitespace-nowrap">
+                          <td className="py-[9px] pr-2 font-mono text-[12px] whitespace-nowrap text-tyba-text-muted">{d.login}</td>
+                          <td className="py-[9px] pr-2 whitespace-nowrap text-tyba-text-muted">{when(d.lastUsedAt, t)}</td>
+                          <td className="py-[9px] pr-2 whitespace-nowrap">
+                            <span className="inline-flex flex-col items-start gap-[5px]">
                             {st === "connected" ? (
                               <span className="inline-flex items-center gap-[7px] text-[12.5px] font-semibold text-tyba-blue">
                                 <i className="block size-2 rounded-full bg-current" aria-hidden />
@@ -660,10 +715,36 @@ export function TailnetSection() {
                                 {t("tailnetStateRepair")}
                               </SettingStatus>
                             )}
+                              <AccessChip access={d.access} />
+                            </span>
                           </td>
                           <td className="py-[9px] text-right whitespace-nowrap">
-                            <span className="inline-flex gap-2">
-                              {st === "repair" ? (
+                            <span className="inline-flex items-center gap-2">
+                              {!accessesThis(d) ? (
+                                // Só este acessa: nada a revogar aqui; "Remover" no menu da linha.
+                                <>
+                                  {st === "repair" && (
+                                    <SettingButton onClick={() => setDialog("pair")}>{t("tailnetPairAgain")}</SettingButton>
+                                  )}
+                                  <DropdownMenu>
+                                    <DropdownMenuTrigger asChild>
+                                      <Button
+                                        variant="ghost"
+                                        size="icon-sm"
+                                        aria-label={t("connectionsMoreActions", { alias: name })}
+                                      >
+                                        <DotsThree weight="bold" />
+                                      </Button>
+                                    </DropdownMenuTrigger>
+                                    <DropdownMenuContent align="end">
+                                      <DropdownMenuItem variant="destructive" onSelect={() => setDialog({ revoke: d })}>
+                                        <Trash />
+                                        {t("tailnetRemove")}
+                                      </DropdownMenuItem>
+                                    </DropdownMenuContent>
+                                  </DropdownMenu>
+                                </>
+                              ) : st === "repair" ? (
                                 <>
                                   <SettingButton onClick={() => setDialog("pair")}>{t("tailnetPairAgain")}</SettingButton>
                                   <SettingButton tone="ghost" onClick={() => setDialog({ revoke: d })}>
@@ -690,7 +771,7 @@ export function TailnetSection() {
       )}
 
       {dialog === "pair" && (
-        <TailnetPairDialog side="respond" selfName={selfName} node={node} onClose={() => setDialog(null)} />
+        <TailnetPairDialog selfName={selfName} node={node} onClose={() => setDialog(null)} />
       )}
 
       {dialog === "logout" && (

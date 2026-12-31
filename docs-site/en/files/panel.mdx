@@ -53,7 +53,7 @@ Each file opens in a tab **of the screen itself**, above the editor.
 
 - **A single click opens a preview**: the tab shows in italics, and the next file you open takes its place. A double click, or starting to edit, pins the tab.
 - **Code opens straight in the editor**, with syntax highlighting.
-- **Markdown opens rendered**, with **Edit** / **Preview** at the top and **View source** for the raw text. Remote images inside markdown aren't fetched (the `alt` becomes text). A link to another file in the project (`[setup](./docs/setup.md)`, `../README.md`) opens in the screen itself, in a new tab; markdown opens in preview. Links outside the project and URLs (`https:`, `mailto:`) don't navigate.
+- **Markdown opens rendered**, with **Edit** / **Preview** at the top and **View source** for the raw text. Remote images inside markdown aren't fetched (the `alt` becomes text). A code block marked `mermaid` is drawn as a diagram in **Preview**, in the app's light or dark; with a syntax error, or when it is too large, the code block stays, with a note under it. A link to another file in the project (`[setup](./docs/setup.md)`, `../README.md`) opens in the screen itself, in a new tab; markdown opens in preview. Links outside the project and URLs (`https:`, `mailto:`) don't navigate.
 - **Binaries and files over 8 MB don't open in the editor**: the tab explains why and offers **Open in default editor**.
 
 A dot on the tab marks what isn't saved. Closing a dirty tab asks for confirmation.

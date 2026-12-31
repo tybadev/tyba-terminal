@@ -38,6 +38,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tyba_ptyd::woken::Woken;
+
 use super::gate::{NoiseRead, NoiseWrite};
 use super::identity::{DeviceKey, PublicKey};
 use super::noise::{self, Binding};
@@ -111,11 +113,9 @@ impl Dial for TailnetDial {
     fn dial(&self) -> Result<(UnixStream, Keep), String> {
         let me = self.node.me().ok_or("not_running")?;
         let my_id = me.stable_node_id.clone().ok_or("not_running")?;
-        let paired = self
-            .pairings
-            .list()
-            .into_iter()
-            .any(|d| d.device_pubkey == self.device && !d.needs_repair);
+        let paired = self.pairings.list().into_iter().any(|d| {
+            d.device_pubkey == self.device && !d.needs_repair && d.access.allows(Direction::Out)
+        });
         if !paired {
             return Err("not_paired".into());
         }
@@ -123,7 +123,10 @@ impl Dial for TailnetDial {
         let verified = check_peer(&me, &peer).map_err(|r| r.code().to_string())?;
         // O nó e o login fixados no pareamento: outro nó (o coordenador
         // desviou, ou o nome agora é de outro aparelho) não chega ao Noise.
-        if !self.pairings.authorize(&self.device, &verified) {
+        if !self
+            .pairings
+            .authorize(&self.device, &verified, Direction::Out)
+        {
             return Err("other_device".into());
         }
         let mut stream = UnixStream::from(fd);
@@ -174,18 +177,23 @@ impl Pump {
         transport: noise::Transport,
         live: super::pairing::Live,
     ) -> io::Result<Pump> {
-        let (rx, tx) = transport.split(net.try_clone()?, net.try_clone()?);
+        // As duas leituras da ponte esperam no `poll` antes do `recv`
+        // (`Woken`): cada thread acaba pelo `shutdown` que a outra, o `Drop`
+        // ou o par fazem, e no macOS o que coincide com a entrada no `recv`
+        // puro deixa a leitura dormindo enquanto o par não fechar o fd
+        // (ver `woken`). A rede já está sem prazo de leitura aqui.
+        let (rx, tx) = transport.split(Woken(net.try_clone()?), net.try_clone()?);
         let (net_up, local_up) = (net.try_clone()?, local.try_clone()?);
         let (net_down, local_down) = (net.try_clone()?, local.try_clone()?);
         // Daqui para o par: o que o `DaemonClient` escreve, cifrado.
         std::thread::Builder::new()
             .name("tailnet-client-up".into())
             .spawn(move || {
-                let mut from = local_up;
+                let mut from = Woken(local_up);
                 let mut to = NoiseWrite(tx);
                 let _ = copy(&mut from, &mut to);
                 let _ = net_up.shutdown(Shutdown::Both);
-                let _ = from.shutdown(Shutdown::Both);
+                let _ = from.0.shutdown(Shutdown::Both);
             })?;
         // Do par para cá: decifrado, na ponta do `DaemonClient`. A conexão
         // viva (`live`) sai do registro quando esta acaba.

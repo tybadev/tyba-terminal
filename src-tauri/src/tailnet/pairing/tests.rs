@@ -251,15 +251,21 @@ fn authorize_matches_key_node_and_login_and_has_no_side_effect() {
     let before = std::fs::read(file(b.path())).unwrap();
     let list = s.list();
 
-    assert!(s.authorize(&key(1), &verified("nPEER")));
-    assert!(!s.authorize(&key(2), &verified("nPEER")), "outra chave");
-    assert!(!s.authorize(&key(1), &verified("nOTHER")), "outro nó");
+    assert!(s.authorize(&key(1), &verified("nPEER"), Direction::In));
+    assert!(
+        !s.authorize(&key(2), &verified("nPEER"), Direction::In),
+        "outra chave"
+    );
+    assert!(
+        !s.authorize(&key(1), &verified("nOTHER"), Direction::In),
+        "outro nó"
+    );
     let mut other_login = peer("nPEER");
     other_login.login = Some("x@example.com".into());
     let mut other_me = me("nSELF");
     other_me.login = Some("x@example.com".into());
     let v = check_peer(&other_me, &other_login).unwrap();
-    assert!(!s.authorize(&key(1), &v), "outro login");
+    assert!(!s.authorize(&key(1), &v, Direction::In), "outro login");
 
     assert_eq!(std::fs::read(file(b.path())).unwrap(), before);
     assert_eq!(s.list(), list);
@@ -337,7 +343,7 @@ fn revoke_drops_live_connections_at_once_and_persists() {
     assert!(!live2.revoked(), "o outro aparelho segue");
     assert_eq!(s.live_count(&key(1)), 0);
     assert_eq!(s.live_count(&key(2)), 1);
-    assert!(!s.authorize(&key(1), &verified("nPEER")));
+    assert!(!s.authorize(&key(1), &verified("nPEER"), Direction::In));
     assert!(s
         .admit(
             &key(1),
@@ -378,7 +384,7 @@ fn logout_requires_new_pairing_and_drops_everything() {
     s.logout().unwrap();
     assert_eq!(reader.join().unwrap(), 0);
     assert!(live.revoked());
-    assert!(!s.authorize(&key(1), &verified("nPEER")));
+    assert!(!s.authorize(&key(1), &verified("nPEER"), Direction::In));
     drop((s, live));
     // Continua na lista (a tela mostra "parear de novo"), marcado.
     let s = open(b.path());
@@ -386,7 +392,7 @@ fn logout_requires_new_pairing_and_drops_everything() {
     assert!(s.list()[0].needs_repair);
     // Parear de novo volta a autorizar.
     s.pair(&key(1), &verified("nPEER")).unwrap();
-    assert!(s.authorize(&key(1), &verified("nPEER")));
+    assert!(s.authorize(&key(1), &verified("nPEER"), Direction::In));
 }
 
 // --- achados do gate do T4 ---------------------------------------------------
@@ -419,7 +425,7 @@ fn failed_revoke_changes_nothing_but_drops_connections_and_retry_works() {
 
     break_saves(b.path(), false);
     assert_eq!(s.revoke(&key(1)), Ok(true), "tentar de novo grava");
-    assert!(!s.authorize(&key(1), &verified("nPEER")));
+    assert!(!s.authorize(&key(1), &verified("nPEER"), Direction::In));
     drop((s, live));
     assert!(open(b.path()).list().is_empty());
 }
@@ -499,7 +505,7 @@ fn reset_sets_an_unusable_file_aside_and_starts_empty() {
 
         let s = Pairings::reset(true, b.path()).unwrap();
         assert!(s.list().is_empty(), "sem pareamentos: falha fechado");
-        assert!(!s.authorize(&key(1), &verified("nPEER")));
+        assert!(!s.authorize(&key(1), &verified("nPEER"), Direction::In));
         let aside: Vec<_> = std::fs::read_dir(pairing_dir(b.path()))
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -640,18 +646,18 @@ fn bind_node_keeps_the_first_and_a_new_node_requires_repairing() {
     s.pair(&key(1), &verified("nPEER")).unwrap();
     assert_eq!(s.bind_node("nSELF"), Ok(false));
     assert_eq!(s.bind_node("nSELF"), Ok(false));
-    assert!(s.authorize(&key(1), &verified("nPEER")));
+    assert!(s.authorize(&key(1), &verified("nPEER"), Direction::In));
     drop(s);
     let s = open(b.path());
     // Gravado: reaberto, o mesmo nó não muda nada.
     assert_eq!(s.bind_node("nSELF"), Ok(false));
-    assert!(s.authorize(&key(1), &verified("nPEER")));
+    assert!(s.authorize(&key(1), &verified("nPEER"), Direction::In));
 
     let (live, reader) = live_conn(&s, &key(1), "nPEER");
     assert_eq!(s.bind_node("nNEW"), Ok(true));
     assert!(live.revoked());
     reader.join().unwrap();
-    assert!(!s.authorize(&key(1), &verified("nPEER")));
+    assert!(!s.authorize(&key(1), &verified("nPEER"), Direction::In));
     assert!(s.list()[0].needs_repair);
     drop(s);
     let s = open(b.path());
@@ -687,7 +693,7 @@ fn logout_unbinds_the_node_and_the_next_node_still_needs_repair() {
     assert_eq!(s.bound_node(), None, "gravado");
     assert_eq!(s.bind_node("nSELF2"), Ok(false));
     assert!(s.list()[0].needs_repair);
-    assert!(!s.authorize(&key(1), &verified("nPEER")));
+    assert!(!s.authorize(&key(1), &verified("nPEER"), Direction::In));
 }
 
 /// Só erro de conteúdo autoriza "Recomeçar lista" (gate do T7a, D).
@@ -761,7 +767,12 @@ fn label_is_saved_and_version_one_still_reads() {
     let b = base();
     let p = open(b.path());
     let d = p
-        .pair_labeled(&key(1), &verified("nPEER"), Some("⚙️ studio".into()))
+        .pair_labeled(
+            &key(1),
+            &verified("nPEER"),
+            Some("⚙️ studio".into()),
+            Access::Both,
+        )
         .unwrap();
     assert_eq!(d.label.as_deref(), Some("⚙️ studio"));
     drop(p);
@@ -804,9 +815,288 @@ fn pair_refuses_a_label_the_reader_would_refuse() {
     let b = base();
     let p = open(b.path());
     assert_eq!(
-        p.pair_labeled(&key(1), &verified("nPEER"), Some("a\u{202e}b".into()))
-            .err(),
+        p.pair_labeled(
+            &key(1),
+            &verified("nPEER"),
+            Some("a\u{202e}b".into()),
+            Access::Both
+        )
+        .err(),
         Some("pairing_invalid".into())
     );
     assert!(p.list().is_empty());
+}
+
+// --- mão única -----------------------------------------------------------------
+
+fn admit_in(s: &Pairings, k: &PublicKey, node: &str, d: Direction) -> Result<Live, String> {
+    s.admit(k, &verified(node), d, usize::MAX, || {})
+}
+
+/// Quem pede grava `Outgoing` e só disca; quem deixa grava `Incoming` e só
+/// recebe. O `admit` confere a direção de novo (e falha fechado).
+#[test]
+fn one_way_pairing_authorizes_only_its_direction() {
+    let b = base();
+    let s = open(b.path());
+    s.pair_labeled(&key(1), &verified("nOUT"), None, Access::Outgoing)
+        .unwrap();
+    s.pair_labeled(&key(2), &verified("nIN"), None, Access::Incoming)
+        .unwrap();
+
+    // Este pediu acesso a 1: o cliente disca, o portão recusa.
+    assert!(s.authorize(&key(1), &verified("nOUT"), Direction::Out));
+    assert!(!s.authorize(&key(1), &verified("nOUT"), Direction::In));
+    assert_eq!(
+        admit_in(&s, &key(1), "nOUT", Direction::In).err(),
+        Some("unauthorized".into())
+    );
+    assert!(admit_in(&s, &key(1), "nOUT", Direction::Out).is_ok());
+
+    // Este deixou 2 acessar: o portão recebe, o cliente não disca.
+    assert!(s.authorize(&key(2), &verified("nIN"), Direction::In));
+    assert!(!s.authorize(&key(2), &verified("nIN"), Direction::Out));
+    assert_eq!(
+        admit_in(&s, &key(2), "nIN", Direction::Out).err(),
+        Some("unauthorized".into())
+    );
+    assert!(admit_in(&s, &key(2), "nIN", Direction::In).is_ok());
+
+    // `needs_repair` vence a direção.
+    s.logout().unwrap();
+    for d in [Direction::In, Direction::Out] {
+        assert!(!s.authorize(&key(1), &verified("nOUT"), d));
+        assert!(!s.authorize(&key(2), &verified("nIN"), d));
+    }
+}
+
+#[test]
+fn access_allows_exactly_its_directions() {
+    use Direction::{In, Out};
+    assert!(Access::Outgoing.allows(Out) && !Access::Outgoing.allows(In));
+    assert!(Access::Incoming.allows(In) && !Access::Incoming.allows(Out));
+    assert!(Access::Both.allows(In) && Access::Both.allows(Out));
+}
+
+/// O mesmo aparelho pareado no outro sentido soma para `Both`, sem derrubar
+/// a conexão viva nem perder a data do pareamento; no mesmo sentido, fica
+/// como estava.
+#[test]
+fn pairing_the_other_way_upgrades_to_both_and_keeps_live_connections() {
+    let b = base();
+    let s = open(b.path());
+    let first = s
+        .pair_labeled(&key(1), &verified("nPEER"), None, Access::Outgoing)
+        .unwrap();
+    let live = admit_in(&s, &key(1), "nPEER", Direction::Out).unwrap();
+
+    let again = s
+        .pair_labeled(&key(1), &verified("nPEER"), None, Access::Outgoing)
+        .unwrap();
+    assert_eq!(again.access, Access::Outgoing);
+
+    let d = s
+        .pair_labeled(
+            &key(1),
+            &verified("nPEER"),
+            Some("studio".into()),
+            Access::Incoming,
+        )
+        .unwrap();
+    assert_eq!(d.access, Access::Both);
+    assert_eq!(d.created_at, first.created_at);
+    assert_eq!(d.label.as_deref(), Some("studio"), "o nome novo vale");
+    assert!(!live.revoked(), "a conexão de saída segue");
+    assert_eq!(s.list(), vec![d.clone()]);
+    for dir in [Direction::In, Direction::Out] {
+        assert!(s.authorize(&key(1), &verified("nPEER"), dir));
+    }
+    // E fica no disco.
+    drop(live);
+    drop(s);
+    assert_eq!(open(b.path()).list()[0].access, Access::Both);
+}
+
+/// Outro aparelho no mesmo nó (chave nova) ou o mesmo depois do logout
+/// (`needs_repair`) não soma: vale só a direção do pareamento novo.
+#[test]
+fn a_replaced_or_stale_pairing_does_not_carry_its_access() {
+    let b = base();
+    let s = open(b.path());
+    s.pair_labeled(&key(1), &verified("nPEER"), None, Access::Incoming)
+        .unwrap();
+    let (live, reader) = live_conn(&s, &key(1), "nPEER");
+    let d = s
+        .pair_labeled(&key(3), &verified("nPEER"), None, Access::Outgoing)
+        .unwrap();
+    assert_eq!(d.access, Access::Outgoing);
+    assert_eq!(reader.join().unwrap(), 0);
+    assert!(live.revoked(), "a conexão do substituído cai");
+    assert_eq!(s.list().len(), 1);
+    assert!(!s.authorize(&key(3), &verified("nPEER"), Direction::In));
+
+    s.logout().unwrap();
+    let d = s
+        .pair_labeled(&key(3), &verified("nPEER"), None, Access::Incoming)
+        .unwrap();
+    assert_eq!(d.access, Access::Incoming, "o de antes do logout não soma");
+    assert!(!s.authorize(&key(3), &verified("nPEER"), Direction::Out));
+}
+
+/// Pareamentos de antes da mão única (versão 2, sem `access`) se leem como
+/// `Both`: ninguém perde o acesso que tinha ao atualizar. E a lista segue
+/// gravada como a versão 2, igual, enquanto ninguém for de mão única.
+#[test]
+fn old_pairings_migrate_as_both_ways_and_stay_in_the_old_format() {
+    let b = base();
+    let p = open(b.path());
+    p.pair(&key(1), &verified("nPEER")).unwrap();
+    drop(p);
+    let v2 = std::fs::read_to_string(file(b.path())).unwrap();
+    assert!(v2.contains("\"version\": 2"), "{v2}");
+    assert!(!v2.contains("access"), "{v2}");
+
+    // O arquivo da 2.1, tal como ela grava (sintético).
+    let legacy = format!(
+        r#"{{
+  "version": 2,
+  "node": "nSELF",
+  "devices": [
+    {{
+      "device_pubkey": "{}",
+      "stable_node_id": "nPEER",
+      "login": "dono@example.com",
+      "name": "tyba-abc123",
+      "created_at": 1700000000,
+      "last_used_at": null,
+      "needs_repair": false
+    }}
+  ]
+}}"#,
+        key(7).to_hex()
+    );
+    std::fs::write(file(b.path()), &legacy).unwrap();
+    let p = open(b.path());
+    assert_eq!(p.list()[0].access, Access::Both);
+    for dir in [Direction::In, Direction::Out] {
+        assert!(p.authorize(&key(7), &verified("nPEER"), dir));
+    }
+    // Uma gravação qualquer (o "último uso") não muda o formato.
+    drop(admit_in(&p, &key(7), "nPEER", Direction::In).unwrap());
+    drop(p);
+    let after = std::fs::read_to_string(file(b.path())).unwrap();
+    assert!(after.contains("\"version\": 2"), "{after}");
+    assert!(!after.contains("access"), "{after}");
+}
+
+/// Ida e volta pelo disco das três direções, e o formato: `access` só fora
+/// de `Both`, versão 3 só com alguém de mão única, e volta à 2 quando o
+/// último de mão única sai.
+#[test]
+fn access_round_trips_and_the_version_follows_it() {
+    let b = base();
+    let s = open(b.path());
+    s.pair_labeled(&key(1), &verified("nOUT"), None, Access::Outgoing)
+        .unwrap();
+    s.pair_labeled(&key(2), &verified("nIN"), None, Access::Incoming)
+        .unwrap();
+    s.pair_labeled(&key(3), &verified("nBOTH"), None, Access::Both)
+        .unwrap();
+    let list = s.list();
+    drop(s);
+    let text = std::fs::read_to_string(file(b.path())).unwrap();
+    assert!(text.contains("\"version\": 3"), "{text}");
+    assert!(text.contains("\"access\": \"outgoing\""), "{text}");
+    assert!(text.contains("\"access\": \"incoming\""), "{text}");
+    assert!(
+        !text.contains("\"both\""),
+        "Both não vai ao arquivo: {text}"
+    );
+    let s = open(b.path());
+    assert_eq!(s.list(), list);
+    let got: Vec<Access> = s.list().iter().map(|d| d.access).collect();
+    assert_eq!(got, vec![Access::Outgoing, Access::Incoming, Access::Both]);
+
+    s.revoke(&key(1)).unwrap();
+    s.revoke(&key(2)).unwrap();
+    let text = std::fs::read_to_string(file(b.path())).unwrap();
+    assert!(text.contains("\"version\": 2"), "{text}");
+    assert!(!text.contains("access"), "{text}");
+}
+
+/// Uma direção desconhecida não se lê (nem vira `Both`): a lista falha
+/// fechada como qualquer arquivo estragado.
+#[test]
+fn an_unknown_access_value_is_refused() {
+    let b = base();
+    let s = open(b.path());
+    s.pair_labeled(&key(1), &verified("nPEER"), None, Access::Outgoing)
+        .unwrap();
+    drop(s);
+    let text = std::fs::read_to_string(file(b.path())).unwrap();
+    for bad in ["\"everyone\"", "null", "1", "\"Both\""] {
+        let broken = text.replace("\"outgoing\"", bad);
+        std::fs::write(file(b.path()), &broken).unwrap();
+        assert_eq!(
+            Pairings::open(true, b.path()).err(),
+            Some("pairings_corrupt".into()),
+            "{bad}"
+        );
+    }
+}
+
+/// O que a 2.1 faz com o arquivo de agora: o `Device` e o `FileFormat` dela
+/// (cópia fiel do formato: `deny_unknown_fields`, versões 1 e 2). Toda
+/// `Both` → lê igual; com alguém de mão única → recusa a lista inteira
+/// (falha fechada), nunca a lê como "os dois sentidos".
+#[test]
+fn the_previous_release_reads_both_ways_and_refuses_one_way() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OldDevice {
+        device_pubkey: String,
+        stable_node_id: String,
+        login: String,
+        name: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        created_at: i64,
+        last_used_at: Option<i64>,
+        needs_repair: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OldFormat {
+        version: u32,
+        #[serde(default)]
+        node: Option<String>,
+        devices: Vec<OldDevice>,
+    }
+    let old_reads = |bytes: &[u8]| -> bool {
+        serde_json::from_slice::<OldFormat>(bytes).is_ok_and(|f| (1..=2).contains(&f.version))
+    };
+
+    let b = base();
+    let s = open(b.path());
+    s.bind_node("nSELF").unwrap();
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+    s.pair_labeled(
+        &key(2),
+        &verified("nOTHER"),
+        Some("studio".into()),
+        Access::Both,
+    )
+    .unwrap();
+    assert!(old_reads(&std::fs::read(file(b.path())).unwrap()));
+
+    s.pair_labeled(&key(3), &verified("nONE"), None, Access::Incoming)
+        .unwrap();
+    assert!(!old_reads(&std::fs::read(file(b.path())).unwrap()));
+
+    // Somado para `Both`, a 2.1 volta a ler.
+    s.pair_labeled(&key(3), &verified("nONE"), None, Access::Outgoing)
+        .unwrap();
+    assert!(old_reads(&std::fs::read(file(b.path())).unwrap()));
 }

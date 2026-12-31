@@ -57,6 +57,23 @@ export function tabRunningAgent(
     : null;
 }
 
+/**
+ * ⌘W que vira "fechar a janela" (nada aberto, ou o Orbit na frente) confirma
+ * antes quando há agente em execução nela. Menos quando o core já vai
+ * perguntar "Mover / Encerrar": janela separada ligada, sessões na janela e
+ * outra janela para onde ir.
+ */
+export function windowCloseConfirms(
+  running: Session | null,
+  plan: { last: boolean; sessions: unknown[] } | null,
+  separate: boolean,
+): boolean {
+  if (!running) return false;
+  const coreAsks =
+    separate && plan !== null && !plan.last && plan.sessions.length > 0;
+  return !coreAsks;
+}
+
 export function workspaceRunningAgent(
   workspace: Workspace,
   sessionById: Map<SessionId, Session>,

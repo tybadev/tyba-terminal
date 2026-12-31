@@ -522,8 +522,9 @@ mod tests {
             let bin = tempfile::tempdir().unwrap();
             let script = bin.path().join("ssh");
             let log = bin.path().join("argv");
-            std::fs::write(
+            crate::test_exec::write_exec(
                 &script,
+                0o755,
                 format!(
                     "#!/bin/sh\n\
                      echo \"$@\" >> {log}\n\
@@ -531,9 +532,7 @@ mod tests {
                      {on_forward}\n",
                     log = log.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             Self { bin, script }
         }
 

@@ -18,6 +18,9 @@ La CLI `tyba` existe en todo panel de TYBA y habla con la app abierta. La refere
 | `tyba capture <panel> --trim --unwrap` | Lee lo que apareció en el panel, sin las líneas en blanco del final y con las líneas cortadas por el ancho ya unidas |
 | `tyba events --json` | Una línea JSON por cada cambio: panel abierto, cerrado, cambiado de lugar, agente que cambió de estado |
 | `tyba send <panel> <texto>` | Le entrega el texto al agente del panel, cuando está parado esperándote |
+| `tyba split [<panel>] [--down] [-- <cmd>]` | Divide un panel (el tuyo, sin `<panel>`), abre un shell en el nuevo e imprime su id |
+| `tyba new-tab [-s <sesión>] [-- <cmd>]` | Abre una pestaña con un shell e imprime el id del panel |
+| `tyba rename <panel> <nombre>` | Le da nombre al panel (con `-t` o `-s`, a la pestaña o a la sesión), para encontrarlo después por el nombre |
 
 Todo lo que traen esas salidas ya viene **redactado**: claves y tokens salen enmascarados.
 
@@ -100,6 +103,18 @@ echo "después de la corrección: $?"
 
 Pasa siempre `--cwd`: sin él, la pestaña nueva no hereda la carpeta de quien llamó. El `--idempotency-key` en el segundo `run` garantiza que, si corres el script de nuevo en los 10 minutos siguientes, no levanta un segundo `claude`: recibe el panel del primero.
 
+## Ordenar la pantalla antes
+
+Para que el `claude` quede al lado del script, y no en una pestaña que tienes que buscar, divide el panel en vez de abrir una pestaña, y ponle nombre a lo que abriste:
+
+```bash
+agente=$(tyba split -- 'claude "corre bun test y corrige lo que falle"')
+tyba rename "$agente" corrector
+tyba capture corrector --lines 20 --trim
+```
+
+`split` sin `<panel>` divide el panel donde corre el script, en su carpeta, y el foco sigue contigo. Con el nombre, los demás comandos encuentran el panel como `corrector`, sin guardar el id. `tyba new-tab` hace lo mismo en una pestaña nueva, y `tyba rename -t <pestaña> <nombre>` le da nombre a la pestaña, que aparece en la barra en lugar de la carpeta.
+
 ## Códigos de salida
 
 El script decide por el código. Los de la CLI:
@@ -118,7 +133,7 @@ En `run --wait` y en `wait`, el código es el del comando que corrió en el pane
 
 ## Lo que rechaza la CLI
 
-- **`run` y `send` pasan por la baranda.** `tyba run -- 'gh pr merge 42'` sale con 1 y el mensaje *"TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA)…"*; TYBA imprime los mensajes de la baranda en portugués. El shell que abre `run` nace con el hook `pre-push` de TYBA: el push a `main`/`master` se rechaza.
+- **`run`, `split`, `new-tab` y `send` pasan por la baranda.** `tyba run -- 'gh pr merge 42'` sale con 1 y el mensaje *"TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA)…"*; TYBA imprime los mensajes de la baranda en portugués. El shell que abren `run`, `split` y `new-tab` nace con el hook `pre-push` de TYBA: el push a `main`/`master` se rechaza.
 - **Una sola línea.** Un salto de línea, un TAB o un carácter de control en el comando salen con 2.
 - **`send` no aprueba nada.** Agente trabajando, en un prompt de permiso o en un shell común: `send` rechaza y dice por qué. Un texto que empieza con `!` o `/`, o que es solo `exit`/`quit`, también.
 

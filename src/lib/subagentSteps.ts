@@ -1,4 +1,4 @@
-import type { TestReport, TranscriptEntry } from "./ipc";
+import type { EntryReport, TestReport, TranscriptEntry } from "./ipc";
 
 /**
  * O transcript de um subagente em passos, no desenho do Claude: a chamada
@@ -7,6 +7,11 @@ import type { TestReport, TranscriptEntry } from "./ipc";
  */
 export type SubagentStep =
   | { kind: "prompt"; key: string; text: string }
+  /** Relatório devolvido por um subagente que este abriu. `end` é o aviso de
+   * fim do mesmo filho, que vira selo no cartão em vez de passo próprio. */
+  | { kind: "report"; key: string; text: string; from: string | null; end?: ChildEnd }
+  /** Aviso de fim de um filho que não entregou relatório: uma linha. */
+  | { kind: "child_end"; key: string; from: string | null; end: ChildEnd }
   | { kind: "say"; key: string; text: string }
   | {
       kind: "tool";
@@ -14,6 +19,26 @@ export type SubagentStep =
       use: TranscriptEntry | null;
       result: TranscriptEntry | null;
     };
+
+/** Como um filho terminou e quanto rodou. */
+export type ChildEnd = {
+  state: "done" | "failed" | "stopped" | "blocked";
+  durationMs: number | null;
+};
+
+function childEnd(notice: EntryReport): ChildEnd {
+  // O core só marca `kind` com um dos quatro `<status>` que
+  // conhece; `killed` (e o que escapar disso) conta como interrompido.
+  const state =
+    notice.status === "completed"
+      ? "done"
+      : notice.status === "failed"
+        ? "failed"
+        : notice.status === "blocked"
+          ? "blocked"
+          : "stopped";
+  return { state, durationMs: notice.duration_ms ?? null };
+}
 
 export type StepFilter = "all" | "commands" | "edits";
 
@@ -27,12 +52,54 @@ export function groupSteps(entries: TranscriptEntry[]): SubagentStep[] {
   const steps: SubagentStep[] = [];
   const open = new Map<string, Extract<SubagentStep, { kind: "tool" }>>();
   const handbacks = new Set<string>();
+  type Report = Extract<SubagentStep, { kind: "report" }>;
+  type Line = Extract<SubagentStep, { kind: "child_end" }>;
+  // Por filho (`agent_id`): o último cartão de relatório, se ele veio do
+  // próprio aviso de fim (filho sem handback), e a linha de fim à espera.
+  const reports = new Map<string, Report>();
+  const fromNotice = new Set<Report>();
+  const lines = new Map<string, Line>();
   let lastOpen: Extract<SubagentStep, { kind: "tool" }> | null = null;
   for (const e of entries) {
     const key = String(e.seq);
     if (e.kind === "user_text" || e.kind === "assistant_text") {
       const text = stripSystemReminders(e.text);
-      if (text) steps.push({ kind: e.kind === "user_text" ? "prompt" : "say", key, text });
+      if (!text) continue;
+      if (e.kind === "user_text" && e.report) {
+        const { agent_id: id, kind, name } = e.report;
+        const end = kind ? childEnd(e.report) : undefined;
+        const report = id ? reports.get(id) : undefined;
+        const line = id ? lines.get(id) : undefined;
+        if (kind === "finished") {
+          // Aviso repetido do mesmo filho: um selo, uma linha; o último vence.
+          if (report) report.end = end;
+          else if (line) line.end = end!;
+          else {
+            const step: Line = { kind: "child_end", key, from: name, end: end! };
+            steps.push(step);
+            if (id) lines.set(id, step);
+          }
+        } else if (kind && report && fromNotice.has(report)) {
+          // Outro aviso com relatório do mesmo filho: o cartão é um só.
+          report.text = text;
+          report.end = end;
+        } else {
+          const step: Report = { kind: "report", key, text, from: name };
+          if (end) {
+            step.end = end;
+            fromNotice.add(step);
+          }
+          // O aviso de fim chegou antes do relatório: a linha vira o selo.
+          if (id && line) {
+            step.end ??= line.end;
+            steps.splice(steps.indexOf(line), 1);
+            lines.delete(id);
+          }
+          steps.push(step);
+          if (id) reports.set(id, step);
+        }
+      }
+      else steps.push({ kind: e.kind === "user_text" ? "prompt" : "say", key, text });
     } else if (e.kind === "tool_use") {
       // O relatório do SubagentHandback é a fala final, não uma ferramenta.
       if (e.tool_name === "SubagentHandback" && e.detail) {

@@ -48,7 +48,7 @@ import {
   type PillAgents,
   type PillTurn,
 } from "../lib/agentsDrawer";
-import { drawerBox, type DrawerBox } from "../lib/appFooter";
+import { drawerBox, remeasureAfterMotion, type DrawerBox } from "../lib/appFooter";
 import { handoffSource, requestHandoff } from "../lib/handoff";
 import { queueIndicator, reorderIds, slotAt, type QueueTone } from "../lib/promptQueue";
 import { toastError } from "../lib/toast";
@@ -468,7 +468,13 @@ function usePopoverBox(open: boolean, footer: RefObject<HTMLElement | null>) {
     }
     const pane = anchor.current?.parentElement;
     if (!pane) return;
+    // O pane inteiro (o elemento que o FLIP anima e cujo `style` muda de
+    // lugar): o marcador mora na área de conteúdo, dentro dele.
+    const host = pane.closest<HTMLElement>("[data-pane-session]") ?? pane;
+    const seen = new WeakSet<object>();
+    let alive = true;
     const measure = () => {
+      remeasureAfterMotion(host, measure, seen, () => alive);
       const r = pane.getBoundingClientRect();
       if (r.width === 0) {
         setBox(null);
@@ -494,9 +500,15 @@ function usePopoverBox(open: boolean, footer: RefObject<HTMLElement | null>) {
     const ro = new ResizeObserver(measure);
     ro.observe(pane);
     if (footer.current) ro.observe(footer.current);
+    // Pane que só troca de lugar (mesmo tamanho, sem movimento) não
+    // dispara o ResizeObserver: o `style` dele muda.
+    const mo = new MutationObserver(measure);
+    mo.observe(host, { attributes: true, attributeFilter: ["style"] });
     window.addEventListener("resize", measure);
     return () => {
+      alive = false;
       ro.disconnect();
+      mo.disconnect();
       window.removeEventListener("resize", measure);
     };
   }, [open, footer]);

@@ -901,26 +901,20 @@ mod tests {
     impl Harness {
         /// `behavior` é o corpo do `ssh` falso quando não é `-G`.
         fn new(behavior: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let record = tempfile::tempdir().unwrap();
             let home = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(home.path().join(".ssh/config.d")).unwrap();
             std::fs::write(home.path().join(".ssh/config.d/tyba.conf"), "Host antigo\n").unwrap();
             let script = record.path().join("fake-ssh");
             let rec = record.path().display();
-            std::fs::write(
-                &script,
-                format!(
+            crate::test_exec::write_exec(&script, 0o755, format!(
                     "#!/bin/sh\n\
                      for a in \"$@\"; do [ \"$a\" = -G ] && {{ echo 'user usuario-resolvido'; echo 'identityagent none'; exit 0; }}; done\n\
                      echo \"$@\" > {rec}/argv\n\
                      cat \"$2\" > {rec}/config\n\
                      cat \"$(dirname \"$2\")\"/*.pub > {rec}/pubs 2>/dev/null\n\
                      {behavior}\n"
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+                ),);
             Self {
                 tmp_root: tempfile::tempdir().unwrap(),
                 home,

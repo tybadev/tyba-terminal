@@ -2089,6 +2089,206 @@ mod tests {
         observer.retain_live(&handle, &tracker, &HashSet::new());
     }
 
+    /// Meta de subagente aberto por OUTRO subagente (o "neto"): fica na mesma
+    /// pasta dos filhos, com `parentAgentId` e `spawnDepth: 2`. Forma escrita
+    /// à mão.
+    fn grandchild_meta(description: &str, parent_agent_id: &str) -> String {
+        serde_json::json!({
+            "agentType": "general-purpose",
+            "isBuiltIn": true,
+            "description": description,
+            "name": "helper",
+            "parentAgentId": parent_agent_id,
+            "spawnDepth": 2,
+            "requestShape": "background",
+            "requestNonInteractive": true,
+        })
+        .to_string()
+    }
+
+    fn append(path: &Path, line: &str) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    /// Fala final `assistant` de quem encerrou o turno.
+    fn end_turn_line(agent_id: &str, text: &str) -> String {
+        serde_json::json!({
+            "type": "assistant", "isSidechain": true, "agentId": agent_id,
+            "message": { "role": "assistant", "stop_reason": "end_turn", "content": [
+                { "type": "text", "text": text }
+            ] },
+        })
+        .to_string()
+    }
+
+    /// Subagente de subagente pelo caminho do disco. O aviso de fim do neto é
+    /// entregue ao subagente que o abriu, mas o Claude também o enfileira no
+    /// transcript PRINCIPAL (`enqueue` seguido de `remove`) — é dali que o fim
+    /// sai. Os arquivos `agent-<id>.forked-skill*.json` da skill em fork ficam
+    /// ao lado e não viram subagente.
+    #[test]
+    fn grandchild_ends_by_the_main_queue_and_fork_files_are_not_subagents() {
+        use crate::status::subagent_completion::fixtures as pai;
+        const CHILD: &str = "a1111111111111111";
+        const GRANDCHILD: &str = "a2222222222222222";
+
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let tracker: SharedSubagents = Arc::new(SubagentTracker::new());
+        let observer = DiskObserver::new();
+        let session = SessionId::new_v4();
+        let dir = TempDir::new().unwrap();
+        let parent = dir
+            .path()
+            .join("00000000-0000-4000-8000-000000000001.jsonl");
+        let sidecar = parent.with_extension("").join("subagents");
+        fs::create_dir_all(&sidecar).unwrap();
+        let child_log = sidecar.join(format!("agent-{CHILD}.jsonl"));
+        write(&child_log, &sidecar_lines(CHILD, None));
+        write(
+            &sidecar.join(format!("agent-{CHILD}.meta.json")),
+            &background_meta("build the report", "toolu_a"),
+        );
+        write(
+            &sidecar.join(format!("agent-{GRANDCHILD}.jsonl")),
+            &sidecar_lines(GRANDCHILD, None),
+        );
+        write(
+            &sidecar.join(format!("agent-{GRANDCHILD}.meta.json")),
+            &grandchild_meta("check the numbers", CHILD),
+        );
+        write(
+            &sidecar.join(format!("agent-{GRANDCHILD}.forked-skill.json")),
+            r#"{"skillName":"check","attributionName":"check","effort":"low"}"#,
+        );
+        write(
+            &sidecar.join(format!("agent-{GRANDCHILD}.forked-skill.marker.json")),
+            r#"{"forkedSkill":true,"skillName":"check"}"#,
+        );
+        let lines = [
+            pai::human_prompt("build the report"),
+            pai::agent_tool_use("toolu_a", "general-purpose", "build the report"),
+            pai::agent_result("toolu_a", CHILD, "async_launched"),
+        ];
+        write(&parent, &(lines.join("\n") + "\n"));
+
+        observer.begin(&handle, &tracker, session, parent.clone());
+        let run = |id: &str| {
+            tracker
+                .snapshot(session)
+                .subagents
+                .into_iter()
+                .find(|run| run.agent_id.as_deref() == Some(id))
+        };
+        let status = |id: &str| run(id).map(|run| run.status);
+        assert!(wait_until(|| {
+            [CHILD, GRANDCHILD]
+                .iter()
+                .all(|id| status(id) == Some(SubagentStatus::Running))
+        }));
+        assert_eq!(tracker.snapshot(session).subagents.len(), 2);
+
+        // O neto acaba: o aviso vai para o subagente que o abriu e para a
+        // fila do transcript principal, que o tira dela em seguida.
+        let notice = pai::notification(GRANDCHILD, "completed", "numbers match");
+        append(&child_log, &pai::delivered_notification(&notice));
+        append(&parent, &pai::enqueue(&notice));
+        append(&parent, &pai::queue_op("remove"));
+        assert!(wait_until(
+            || status(GRANDCHILD) == Some(SubagentStatus::Done)
+        ));
+        let grandchild = run(GRANDCHILD).unwrap();
+        assert_eq!(grandchild.summary.as_deref(), Some("numbers match"));
+        assert!(!grandchild.interrupted);
+        assert_eq!(status(CHILD), Some(SubagentStatus::Running));
+        assert!(tracker.has_active(session));
+        assert_eq!(tracker.snapshot(session).subagents.len(), 2);
+
+        observer.retain_live(&handle, &tracker, &HashSet::new());
+    }
+
+    /// O subagente que abriu um neto em background encerra o turno com uma
+    /// fala `assistant` e fica parado até o aviso de fim do neto. No sidecar
+    /// isso é igual a uma resposta final: sem saber quem abriu quem, o card
+    /// dele fechava "concluído" em ~1s e não reabria (sem hook não há sinal
+    /// de volta), mesmo trabalhando de novo depois.
+    #[test]
+    fn child_waiting_on_its_grandchild_is_not_closed_by_its_idle_sidecar() {
+        use crate::status::subagent_completion::fixtures as pai;
+        const CHILD: &str = "a1111111111111111";
+        const GRANDCHILD: &str = "a2222222222222222";
+
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let tracker: SharedSubagents = Arc::new(SubagentTracker::new());
+        let observer = DiskObserver::new();
+        let session = SessionId::new_v4();
+        let dir = TempDir::new().unwrap();
+        let parent = dir
+            .path()
+            .join("00000000-0000-4000-8000-000000000001.jsonl");
+        let sidecar = parent.with_extension("").join("subagents");
+        fs::create_dir_all(&sidecar).unwrap();
+        let child_log = sidecar.join(format!("agent-{CHILD}.jsonl"));
+        write(
+            &child_log,
+            &(sidecar_lines(CHILD, None) + &end_turn_line(CHILD, "waiting for the helper") + "\n"),
+        );
+        write(
+            &sidecar.join(format!("agent-{CHILD}.meta.json")),
+            &background_meta("build the report", "toolu_a"),
+        );
+        write(
+            &sidecar.join(format!("agent-{GRANDCHILD}.jsonl")),
+            &sidecar_lines(GRANDCHILD, None),
+        );
+        write(
+            &sidecar.join(format!("agent-{GRANDCHILD}.meta.json")),
+            &grandchild_meta("check the numbers", CHILD),
+        );
+        let lines = [
+            pai::human_prompt("build the report"),
+            pai::agent_tool_use("toolu_a", "general-purpose", "build the report"),
+            pai::agent_result("toolu_a", CHILD, "async_launched"),
+        ];
+        write(&parent, &(lines.join("\n") + "\n"));
+
+        observer.begin(&handle, &tracker, session, parent.clone());
+        let status = |id: &str| {
+            tracker
+                .snapshot(session)
+                .subagents
+                .into_iter()
+                .find(|run| run.agent_id.as_deref() == Some(id))
+                .map(|run| run.status)
+        };
+        assert!(wait_until(
+            || status(GRANDCHILD) == Some(SubagentStatus::Running)
+        ));
+        // O fim pelo sidecar leva ~1s (EOF estável): 2s sem fechar é a prova.
+        let closed_early = (0..80).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            status(CHILD) == Some(SubagentStatus::Done)
+        });
+        assert!(!closed_early, "o pai fechou enquanto esperava o neto");
+
+        // O neto acaba; o pai recebe o aviso, volta a trabalhar e entrega.
+        let notice = pai::notification(GRANDCHILD, "completed", "numbers match");
+        append(&child_log, &pai::delivered_notification(&notice));
+        append(&parent, &pai::enqueue(&notice));
+        append(&parent, &pai::queue_op("remove"));
+        assert!(wait_until(
+            || status(GRANDCHILD) == Some(SubagentStatus::Done)
+        ));
+        assert_eq!(status(CHILD), Some(SubagentStatus::Running));
+        append(&child_log, &end_turn_line(CHILD, "report is ready"));
+        assert!(wait_until(|| status(CHILD) == Some(SubagentStatus::Done)));
+        assert!(!tracker.has_active(session));
+
+        observer.retain_live(&handle, &tracker, &HashSet::new());
+    }
+
     /// Rodada assíncrona do Claude Code atual, do lançamento ao fechamento do
     /// painel (relato de 2026-12-12, "crie 5 subagentes"): o pai lança cinco
     /// `Agent` sem `run_in_background`, recebe o "launched" na hora e FECHA o
@@ -2175,7 +2375,12 @@ mod tests {
                 .count()
         };
         assert!(wait_until(|| running() == IDS.len()));
-        assert!(tracker.drawer_state(session).open, "a gaveta abriu sozinha");
+        // O poll registra os cinco e só depois chama o coordenador, que abre a
+        // gaveta: entre um e outro o teste já vê os cinco rodando.
+        assert!(
+            wait_until(|| tracker.drawer_state(session).open),
+            "a gaveta abriu sozinha"
+        );
         // Rodada rodando: o relógio não corre.
         assert!(tracker.due_round_closes(now_ms() + 60_000).is_empty());
 

@@ -5,6 +5,8 @@
 //! AppImage no Linux, fora do perfil de dev e só com a chave pública no
 //! `tauri.conf.json` (`plugins.updater.pubkey`). Fora disso — MSI, .deb,
 //! .rpm, tar.gz, macOS, TYBA Dev ou chave vazia — fica o aviso de sempre.
+//! Com `[experimental] update_packages` ligado, .deb e .rpm também valem
+//! onde o passo com privilégio funciona ([`package::usable`]).
 //!
 //! O fluxo: o `update_check` de sempre acha versão nova e não dispensada → o
 //! `latest.json` é consultado (no Windows pelo plugin; no Linux por aqui, sem
@@ -26,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+use super::package;
 use super::parse_version;
 
 pub const EVENT: &str = "update://install";
@@ -54,6 +57,8 @@ pub enum Os {
 pub enum InstallKind {
     AppImage,
     Nsis,
+    /// .deb ou .rpm: instalado pelo gerenciador de pacotes, como root.
+    Package(package::Kind),
     Other,
 }
 
@@ -79,6 +84,9 @@ pub enum InstallState {
     Ready {
         version: String,
         terminals: Terminals,
+        /// O clique em "Reiniciar" abre o pedido de senha do sistema
+        /// ([`asks_admin_password`]).
+        admin_password: bool,
     },
     Error {
         version: String,
@@ -107,6 +115,30 @@ pub fn applies(os: Os, kind: InstallKind, appimage_ok: bool, is_dev: bool, pubke
     }
 }
 
+/// .deb e .rpm ([`package`]): só com a flag `[experimental] update_packages`
+/// ligada e com o passo com privilégio valendo neste sistema e nesta execução
+/// (`usable`, de [`package::usable`]). Sem um dos dois, o aviso de sempre.
+pub fn applies_package(
+    os: Os,
+    kind: InstallKind,
+    flag: bool,
+    usable: bool,
+    is_dev: bool,
+    pubkey: &str,
+) -> bool {
+    if is_dev || pubkey.trim().is_empty() {
+        return false;
+    }
+    matches!((os, kind), (Os::Linux, InstallKind::Package(_))) && flag && usable
+}
+
+/// A flag, pelo valor de
+/// [`crate::config::schema::KEY_EXPERIMENTAL_UPDATE_PACKAGES`]. Só `"true"`
+/// liga.
+pub fn packages_flag(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
 /// O arquivo que a instalação sobrescreve, só se o app roda mesmo de dentro
 /// de uma AppImage: o executável sob a montagem dela (`APPDIR`, a pasta
 /// `.mount_*` do runtime) e `APPIMAGE` um arquivo comum — não link —
@@ -115,6 +147,19 @@ pub fn applies(os: Os, kind: InstallKind, appimage_ok: bool, is_dev: bool, pubke
 /// A pasta dele também tem de aceitar escrita (ex.: não `/opt` do root nem
 /// pendrive só de leitura); senão fica só o aviso, igual a .deb/.rpm.
 pub fn checked_appimage(
+    appimage: Option<&OsStr>,
+    appdir: Option<&OsStr>,
+    exe: &Path,
+) -> Option<PathBuf> {
+    let path = running_appimage(appimage, appdir, exe)?;
+    dir_accepts_writes(path.parent()?).then_some(path)
+}
+
+/// A AppImage de onde este app roda, conferida como em [`checked_appimage`]
+/// mas sem exigir pasta gravável: o executável sob a montagem dela (`APPDIR`,
+/// a pasta `.mount_*` do runtime) e `APPIMAGE` um arquivo comum — não link —
+/// terminado em `.AppImage`. Um `APPIMAGE` herdado de outro app não passa.
+pub fn running_appimage(
     appimage: Option<&OsStr>,
     appdir: Option<&OsStr>,
     exe: &Path,
@@ -133,10 +178,7 @@ pub fn checked_appimage(
         return None;
     }
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.file_type().is_file() || !dir_accepts_writes(path.parent()?) {
-        return None;
-    }
-    Some(path)
+    meta.file_type().is_file().then_some(path)
 }
 
 /// Confere de verdade: cria e apaga um arquivo de prova na pasta.
@@ -152,6 +194,12 @@ fn dir_accepts_writes(dir: &Path) -> bool {
         let _ = std::fs::remove_file(&probe);
     }
     created
+}
+
+/// Instalar pede a senha de administrador: só o .deb e o .rpm, que passam
+/// pelo `pkexec`. AppImage e setup do Windows trocam o app sem privilégio.
+pub fn asks_admin_password(kind: InstallKind) -> bool {
+    matches!(kind, InstallKind::Package(_))
 }
 
 pub fn terminals_on_restart(os: Os) -> Terminals {
@@ -213,6 +261,33 @@ pub fn verify(
     version: &str,
     os: Os,
 ) -> Result<(), String> {
+    verify_named(bytes, signature_b64, pubkey_b64, version, |name| {
+        signed_name_fits(name, version, os)
+    })
+}
+
+/// O [`verify`] de .deb e .rpm: o nome assinado tem de ser exatamente o do
+/// pacote deste tipo, versão e arquitetura ([`package::signed_name_fits`]).
+pub fn verify_package(
+    bytes: &[u8],
+    signature_b64: &str,
+    pubkey_b64: &str,
+    version: &str,
+    kind: package::Kind,
+    arch: &str,
+) -> Result<(), String> {
+    verify_named(bytes, signature_b64, pubkey_b64, version, |name| {
+        package::signed_name_fits(name, version, kind, arch)
+    })
+}
+
+fn verify_named(
+    bytes: &[u8],
+    signature_b64: &str,
+    pubkey_b64: &str,
+    version: &str,
+    fits: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     let pubkey = PublicKey::decode(&decode_text(pubkey_b64, "chave pública")?)
         .map_err(|e| format!("chave pública: {e}"))?;
     let signature = Signature::decode(&decode_text(signature_b64, "assinatura")?)
@@ -226,7 +301,7 @@ pub fn verify(
         .split('\t')
         .find_map(|field| field.strip_prefix("file:"))
         .unwrap_or_default();
-    if !signed_name_fits(name, version, os) {
+    if !fits(name) {
         return Err(format!(
             "a assinatura é de \"{name}\", não do pacote da versão {version}"
         ));
@@ -271,9 +346,13 @@ pub fn pick_release(json: &str, keys: &[String]) -> Result<Release, String> {
     })
 }
 
-fn linux_platform_keys() -> Vec<String> {
-    let arch = std::env::consts::ARCH;
-    vec![format!("linux-{arch}-appimage"), format!("linux-{arch}")]
+/// As chaves do `latest.json` para este tipo de instalação, em ordem. O
+/// pacote só vale pela chave própria: `linux-{arch}` é a AppImage.
+fn linux_platform_keys(kind: InstallKind, arch: &str) -> Vec<String> {
+    match kind {
+        InstallKind::Package(package) => vec![package::platform_key(package, arch)],
+        _ => vec![format!("linux-{arch}-appimage"), format!("linux-{arch}")],
+    }
 }
 
 /// Acrescenta o pedaço só se o total segue dentro do teto.
@@ -347,6 +426,8 @@ fn current_kind() -> InstallKind {
     match tauri::utils::platform::bundle_type() {
         Some(BundleType::AppImage) => InstallKind::AppImage,
         Some(BundleType::Nsis) => InstallKind::Nsis,
+        Some(BundleType::Deb) => InstallKind::Package(package::Kind::Deb),
+        Some(BundleType::Rpm) => InstallKind::Package(package::Kind::Rpm),
         _ => InstallKind::Other,
     }
 }
@@ -359,10 +440,12 @@ fn updater_config<'a>(app: &'a AppHandle, key: &str) -> Option<&'a serde_json::V
         .and_then(|u| u.get(key))
 }
 
-/// Onde a instalação no app vale: a chave e, no Linux, a AppImage conferida.
+/// Onde a instalação no app vale: a chave e, no Linux, a AppImage conferida
+/// ou o tipo de pacote.
 struct Enabled {
     pubkey: String,
     appimage: Option<PathBuf>,
+    package: Option<package::Kind>,
 }
 
 fn enabled(app: &AppHandle) -> Option<Enabled> {
@@ -371,22 +454,77 @@ fn enabled(app: &AppHandle) -> Option<Enabled> {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let appimage = match std::env::current_exe() {
-        Ok(exe) => checked_appimage(
-            std::env::var_os("APPIMAGE").as_deref(),
+    let exe = std::env::current_exe().ok();
+    let appimage_env = std::env::var_os("APPIMAGE");
+    let appimage = exe.as_deref().and_then(|exe| {
+        checked_appimage(
+            appimage_env.as_deref(),
             std::env::var_os("APPDIR").as_deref(),
-            &exe,
-        ),
-        Err(_) => None,
-    };
-    applies(
-        current_os(),
-        current_kind(),
+            exe,
+        )
+    });
+    let os = current_os();
+    let kind = current_kind();
+    if applies(
+        os,
+        kind,
         appimage.is_some(),
         crate::profile::IS_DEV,
         &pubkey,
+    ) {
+        return Some(Enabled {
+            pubkey,
+            appimage,
+            package: None,
+        });
+    }
+    let InstallKind::Package(package) = kind else {
+        return None;
+    };
+    let flag = app
+        .state::<crate::AppState>()
+        .config
+        .get(crate::config::schema::KEY_EXPERIMENTAL_UPDATE_PACKAGES);
+    applies_package(
+        os,
+        kind,
+        packages_flag(flag.as_deref()),
+        package::usable(
+            package,
+            package::on_disk,
+            exe.and_then(|exe| exe.canonicalize().ok()).as_deref(),
+            appimage_env.as_deref(),
+            PACKAGE_UNAUTHORIZED.load(Ordering::SeqCst),
+        ),
+        crate::profile::IS_DEV,
+        &pubkey,
     )
-    .then_some(Enabled { pubkey, appimage })
+    .then_some(Enabled {
+        pubkey,
+        appimage: None,
+        package: Some(package),
+    })
+}
+
+/// A conferência do pacote de onde este app foi instalado: .deb e .rpm pelo
+/// nome exato, o resto pelo [`verify`] de sempre.
+fn verify_current(
+    bytes: &[u8],
+    signature: &str,
+    pubkey: &str,
+    version: &str,
+) -> Result<(), String> {
+    match current_kind() {
+        InstallKind::Package(kind) => verify_package(
+            bytes,
+            signature,
+            pubkey,
+            version,
+            kind,
+            std::env::consts::ARCH,
+        ),
+        _ => verify(bytes, signature, pubkey, version, current_os()),
+    }
 }
 
 /// O que o clique precisa para instalar: a assinatura anunciada e, no
@@ -408,6 +546,30 @@ static SLOT: parking_lot::Mutex<Option<Slot>> = parking_lot::Mutex::new(None);
 
 /// O fim do app já rodou (Windows, antes de abrir o setup).
 static SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Um clique em "Reiniciar" está instalando.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// O passo com privilégio do pacote saiu sem autorização (127 do `pkexec`:
+/// não autorizado, sem agente do polkit ou erro dele). Até o app fechar, a
+/// atualização por pacote não vale: fica o aviso de sempre, sem baixar de
+/// novo nem voltar a "pronta" para um clique que não tem como dar certo.
+static PACKAGE_UNAUTHORIZED: AtomicBool = AtomicBool::new(false);
+
+/// Devolve o [`INSTALLING`] a `false` no fim do clique, mesmo em pânico.
+struct InstallingGuard;
+
+impl Drop for InstallingGuard {
+    fn drop(&mut self) {
+        INSTALLING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Um clique em "Reiniciar" está em andamento (com pacote, pode ser o pedido
+/// de senha aberto).
+pub fn installing() -> bool {
+    INSTALLING.load(Ordering::SeqCst)
+}
 
 fn with_slot<T>(f: impl FnOnce(&mut Slot) -> T) -> T {
     let mut guard = SLOT.lock();
@@ -500,6 +662,7 @@ fn finish(
                 InstallState::Ready {
                     version: prepared.version,
                     terminals: terminals_on_restart(current_os()),
+                    admin_password: asks_admin_password(current_kind()),
                 },
             );
         }
@@ -581,7 +744,10 @@ async fn fetch_release(app: &AppHandle) -> Result<Release, String> {
         .map_err(|e| e.to_string())?;
     let body = download(&client, endpoint, super::MAX_BODY_BYTES as u64).await?;
     let text = String::from_utf8(body).map_err(|_| "latest.json não é texto".to_string())?;
-    pick_release(&text, &linux_platform_keys())
+    pick_release(
+        &text,
+        &linux_platform_keys(current_kind(), std::env::consts::ARCH),
+    )
 }
 
 async fn prepare(app: &AppHandle, pubkey: &str, notice_version: &str) -> Result<Prepared, String> {
@@ -605,7 +771,7 @@ async fn prepare(app: &AppHandle, pubkey: &str, notice_version: &str) -> Result<
     };
     let file = cache_file(&cache_dir(app)?, &version)?;
     if let Ok(bytes) = std::fs::read(&file) {
-        if verify(&bytes, &pending.signature, pubkey, &version, os).is_ok() {
+        if verify_current(&bytes, &pending.signature, pubkey, &version).is_ok() {
             return Ok(Prepared {
                 version,
                 pending,
@@ -617,7 +783,7 @@ async fn prepare(app: &AppHandle, pubkey: &str, notice_version: &str) -> Result<
         .build()
         .map_err(|e| e.to_string())?;
     let bytes = download(&client, &release.url, MAX_PACKAGE_BYTES).await?;
-    verify(&bytes, &pending.signature, pubkey, &version, os)?;
+    verify_current(&bytes, &pending.signature, pubkey, &version)?;
     Ok(Prepared {
         version,
         pending,
@@ -660,63 +826,120 @@ fn replace_appimage(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// O clique em "Reiniciar". Windows: o plugin abre o setup NSIS e sai (o
-/// setup reabre o app). Linux: troca a AppImage e reinicia pelo caminho de
-/// saída de sempre (`RunEvent::Exit`).
-pub fn install_and_restart(app: &AppHandle) -> Result<(), String> {
-    let result = install(app);
-    if let Err(message) = &result {
-        with_slot(|slot| {
-            let version = match &slot.snapshot.state {
-                InstallState::Ready { version, .. } => version.clone(),
-                _ => String::new(),
-            };
-            slot.pending = None;
-            set_state(
-                slot,
-                InstallState::Error {
-                    version,
-                    message: message.clone(),
-                },
-            );
-        });
-        emit(app);
+/// O que o clique instala: a versão pronta, a assinatura anunciada e, no
+/// Windows, o `Update` do plugin.
+fn ready(slot: &Slot) -> Option<(String, String, Option<Update>)> {
+    match (&slot.snapshot.state, &slot.pending) {
+        (InstallState::Ready { version, .. }, Some(pending)) => Some((
+            version.clone(),
+            pending.signature.clone(),
+            pending.update.clone(),
+        )),
+        _ => None,
     }
-    result
 }
 
-fn install(app: &AppHandle) -> Result<(), String> {
+/// Fecha o clique na versão `version`: só o sucesso pede o reinício — a volta
+/// diz se pede. A falha vira `Error` (o aviso de sempre volta, o app segue na
+/// versão atual), com duas exceções: o pedido de senha cancelado é "agora
+/// não" e deixa a versão pronta como estava; e se o estado mudou durante a
+/// espera (outra versão, outro download), ele não é sobrescrito.
+fn settle(slot: &mut Slot, version: &str, result: &Result<(), package::Failure>) -> bool {
+    let failure = match result {
+        Ok(()) => return true,
+        Err(failure) => failure,
+    };
+    if failure.reason == package::Reason::Cancelled {
+        return false;
+    }
+    let same =
+        matches!(&slot.snapshot.state, InstallState::Ready { version: v, .. } if v == version);
+    if same {
+        slot.pending = None;
+        set_state(
+            slot,
+            InstallState::Error {
+                version: version.to_string(),
+                message: failure.message.clone(),
+            },
+        );
+    }
+    false
+}
+
+/// O clique em "Reiniciar". Windows: o plugin abre o setup NSIS e sai (o
+/// setup reabre o app). Linux: troca a AppImage — ou instala o .deb/.rpm
+/// pelo `pkexec` ([`package`]) — e reinicia pelo caminho de saída de sempre
+/// (`RunEvent::Exit`).
+pub fn install_and_restart(app: &AppHandle) -> Result<(), String> {
+    // Um clique por vez: com o `pkexec` esperando a senha, o segundo clique
+    // abriria outro pedido (e outro `dpkg`) por cima do primeiro.
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("a instalação já está em andamento".to_string());
+    }
+    let guard = InstallingGuard;
+    let (version, signature, update) =
+        with_slot(|slot| ready(slot)).ok_or("nenhuma atualização pronta")?;
+    let result = install(app, &version, &signature, update);
+    if result
+        .as_ref()
+        .is_err_and(|failure| failure.reason == package::Reason::Unauthorized)
+    {
+        PACKAGE_UNAUTHORIZED.store(true, Ordering::SeqCst);
+    }
+    let restart = with_slot(|slot| settle(slot, &version, &result));
+    drop(guard);
+    if restart {
+        app.request_restart();
+    } else {
+        emit(app);
+    }
+    result.map_err(|failure| failure.message)
+}
+
+#[cfg(target_os = "linux")]
+fn install_package(kind: package::Kind, bytes: &[u8], file: &Path) -> Result<(), package::Failure> {
+    package::install(kind, bytes, file, package::run_check, package::run)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_package(
+    _kind: package::Kind,
+    _bytes: &[u8],
+    _file: &Path,
+) -> Result<(), package::Failure> {
+    Err("pacote .deb/.rpm só se instala no Linux".into())
+}
+
+fn install(
+    app: &AppHandle,
+    version: &str,
+    signature: &str,
+    update: Option<Update>,
+) -> Result<(), package::Failure> {
     let enabled = enabled(app).ok_or("atualização pelo app desligada aqui")?;
-    let (signature, update, version) =
-        with_slot(|slot| match (&slot.snapshot.state, &slot.pending) {
-            (InstallState::Ready { version, .. }, Some(pending)) => Some((
-                pending.signature.clone(),
-                pending.update.clone(),
-                version.clone(),
-            )),
-            _ => None,
-        })
-        .ok_or("nenhuma atualização pronta")?;
-    let file = cache_file(&cache_dir(app)?, &version)?;
+    let file = cache_file(&cache_dir(app)?, version)?;
     let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-    verify(&bytes, &signature, &enabled.pubkey, &version, current_os())?;
+    verify_current(&bytes, signature, &enabled.pubkey, version)?;
     match update {
         // Windows: só volta daqui se falhou.
         Some(update) => {
             SHUTDOWN_RAN.store(false, Ordering::SeqCst);
             if let Err(e) = update.install(&bytes) {
                 if SHUTDOWN_RAN.load(Ordering::SeqCst) {
-                    restart_after_failed_setup(app, &version, &e.to_string());
+                    restart_after_failed_setup(app, version, &e.to_string());
                 }
-                return Err(e.to_string());
+                return Err(e.to_string().into());
             }
         }
-        None => {
-            let target = enabled.appimage.ok_or("AppImage não conferida")?;
-            replace_appimage(&target, &bytes)?;
-        }
+        None => match enabled.package {
+            Some(kind) => install_package(kind, &bytes, &file)?,
+            None => {
+                let target = enabled.appimage.ok_or("AppImage não conferida")?;
+                replace_appimage(&target, &bytes)?;
+            }
+        },
     }
-    app.request_restart();
     Ok(())
 }
 
@@ -733,16 +956,22 @@ fn restart_after_failed_setup(app: &AppHandle, version: &str, error: &str) -> ! 
     app.restart()
 }
 
-/// O dono dispensou a versão: o pacote baixado sai do disco.
-pub fn dismiss(app: &AppHandle, version: &str) {
-    let dropped = with_slot(|slot| match &slot.snapshot.state {
-        InstallState::Ready { version: v, .. } if v == version => {
+/// Tira a versão pronta do estado — menos com um clique em andamento
+/// (`installing`): o pacote pode estar a uma senha de ser instalado.
+fn drop_ready(slot: &mut Slot, version: &str, installing: bool) -> bool {
+    match &slot.snapshot.state {
+        InstallState::Ready { version: v, .. } if v == version && !installing => {
             slot.pending = None;
             set_state(slot, InstallState::None);
             true
         }
         _ => false,
-    });
+    }
+}
+
+/// O dono dispensou a versão: o pacote baixado sai do disco.
+pub fn dismiss(app: &AppHandle, version: &str) {
+    let dropped = with_slot(|slot| drop_ready(slot, version, installing()));
     if dropped {
         if let Ok(dir) = cache_dir(app) {
             let _ = std::fs::remove_dir_all(dir);
@@ -794,6 +1023,50 @@ mod tests {
     }
 
     #[test]
+    fn packages_apply_only_with_the_flag_and_pkexec() {
+        let key = "chave";
+        let deb = InstallKind::Package(package::Kind::Deb);
+        let rpm = InstallKind::Package(package::Kind::Rpm);
+        assert!(applies_package(Os::Linux, deb, true, true, false, key));
+        assert!(applies_package(Os::Linux, rpm, true, true, false, key));
+        // Flag desligada (o padrão): como hoje, só o aviso.
+        assert!(!applies_package(Os::Linux, deb, false, true, false, key));
+        assert!(!applies_package(Os::Linux, rpm, false, true, false, key));
+        // O passo com privilégio não vale aqui (`package::usable`).
+        assert!(!applies_package(Os::Linux, deb, true, false, false, key));
+        assert!(!applies_package(Os::Linux, rpm, true, false, false, key));
+        // Dev e chave vazia falham fechado.
+        assert!(!applies_package(Os::Linux, deb, true, true, true, key));
+        assert!(!applies_package(Os::Linux, deb, true, true, false, " "));
+        // Só pacote, e só no Linux.
+        let appimage = InstallKind::AppImage;
+        assert!(!applies_package(
+            Os::Linux,
+            appimage,
+            true,
+            true,
+            false,
+            key
+        ));
+        let other = InstallKind::Other;
+        assert!(!applies_package(Os::Linux, other, true, true, false, key));
+        assert!(!applies_package(Os::Windows, deb, true, true, false, key));
+        assert!(!applies_package(Os::Other, rpm, true, true, false, key));
+        // E o `applies` de sempre nunca vale para pacote.
+        assert!(!applies(Os::Linux, deb, true, false, key));
+        assert!(!applies(Os::Linux, rpm, true, false, key));
+    }
+
+    #[test]
+    fn packages_flag_is_off_unless_true() {
+        assert!(packages_flag(Some("true")));
+        assert!(!packages_flag(None));
+        assert!(!packages_flag(Some("false")));
+        assert!(!packages_flag(Some("1")));
+        assert!(!packages_flag(Some("")));
+    }
+
+    #[test]
     fn dev_profile_and_missing_key_fail_closed() {
         assert!(!applies(
             Os::Linux,
@@ -842,6 +1115,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_package_install_asks_for_the_admin_password() {
+        assert!(asks_admin_password(InstallKind::Package(
+            package::Kind::Deb
+        )));
+        assert!(asks_admin_password(InstallKind::Package(
+            package::Kind::Rpm
+        )));
+        assert!(!asks_admin_password(InstallKind::AppImage));
+        assert!(!asks_admin_password(InstallKind::Nsis));
+        assert!(!asks_admin_password(InstallKind::Other));
+    }
+
+    #[test]
     fn downloads_once_per_version() {
         let v = "2.2.0";
         assert!(should_download(&InstallState::None, v));
@@ -850,6 +1136,7 @@ mod tests {
         let ready = InstallState::Ready {
             version: v.into(),
             terminals: Terminals::NotRestored,
+            admin_password: false,
         };
         assert!(!should_download(&ready, v));
         // Versão mais nova que a pronta: baixa a nova.
@@ -869,11 +1156,12 @@ mod tests {
             state: InstallState::Ready {
                 version: "2.2.0".into(),
                 terminals: Terminals::Closed,
+                admin_password: false,
             },
         };
         assert_eq!(
             serde_json::to_value(&snap).unwrap(),
-            serde_json::json!({"seq": 3, "state": "ready", "version": "2.2.0", "terminals": "closed"})
+            serde_json::json!({"seq": 3, "state": "ready", "version": "2.2.0", "terminals": "closed", "admin_password": false})
         );
         assert_eq!(
             serde_json::to_value(Snapshot::default()).unwrap(),
@@ -960,6 +1248,25 @@ mod tests {
         assert!(verify(BYTES, SIG_DEB_220, PUB, "2.2.0", Os::Linux).is_err());
         // O setup do Windows numa AppImage.
         assert!(verify(BYTES, SIG_SETUP_220, PUB, "2.2.0", Os::Linux).is_err());
+    }
+
+    #[test]
+    fn verifies_the_signed_deb_of_this_version_and_arch() {
+        let deb = package::Kind::Deb;
+        assert_eq!(
+            verify_package(BYTES, SIG_DEB_220, PUB, "2.2.0", deb, "x86_64"),
+            Ok(())
+        );
+        // Bytes trocados, outra versão anunciada, outra arquitetura.
+        assert!(verify_package(b"tyba fixturE", SIG_DEB_220, PUB, "2.2.0", deb, "x86_64").is_err());
+        assert!(verify_package(BYTES, SIG_DEB_220, PUB, "2.2.1", deb, "x86_64").is_err());
+        assert!(verify_package(BYTES, SIG_DEB_220, PUB, "2.2.0", deb, "aarch64").is_err());
+        // O .deb assinado não passa por .rpm, nem a AppImage por .deb.
+        let rpm = package::Kind::Rpm;
+        assert!(verify_package(BYTES, SIG_DEB_220, PUB, "2.2.0", rpm, "x86_64").is_err());
+        let err = verify_package(BYTES, SIG_APPIMAGE_220, PUB, "2.2.0", deb, "x86_64").unwrap_err();
+        assert!(err.contains("Tyba_2.2.0_amd64.AppImage"), "{err}");
+        assert!(verify_package(BYTES, SIG_APPIMAGE_210, PUB, "2.2.0", deb, "x86_64").is_err());
     }
 
     #[test]
@@ -1219,6 +1526,175 @@ mod tests {
             InstallState::Error { version, message } if version == "2.2.0" && message == "disco cheio"
         ));
         assert!(slot.pending.is_none());
+    }
+
+    #[test]
+    fn packages_use_only_their_own_manifest_key() {
+        let deb = InstallKind::Package(package::Kind::Deb);
+        let rpm = InstallKind::Package(package::Kind::Rpm);
+        assert_eq!(linux_platform_keys(deb, "x86_64"), ["linux-x86_64-deb"]);
+        assert_eq!(linux_platform_keys(rpm, "x86_64"), ["linux-x86_64-rpm"]);
+        assert_eq!(
+            linux_platform_keys(InstallKind::AppImage, "x86_64"),
+            ["linux-x86_64-appimage", "linux-x86_64"]
+        );
+        // Manifesto só com a AppImage (o de hoje): o pacote não cai nela.
+        let today = r#"{"version":"2.2.0","platforms":{
+            "linux-x86_64":{"url":"https://example.test/a.AppImage","signature":"sig-a"}}}"#;
+        assert!(pick_release(today, &linux_platform_keys(deb, "x86_64")).is_err());
+        let both = r#"{"version":"2.2.0","platforms":{
+            "linux-x86_64":{"url":"https://example.test/a.AppImage","signature":"sig-a"},
+            "linux-x86_64-deb":{"url":"https://example.test/a.deb","signature":"sig-d"},
+            "linux-x86_64-rpm":{"url":"https://example.test/a.rpm","signature":"sig-r"}}}"#;
+        let picked = pick_release(both, &linux_platform_keys(deb, "x86_64")).unwrap();
+        assert_eq!(picked.signature, "sig-d");
+        let picked = pick_release(both, &linux_platform_keys(rpm, "x86_64")).unwrap();
+        assert_eq!(picked.signature, "sig-r");
+    }
+
+    /// O `package::install` com a checagem do .deb passando.
+    fn package_install(
+        kind: package::Kind,
+        run: impl FnOnce(&package::Command, &[u8]) -> Result<Option<i32>, String>,
+    ) -> Result<(), package::Failure> {
+        let cache = Path::new("/cache/update/2.2.0.bin");
+        package::install(kind, BYTES, cache, |_| Ok(Some(0)), run)
+    }
+
+    fn ready_slot(version: &str) -> Slot {
+        let mut slot = Slot::default();
+        let generation = claim(&mut slot, version).unwrap();
+        assert!(finish(
+            &mut slot,
+            generation,
+            version,
+            Ok(prepared(version)),
+            |_, _| Ok(())
+        ));
+        slot
+    }
+
+    #[test]
+    fn a_failed_package_install_is_an_error_and_never_restarts() {
+        // O instalador falhou; morto por sinal; o executor nem subiu; o
+        // `pkexec` saiu sem autorização.
+        for failing in [
+            Ok(Some(66)),
+            Ok(Some(68)),
+            Ok(Some(127)),
+            Ok(None),
+            Err("pkexec: sumiu".to_string()),
+        ] {
+            let mut slot = ready_slot("2.2.0");
+            let result = package_install(package::Kind::Rpm, |_, _| failing);
+            assert!(!settle(&mut slot, "2.2.0", &result));
+            assert!(matches!(
+                &slot.snapshot.state,
+                InstallState::Error { version, .. } if version == "2.2.0"
+            ));
+            assert!(slot.pending.is_none());
+        }
+        // A checagem do .deb negou antes do pedido de senha: erro também.
+        let mut slot = ready_slot("2.2.0");
+        let cache = Path::new("/cache/update/2.2.0.bin");
+        let refused = package::install(
+            package::Kind::Deb,
+            BYTES,
+            cache,
+            |_| Ok(Some(68)),
+            |_, _| Ok(Some(0)),
+        );
+        assert!(!settle(&mut slot, "2.2.0", &refused));
+        assert!(matches!(
+            &slot.snapshot.state,
+            InstallState::Error { message, .. } if message.contains("gerenciador de pacotes")
+        ));
+        // O erro deixa o próximo check tentar de novo (o aviso volta antes).
+        assert!(should_download(&slot_error_state(), "2.2.0"));
+    }
+
+    fn slot_error_state() -> InstallState {
+        let mut slot = ready_slot("2.2.0");
+        settle(&mut slot, "2.2.0", &Err("falhou".into()));
+        slot.snapshot.state
+    }
+
+    #[test]
+    fn a_cancelled_password_prompt_keeps_the_version_ready() {
+        let mut slot = ready_slot("2.2.0");
+        let before = slot.snapshot.clone();
+        // O pkexec cancelado: o executor devolve 126.
+        let result = package_install(package::Kind::Deb, |_, _| Ok(Some(126)));
+        assert!(result.is_err());
+        // Não reinicia, e o estado nem muda: "Reiniciar" segue valendo.
+        assert!(!settle(&mut slot, "2.2.0", &result));
+        assert_eq!(slot.snapshot, before);
+        assert_eq!(slot.pending.as_ref().unwrap().signature, "sig-2.2.0");
+        assert!(ready(&slot).is_some());
+    }
+
+    #[test]
+    fn a_failure_never_overwrites_a_state_that_changed_meanwhile() {
+        let failed: Result<(), package::Failure> = Err("falhou".into());
+        // Outra versão ficou pronta durante a espera pela senha.
+        let mut slot = ready_slot("2.2.0");
+        let generation = claim(&mut slot, "2.2.1").unwrap();
+        let downloading = slot.snapshot.clone();
+        assert!(!settle(&mut slot, "2.2.0", &failed));
+        assert_eq!(slot.snapshot, downloading);
+        assert!(finish(
+            &mut slot,
+            generation,
+            "2.2.1",
+            Ok(prepared("2.2.1")),
+            |_, _| Ok(())
+        ));
+        let newer = slot.snapshot.clone();
+        assert!(!settle(&mut slot, "2.2.0", &failed));
+        assert_eq!(slot.snapshot, newer);
+        assert_eq!(slot.pending.as_ref().unwrap().signature, "sig-2.2.1");
+        // Estado vazio: nada de `Error` sem versão.
+        let mut slot = Slot::default();
+        assert!(!settle(&mut slot, "2.2.0", &failed));
+        assert_eq!(slot.snapshot, Snapshot::default());
+    }
+
+    #[test]
+    fn dismiss_waits_for_a_click_in_progress() {
+        let mut slot = ready_slot("2.2.0");
+        let before = slot.snapshot.clone();
+        // Com o pedido de senha aberto, dispensar não tira a versão.
+        assert!(!drop_ready(&mut slot, "2.2.0", true));
+        assert_eq!(slot.snapshot, before);
+        assert!(slot.pending.is_some());
+        // Outra versão: nada.
+        assert!(!drop_ready(&mut slot, "2.2.1", false));
+        assert_eq!(slot.snapshot, before);
+        // Sem clique em andamento, sai.
+        assert!(drop_ready(&mut slot, "2.2.0", false));
+        assert_eq!(slot.snapshot.state, InstallState::None);
+        assert!(slot.pending.is_none());
+    }
+
+    #[test]
+    fn the_installing_mark_is_released_on_drop() {
+        // Nenhum outro teste lê o `INSTALLING`: quem o liga é só o
+        // `install_and_restart`, que precisa do app.
+        let _ = std::panic::catch_unwind(|| {
+            INSTALLING.store(true, Ordering::SeqCst);
+            let _guard = InstallingGuard;
+            panic!("instalação em pânico");
+        });
+        assert!(!installing());
+    }
+
+    #[test]
+    fn only_a_successful_install_asks_for_the_restart() {
+        let mut slot = ready_slot("2.2.0");
+        let before = slot.snapshot.clone();
+        let result = package_install(package::Kind::Deb, |_, _| Ok(Some(0)));
+        assert!(settle(&mut slot, "2.2.0", &result));
+        assert_eq!(slot.snapshot, before);
     }
 
     #[test]
