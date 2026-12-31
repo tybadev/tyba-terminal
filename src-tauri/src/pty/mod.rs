@@ -1229,6 +1229,13 @@ pub trait Tap: Send {
     /// entregue a este tap: refaz o estado (linha aberta, CSI, `\r`) sem
     /// gravar nada.
     fn prime(&mut self, _bytes: &[u8]) {}
+    /// A linha que marca um buraco ([`TAP_LOST_LINE`],
+    /// [`TAP_LOST_AT_SPAWN_LINE`]): o que vem depois começa em linha inteira,
+    /// mas o começo dela ficou no que se perdeu — quem redige com estado
+    /// (chave aberta) não viu o `BEGIN`. Por padrão é saída como outra.
+    fn lost(&mut self, line: &[u8]) {
+        self.feed(line);
+    }
     /// O fluxo acabou, e por quê. Vem antes de o tap ser solto.
     fn end(&mut self, _why: TapEnd) {}
 }
@@ -3051,7 +3058,7 @@ impl PtyPool {
                 // do resto.
                 if let Some(line) = tap_lost_line(replay, lost_at_spawn) {
                     if let Some(t) = progress.lock().tap.as_mut() {
-                        t.feed(line);
+                        t.lost(line);
                     }
                 }
                 let mut replay = ReplayCursor::new(replay);
