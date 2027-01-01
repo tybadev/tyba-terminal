@@ -665,7 +665,8 @@ jobs:
           # Os sidecars do tailnet não saem como asset (vão dentro do
           # instalador), mas o hash deles fica público aqui, como o do daemon
           # remoto no manifesto do bundle: quem audita compara com o arquivo
-          # extraído (o `sha256sum -c --ignore-missing` das notas pula estas).
+          # extraído. As linhas levam a pasta do bundle (`./deb/…`), então o
+          # `sha256sum -c` não acha o arquivo baixado: as notas ensinam o `grep`.
           (cd "$GITHUB_WORKSPACE/src-tauri/sidecars" && shasum -a 256 tyba-tailnet-* tyba-ptyd-local-*) \
             | sed 's#  #  sidecars/#' >> SHA256SUMS-${{ matrix.label }}.txt
           cat SHA256SUMS-${{ matrix.label }}.txt
@@ -830,7 +831,8 @@ jobs:
             echo
             echo '```bash'
             echo "gh attestation verify <arquivo> --repo ${GITHUB_REPOSITORY}"
-            echo "sha256sum -c SHA256SUMS.txt --ignore-missing"
+            echo "# imprime a linha do arquivo se o checksum bate; nada se não bate"
+            echo "grep \"\$(sha256sum <arquivo> | cut -d' ' -f1)\" SHA256SUMS.txt"
             echo '```'
           } > notes.md
 
