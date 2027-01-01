@@ -25,7 +25,7 @@
 # publicado, o workflow update-gate.yml confere de novo.
 #
 # Chave: item do 1Password em TYBA_UPDATE_KEY_REF
-#   (padrão: op://Private/TYBA update key/private key).
+#   (padrão: op://tyba/TYBA update key/private key).
 # Senha: sempre perguntada aqui, sem eco, no /dev/tty.
 # --rotate-key: aceita chave pública diferente da do release anterior; exige
 #   também o marcador src-tauri/update-key.rotated-from com a chave antiga.
@@ -33,7 +33,7 @@ set -euo pipefail
 
 REPO="tybadev/tyba-terminal"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-KEY_REF="${TYBA_UPDATE_KEY_REF:-op://Private/TYBA update key/private key}"
+KEY_REF="${TYBA_UPDATE_KEY_REF:-op://tyba/TYBA update key/private key}"
 
 die() { echo "sign-release: $*" >&2; exit 1; }
 
