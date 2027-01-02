@@ -227,21 +227,52 @@ export function allowedUnderOrbit(action: KeyAction): boolean {
   );
 }
 
+/** As ações que, no editor de launch config, agem no rascunho. */
+const LAUNCH_DRAFT_ACTIONS = [
+  "splitRight",
+  "splitDown",
+  "newTab",
+  "closePane",
+  "prevTab",
+  "nextTab",
+  "nextPane",
+] as const satisfies readonly KeyAction[];
+
+export type LaunchDraftAction = (typeof LAUNCH_DRAFT_ACTIONS)[number];
+
+function isLaunchDraftAction(action: KeyAction): action is LaunchDraftAction {
+  return (LAUNCH_DRAFT_ACTIONS as readonly KeyAction[]).includes(action);
+}
+
 /**
  * Com o editor de launch config aberto, a grade de terminais fica escondida
- * atrás dele. Das ações do app só valem as que não mexem nela: ⌘D dividiria
- * e ⌘W fecharia um pane que não se vê, ⌘L limparia outro shell. Copiar, colar
- * e selecionar seguem valendo para os campos do editor.
+ * atrás dele. Para onde vai cada ação do app:
+ * - `draft`: age no rascunho (⌘D divide o pane do desenho, não o escondido);
+ * - `blocked`: mexeria na grade que não se vê (⌘L limparia outro shell);
+ * - `app`: segue o caminho normal (paleta, configurações, área de transferência).
  */
-export function allowedUnderLaunchEditor(action: KeyAction): boolean {
+export function launchEditorRoute(
+  action: KeyAction,
+): { to: "draft"; action: LaunchDraftAction } | { to: "blocked" } | { to: "app" } {
+  if (isLaunchDraftAction(action)) return { to: "draft", action };
   const category = KEY_ACTION_CATEGORY[action];
-  if (category === "tabs" || category === "panes" || category === "navigation") return false;
-  return (
-    action !== "clear" &&
-    action !== "search" &&
-    action !== "richInput" &&
-    action !== "promptLine"
-  );
+  const blocked =
+    category === "tabs" ||
+    category === "panes" ||
+    category === "navigation" ||
+    action === "clear" ||
+    action === "search" ||
+    action === "richInput" ||
+    action === "promptLine";
+  return { to: blocked ? "blocked" : "app" };
+}
+
+/**
+ * ⇧+seta com ⌘/Ctrl num campo de texto é seleção de texto (⌘⇧← vai ao começo
+ * da linha): no editor de launch config o campo fica com ela, não o atalho.
+ */
+export function isTextSelectionCombo(combo: string): boolean {
+  return /\bshift\+arrow(left|right|up|down)$/.test(combo);
 }
 
 export function actionsByCategory(): [KeyCategory, KeyAction[]][] {

@@ -30,6 +30,19 @@ El editor es una pantalla completa. A la izquierda está el dibujo de las pesta�
 | **Initial prompt** | En `claude` y en `codex`. *"Arrives typed in the input, waiting for your enter."* |
 | **Host** | Solo en `ssh`. *"The config stores only a reference to the saved host, never the credential."* |
 
+Los atajos de panel y pestaña también valen aquí, y actúan en el dibujo, no en los terminales de detrás (son los de fábrica; si cambiaste alguno en **Shortcuts**, vale el tuyo):
+
+| En el editor | macOS | Windows y Linux |
+| --- | --- | --- |
+| Dividir a la derecha el panel seleccionado | `⌘D` | `Ctrl+Alt+D` |
+| Dividir abajo | `⌘⇧D` | `Ctrl+Shift+D` |
+| Nueva pestaña | `⌘T` | `Ctrl+Shift+T` |
+| Quitar el panel seleccionado; en el último de la pestaña, quita la pestaña | `⌘W` | `Ctrl+Shift+W` |
+| Pestaña anterior · siguiente | `⌘⇧←` · `⌘⇧→` | `Ctrl+PgUp` · `Ctrl+PgDn` |
+| Panel siguiente | `⌘]` | `Ctrl+Tab` |
+
+El último panel de la última pestaña no se cierra. Con el cursor en un campo de texto, `⌘⇧←` y `⌘⇧→` se quedan con el campo.
+
 El pie resume la disposición (*"2 tabs · 4 panes · 0 with their own worktree"*). **Save** guarda; **Save and open** guarda y ya abre.
 
 <Note>

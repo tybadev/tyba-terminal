@@ -744,7 +744,9 @@ import {
   parseBindings,
   bindingOverrides,
   BINDINGS_PREF_KEY,
-  allowedUnderLaunchEditor,
+  isTextSelectionCombo,
+  launchEditorRoute,
+  type LaunchDraftAction,
   allowedUnderOrbit,
   isTerminalAction,
   isPaneResizeChord,
@@ -1137,6 +1139,12 @@ const remoteGuardQuietKey = (hostId: string) => `pref.remote_guard_quiet.${hostI
 const remoteGuardHookedSeenKey = (hostId: string) =>
   `pref.remote_guard_hooked_seen.${hostId}`;
 
+/** O foco está num campo de texto do editor de launch config. */
+function inLaunchEditorField(): boolean {
+  const el = document.activeElement;
+  return inTextField(el) && el?.closest("[data-launch-editor]") != null;
+}
+
 export default function App() {
   const { t, i18n } = useTranslation();
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -1261,6 +1269,7 @@ export default function App() {
   const [launchConfigs, setLaunchConfigs] = useState<LaunchConfig[]>([]);
   const [launchDraft, setLaunchDraft] =
     useState<LaunchConfigDraftState | null>(null);
+  const launchActionRef = useRef<((action: LaunchDraftAction) => void) | null>(null);
   const agentReadyCancels = useRef<Map<string, () => void>>(new Map());
   const [agentReadyWarnings, setAgentReadyWarnings] = useState<
     Record<SessionId, boolean>
@@ -6079,9 +6088,21 @@ export default function App() {
   const runAction = useCallback(
     (action: KeyAction) => {
       // Com o editor de launch config aberto a grade fica escondida atrás
-      // dele: atalho, menu ou paleta não dividem, fecham nem trocam o que
-      // não se vê.
-      if (launchDraft !== null && !allowedUnderLaunchEditor(action)) return;
+      // dele: atalho e menu agem no rascunho, ou em nada, nunca no que não
+      // se vê.
+      if (launchDraft !== null) {
+        const route = launchEditorRoute(action);
+        if (route.to === "draft") {
+          // O Orbit aberto cobre também o editor: aí o rascunho não se vê.
+          const fieldKey =
+            inLaunchEditorField() && isTextSelectionCombo(bindings[action]);
+          if (!orbitOpenRef.current && !fieldKey) {
+            launchActionRef.current?.(route.action);
+          }
+          return;
+        }
+        if (route.to === "blocked") return;
+      }
       if (action === "paletteActions") {
         openPalette("actions");
       } else if (action === "paletteSessions") {
@@ -6198,6 +6219,7 @@ export default function App() {
     },
     [
       launchDraft,
+      bindings,
       activeId,
       fileSessionId,
       openPalette,
@@ -7073,6 +7095,7 @@ export default function App() {
       }
       const combo = comboOf(e);
       if (!combo) return;
+      if (isTextSelectionCombo(combo) && inLaunchEditorField()) return;
       // ⌘[ é "voltar de aba" — menos dentro do editor de código, onde é do
       // CodeMirror (desindentar); lá o voltar é ⌘⌥←.
       const backRoute = tabBackRoute(
@@ -10018,10 +10041,12 @@ export default function App() {
                     <div
                       className="tyba-git-screen absolute inset-0 z-30 flex"
                       data-exiting={launchMotion.exiting}
+                      data-launch-editor
                     >
                       <LaunchConfigScreen
                         key={shownLaunchDraft.id ?? "nova"}
                         draft={shownLaunchDraft}
+                        actionRef={launchActionRef}
                         onClose={() => setLaunchDraft(null)}
                         onSaved={refreshLaunchConfigs}
                         onOpen={(id) => void applyLaunchConfigById(id)}
