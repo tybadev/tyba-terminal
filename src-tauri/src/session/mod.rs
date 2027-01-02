@@ -3922,9 +3922,9 @@ mod hook_zsh_tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// Só roda onde o zsh é garantido. O gate de Rust inclui `macos-latest`,
-    /// então isto NÃO é um teste que some da CI — some só do runner que não tem
-    /// zsh instalado, onde ele mediria a ausência do shell, não o hook.
+    /// Só roda onde o zsh é garantido, o macOS. A matriz de Rust do PR é
+    /// ubuntu + windows, então quem roda estes testes antes do merge é o gate
+    /// local no Mac (`.claude/gate.sh`), não o CI.
     #[cfg_attr(not(target_os = "macos"), ignore)]
     #[test]
     fn the_hook_reports_the_alias_name_and_never_its_body() {
@@ -4007,6 +4007,463 @@ mod hook_zsh_tests {
                 batch.len(),
                 crate::status::MAX_OSC_LEN
             );
+        }
+    }
+
+    /// Um Spaceship mínimo e sintético, com a forma do de verdade: o precmd
+    /// calcula as seções da ordem para um cache, e o `PS1` só lê o cache.
+    /// Cada seção calculada vira uma linha em `$SECTIONS_LOG` (`>>|` por causa do
+    /// noclobber).
+    const FAKE_SPACESHIP: &str = r#"
+SPACESHIP_PROMPT_ORDER=(dir 'com espaco' '' git)
+SPACESHIP_RPROMPT_ORDER=(hora)
+typeset -g fake_cache=
+spaceship::core::start() {
+  local s
+  fake_cache=
+  for s in "${SPACESHIP_PROMPT_ORDER[@]}" "${SPACESHIP_RPROMPT_ORDER[@]}"; do
+    print -r -- "secao:$s" >>| "$SECTIONS_LOG"
+    fake_cache="$fake_cache<$s>"
+  done
+}
+prompt_spaceship_precmd() {
+  typeset -g fake_status="$? $pipestatus[*]"
+  spaceship::core::start
+  PROMPT='$fake_cache'; RPROMPT=
+}
+setopt prompt_subst
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd prompt_spaceship_precmd
+"#;
+
+    /// Mostra as duas ordens, elemento a elemento.
+    const SHOW_ORDER: &str =
+        "printf 'L[%s]' \"${SPACESHIP_PROMPT_ORDER[@]}\"; printf 'R[%s]' \"${SPACESHIP_RPROMPT_ORDER[@]}\"; echo\n";
+    const WHOLE_ORDER: &str = "L[dir]L[com espaco]L[]L[git]R[hora]";
+    const WHOLE_CACHE: &str = "<dir><com espaco><><git><hora>";
+
+    /// Um precmd do usuário que falha sempre, entre o do Spaceship e o do TYBA,
+    /// e por isso interrompe a fila: o `__tyba_precmd` nunca roda.
+    const BROKEN_PRECMD: &str =
+        "quebrado() { : \"${nao_existe?parametro ausente}\"; }\nadd-zsh-hook precmd quebrado\n";
+
+    /// Digita `lines` num zsh interativo de verdade: um prompt, com todos os
+    /// precmd, antes de cada linha. Devolve stdout, stderr e as seções rodadas.
+    fn type_lines(rc_before: &str, mode: &str, lines: &str) -> (String, String, usize) {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("secoes.log");
+        std::fs::write(
+            dir.path().join(".zshrc"),
+            format!("{rc_before}\n{TYBA_ZSH_RC}\n"),
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("zsh")
+            .args(["-d", "-i"])
+            .env("ZDOTDIR", dir.path())
+            .env("HOME", dir.path())
+            .env("SECTIONS_LOG", &log)
+            .env("TYBA_PROMPT_MODE", mode)
+            .env_remove("TYBA_BIN")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("zsh");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(lines.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+        )
+    }
+
+    /// Um zsh interativo num pty, no modo prompt: só com zle de verdade os
+    /// widgets de `zle-line-init` rodam.
+    struct ZshPty {
+        dir: tempfile::TempDir,
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        writer: Box<dyn std::io::Write + Send>,
+        output: std::sync::mpsc::Receiver<Vec<u8>>,
+        _master: Box<dyn portable_pty::MasterPty + Send>,
+    }
+
+    impl ZshPty {
+        fn spawn(rc_before: &str) -> Self {
+            use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+            use std::io::Read;
+
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(".zshrc"),
+                format!("{rc_before}\n{TYBA_ZSH_RC}\n"),
+            )
+            .unwrap();
+            let pair = native_pty_system()
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = CommandBuilder::new("zsh");
+            cmd.args(["-d", "-i"]);
+            cmd.cwd(dir.path());
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("ZDOTDIR", dir.path());
+            cmd.env("HOME", dir.path());
+            cmd.env("SECTIONS_LOG", dir.path().join("secoes.log"));
+            cmd.env("TYBA_PROMPT_MODE", "1");
+            cmd.env_remove("TYBA_BIN");
+            let child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let (tx, output) = std::sync::mpsc::channel::<Vec<u8>>();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = reader.read(&mut buf) {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self {
+                dir,
+                child,
+                writer: pair.master.take_writer().unwrap(),
+                output,
+                _master: pair.master,
+            }
+        }
+
+        fn send(&mut self, keys: &str) {
+            self.writer.write_all(keys.as_bytes()).unwrap();
+        }
+
+        /// O que saiu até `needle` aparecer, ou até o prazo.
+        fn read_until(&self, needle: &str) -> String {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut seen = Vec::new();
+            loop {
+                let text = String::from_utf8_lossy(&seen).into_owned();
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if text.contains(needle) || left.is_zero() {
+                    return text;
+                }
+                if let Ok(chunk) = self.output.recv_timeout(left) {
+                    seen.extend(chunk);
+                }
+            }
+        }
+    }
+
+    impl Drop for ZshPty {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Imprime os widgets pendurados no `zle-line-init`.
+    const SHOW_LINE_INIT: &str = "zstyle -a zle-line-init widgets w; print -r -- \"INIT=[$w]\"\n";
+
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn prompt_mode_runs_no_spaceship_section() {
+        let lines = format!("true\n(exit 7)\n{SHOW_ORDER}");
+
+        let (out, err, sections) = type_lines(FAKE_SPACESHIP, "1", &lines);
+        assert_eq!(sections, 0, "{out:?}");
+        assert!(
+            out.contains(WHOLE_ORDER),
+            "a ordem do usuário sumiu: {out:?}"
+        );
+        // O status do comando segue intacto.
+        assert!(out.contains("]133;D;7\u{7}"), "{out:?}");
+        assert!(!err.contains("__tyba"), "{err:?}");
+
+        // Fora do modo, o Spaceship roda inteiro: a fixture mede mesmo.
+        let (out, _, sections) = type_lines(FAKE_SPACESHIP, "0", &lines);
+        assert!(sections >= 15, "{sections}: {out:?}");
+    }
+
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn leaving_prompt_mode_brings_the_whole_spaceship_back() {
+        let lines = format!(
+            "true\n__tyba_prompt_toggle; print -r -- \"PS1=$PROMPT CACHE=$fake_cache\"; \
+             {SHOW_ORDER}true\n__tyba_prompt_toggle\ntrue\n"
+        );
+        let (out, err, sections) = type_lines(FAKE_SPACESHIP, "1", &lines);
+
+        // Já na saída, antes do precmd seguinte.
+        assert!(
+            out.contains("PS1=$fake_cache CACHE=<dir><com espaco><><git><hora>"),
+            "{out:?}"
+        );
+        assert!(out.contains(WHOLE_ORDER), "{out:?}");
+        // 5 seções na saída e 5 em cada um dos 2 prompts fora do modo; de volta
+        // ao modo, nenhuma.
+        assert_eq!(sections, 15, "{out:?}");
+        assert!(!err.contains("__tyba"), "{err:?}");
+    }
+
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn without_spaceship_the_hook_leaves_nothing_behind() {
+        let (out, err, _) = type_lines(
+            "",
+            "1",
+            "true\n__tyba_prompt_toggle\ntrue\n\
+             print -r -- \"VARS=[${(k)parameters[(I)*(SPACESHIP_*ORDER|spaceship)*]}]\"\n\
+             print -r -- \"HOOKS=[$precmd_functions]\"\n",
+        );
+        assert!(out.contains("VARS=[]"), "{out:?}");
+        assert!(out.contains("HOOKS=[__tyba_precmd"), "{out:?}");
+        assert!(!err.contains("__tyba"), "{err:?}");
+
+        // O reparo só entra na lista do line-init quando há Spaceship.
+        let (out, _, _) = type_lines("", "1", SHOW_LINE_INIT);
+        assert!(out.contains("INIT=[1:__tyba_keymap]"), "{out:?}");
+        let (out, _, _) = type_lines(FAKE_SPACESHIP, "1", SHOW_LINE_INIT);
+        assert!(
+            out.contains("INIT=[1:__tyba_keymap 2:__tyba_spaceship_repair]"),
+            "{out:?}"
+        );
+    }
+
+    /// Num zsh sem `functions -c` (antes do 5.8) o Spaceship fica como é, sem
+    /// aviso: roda as seções no modo, e a saída devolve o prompt dele.
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn without_functions_c_the_spaceship_is_left_alone() {
+        // O que um zsh 5.7 responde à opção que não conhece.
+        let rc = format!(
+            "{FAKE_SPACESHIP}\n\
+             builtin() {{\n\
+               if [[ $1 == functions && $2 == -c ]]; then\n\
+                 print -u2 'functions: bad option: -c'; return 1\n\
+               fi\n\
+               \"$@\"\n\
+             }}"
+        );
+        let (out, err, sections) = type_lines(
+            &rc,
+            "1",
+            "print -r -- \"COPIA=${+functions[__tyba_spaceship_start]} \
+             EMBRULHO=${functions[spaceship::core::start][(I)__tyba]} PS1=[${(V)PROMPT}]\"\n\
+             __tyba_prompt_toggle; print -r -- \"SAIU=$PROMPT $fake_cache\"\n",
+        );
+        assert!(
+            out.contains("COPIA=0 EMBRULHO=0 PS1=[%{^[]133;B^G%}]"),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("SAIU=$fake_cache {WHOLE_CACHE}")),
+            "{out:?}"
+        );
+        // 5 por prompt, nos 3 prompts; nenhuma a mais na saída do modo.
+        assert_eq!(sections, 15, "{out:?}");
+        for noise in ["functions", "__tyba", ".zshrc:"] {
+            assert!(!err.contains(noise), "{err:?}");
+        }
+    }
+
+    /// Sem o arquivo do `add-zle-hook-widget` no `fpath`, o `autoload` passa e só
+    /// a chamada falha: nada disso pode ir para a tela.
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn without_add_zle_hook_widget_nothing_is_printed() {
+        let rc = format!("{FAKE_SPACESHIP}\nfpath=()");
+        let (out, err, sections) = type_lines(
+            &rc,
+            "1",
+            "(exit 7)\nprint -r -- \"SEGUE ${widgets[__tyba_kill_line]}\"\n",
+        );
+        assert!(out.contains("]133;D;7\u{7}"), "{out:?}");
+        // O que vem depois do bloco no rc também foi instalado.
+        assert!(out.contains("SEGUE user:__tyba_kill_line"), "{out:?}");
+        assert_eq!(sections, 0, "{out:?}");
+        for noise in ["add-zle-hook-widget", "__tyba", ".zshrc:"] {
+            assert!(!err.contains(noise), "{err:?}");
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn the_users_line_init_still_runs_once_per_line() {
+        let mut zsh = ZshPty::spawn(&format!(
+            "{FAKE_SPACESHIP}\n\
+             zle-line-init() {{ print -r -- linha >> \"$HOME/init.log\"; }}\n\
+             zle -N zle-line-init"
+        ));
+        // O terceiro prompt é o da própria contagem. O `read_until` procura o
+        // resultado, que o eco do comando não contém.
+        zsh.send("true\rtrue\rprint \"N=$(grep -c linha $HOME/init.log).\"\r");
+        let out = zsh.read_until("N=3.");
+        let log = std::fs::read_to_string(zsh.dir.path().join("init.log")).unwrap_or_default();
+        assert!(out.contains("N=3."), "{log:?} {out:?}");
+    }
+
+    /// Quem usa o Spaceship assíncrono não espera as seções ao sair do modo: o
+    /// worker dele as calcula. Quem é síncrono sai com o cache completo.
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn leaving_prompt_mode_keeps_the_spaceships_own_async() {
+        // O worker de mentira só registra com que modo foi chamado.
+        let worker = r#"
+spaceship::is_prompt_async() { [[ $SPACESHIP_PROMPT_ASYNC == true ]]; }
+spaceship::worker::init() { spaceship::is_prompt_async && fake_trace+=(init); return 0; }
+spaceship::worker::flush() { spaceship::is_prompt_async && fake_trace+=(flush); return 0; }
+spaceship::core::start() { fake_trace+=("start:$SPACESHIP_PROMPT_ASYNC"); }
+typeset -ga fake_trace
+"#;
+        for (setting, leaving, entering) in [
+            ("true", "init start:true", "flush"),
+            ("false", "start:false", ""),
+        ] {
+            let rc = format!("SPACESHIP_PROMPT_ASYNC={setting}\n{FAKE_SPACESHIP}\n{worker}");
+            let (out, err, _) = type_lines(
+                &rc,
+                "1",
+                "fake_trace=(); __tyba_prompt_toggle; print -r -- \"SAI=[$fake_trace]\"; \
+                 fake_trace=(); __tyba_prompt_toggle; print -r -- \"ENTRA=[$fake_trace]\"\n",
+            );
+            assert!(out.contains(&format!("SAI=[{leaving}]")), "{out:?}");
+            assert!(out.contains(&format!("ENTRA=[{entering}]")), "{out:?}");
+            assert!(!err.contains("__tyba"), "{err:?}");
+        }
+    }
+
+    /// As opções que o rc do usuário pode deixar ligadas.
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn hiding_the_sections_survives_the_users_shell_options() {
+        for option in [
+            "nounset",
+            "noclobber",
+            "ksh_arrays",
+            "sh_word_split",
+            "warn_create_global",
+            "warn_nested_var",
+            "err_return",
+        ] {
+            let rc = format!("{FAKE_SPACESHIP}\nsetopt {option}");
+            let (out, err, sections) = type_lines(
+                &rc,
+                "1",
+                &format!("true\n{SHOW_ORDER}__tyba_prompt_toggle\n{SHOW_ORDER}"),
+            );
+            assert_eq!(out.matches(WHOLE_ORDER).count(), 2, "{option}: {out:?}");
+            // Na saída do modo e nos 2 prompts seguintes; antes, nenhuma.
+            assert_eq!(sections, 15, "{option}: {out:?}");
+            // O aviso do próprio Spaceship (`__tyba_spaceship_start` é o dele)
+            // não conta; o das funções do TYBA, sim.
+            for ours in ["__tyba_spaceship_re", "spaceship::core::start:"] {
+                assert!(!err.contains(ours), "{option}: {err:?}");
+            }
+        }
+        // Sem Spaceship, o nounset não acha variável nossa por definir.
+        let (_, err, _) = type_lines("setopt nounset", "1", "true\n__tyba_prompt_toggle\ntrue\n");
+        assert!(!err.contains("__tyba_spaceship"), "{err:?}");
+    }
+
+    /// O `$?` e o `$pipestatus` do comando chegam ao Spaceship, e reler o rc não
+    /// empilha nada.
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn the_spaceship_hook_is_untouched_even_with_the_rc_read_twice() {
+        let rc = format!("{FAKE_SPACESHIP}\n{TYBA_ZSH_RC}");
+        let (out, err, sections) = type_lines(
+            &rc,
+            "1",
+            "(exit 3) | (exit 4)\nprint -r -- \"ST=[$fake_status] HOOKS=[$precmd_functions]\"\n\
+             __tyba_prompt_toggle\n",
+        );
+        assert!(
+            out.contains("ST=[4 3 4] HOOKS=[prompt_spaceship_precmd __tyba_precmd"),
+            "{out:?}"
+        );
+        // 5 na saída do modo e 5 no prompt seguinte.
+        assert_eq!(sections, 10, "{out:?}");
+        assert!(!err.contains("__tyba"), "{err:?}");
+    }
+
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn a_failing_precmd_never_costs_the_users_prompt() {
+        // Num pty: quem repõe as seções do primeiro prompt é o line-init.
+        let mut zsh = ZshPty::spawn(&format!("{FAKE_SPACESHIP}\n{BROKEN_PRECMD}"));
+        let first = zsh.read_until(WHOLE_CACHE);
+        zsh.send("true\r");
+        let second = zsh.read_until(WHOLE_CACHE);
+
+        assert!(first.contains(WHOLE_CACHE), "1º prompt: {first:?}");
+        assert!(second.contains(WHOLE_CACHE), "2º prompt: {second:?}");
+    }
+
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn a_readonly_order_prints_no_error_and_keeps_the_marks() {
+        let rc =
+            format!("{FAKE_SPACESHIP}\ntypeset -gr SPACESHIP_PROMPT_ORDER SPACESHIP_RPROMPT_ORDER");
+        let (out, err, sections) = type_lines(&rc, "1", &format!("(exit 7)\n{SHOW_ORDER}"));
+        assert!(!err.contains("read-only"), "{err:?}");
+        assert!(out.contains("]133;D;7\u{7}"), "{out:?}");
+        // Um por prompt: antes de cada uma das 2 linhas e no fim da entrada.
+        assert_eq!(out.matches("]133;A\u{7}").count(), 3, "{out:?}");
+        assert!(out.contains(WHOLE_ORDER), "{out:?}");
+        assert_eq!(sections, 0, "{out:?}");
+    }
+
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn an_order_edited_by_a_precmd_in_prompt_mode_survives() {
+        let rc = format!(
+            "{FAKE_SPACESHIP}\n\
+             edita() {{ SPACESHIP_PROMPT_ORDER+=(novo); add-zsh-hook -d precmd edita; }}\n\
+             add-zsh-hook precmd edita"
+        );
+        let (out, _, _) = type_lines(&rc, "1", &format!("true\n{SHOW_ORDER}"));
+        assert!(
+            out.contains("L[dir]L[com espaco]L[]L[git]L[novo]R[hora]"),
+            "{out:?}"
+        );
+    }
+
+    /// O Spaceship que falha ao recalcular não prende a saída do modo.
+    #[cfg_attr(not(target_os = "macos"), ignore)]
+    #[test]
+    fn leaving_prompt_mode_survives_a_failing_spaceship() {
+        for failure in ["return 1", ": \"${nao_existe?sem isso}\""] {
+            let rc = format!(
+                "{FAKE_SPACESHIP}\n\
+                 spaceship::core::start() {{ print -u2 barulho-do-start; {failure}; }}\n\
+                 setopt err_return nounset"
+            );
+            let (out, err, _) = type_lines(
+                &rc,
+                "1",
+                "{ __tyba_prompt_toggle } always { print -r -- \"SAIU PS1=$PROMPT\"; exit }\n",
+            );
+            let mark = out.find("]633;P;tyba-prompt=0\u{7}");
+            let after = out.find("SAIU PS1=$fake_cache");
+            assert!(
+                mark.is_some() && after.is_some() && mark < after,
+                "{failure}: {out:?}"
+            );
+            assert!(!err.contains("barulho"), "{failure}: {err:?}");
         }
     }
 }
