@@ -348,16 +348,6 @@ fn with_objects(mut cmd: Command, scratch: &Path, objects: &Path) -> Command {
     cmd
 }
 
-/// Exit 128 do `rev-parse` não é só "não é um repositório": pasta que sumiu,
-/// `.git` quebrado e dono suspeito saem igual. Só é pasta sem git a que
-/// existe e não tem `.git` nenhum daqui até a raiz.
-fn outside_any_repo(dir: &Path) -> bool {
-    dir.is_dir()
-        && dir
-            .ancestors()
-            .all(|a| std::fs::symlink_metadata(a.join(".git")).is_err())
-}
-
 /// A pasta de `dir` como árvore do git, sem escrever no repositório. Quatro
 /// comandos, todos dentro do mesmo prazo:
 ///
@@ -390,7 +380,7 @@ pub fn snapshot(dir: &Path, scratch: &Path, bound: Duration) -> Snapshot {
     ]);
     let place = match run_within(place, deadline, true) {
         Ran::Out(out) => String::from_utf8_lossy(&out).into_owned(),
-        Ran::Failed(Some(128)) if outside_any_repo(dir) => return Snapshot::NoRepo,
+        Ran::Failed(Some(128)) if crate::repo::outside_any_repo(dir) => return Snapshot::NoRepo,
         Ran::Failed(_) | Ran::TimedOut => return Snapshot::Unavailable,
     };
     let mut lines = place.lines();

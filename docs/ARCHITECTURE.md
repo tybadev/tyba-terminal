@@ -104,6 +104,8 @@ create → worktree → spawn → monitor → review → merge → cleanup
 6. **Merge**: merge local | squash | `gh pr create` (via gh CLI do usuário — sem OAuth próprio).
 7. **Cleanup**: `git worktree remove` + delete de branch mergeado. GC no startup lista órfãos via `git worktree list --porcelain`.
 
+O agente aberto numa pasta que já existe (sem worktree novo) não exige git: fora de um repositório, a sessão nasce com `repo_root: None` e `worktree: None`, como a de shell, e não tem base congelada, branch nem diff. Só o agente isolado em worktree exige repositório com commit. Um `git init` durante a sessão não dá base congelada até reabrir ou retomar; e falha do git (repositório movido, desmontado ou corrompido) é erro ao abrir e ao retomar, não "fora de git".
+
 Armadilhas conhecidas: `git stash` é compartilhado entre worktrees (nunca usar em automação — sempre commit em branch); dois worktrees não podem ter o mesmo branch checked out.
 
 ## Diff local ("PR review" sem GitHub)

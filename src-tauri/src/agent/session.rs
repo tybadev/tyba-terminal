@@ -1985,8 +1985,11 @@ pub fn create_agent_session(
         SessionId::new_v4(),
         opts,
         runner,
-        root,
-        worktree.clone(),
+        AgentPlace {
+            cwd: worktree.path.clone(),
+            repo_root: Some(root),
+            worktree: Some(worktree.clone()),
+        },
         task,
         None,
         on_exit,
@@ -1997,8 +2000,79 @@ pub fn create_agent_session(
     result
 }
 
-/// Sobe um agente numa pasta que **já existe** (o worktree de uma sessão, o repo
-/// conflitado) em vez de criar um worktree novo.
+/// Onde o agente da grade roda. Fora de um repositório git, `repo_root` e
+/// `worktree` são `None` — como no shell comum: sem base congelada, sem branch
+/// e sem diff de sessão.
+#[derive(Debug)]
+struct AgentPlace {
+    cwd: PathBuf,
+    repo_root: Option<PathBuf>,
+    worktree: Option<crate::worktree::Worktree>,
+}
+
+impl AgentPlace {
+    /// O nome da sessão quando ninguém deu um: a branch ou, sem ela, a pasta.
+    fn default_task(&self) -> String {
+        self.worktree
+            .as_ref()
+            .map(|w| w.branch.clone())
+            .filter(|branch| !branch.is_empty())
+            .or_else(|| {
+                self.cwd
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default()
+    }
+}
+
+const REPO_UNAVAILABLE: &str =
+    "o git não conseguiu abrir o repositório desta pasta (repositório movido, em disco desmontado ou corrompido)";
+
+/// A pasta que já existe, com o que o git sabe dela. Estar fora de qualquer
+/// repositório não impede o agente de abrir; não existir, ou ter um repositório
+/// que o git não consegue abrir, sim.
+fn place_in(path: &Path) -> Result<AgentPlace, String> {
+    if !path.is_dir() {
+        return Err("a pasta da sessão não existe".into());
+    }
+    let cwd = crate::repo::canonicalize_or(path);
+    let Some(root) = crate::repo::toplevel(&cwd) else {
+        if !crate::repo::outside_any_repo(&cwd) {
+            return Err(REPO_UNAVAILABLE.into());
+        }
+        return Ok(AgentPlace {
+            cwd,
+            repo_root: None,
+            worktree: None,
+        });
+    };
+    let worktree = crate::worktree::existing(&cwd)?;
+    Ok(AgentPlace {
+        cwd,
+        repo_root: Some(crate::repo::canonicalize_or(&root)),
+        worktree: Some(worktree),
+    })
+}
+
+/// O lugar de uma sessão que volta: o de [`place_in`], com uma trava a mais. A
+/// que já tinha worktree gravado nunca volta sem ele — o registro em memória e
+/// no banco seria trocado por `None`, e o GC do boot leria o worktree como
+/// órfão com o agente vivo dentro.
+fn resume_place(
+    recorded: Option<&crate::worktree::Worktree>,
+    path: &Path,
+) -> Result<AgentPlace, String> {
+    let place = place_in(path)?;
+    if recorded.is_some() && place.worktree.is_none() {
+        return Err("a pasta da sessão não é mais um repositório git".into());
+    }
+    Ok(place)
+}
+
+/// Sobe um agente numa pasta que **já existe** (a do workspace, o worktree de
+/// uma sessão, o repo conflitado) em vez de criar um worktree novo. A pasta não
+/// precisa ser um repositório git.
 ///
 /// Existe para que os fluxos de review e de resolução de conflitos passem pelo
 /// mesmo `spawn_prepared` das sessões normais — com os hooks do TYBA (monitor,
@@ -2021,16 +2095,13 @@ pub fn attach_agent_session(
         .cwd
         .clone()
         .ok_or("sessão de agente in-place exige a pasta alvo")?;
-    let worktree = crate::worktree::existing(&path)?;
-    let root = crate::repo::toplevel(&worktree.path)
-        .map(|r| crate::repo::canonicalize_or(&r))
-        .ok_or("a pasta da sessão não é um repositório git")?;
+    let place = place_in(&path)?;
 
     let task = opts
         .worktree_task
         .clone()
         .or_else(|| opts.title.clone())
-        .unwrap_or_else(|| worktree.branch.clone());
+        .unwrap_or_else(|| place.default_task());
 
     // Sem `worktree::remove` no erro: a pasta é do usuário, não nossa.
     spawn_prepared(
@@ -2038,8 +2109,7 @@ pub fn attach_agent_session(
         SessionId::new_v4(),
         opts,
         runner,
-        root,
-        worktree,
+        place,
         task,
         None,
         on_exit,
@@ -2593,16 +2663,25 @@ pub enum HookRebind {
 pub fn hook_rebind_for(
     kind: &SessionKind,
     owner: crate::session::SessionOwner,
-    has_worktree: bool,
+    has_folder: bool,
 ) -> Option<HookRebind> {
     if owner == crate::session::SessionOwner::Orbit {
         return None;
     }
     match kind {
         SessionKind::Shell => Some(HookRebind::HostedInShell),
-        SessionKind::Agent { .. } if has_worktree => Some(HookRebind::GridAgent),
+        SessionKind::Agent { .. } if has_folder => Some(HookRebind::GridAgent),
         _ => None,
     }
+}
+
+/// A pasta do agente da grade: a do worktree ou, fora de git, o cwd do spawn.
+pub(crate) fn grid_agent_folder(session: &Session) -> Option<&Path> {
+    session
+        .worktree
+        .as_ref()
+        .map(|w| w.path.as_path())
+        .or(session.cwd.as_deref())
 }
 
 /// D5: religa o socket de hooks de `session`, que acabou de voltar ligada ao
@@ -2618,7 +2697,11 @@ pub fn rebind_hooks(
 ) -> Result<bool, String> {
     use crate::agent::process_probe::{detect_kind, find_agent};
 
-    match hook_rebind_for(&session.kind, session.owner, session.worktree.is_some()) {
+    match hook_rebind_for(
+        &session.kind,
+        session.owner,
+        grid_agent_folder(session).is_some(),
+    ) {
         Some(HookRebind::HostedInShell) => {
             match leader.and_then(|pid| find_agent(pid, rows, &detect_kind)) {
                 Some(agent) => rebind_hosted_agent(ctx, session.id, &agent, None),
@@ -2638,15 +2721,12 @@ fn rebind_grid_agent(ctx: &AgentSessionCtx, session: &Session) -> Result<(), Str
     let SessionKind::Agent { runner } = &session.kind else {
         return Err("religar hooks de agente exige sessão de agente".into());
     };
-    let worktree = session
-        .worktree
-        .as_ref()
-        .ok_or("sessão de agente sem pasta")?;
+    let folder = grid_agent_folder(session).ok_or("sessão de agente sem pasta")?;
     let root = session
         .repo_root
         .clone()
-        .unwrap_or_else(|| worktree.path.clone());
-    rebind_agent_socket(ctx, session.id, runner, &worktree.path, root, None, None)
+        .unwrap_or_else(|| folder.to_path_buf());
+    rebind_agent_socket(ctx, session.id, runner, folder, root, None, None)
 }
 
 /// D5 fatia 3: o agente de um nó do Orbit religado ao daemon no boot volta a
@@ -3199,11 +3279,8 @@ pub fn resume_agent_session(
 ) -> Result<Session, String> {
     let target = resume_target(session)?;
     let runner = build_runner(&target.runner_kind)?;
-    let worktree = crate::worktree::existing(&target.path)?;
-    let root = crate::repo::toplevel(&worktree.path)
-        .map(|r| crate::repo::canonicalize_or(&r))
-        .ok_or("a pasta da sessão não é um repositório git")?;
-    let task = worktree.branch.clone();
+    let place = resume_place(session.worktree.as_ref(), &target.path)?;
+    let task = place.default_task();
     let opts = CreateSessionOpts {
         kind: session.kind.clone(),
         title: Some(session.title.clone()),
@@ -3226,8 +3303,7 @@ pub fn resume_agent_session(
         session.id,
         opts,
         runner,
-        root,
-        worktree,
+        place,
         task,
         Some(target.conversation_id),
         on_exit,
@@ -3583,12 +3659,18 @@ fn spawn_prepared(
     id: SessionId,
     opts: CreateSessionOpts,
     runner: Box<dyn AgentRunner>,
-    root: PathBuf,
-    worktree: crate::worktree::Worktree,
+    place: AgentPlace,
     task: String,
     resume: Option<String>,
     on_exit: impl FnOnce(SessionId) + Send + 'static,
 ) -> Result<Session, String> {
+    let AgentPlace {
+        cwd,
+        repo_root,
+        worktree,
+    } = place;
+    // Fora de git, a raiz é a própria pasta.
+    let root = repo_root.clone().unwrap_or_else(|| cwd.clone());
     let free = runs_free(&runner.kind());
     let runtime = runtime_dir(id)?;
     let socket_path = runtime.join(HOOK_SOCKET_FILE);
@@ -3653,8 +3735,7 @@ fn spawn_prepared(
     // O `--settings` vem depois do env: o tema do TYBA olha o
     // `CLAUDE_CONFIG_DIR` que o claude vai receber (o do perfil, se houver).
     if matches!(runner.kind(), AgentRunnerKind::ClaudeCode) {
-        let status_line =
-            session_statusline(&exe, &std::env::vars().collect(), &[&worktree.path, &root]);
+        let status_line = session_statusline(&exe, &std::env::vars().collect(), &[&cwd, &root]);
         let settings = if free {
             observer_session_settings(&hook_setup.hook_command, status_line)
         } else {
@@ -3682,7 +3763,7 @@ fn spawn_prepared(
         None => Vec::new(),
     };
     let mut cmd = runner.build_command(
-        &worktree.path,
+        &cwd,
         &env,
         &hook_setup,
         resume.as_deref(),
@@ -3736,7 +3817,7 @@ fn spawn_prepared(
         }
         // Sem jaula, mas pela trait `Sandbox` (princípio 2): o passthrough.
         use crate::sandbox::Sandbox;
-        let spec = passthrough_spec(&worktree.path, &runtime, &socket_path, &exe);
+        let spec = passthrough_spec(&cwd, &runtime, &socket_path, &exe);
         // Spike da proposta 13, atrás de flag desligada por padrão: o Codex
         // sobre o `codex app-server`, com o core como cliente só de leitura.
         // Desligada (ou não-Codex), `attach` devolve o `cmd` intacto.
@@ -3767,7 +3848,7 @@ fn spawn_prepared(
             runner.as_ref(),
             &env,
             &root,
-            &worktree.path,
+            &cwd,
             &runtime,
             &socket_path,
             &exe,
@@ -3822,8 +3903,8 @@ fn spawn_prepared(
         subagents: ctx.subagents.clone(),
         session_id: id,
         runner_kind: runner.kind(),
-        worktree_root: worktree.path.clone(),
-        repo_root: crate::worktree::main_repo_of(&worktree.path)
+        worktree_root: cwd.clone(),
+        repo_root: crate::worktree::main_repo_of(&cwd)
             .map(|r| crate::repo::canonicalize_or(&r))
             .unwrap_or_else(|_| root.clone()),
         agent_home: agent_home(&env),
@@ -3870,8 +3951,8 @@ fn spawn_prepared(
                 runner: runner.kind(),
             },
             title,
-            Some(root),
-            Some(worktree),
+            repo_root,
+            worktree,
             jail,
             opts.cols,
             opts.rows,
@@ -5126,6 +5207,197 @@ mod session_end_tests {
         assert!(session_end_ends_subagents(
             &json!({"hook_event_name": "SessionEnd"})
         ));
+    }
+}
+
+/// Onde o agente da grade abre. O spawn em si pede `AppHandle`; aqui se cobra
+/// a decisão que ele consome, sem abrir agente nenhum.
+#[cfg(test)]
+mod agent_place_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} falhou");
+    }
+
+    fn init(dir: &Path) {
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "test"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+    }
+
+    #[test]
+    fn a_folder_without_git_opens_with_no_repo_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("notas");
+        std::fs::create_dir(&folder).unwrap();
+
+        let place = place_in(&folder).unwrap();
+
+        assert_eq!(place.cwd, crate::repo::canonicalize_or(&folder));
+        assert!(place.repo_root.is_none());
+        assert!(place.worktree.is_none());
+        assert_eq!(place.default_task(), "notas");
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            0,
+            "abrir o agente não cria repositório na pasta do usuário"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_became_a_repo_gets_its_state_on_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(place_in(dir.path()).unwrap().worktree.is_none());
+        init(dir.path());
+        assert!(place_in(dir.path()).unwrap().worktree.is_some());
+    }
+
+    #[test]
+    fn a_repo_without_commits_opens_and_its_diff_does_not_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path());
+        std::fs::write(dir.path().join("solto.txt"), "x\n").unwrap();
+
+        let place = place_in(dir.path()).unwrap();
+
+        let root = crate::repo::canonicalize_or(dir.path());
+        assert_eq!(place.repo_root.as_deref(), Some(root.as_path()));
+        assert!(!place.default_task().is_empty());
+        let wt = place.worktree.unwrap();
+        assert_eq!(wt.base_ref, "", "sem commit não há base para congelar");
+        let diff = crate::worktree::diff::session_diff(&wt.path, &wt.base_ref).unwrap();
+        assert!(diff.commits.is_empty());
+        assert!(diff.unstaged_files.iter().any(|f| f.path == "solto.txt"));
+    }
+
+    #[test]
+    fn a_repo_subfolder_keeps_the_folder_the_root_and_the_frozen_base() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path());
+        let sub = dir.path().join("src");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "x\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "init"]);
+
+        let place = place_in(&sub).unwrap();
+
+        assert_eq!(place.cwd, crate::repo::canonicalize_or(&sub));
+        assert_eq!(
+            place.repo_root,
+            Some(crate::repo::canonicalize_or(dir.path()))
+        );
+        assert_eq!(place.default_task(), "main");
+        let wt = place.worktree.unwrap();
+        assert_eq!(wt.path, place.cwd);
+        assert_eq!(wt.branch, "main");
+        assert_eq!(wt.base_ref, crate::worktree::head_sha(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn a_missing_folder_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = place_in(&dir.path().join("sumiu")).unwrap_err();
+        assert_eq!(err, "a pasta da sessão não existe");
+    }
+
+    /// Um worktree de verdade cujo repositório principal mudou de lugar (ou
+    /// está num volume desmontado): o `.git` é um arquivo que aponta para nada.
+    fn worktree_without_its_main(dir: &Path) -> PathBuf {
+        let main = dir.join("principal");
+        std::fs::create_dir(&main).unwrap();
+        init(&main);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let wt = dir.join("wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tyba/x",
+                wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::rename(&main, dir.join("movido")).unwrap();
+        assert!(wt.join(".git").is_file());
+        wt
+    }
+
+    #[test]
+    fn a_worktree_whose_main_repo_is_gone_is_an_error_not_a_plain_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = worktree_without_its_main(dir.path());
+        assert_eq!(place_in(&wt).unwrap_err(), REPO_UNAVAILABLE);
+        // A subpasta dele também está dentro do repositório.
+        let sub = wt.join("src");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(place_in(&sub).unwrap_err(), REPO_UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_corrupt_git_dir_is_an_error_not_a_plain_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path());
+        std::fs::remove_file(dir.path().join(".git").join("HEAD")).unwrap();
+        assert_eq!(place_in(dir.path()).unwrap_err(), REPO_UNAVAILABLE);
+    }
+
+    /// Retomar grava no banco o lugar que `resume_place` devolve; no erro não
+    /// grava nada, e a linha segue com a base e a branch.
+    #[test]
+    fn resuming_never_drops_a_recorded_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = worktree_without_its_main(dir.path());
+        // O `.git` sumiu de vez: a pasta está mesmo fora de qualquer repo.
+        let bare = dir.path().join("sem-git");
+        std::fs::create_dir(&bare).unwrap();
+
+        for path in [broken, bare] {
+            let recorded = crate::worktree::Worktree {
+                path: path.clone(),
+                branch: "tyba/x".into(),
+                base_ref: "a".repeat(40),
+                dirty: false,
+                ahead: 0,
+            };
+            let store = crate::session::store::Store::open_in_memory().unwrap();
+            let mut session = crate::session::tests::make(
+                SessionKind::Agent {
+                    runner: AgentRunnerKind::ClaudeCode,
+                },
+                crate::session::SessionStatus::Exited { code: 0 },
+            );
+            session.worktree = Some(recorded);
+            store.upsert_session(&session).unwrap();
+
+            let place = resume_place(session.worktree.as_ref(), &path);
+            // O que o spawn faria com um lugar aceito.
+            if let Ok(place) = &place {
+                session.worktree = place.worktree.clone();
+                store.upsert_session(&session).unwrap();
+            }
+
+            let row = store.load_sessions().unwrap().remove(0);
+            let kept = row.worktree.expect("o worktree gravado sumiu do banco");
+            assert_eq!(kept.branch, "tyba/x");
+            assert_eq!(kept.base_ref, "a".repeat(40));
+            assert!(place.is_err(), "{path:?} retomou sem o worktree");
+        }
+    }
+
+    #[test]
+    fn resuming_a_session_born_outside_git_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(resume_place(None, dir.path()).unwrap().worktree.is_none());
     }
 }
 

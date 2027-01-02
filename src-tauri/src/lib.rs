@@ -7062,6 +7062,8 @@ async fn forge_pr_checkout(
 /// Ou cairia debaixo de outra sessão viva: um agente in-place
 /// (`attach_agent_session`/`resume_agent_session`) trabalha na pasta do próprio
 /// usuário, que não é gerida, e trocar o checkout ali muda os arquivos sob ele.
+/// O agente aberto fora de git não tem `worktree`: vale a pasta do spawn, que
+/// pode ter virado repositório depois — inclusive a da própria sessão.
 fn pr_checkout_in_worktree(
     session: &Session,
     repo_path: &std::path::Path,
@@ -7072,14 +7074,12 @@ fn pr_checkout_in_worktree(
     }
     let repo_path = repo::canonicalize_or(repo_path);
     sessions.iter().any(|s| {
-        s.id != session.id
-            && !matches!(
-                s.status,
-                SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
-            )
-            && s.worktree
-                .as_ref()
-                .is_some_and(|wt| repo::canonicalize_or(&wt.path).starts_with(&repo_path))
+        !matches!(
+            s.status,
+            SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+        ) && (s.worktree.is_some() || matches!(s.kind, SessionKind::Agent { .. }))
+            && agent::session::grid_agent_folder(s)
+                .is_some_and(|folder| repo::canonicalize_or(folder).starts_with(&repo_path))
     })
 }
 
@@ -21073,6 +21073,29 @@ mod tests {
         assert!(pr_checkout_in_worktree(&with_wt, &user_repo, &[]));
     }
 
+    /// Agente aberto fora de git (sem `worktree`): ao religar no daemon, os
+    /// hooks voltam pela pasta do spawn.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_agent_outside_git_rebinds_its_hooks_by_the_spawn_folder() {
+        use agent::session::{grid_agent_folder, hook_rebind_for, HookRebind};
+        let mut s = agent_session(uuid::Uuid::new_v4(), None);
+        assert_eq!(grid_agent_folder(&s), None);
+        s.cwd = Some("/notas".into());
+        assert_eq!(grid_agent_folder(&s), Some(std::path::Path::new("/notas")));
+        assert_eq!(
+            hook_rebind_for(&s.kind, s.owner, grid_agent_folder(&s).is_some()),
+            Some(HookRebind::GridAgent)
+        );
+        // Com worktree, a pasta é a dele.
+        let mut in_repo = agent_session(uuid::Uuid::new_v4(), Some("/wt/x".into()));
+        in_repo.cwd = Some("/outra".into());
+        assert_eq!(
+            grid_agent_folder(&in_repo),
+            Some(std::path::Path::new("/wt/x"))
+        );
+    }
+
     #[test]
     fn pr_checkout_is_refused_under_a_live_in_place_agent() {
         let user_repo = std::env::temp_dir().join("tyba-repo-do-usuario");
@@ -21100,8 +21123,50 @@ mod tests {
         elsewhere.worktree.as_mut().unwrap().path =
             std::env::temp_dir().join("tyba-repo-do-usuario-2");
         assert!(!refused(&[elsewhere]));
-        // A própria sessão na lista não conta contra ela.
-        assert!(!refused(std::slice::from_ref(&plain)));
+        // O próprio shell na lista não conta contra ele.
+        let mut shell = plain.clone();
+        shell.kind = SessionKind::Shell;
+        shell.status = SessionStatus::Running;
+        shell.cwd = Some(user_repo.clone());
+        assert!(!pr_checkout_in_worktree(
+            &shell,
+            &user_repo,
+            std::slice::from_ref(&shell)
+        ));
+    }
+
+    /// Agente aberto fora de git (sem `worktree`) numa pasta que depois virou
+    /// repositório: a trava vale pela pasta do spawn.
+    #[test]
+    fn pr_checkout_is_refused_under_a_live_agent_without_worktree() {
+        let user_repo = std::env::temp_dir().join("tyba-repo-do-usuario");
+        let mut shell = agent_session(uuid::Uuid::new_v4(), None);
+        shell.kind = SessionKind::Shell;
+        shell.status = SessionStatus::Running;
+        shell.cwd = Some(user_repo.clone());
+        let mut agent = agent_session(uuid::Uuid::new_v4(), None);
+        agent.status = SessionStatus::Running;
+        agent.cwd = Some(user_repo.clone());
+        let refused = |others: &[Session]| pr_checkout_in_worktree(&shell, &user_repo, others);
+
+        assert!(refused(&[shell.clone(), agent.clone()]));
+        let mut in_subdir = agent.clone();
+        in_subdir.cwd = Some(user_repo.join("src"));
+        assert!(refused(&[in_subdir]));
+        // Pedido de dentro do próprio pane do agente.
+        assert!(pr_checkout_in_worktree(
+            &agent,
+            &user_repo,
+            std::slice::from_ref(&agent)
+        ));
+        // Encerrado, em outra pasta, ou só shells na pasta: não segura nada.
+        let mut exited = agent.clone();
+        exited.status = SessionStatus::Exited { code: 0 };
+        let mut elsewhere = agent.clone();
+        elsewhere.cwd = Some(std::env::temp_dir().join("tyba-repo-do-usuario-2"));
+        let mut other_shell = shell.clone();
+        other_shell.id = uuid::Uuid::new_v4();
+        assert!(!refused(&[shell.clone(), exited, elsewhere, other_shell]));
     }
 
     #[test]
