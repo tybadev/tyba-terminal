@@ -236,6 +236,16 @@ pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
     git_path(cwd, "--show-toplevel")
 }
 
+/// Exit 128 do `rev-parse` (o `None` de [`toplevel`]) não é só "não é um
+/// repositório": pasta que sumiu, `.git` quebrado e dono suspeito saem igual.
+/// Só é pasta sem git a que existe e não tem `.git` nenhum daqui até a raiz.
+pub(crate) fn outside_any_repo(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir
+            .ancestors()
+            .all(|a| std::fs::symlink_metadata(a.join(".git")).is_err())
+}
+
 pub(crate) fn git_path(root: &Path, arg: &str) -> Option<PathBuf> {
     let out = git_in(root)
         .args(["rev-parse", "--path-format=absolute", arg])
