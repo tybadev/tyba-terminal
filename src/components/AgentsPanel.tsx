@@ -18,6 +18,7 @@ import { formatDuration } from "@/lib/blockLayout";
 import { usageSummary } from "@/lib/agentUsage";
 import { decideApproval } from "@/lib/notifications";
 import { RobotIcon } from "./AgentsSidebar";
+import { ClaudeCodeIcon } from "./icons/ClaudeCodeIcon";
 import { withSubagentsReason } from "@/lib/sessionStatus";
 import { nestRows } from "@/lib/subagentList";
 import { RoundWaterfall } from "./RoundWaterfall";
@@ -143,7 +144,11 @@ export function AgentsPanel({
         {/* Quadro Agentes (g5): robô, o nome do agente em negrito e o estado
             à direita; embaixo, a linha de uso. */}
         <div className="flex min-w-0 items-center gap-2 text-[14px]">
-          <RobotIcon size={18} />
+          {session.kind.type === "agent" && session.kind.runner === "claude_code" ? (
+            <ClaudeCodeIcon size={18} />
+          ) : (
+            <RobotIcon size={18} />
+          )}
           <span className="min-w-0 truncate font-semibold text-tyba-text">
             {orchestratorTitle ?? session.title}
           </span>

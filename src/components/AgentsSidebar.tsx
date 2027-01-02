@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { ClaudeCodeIcon } from "./icons/ClaudeCodeIcon";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -315,7 +316,7 @@ export function AgentsSidebar({
               )}
             </span>
             <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-tyba-text">
-              <RobotIcon />
+              {name === "Claude Code" ? <ClaudeCodeIcon /> : <RobotIcon />}
               <span className="min-w-0 truncate">
                 {name ? `${name} · ${values.workspace}` : values.workspace}
               </span>
