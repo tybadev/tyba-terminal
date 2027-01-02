@@ -301,6 +301,26 @@ fn the_window_name_is_redacted_on_disk() {
     );
 }
 
+/// A pastilha do cabeçalho: o N sempre, o nome só quando renomeada, e nada
+/// para uma janela fora da conta.
+#[test]
+fn the_view_says_the_number_and_if_the_window_was_renamed() {
+    let mgr = booted(true);
+    mgr.window_opened(SECOND);
+    let badge = |label: &str| {
+        let view = mgr.windows_view(label);
+        (view.number, view.renamed)
+    };
+    assert_eq!(badge(FIRST_WINDOW), (Some(1), false));
+    assert_eq!(badge(SECOND), (Some(2), false));
+    mgr.rename_window(SECOND, "Backend").unwrap();
+    assert_eq!(badge(SECOND), (Some(2), true));
+    // Em branco volta ao padrão.
+    mgr.rename_window(SECOND, "  ").unwrap();
+    assert_eq!(badge(SECOND), (Some(2), false));
+    assert_eq!(badge("tyba-9"), (None, false));
+}
+
 /// Fechar a sessão que a janela mostra: a vizinha entre as **dela**, nunca
 /// a de outra janela que o registro escolheria.
 #[test]

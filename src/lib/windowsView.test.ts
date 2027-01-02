@@ -15,6 +15,8 @@ const view = (over: Partial<WindowsView> = {}): WindowsView => ({
   id: "main",
   name: "Janela 1",
   show_name: true,
+  number: 1,
+  renamed: false,
   sessions: ["a", "b"],
   windows: [
     { id: "main", name: "Janela 1", sessions: 2 },

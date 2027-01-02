@@ -49,6 +49,8 @@ pub mod tailnet;
 #[cfg(all(test, unix))]
 pub(crate) mod test_exec;
 pub mod theme;
+#[cfg(target_os = "macos")]
+pub mod traffic_lights;
 pub mod update;
 pub mod user_config;
 pub mod worktree;
@@ -9106,11 +9108,17 @@ fn build_layout_window(app: &AppHandle, label: &str, focused: bool) -> Result<()
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true);
+        .hidden_title(true)
+        // A mesma posição da janela principal (`tauri.macos.conf.json`): sem
+        // ela os botões do sistema ficam no alto, desalinhados do cabeçalho.
+        .traffic_light_position(tauri::LogicalPosition::new(14.0, 28.0));
     #[cfg(not(target_os = "macos"))]
     let builder = builder.decorations(false);
     #[cfg(target_os = "macos")]
-    builder.build().map_err(|e| e.to_string())?;
+    {
+        let window = builder.build().map_err(|e| e.to_string())?;
+        traffic_lights::follow(&window.as_ref().window());
+    }
     // Fora do macOS o ícone mora em cada janela: a nova nasce com o do bundle.
     #[cfg(not(target_os = "macos"))]
     {
@@ -17682,6 +17690,10 @@ pub fn run() {
         // Sem permissão no webview: só `update::install` (core) o usa.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if is_layout_window(window.label()) {
+                traffic_lights::on_window_event(window, event);
+            }
             // Clicar no aviso do sistema traz a janela: a primeira volta de
             // foco depois dele vai ao nó do Orbit que ainda espera o dono.
             // Item 21 (Q7): com a janela separada vale qualquer janela, e a
@@ -17749,6 +17761,8 @@ pub fn run() {
             // vem do `productName` da config com que o app subiu.
             if let Some(main) = app.get_webview_window("main") {
                 let _ = main.set_title(&profile::product_name(app.config()));
+                #[cfg(target_os = "macos")]
+                traffic_lights::follow(&main.as_ref().window());
             }
             app.manage(splash::SplashLatch::default());
             #[cfg(target_os = "macos")]

@@ -2805,6 +2805,10 @@ export interface WindowsView {
   name: string | null;
   /** O nome vai no cabeçalho: só com 2+ janelas. */
   show_name: boolean;
+  /** O N de "Janela N" desta janela; `null` fora da conta. */
+  number: number | null;
+  /** Renomeada: o cabeçalho mostra o nome; senão, só o N. */
+  renamed: boolean;
   /** As sessões que a lateral desta janela lista, na ordem da lateral.
    * Com a janela separada desligada, todas. */
   sessions: WorkspaceId[];

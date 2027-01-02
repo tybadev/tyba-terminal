@@ -510,16 +510,19 @@ export function CommandPalette({
               key={m}
               onClick={() => onModeChange(m)}
               title={combo ? `${label} · ${formatCombo(combo)}` : label}
-              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] transition-colors ${
+              aria-label={label}
+              aria-pressed={mode === m}
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] transition-colors ${mode === m ? "" : "h-[26px]"} ${
                 mode === m
                   ? "bg-tyba-text/[.06] text-tyba-text"
                   : "text-tyba-text-faint hover:text-tyba-text-muted"
               }`}
             >
-              <Icon size={12} />
-              {label}
-              {/* Abas cabem numa linha (dono, 2026-11-19): o atalho só na
-                  aba ativa; nas outras ele fica no tooltip. */}
+              <Icon size={mode === m ? 12 : 14} />
+              {/* Só a aba ativa leva nome e atalho; as outras ficam no ícone,
+                  com o nome no tooltip. Com os cinco nomes por extenso a
+                  fileira passava da largura da paleta e cortava o fim. */}
+              {mode === m && label}
               {mode === m && <Shortcut combo={combo} className="ml-1" />}
             </button>
           );
