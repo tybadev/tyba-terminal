@@ -3,6 +3,6 @@
   <g transform="translate(100 100)">
     <rect width="824" height="824" rx="185" fill="#050505"/>
     <rect x="1" y="1" width="822" height="822" rx="184" fill="none" stroke="#7cc544" stroke-opacity="0.25" stroke-width="2"/>
-    <image href="../../art/tyba-mark.png" x="109.5" y="109.5" width="605" height="605"/>
+    <image href="../../art/tyba-mark.png" x="31" y="31" width="762" height="762"/>
   </g>
 </svg>

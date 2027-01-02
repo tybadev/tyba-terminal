@@ -50,8 +50,9 @@ const THEMES = {
  * transparente (senão o Dock desenha um quadrado sangrando) e raio ~185.
  */
 const TILE = { inset: 100, size: 824, radius: 185 };
-/** Tamanho da marca dentro do ladrilho. */
-const MARK_SIZE = 540;
+/** Tamanho da marca dentro do ladrilho: ~82% dele. Com 540 (65%) os arcos
+ * viravam mancha em 32 px — o ícone que o macOS entrega a outros apps. */
+const MARK_SIZE = 680;
 /** A PNG tem 6% de folga de cada lado: a imagem é 1,12× a marca. */
 const MARK_IMAGE = Math.round(MARK_SIZE * 1.12);
 const MARK_PNG = join(ART, "tyba-mark.png");

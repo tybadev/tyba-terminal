@@ -36,16 +36,16 @@ const OUT = join(ICONS, "app");
 /**
  * Grade do macOS em 1024, com as mesmas medidas do ícone do bundle
  * (`gen-app-icons.ts`): corpo de 824 com 100 de margem, raio 185 (~22,37%),
- * marca de 540 (~65% do corpo) e borda interna de 2.
+ * marca de 680 (~82% do corpo) e borda interna de 2.
  */
 const CANVAS = 1024;
 const BODY = 824;
 const INSET = (CANVAS - BODY) / 2;
 const RADIUS = 185;
-const MARK = 540;
+const MARK = 680;
 /**
  * A PNG da marca tem 6% de folga transparente de cada lado (recorte de
- * 1,12× a marca), então a imagem é 1,12× maior para a marca medir 540.
+ * 1,12× a marca), então a imagem é 1,12× maior para a marca medir 680.
  */
 const MARK_IMAGE = Math.round(MARK * 1.12);
 const MARK_HREF = "../../art/tyba-mark.png";

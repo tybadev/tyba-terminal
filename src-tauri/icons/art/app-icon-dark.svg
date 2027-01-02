@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <rect x="100" y="100" width="824" height="824" rx="185" fill="#050505"/>
   <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="rgba(255,255,255,0.10)" stroke-width="2"/>
-  <image href="tyba-mark.png" x="209.5" y="209.5" width="605" height="605"/>
+  <image href="tyba-mark.png" x="131" y="131" width="762" height="762"/>
 </svg>
