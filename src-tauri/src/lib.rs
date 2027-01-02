@@ -101,6 +101,8 @@ struct AppState {
     host_queries: crate::ssh::query::SharedHostQueries,
     /// Um "Conectar" em voo por Host: clique repetido não abre outra sessão.
     connect_gate: crate::ssh::connect_gate::SharedConnectGate,
+    /// Uma abertura em andamento por tela de início (por janela).
+    start_gate: session::start_gate::SharedStartGate,
     /// O último `ssh` digitado avisado por shell: autoriza a troca no pane.
     typed_seen: crate::ssh::typed_swap::SeenBook,
     /// Fecha em `false` e abre quando a thread de boot termina. Ver [`boot`].
@@ -1935,6 +1937,7 @@ fn cli_run(
             attach_existing: false,
             shell: None,
             inherit_cwd_from: None,
+            opened_from: None,
             initial_prompt: None,
             agent_model: None,
             agent_command: None,
@@ -2814,10 +2817,19 @@ struct SetupResultPayload {
     log: String,
 }
 
+/// Onde o `.tyba/setup.sh` pode rodar: só num worktree criado pelo TYBA. O
+/// agente aberto direto numa pasta também tem `session.worktree`
+/// ([`worktree::existing`]), e ali ele é a cópia de trabalho do usuário.
+fn setup_worktree(worktree: Option<&worktree::Worktree>) -> Option<&worktree::Worktree> {
+    worktree.filter(|wt| worktree::is_managed(&wt.path))
+}
+
 /// Roda o `.tyba/setup.sh` do worktree em background quando (e só quando)
 /// o usuário consentiu com o hash atual do script. Nunca bloqueia a criação.
 fn run_setup_if_consented(app: &AppHandle, state: &AppState, session: &Session) {
-    let Some(wt) = &session.worktree else { return };
+    let Some(wt) = setup_worktree(session.worktree.as_ref()) else {
+        return;
+    };
     let Some(script) = worktree::setup_script(&wt.path) else {
         return;
     };
@@ -3021,6 +3033,7 @@ fn resume_startup(
             attach_existing: false,
             shell: None,
             inherit_cwd_from: None,
+            opened_from: None,
             initial_prompt: None,
             agent_model: None,
             agent_command: None,
@@ -3363,6 +3376,27 @@ fn reattach_alive(
 #[tauri::command]
 async fn create_session(
     app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    opts: CreateSessionOpts,
+) -> Result<Session, String> {
+    // Antes de qualquer `await`: é nessa janela que o segundo clique chegava.
+    let _turn = match opts.opened_from {
+        Some(session::OpenedFrom::Start) => Some(
+            state
+                .start_gate
+                .begin(window.label())
+                .map_err(|e| e.json())?,
+        ),
+        _ => None,
+    };
+    open_session(app, state, opts).await
+}
+
+/// O [`create_session`] sem janela: é por aqui que o próprio core abre sessão
+/// (launch config, handoff).
+async fn open_session(
+    app: AppHandle,
     state: State<'_, AppState>,
     opts: CreateSessionOpts,
 ) -> Result<Session, String> {
@@ -3399,13 +3433,8 @@ async fn create_session_inner(
     // para não duplicar workspace.
     let _ = wait_for_boot(Arc::clone(&state.boot)).await;
 
-    // A pasta que o usuário escolheu, para as recentes da tela inicial. Fora
-    // o split (herda o cwd vivo, que é `cd` e não escolha) e o agente anexado
-    // a um worktree que o próprio TYBA criou (review, conflitos).
-    let recent = opts
-        .inherit_cwd_from
-        .is_none()
-        .then(|| (opts.kind.clone(), opts.cwd.clone()));
+    // Só a pasta que o usuário escolheu (`opened_from`) vai para as recentes.
+    let recent = session::RecentVisit::of(&opts);
 
     // O modo de perfil vem do webview: perfil fixo tem de existir.
     if let Some(mode) = &opts.profile_mode {
@@ -3468,8 +3497,8 @@ async fn create_session_inner(
         }
     };
     run_setup_if_consented(&app, &state, &session);
-    if let Some((kind, cwd)) = recent {
-        state.sessions.remember_recent_folder(&kind, cwd.as_deref());
+    if let Some(visit) = recent {
+        state.sessions.remember_recent_folder(&visit);
     }
     Ok(session)
 }
@@ -3679,6 +3708,7 @@ async fn account_profile_login(
         attach_existing: false,
         shell: None,
         inherit_cwd_from: None,
+        opened_from: None,
         initial_prompt: None,
         agent_model: None,
         agent_command: None,
@@ -7153,6 +7183,7 @@ async fn forge_pr_open_session(
                 attach_existing: false,
                 shell: None,
                 inherit_cwd_from: None,
+                opened_from: None,
                 initial_prompt: None,
                 agent_model: None,
                 agent_command: None,
@@ -7675,9 +7706,20 @@ async fn connect_host(
     state: State<'_, AppState>,
     host_id: String,
     replace: Option<SessionId>,
+    from_start: Option<bool>,
 ) -> Result<ConnectHostResult, String> {
-    // O portão vem antes de qualquer `await`: é nessa janela que o segundo
-    // clique chegava.
+    // Os portões vêm antes de qualquer `await`: é nessa janela que o segundo
+    // clique chegava. O da tela de início vale entre hosts e com as pastas.
+    let _turn = if from_start == Some(true) {
+        Some(
+            state
+                .start_gate
+                .begin(window.label())
+                .map_err(|e| e.json())?,
+        )
+    } else {
+        None
+    };
     let still_connecting = |id: SessionId| {
         state
             .sessions
@@ -8541,7 +8583,7 @@ struct SlotSpawn<'a> {
     rows: u16,
 }
 
-/// `async` porque chama [`create_session`], que espera o boot — e porque cria
+/// `async` porque chama [`open_session`], que espera o boot — e porque cria
 /// worktree pelo caminho isolado, o que é `git` em subprocesso. Nenhuma das duas
 /// coisas pode acontecer na main thread.
 async fn spawn_slot(
@@ -8563,7 +8605,7 @@ async fn spawn_slot(
     };
 
     if !slot.isolate {
-        return create_session(
+        return open_session(
             app.clone(),
             state.clone(),
             CreateSessionOpts {
@@ -8576,6 +8618,7 @@ async fn spawn_slot(
                 attach_existing: true,
                 shell: None,
                 inherit_cwd_from: None,
+                opened_from: None,
                 initial_prompt: slot.initial_prompt.clone(),
                 agent_model: slot.agent_model().map(str::to_string),
                 agent_command: None,
@@ -8615,7 +8658,7 @@ async fn spawn_slot(
         _ => worktree_path,
     };
 
-    create_session(
+    open_session(
         app.clone(),
         state.clone(),
         CreateSessionOpts {
@@ -8628,6 +8671,7 @@ async fn spawn_slot(
             attach_existing: true,
             shell: None,
             inherit_cwd_from: None,
+            opened_from: None,
             initial_prompt: slot.initial_prompt.clone(),
             agent_model: slot.agent_model().map(str::to_string),
             agent_command: None,
@@ -11853,6 +11897,7 @@ fn docker_open_project(
                 attach_existing: false,
                 shell: None,
                 inherit_cwd_from: None,
+                opened_from: None,
                 initial_prompt: None,
                 agent_model: None,
                 agent_command: None,
@@ -12597,7 +12642,7 @@ async fn session_handoff_open(
         folder,
         preview,
     } = prepare_handoff(&state, id, target, note).await?;
-    let session = create_session(
+    let session = open_session(
         app.clone(),
         state.clone(),
         CreateSessionOpts {
@@ -12610,6 +12655,7 @@ async fn session_handoff_open(
             attach_existing: true,
             shell: None,
             inherit_cwd_from: None,
+            opened_from: None,
             initial_prompt: None,
             agent_model: None,
             agent_command: None,
@@ -17157,6 +17203,7 @@ fn reopen_opts(
         attach_existing: false,
         shell: None,
         inherit_cwd_from: None,
+        opened_from: None,
         initial_prompt: None,
         agent_model: None,
         agent_command: None,
@@ -17929,6 +17976,7 @@ pub fn run() {
                 tunnel_states: Arc::new(crate::ssh::tunnel::TunnelStates::default()),
                 host_queries,
                 connect_gate: Arc::default(),
+                start_gate: Arc::default(),
                 typed_seen: Default::default(),
                 boot: Arc::clone(&boot_gate),
                 services: Arc::default(),
@@ -20132,6 +20180,29 @@ mod tests {
         );
     }
 
+    /// O agente aberto direto no checkout principal não roda o setup; o
+    /// worktree criado pelo TYBA roda.
+    #[test]
+    fn setup_runs_only_in_a_worktree_tyba_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let main = worktree::existing(dir.path()).unwrap();
+        assert!(setup_worktree(Some(&main)).is_none());
+
+        let root = repo::canonicalize_or(&worktree::managed_root().unwrap());
+        let created = worktree::Worktree {
+            path: root.join("sample-repo").join("tyba-task-ab12"),
+            ..main
+        };
+        assert!(setup_worktree(Some(&created)).is_some());
+        assert!(setup_worktree(None).is_none());
+    }
+
     /// Guarda de compilação, não teste: os dois comandos abaixo esperam o boot,
     /// e comando síncrono roda na main thread. Devolvê-los para `fn` congela o
     /// webview por até `BOOT_WAIT` em quem apertar ⌘T na fresta entre o splash
@@ -20165,7 +20236,12 @@ mod tests {
         // `Result` não é `Future` nenhum.
         fn assert_future<T>(_: impl std::future::Future<Output = T>) {}
 
-        assert_future::<Result<Session, String>>(create_session(app.clone(), state.clone(), opts));
+        assert_future::<Result<Session, String>>(create_session(
+            app.clone(),
+            window.clone(),
+            state.clone(),
+            opts,
+        ));
         assert_future::<Result<AppliedLaunchConfig, String>>(apply_launch_config(
             app,
             window,

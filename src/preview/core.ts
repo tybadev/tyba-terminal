@@ -4,7 +4,7 @@
 
 import { emit } from "@tauri-apps/api/event";
 
-import type { CliInstallReport, DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
+import type { CliInstallReport, DrawerState, Host, HostGroup, LayoutState, RecentFolder, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
 import type { Graph, Run } from "../lib/orbit";
 import type { AccountProfileView, AccountStatus } from "../lib/accountProfile";
 import type { Template } from "../lib/orbitTemplate";
@@ -90,6 +90,8 @@ export const state = {
   profileRunning: null as string | null,
   /** Tailscale de pé com os aparelhos do quadro ParearAparelho22 (Q4). */
   tailnet: false,
+  /** Pastas recentes da tela inicial. */
+  recentFolders: [] as RecentFolder[],
 };
 
 // Quadro Perfis: dados fictícios do próprio quadro (Client e Personal).
@@ -506,7 +508,7 @@ const handlers: Record<string, Handler> = {
       : { state: "not_ready", located: { state: "missing", target: "linux_x86_64" } };
   },
   list_host_groups: () => HOST_GROUPS,
-  list_recent_folders: () => [],
+  list_recent_folders: () => state.recentFolders,
   list_approvals: () => APPROVALS,
   notifications_list: () => NOTIFICATIONS,
   // O pedido do codex aparece pelo status da sessão; o toast de "pedindo
@@ -876,7 +878,17 @@ export function setup(opts: {
   profileRunning?: string;
   /** Quadro ParearAparelho22 (Q4): o nó de pé e três aparelhos pareados. */
   tailnet?: boolean;
+  /** Tela inicial: nenhuma sessão, com ou sem um workspace vazio, e as
+   *  pastas recentes. */
+  start?: { emptyWorkspace?: boolean; folders: RecentFolder[] };
 }): void {
+  if (opts.start) {
+    const [first] = state.layout.workspaces;
+    SESSIONS.splice(0, SESSIONS.length);
+    state.layout.workspaces = opts.start.emptyWorkspace ? [{ ...first, tabs: [], active_tab: null }] : [];
+    state.layout.active_workspace = opts.start.emptyWorkspace ? first.id : null;
+    state.recentFolders = opts.start.folders;
+  }
   if (opts.tailnet) state.tailnet = true;
   if (opts.profiles) state.profiles = PREVIEW_PROFILES;
   if (opts.profileRunning) state.profileRunning = opts.profileRunning;

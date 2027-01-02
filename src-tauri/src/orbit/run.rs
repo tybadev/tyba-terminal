@@ -9534,6 +9534,7 @@ impl RunHost for TauriHost {
             account_profile: None,
             profile_mode: None,
             inherit_cwd_from: None,
+            opened_from: None,
         };
         let session = state
             .sessions

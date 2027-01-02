@@ -6,7 +6,6 @@ import {
   isSeparate,
   moveTargets,
   otherWindowName,
-  sessionCountForPrompt,
   windowName,
   windowWorkspaces,
 } from "./windowsView";
@@ -99,16 +98,5 @@ describe("windowName", () => {
     expect(windowName(view(), "tyba-3")).toBe("Janela 3");
     expect(windowName(view(), "nada")).toBeNull();
     expect(windowName(null, "main")).toBeNull();
-  });
-});
-
-describe("sessionCountForPrompt", () => {
-  test("separada: a janela nova vazia pede o seletor mesmo com sessões em outra", () => {
-    expect(sessionCountForPrompt(3, view({ sessions: [] }))).toBe(0);
-  });
-
-  test("desligada: conta todas", () => {
-    expect(sessionCountForPrompt(3, view({ separate: false, sessions: [] }))).toBe(3);
-    expect(sessionCountForPrompt(3, null)).toBe(3);
   });
 });

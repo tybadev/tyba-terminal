@@ -229,6 +229,9 @@ export interface AgentUsage {
   rate_7d?: RateWindow | null;
 }
 
+/** Onde a pessoa escolheu a pasta da sessão. Espelha `session::OpenedFrom`. */
+export type OpenedFrom = "start" | "new_session" | "open_folder";
+
 export interface CreateSessionOpts {
   kind: SessionKind;
   title?: string;
@@ -244,6 +247,9 @@ export interface CreateSessionOpts {
   shell?: string;
   /** Split de shell: o core abre no cwd vivo desta sessão (lido do kernel). */
   inherit_cwd_from?: SessionId;
+  /** Só quando a pessoa escolheu a pasta. Ausente (aba nova, split, review,
+   * conflitos): o core não mexe nas pastas recentes. */
+  opened_from?: OpenedFrom;
   /** "Comando do agente" das Configurações, cru: o core divide em argv (sem
    * shell) e valida os argumentos. */
   agent_command?: string;
@@ -1589,6 +1595,8 @@ export const listHosts = () => invoke<Host[]>("list_hosts");
 export interface RecentFolder {
   path: string;
   last_opened_at_ms: number;
+  /** Com o que foi aberta por último: shell ou agente. */
+  kind: SessionKind;
 }
 
 export function listRecentFolders(): Promise<RecentFolder[]> {
@@ -2165,8 +2173,11 @@ export type ConnectHostResult =
 
 /** "Conectar" de um Host salvo: sessão + workspace. Idempotente por Host
  * enquanto a conexão está em voo — quem garante é o core. */
-export const connectHost = (hostId: string, replace: SessionId | null = null) =>
-  invoke<ConnectHostResult>("connect_host", { hostId, replace });
+export const connectHost = (
+  hostId: string,
+  replace: SessionId | null = null,
+  fromStart = false,
+) => invoke<ConnectHostResult>("connect_host", { hostId, replace, fromStart });
 
 export const reconnectSsh = (id: SessionId) =>
   invoke<void>("reconnect_ssh", { id });
