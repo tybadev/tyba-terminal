@@ -1,22 +1,15 @@
 ---
-title: "Tablero y cola de agentes"
-sidebarTitle: "Tablero de agentes"
+title: "Cola de agentes"
 description: "Todos los agentes de todos los workspaces en un solo lugar, ordenados por quién te necesita primero."
 ---
 
 El estado de un agente siempre existió **por sesión** — el color en la barra lateral, el sello en la pestaña, la notificación. Lo que faltaba era responder "quién está bloqueado ahora, en cualquier worktree" sin cambiar de workspace a mano para averiguarlo.
 
-## Dos superficies, y son distintas
+## Cómo se abre
 
-| | Qué es | Cómo se abre |
-| --- | --- | --- |
-| **Tablero de agentes** | Una pantalla propia, con **todos** los workspaces | Paleta de acciones → *Agents* |
-| **Cola de agentes** | El [panel lateral](/es/interfaz/pestanas-y-workspaces#el-panel-lateral) del workspace, con los agentes de esta ventana | `⌘⇧A` (`Ctrl+Alt+Shift+A` fuera de macOS), o haciendo clic en el título **Agents**, debajo de la lista de workspaces en la barra lateral |
+La cola es un [panel lateral](/es/interfaz/pestanas-y-workspaces#el-panel-lateral) del workspace. Se abre con `⌘⇧A` (`Ctrl+Alt+Shift+A` fuera de macOS) o haciendo clic en el título **Agents**, debajo de la lista de workspaces en la barra lateral. El mismo atajo la cierra.
 
-La cola es para el rabillo del ojo mientras trabajas: cada línea tiene **Go to**, y sin nadie esperando dice *Nobody waiting on you.* El tablero es para cuando quieres verlo todo. El mismo atajo cierra la cola.
-
-{/* PRINT: quadro-de-agentes — tablero de agentes en el tema claro con dos workspaces ficticios (api, site): un claude en "needs permission", un codex en "waiting for you", uno "in progress", y la sección "Detected on screen" con un agente tecleado
-<Frame>![Tablero de agentes](/images/v2/quadro-de-agentes.png)</Frame> */}
+Es para el rabillo del ojo mientras trabajas: cada línea tiene **Go to**, que te lleva a la pestaña, el panel y el workspace correctos, y sin nadie esperando dice *Nobody waiting on you.*
 
 ## El orden no es el de llegada
 
@@ -36,17 +29,17 @@ En el empate, el orden es por nombre. Los nombres son los mismos de la [barra la
 El permiso va antes que la pregunta a propósito. Los dos frenan al agente, pero solo uno está esperando que **tú decidas** — y ese es el que no debe quedar abajo.
 </Note>
 
-El workspace hereda al peor hijo, no el promedio: un agente bloqueado entre diez vuelve bloqueado al workspace, porque es ahí donde tienes que mirar primero.
+En la barra lateral, el workspace hereda al peor hijo, no el promedio: un agente bloqueado entre diez vuelve bloqueado al workspace, porque es ahí donde tienes que mirar primero.
 
-### Detected on screen
+### Agentes sin hooks
 
-Un agente que TYBA reconoce pero no sigue por los hooks — un `codex` tecleado, por ejemplo, o un agente adivinado por el título de la terminal — entra en una sección aparte, **Detected on screen**, con sello propio. Queda separado porque TYBA sabe menos de él: el estado puede faltar o llegar tarde.
+Un agente que TYBA reconoce pero no sigue por los hooks — un `codex` tecleado, por ejemplo, o un agente adivinado por el título de la terminal — viene después de los otros en la lista. TYBA sabe menos de él: el estado puede faltar o llegar tarde.
 
-## Ir al siguiente
+## Next agent waiting
 
-Dentro del tablero, **Go to next** lleva a la próxima sesión que pide atención y salta hacia ella — la pestaña, el panel y el workspace correctos.
+`⌘⇧J` (`Ctrl+Alt+Shift+J` fuera de macOS), o **Next agent waiting** en la [paleta de acciones](/es/interfaz/paleta-de-comandos), salta a la próxima sesión que pide atención — la pestaña, el panel y el workspace correctos —, sin abrir la cola. Sin nadie esperando, no hace nada.
 
-**Cicla** desde donde estás, en vez de ir siempre a la más urgente. Con dos sesiones bloqueadas, "siempre la más urgente" te dejaría atrapado en la primera y la segunda nunca se alcanzaría.
+**Cicla** desde donde estás, en el orden de la cola, en vez de ir siempre a la más urgente. Con dos sesiones bloqueadas, "siempre la más urgente" te dejaría atrapado en la primera y la segunda nunca se alcanzaría.
 
 ## Mira también
 

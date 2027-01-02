@@ -79,7 +79,6 @@ import { EDITOR_PREF_KEY } from "./lib/fileLinks";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { dropPointToCss, dropText, paneAtPoint } from "./lib/fileDrop";
 import { uiScaleFactor } from "./uiScale";
-import { AgentsBoard } from "./components/AgentsBoard";
 import { AgentsQueue } from "./components/AgentsQueue";
 import { AgentsSidebar, RobotIcon } from "./components/AgentsSidebar";
 import { SidebarScroll } from "./components/SidebarScroll";
@@ -867,10 +866,6 @@ function isWorktreesWorkspace(w: Workspace): boolean {
 
 function isStatsWorkspace(w: Workspace): boolean {
   return w.tabs.length > 0 && w.tabs.every((t) => t.view === "stats");
-}
-
-function isAgentBoardWorkspace(w: Workspace): boolean {
-  return w.tabs.length > 0 && w.tabs.every((t) => t.view === "agent-board");
 }
 
 const AGENT_COMMAND = /^\s*(?:\S*\/)?(claude|codex|gemini)\b/;
@@ -1684,8 +1679,7 @@ export default function App() {
     activeWorkspace.tabs.length > 0 &&
     activeTab?.view !== "settings" &&
     activeTab?.view !== "connections" &&
-    activeTab?.view !== "stats" &&
-    activeTab?.view !== "agent-board";
+    activeTab?.view !== "stats";
 
   const activeId = useMemo(
     () =>
@@ -2717,10 +2711,10 @@ export default function App() {
   }, [sessions, goToSession, t]);
 
   /**
-   * Salto do quadro: além do workspace e da aba, foca o painel.
+   * Salto para um agente: além do workspace e da aba, foca o painel.
    *
    * O `goToSession` acima para na aba, e numa aba dividida isso deixa o cursor
-   * no painel errado — o quadro já sabe qual é o painel, então não há motivo
+   * no painel errado — a lista já sabe qual é o painel, então não há motivo
    * para chegar perto e não chegar.
    */
   const jumpToAgent = useCallback(
@@ -2764,7 +2758,7 @@ export default function App() {
     [jumpToAgent],
   );
 
-  // Conta as duas seções do quadro: o agente deduzido da tela também pede alguém, e o
+  // Conta as duas seções da lista: o agente deduzido da tela também pede alguém, e o
 
   // Uma lista só, consumida pelo contador e pela seção da barra lateral. Duas
   // derivações independentes do mesmo estado dariam contador e lista que
@@ -3743,8 +3737,7 @@ export default function App() {
     !isConfigWorkspace(activeWorkspace) &&
     !isWorktreesWorkspace(activeWorkspace) &&
     !isConnectionsWorkspace(activeWorkspace) &&
-    !isStatsWorkspace(activeWorkspace) &&
-    !isAgentBoardWorkspace(activeWorkspace)
+    !isStatsWorkspace(activeWorkspace)
       ? (activeWorkspaceName ?? activeWorkspace.name)
       : "Tyba";
   const activeAgentRunning = activeWorkspace
@@ -3984,8 +3977,7 @@ export default function App() {
         isConfigWorkspace(w) ||
         isWorktreesWorkspace(w) ||
         isConnectionsWorkspace(w) ||
-        isStatsWorkspace(w) ||
-        isAgentBoardWorkspace(w)
+        isStatsWorkspace(w)
       )
         continue;
       const hostId = workspaceSshHostId(w);
@@ -4973,8 +4965,7 @@ export default function App() {
             (isConfigWorkspace(activeWorkspace) ||
               isConnectionsWorkspace(activeWorkspace) ||
               isWorktreesWorkspace(activeWorkspace) ||
-              isStatsWorkspace(activeWorkspace) ||
-              isAgentBoardWorkspace(activeWorkspace));
+              isStatsWorkspace(activeWorkspace));
           if (screen) {
             const host = sshHosts.find((h) => h.id === hostId);
             const name = isTailnetHost(hostId)
@@ -6134,6 +6125,8 @@ export default function App() {
         cycleWorkspace(1);
       } else if (action === "nextAttentionSession") {
         void toggleAgentQueue().catch(() => {});
+      } else if (action === "nextWaitingAgent") {
+        goToNextAttention();
       } else if (action === "prevTab") {
         cycleTab(-1);
       } else if (action === "nextTab") {
@@ -6202,6 +6195,7 @@ export default function App() {
       openProjectFolder,
       newWindow,
       cycleWorkspace,
+      goToNextAttention,
       cycleTab,
       focusPaneInDirection,
       activeTab,
@@ -8892,9 +8886,7 @@ export default function App() {
         onNewTab={() => void newTab()}
         onCloseActive={() => void closeActivePane()}
         onOpenSettings={() => void openViewTab("settings").catch(() => {})}
-        onOpenAgentsBoard={() =>
-          void openViewTab("agent-board").catch(() => {})
-        }
+        onNextWaitingAgent={goToNextAttention}
         onOpenStats={() => void openViewTab("stats").catch(() => {})}
         onTogglePanel={toggleSidebar}
         onOpenFiles={() => {
@@ -9976,18 +9968,6 @@ export default function App() {
                   {activeTab?.view === "stats" && (
                     <div className="absolute inset-0 flex">
                       <StatsView />
-                    </div>
-                  )}
-                  {activeTab?.view === "agent-board" && (
-                    <div className="absolute inset-0 flex">
-                      <AgentsBoard
-                        sessions={sessions}
-                        layout={layout}
-                        activeSessionId={activeId}
-                        nextAttentionCombo={bindings.nextAttentionSession}
-                        onJump={jumpToAgent}
-                        onNextAttention={goToNextAttention}
-                      />
                     </div>
                   )}
                   {activeTab?.view === "workspace" && (

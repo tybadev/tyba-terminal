@@ -266,6 +266,39 @@ fn windows_come_back_with_their_sessions_and_names() {
     assert_eq!(listed(&mgr, FIRST_WINDOW), vec![a, c]);
 }
 
+/// A janela extra que só tinha o quadro de agentes (tela removida) reabre
+/// vazia, e a principal fica com as suas.
+#[test]
+fn a_window_with_only_the_retired_agent_board_reopens_empty() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let pty = sid();
+    let a = {
+        let mgr = manager_on(Arc::clone(&store), true);
+        mgr.restore_windows();
+        mgr.window_opened(FIRST_WINDOW);
+        let a = mgr.create_workspace("a", None, pty).unwrap();
+        mgr.open_view_tab(RETIRED_VIEW_AGENT_BOARD).unwrap();
+        let board = mgr
+            .read(session_ids)
+            .into_iter()
+            .find(|id| *id != a)
+            .unwrap();
+        mgr.window_opened(SECOND);
+        mgr.move_session_to_window(board, SECOND).unwrap();
+        assert_eq!(listed(&mgr, SECOND), vec![board]);
+        a
+    };
+    let mgr = manager_on(store, true);
+    mgr.load(&HashSet::from([pty]));
+    assert_eq!(mgr.restore_windows(), vec![SECOND.to_string()]);
+    mgr.window_opened(FIRST_WINDOW);
+    mgr.window_opened(SECOND);
+    assert!(listed(&mgr, SECOND).is_empty());
+    assert_eq!(shown(&mgr, SECOND), None);
+    assert_eq!(listed(&mgr, FIRST_WINDOW), vec![a]);
+    assert_eq!(shown(&mgr, FIRST_WINDOW), Some(a));
+}
+
 /// Com a flag desligada o boot junta tudo na Janela 1 e não reabre nada.
 #[test]
 fn with_the_flag_off_restore_reopens_nothing() {

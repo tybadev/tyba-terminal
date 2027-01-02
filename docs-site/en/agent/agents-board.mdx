@@ -1,22 +1,15 @@
 ---
-title: "Agents board and queue"
-sidebarTitle: "Agents board"
+title: "Agents queue"
 description: "Every agent across every workspace in one place, ordered by who needs you first."
 ---
 
 An agent's state has always existed **per session** — the colour in the sidebar, the badge on the tab, the notification. What was missing was answering "who is blocked right now, in any worktree" without switching workspace by hand to find out.
 
-## Two surfaces, and they are different
+## How to open
 
-| | What it is | How to open |
-| --- | --- | --- |
-| **Agents board** | A screen of its own, covering **every** workspace | Actions palette → *Agents* |
-| **Agents queue** | The workspace's [side panel](/en/interface/tabs-and-workspaces#the-side-panel), with this window's agents | `⌘⇧A` (`Ctrl+Alt+Shift+A` off macOS), or by clicking the **Agents** title below the workspace list in the sidebar |
+The queue is a [side panel](/en/interface/tabs-and-workspaces#the-side-panel) of the workspace. Open it with `⌘⇧A` (`Ctrl+Alt+Shift+A` off macOS) or by clicking the **Agents** title below the workspace list in the sidebar. The same shortcut closes it.
 
-The queue is for the corner of your eye while you work: each row has **Go to**, and with nobody waiting it says *Nobody waiting on you.* The board is for when you want to see everything. The same shortcut closes the queue.
-
-{/* PRINT: quadro-de-agentes — agents board in the light theme with two fictitious workspaces (api, site): a claude on "needs permission", a codex on "waiting for you", one "in progress", and the "Detected on screen" section with a typed agent
-<Frame>![Agents board](/images/v2/quadro-de-agentes.png)</Frame> */}
+It is for the corner of your eye while you work: each row has **Go to**, which takes you to the right tab, pane and workspace, and with nobody waiting it says *Nobody waiting on you.*
 
 ## The order is not arrival order
 
@@ -36,17 +29,17 @@ Ties are broken by name. The labels are the same as in the [sidebar](/en/agent/c
 Permission outranks a question on purpose. Both stall the agent, but only one is waiting on **you deciding** — and that is the one that must not sit at the bottom.
 </Note>
 
-A workspace inherits its worst child, not the average: one blocked agent among ten makes the workspace blocked, because that is where you have to look first.
+In the sidebar, a workspace inherits its worst child, not the average: one blocked agent among ten makes the workspace blocked, because that is where you have to look first.
 
-### Detected on screen
+### Agents without hooks
 
-An agent TYBA recognizes but doesn't follow through hooks — a typed `codex`, for example, or an agent guessed from the terminal title — goes in a separate section, **Detected on screen**, with its own badge. It stays apart because TYBA knows less about it: the state may be missing or late.
+An agent TYBA recognizes but doesn't follow through hooks — a typed `codex`, for example, or an agent guessed from the terminal title — comes after the others in the list. TYBA knows less about it: the state may be missing or late.
 
-## Go to next
+## Next agent waiting
 
-Inside the board, **Go to next** walks to the next session asking for attention and jumps to it — the right tab, pane and workspace.
+`⌘⇧J` (`Ctrl+Alt+Shift+J` off macOS), or **Next agent waiting** in the [actions palette](/en/interface/command-palette), jumps to the next session asking for attention — the right tab, pane and workspace — without opening the queue. With nobody waiting, it does nothing.
 
-It **cycles** from where you are, rather than always going to the most urgent one. With two blocked sessions, "always the most urgent" would pin you to the first and the second would never be reached.
+It **cycles** from where you are, in the queue's order, rather than always going to the most urgent one. With two blocked sessions, "always the most urgent" would pin you to the first and the second would never be reached.
 
 ## See also
 

@@ -17,7 +17,6 @@ import {
   agentQueueVisibleApprovalIds,
   boardOrder,
   buildRows,
-  groupByWorkspace,
   nextAttention,
   oldestApprovalBySession,
   placesBySession,
@@ -414,32 +413,6 @@ describe("quais sessões viram cartão de agente", () => {
     expect(agentLabelOf("claude-code")).toBe("claude");
     expect(agentLabelOf("codex")).toBe("codex");
     expect(agentLabelOf("opencode")).toBe("opencode");
-  });
-});
-
-describe("rollup por workspace", () => {
-  test("o grupo herda o estado do pior filho, não a contagem", () => {
-    const rows = buildRows(
-      [
-        session("calma", running),
-        session("presa", blocked),
-        session("outra", running),
-      ],
-      layout([
-        workspace("w1", "com bloqueio", [
-          tab("t1", leaf("p1", "calma")),
-          tab("t2", leaf("p2", "presa")),
-        ]),
-        workspace("w2", "sem bloqueio", [tab("t3", leaf("p3", "outra"))]),
-      ]),
-    ).managed;
-
-    const groups = groupByWorkspace(rows);
-
-    // O workspace com uma bloqueada entre duas vem antes do que só tem uma
-    // rodando, embora tenha o mesmo tanto de agente calmo.
-    expect(groups.map((g) => g.workspaceId)).toEqual(["w1", "w2"]);
-    expect(groups[0].urgency).toBe(urgencyOf(session("presa", blocked)));
   });
 });
 

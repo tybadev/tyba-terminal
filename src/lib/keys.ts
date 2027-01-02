@@ -21,6 +21,7 @@ export type KeyAction =
   | "prevSession"
   | "nextSession"
   | "nextAttentionSession"
+  | "nextWaitingAgent"
   | "prevTab"
   | "nextTab"
   | "tabBack"
@@ -64,6 +65,7 @@ export const KEY_ACTIONS: KeyAction[] = [
   "prevSession",
   "nextSession",
   "nextAttentionSession",
+  "nextWaitingAgent",
   "prevTab",
   "nextTab",
   "tabBack",
@@ -127,6 +129,7 @@ export const KEY_ACTION_CATEGORY: Record<KeyAction, KeyCategory> = {
   prevSession: "navigation",
   nextSession: "navigation",
   nextAttentionSession: "navigation",
+  nextWaitingAgent: "navigation",
   prevTab: "navigation",
   nextTab: "navigation",
   tabBack: "navigation",
@@ -168,7 +171,10 @@ export const ACTION_LABEL_KEYS: Record<KeyAction, string> = {
   openFolder: "openProjectFolder",
   prevSession: "prevSessionNav",
   nextSession: "nextSessionNav",
-  nextAttentionSession: "nextAttentionSessionNav",
+  // O id é de quando o ⌘⇧A saltava; desde a fila ele a abre e fecha, e o id
+  // fica porque é a chave gravada em `[keybindings]`. O salto é o de baixo.
+  nextAttentionSession: "agentsQueueToggleNav",
+  nextWaitingAgent: "nextAttentionSessionNav",
   prevTab: "prevTabNav",
   nextTab: "nextTabNav",
   tabBack: "tabBackNav",
@@ -255,6 +261,7 @@ export const MAC_BINDINGS: Bindings = {
   prevSession: "meta+shift+arrowup",
   nextSession: "meta+shift+arrowdown",
   nextAttentionSession: "meta+shift+a",
+  nextWaitingAgent: "meta+shift+j",
   prevTab: "meta+shift+arrowleft",
   nextTab: "meta+shift+arrowright",
   tabBack: "meta+[",
@@ -299,6 +306,7 @@ export const PC_BINDINGS: Bindings = {
   prevSession: "ctrl+shift+arrowup",
   nextSession: "ctrl+shift+arrowdown",
   nextAttentionSession: "ctrl+alt+shift+a",
+  nextWaitingAgent: "ctrl+alt+shift+j",
   prevTab: "ctrl+pageup",
   nextTab: "ctrl+pagedown",
   tabBack: "alt+[",

@@ -456,7 +456,7 @@ fn kind_name(kind: &SessionKind) -> &'static str {
     }
 }
 
-/// O agente que o quadro de agentes mostraria: o gerenciado pelo `status`;
+/// O agente que a lista de agentes mostraria: o gerenciado pelo `status`;
 /// o deduzido da tela pelo palpite (`observed`), nunca pelo `status` do
 /// shell, que está sempre "rodando".
 fn agent_of(session: &Session) -> Option<AgentEntry> {
