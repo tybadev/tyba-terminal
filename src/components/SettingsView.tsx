@@ -47,7 +47,7 @@ import {
 } from "./settings/rows";
 import { fileLinksEnabled, setFileLinksEnabled } from "../lib/fileLinks";
 import { ThemePicker } from "./settings/ThemePicker";
-import { IS_MAC } from "@/lib/platform";
+import { IS_MAC, IS_WINDOWS } from "@/lib/platform";
 import {
   DEFAULT_SOUNDS,
   NOTIFY_KINDS,
@@ -337,6 +337,7 @@ const searchKeys = (): Record<Section, string[]> => ({
     "cfgAutoOpen",
     "autocompleteShowUses",
     "cfgZsh",
+    ...(IS_WINDOWS ? [] : ["cfgWarmShell"]),
     "cfgHistoryOn",
     "cfgHistoryImport",
     "cfgHistoryClear",

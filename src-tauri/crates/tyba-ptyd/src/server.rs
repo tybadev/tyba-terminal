@@ -117,9 +117,12 @@ impl Server {
                 }
             };
             // No macOS a conexão aceita herda o `O_NONBLOCK` do listener.
-            if stream.set_nonblocking(false).is_err() || !trusted(&stream) {
+            if stream.set_nonblocking(false).is_err() {
                 continue;
             }
+            let Some(peer) = trusted(&stream) else {
+                continue;
+            };
             let guard = ConnGuard(Arc::clone(&self.connections));
             if self.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                 continue;
@@ -131,7 +134,7 @@ impl Server {
                 .name(format!("daemon-conn-{conn}"))
                 .spawn(move || {
                     let _guard = guard;
-                    server.handle(conn, stream);
+                    server.handle(conn, peer, stream);
                     server.registry.unwatch(conn);
                     server.host.drop_connection(conn);
                 });
@@ -190,7 +193,8 @@ impl Server {
         true
     }
 
-    fn handle(&self, conn: u64, stream: UnixStream) {
+    /// `peer`: o pid de quem conectou, do kernel.
+    fn handle(&self, conn: u64, peer: u32, stream: UnixStream) {
         let Ok(write_half) = stream.try_clone() else {
             return;
         };
@@ -296,6 +300,7 @@ impl Server {
                 header: Request::Hello { v },
                 ..
             })) if v == PROTOCOL_VERSION => {
+                self.host.connected(conn, peer);
                 let _ = outbox.send(Frame::new(Reply::HelloOk {
                     v: PROTOCOL_VERSION,
                     pid: std::process::id(),
@@ -317,7 +322,7 @@ impl Server {
         // conexão) presa no macOS enquanto ele não fechar o fd (ver `woken`).
         while let Ok(Some(frame)) = read_frame::<Request>(&mut crate::woken::WokenRead(&mut input))
         {
-            if let Some(reply) = self.answer(conn, &outbox, frame) {
+            if let Some(reply) = self.answer(conn, peer, &outbox, frame) {
                 if outbox.send(reply).is_err() {
                     break;
                 }
@@ -325,7 +330,20 @@ impl Server {
         }
     }
 
-    fn answer(&self, conn: u64, outbox: &Outbox, frame: Frame<Request>) -> Option<Frame<Reply>> {
+    fn answer(
+        &self,
+        conn: u64,
+        peer: u32,
+        outbox: &Outbox,
+        frame: Frame<Request>,
+    ) -> Option<Frame<Reply>> {
+        // O shell reserva de outro app: a mesma resposta de um id que não há.
+        if let Some((seq, id)) = target(&frame.header) {
+            if !self.host.reachable(id, peer) {
+                let message = super::host::not_found(id);
+                return Some(Frame::new(Reply::Error { seq, message }));
+            }
+        }
         let done = |seq: u64, result: Result<(), String>| {
             Frame::new(match result {
                 Ok(()) => Reply::Ok { seq },
@@ -386,6 +404,7 @@ impl Server {
                     sweep,
                     label,
                     relay,
+                    creator: peer,
                 }) {
                     Ok(pid) => Reply::Spawned { seq, pid },
                     Err(SpawnError::Refused(message)) => Reply::Error { seq, message },
@@ -534,7 +553,24 @@ fn hung_up(stream: &UnixStream) -> bool {
     n == 0
 }
 
-fn trusted(stream: &UnixStream) -> bool {
+/// O pid de quem conectou, se é do mesmo usuário.
+fn trusted(stream: &UnixStream) -> Option<u32> {
     crate::peercred::peer_cred(stream)
-        .is_some_and(|cred| crate::peercred::is_trusted_peer(&cred, unsafe { libc::getuid() }))
+        .filter(|cred| crate::peercred::is_trusted_peer(cred, unsafe { libc::getuid() }))
+        .map(|cred| cred.pid)
+}
+
+/// O PTY que o pedido toca, e o `seq` dele. O `Spawn` cria, não toca.
+fn target(request: &Request) -> Option<(u64, uuid::Uuid)> {
+    match request {
+        Request::Label { seq, id, .. }
+        | Request::Write { seq, id }
+        | Request::Resize { seq, id, .. }
+        | Request::Kill { seq, id }
+        | Request::Attach { seq, id, .. }
+        | Request::Observe { seq, id }
+        | Request::Detach { seq, id, .. }
+        | Request::Query { seq, id } => Some((*seq, *id)),
+        _ => None,
+    }
 }

@@ -11,19 +11,23 @@ import {
   listSnippets,
   commandHistoryTotal,
   onShellHistoryImportProgress,
+  onWarmShellGaveUp,
   scanShellHistorySources,
   setPref,
   saveSnippet,
   setHistoryEnabled,
   snippetInviteRefusals,
   snippetInviteUnrefuse,
+  warmShellGaveUp,
   type ImportProgress,
   type ImportReport,
   type ShellHistorySource,
   type Snippet,
+  type WarmShellGaveUp,
 } from "../lib/ipc";
 import { PROMPT_MODE_PREF_KEY, promptModeEnabled } from "../lib/commandLine";
-import { SettingButton, SettingGroup, SettingLine, SettingNote } from "./settings/rows";
+import { IS_WINDOWS } from "../lib/platform";
+import { ExperimentalChip, SettingButton, SettingGroup, SettingLine, SettingNote, SettingStatus } from "./settings/rows";
 import {
   autocompleteAutoOpen,
   autocompleteShowUses,
@@ -33,6 +37,13 @@ import {
 import { pushToast, toastError } from "../lib/toast";
 
 const HISTORY_PREF_KEY = "pref.commandHistory";
+/** `[experimental] warm_shell` do config.toml: o core grava lá e liga ou mata a reserva na hora. */
+const WARM_SHELL_KEY = "pref.warm_shell";
+const WARM_GAVE_UP_TEXT = {
+  never_ready: "cfgWarmShellNeverReady",
+  delivery_unread: "cfgWarmShellDeliveryUnread",
+  changes_folder: "cfgWarmShellChangesFolder",
+} as const satisfies Record<WarmShellGaveUp, string>;
 
 
 function blankSnippet(): Snippet {
@@ -49,12 +60,14 @@ function blankSnippet(): Snippet {
 /**
  * O miolo da seção Terminal, na ordem do quadro "Configurações (aprovada)":
  * Digitar, O que o TYBA sabe da sessão (`lineRows`, que moram no
- * `SettingsView`), Histórico e Snippets.
+ * `SettingsView`), Abrir painel, Histórico e Snippets.
  */
 export function ShellSettings({ lineRows }: { lineRows?: React.ReactNode }) {
   const { t } = useTranslation();
   const [historyOn, setHistoryOn] = useState(true);
   const [promptOn, setPromptOn] = useState(false);
+  const [warmOn, setWarmOn] = useState(false);
+  const [warmGaveUp, setWarmGaveUp] = useState<WarmShellGaveUp | null>(null);
   const [autoOpen, setAutoOpen] = useState(autocompleteAutoOpen);
   const [showUses, setShowUses] = useState(autocompleteShowUses);
   const [historyTotal, setHistoryTotal] = useState<number | null>(null);
@@ -92,6 +105,9 @@ export function ShellSettings({ lineRows }: { lineRows?: React.ReactNode }) {
     void getPref(PROMPT_MODE_PREF_KEY)
       .then((value) => setPromptOn(promptModeEnabled(value)))
       .catch(() => setPromptOn(true));
+    void getPref(WARM_SHELL_KEY)
+      .then((value) => setWarmOn(value === "true"))
+      .catch(() => {});
     void scanShellHistorySources()
       .then(setImportSources)
       .catch(() => setImportSources([]));
@@ -100,6 +116,17 @@ export function ShellSettings({ lineRows }: { lineRows?: React.ReactNode }) {
 
   useEffect(() => {
     const unlisten = onShellHistoryImportProgress(setImportProgress);
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (IS_WINDOWS) return;
+    void warmShellGaveUp()
+      .then(setWarmGaveUp)
+      .catch(() => {});
+    const unlisten = onWarmShellGaveUp(setWarmGaveUp);
     return () => {
       void unlisten.then((off) => off());
     };
@@ -119,6 +146,14 @@ export function ShellSettings({ lineRows }: { lineRows?: React.ReactNode }) {
       setPromptOn(!next);
       toastError(t("promptModeTitle"), error);
     });
+  };
+
+  // A falha vira aviso pelo core (`config://warnings`), como em toda chave do arquivo.
+  const toggleWarm = (next: boolean) => {
+    setWarmOn(next);
+    // Religar é outra tentativa: o core avisa se desistir de novo.
+    setWarmGaveUp(null);
+    void setPref(WARM_SHELL_KEY, next ? "true" : "false").catch(() => setWarmOn(!next));
   };
 
   const clear = () => {
@@ -196,6 +231,30 @@ export function ShellSettings({ lineRows }: { lineRows?: React.ReactNode }) {
       </SettingGroup>
 
       {lineRows && <SettingGroup title={t("cfgGroupSessionKnows")}>{lineRows}</SettingGroup>}
+
+      {!IS_WINDOWS && (
+        <SettingGroup title={t("cfgGroupOpenPane")}>
+          <SettingLine
+            label={
+              <>
+                {t("cfgWarmShell")}
+                <ExperimentalChip />
+              </>
+            }
+            hint={t("cfgWarmShellHint")}
+            below={
+              warmOn &&
+              warmGaveUp && (
+                <SettingStatus tone="amber">
+                  {t(WARM_GAVE_UP_TEXT[warmGaveUp])}
+                </SettingStatus>
+              )
+            }
+          >
+            <Switch checked={warmOn} onCheckedChange={toggleWarm} aria-label={t("cfgWarmShell")} />
+          </SettingLine>
+        </SettingGroup>
+      )}
 
       <SettingGroup
         title={t("cfgGroupHistory")}

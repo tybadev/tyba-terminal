@@ -73,20 +73,10 @@ import {
   switchOn,
   tailnetCard,
 } from "../../lib/tailnet";
-import { SettingButton, SettingGroup, SettingLine, SettingStatus } from "./rows";
+import { ExperimentalChip, SettingButton, SettingGroup, SettingLine, SettingStatus } from "./rows";
 import { TailnetPairDialog } from "./TailnetPair";
 
 const COORDINATOR = "login.tailscale.com";
-
-/** O selo "Experimental" ao lado do título (quadro `.chip.exp`). */
-function ExperimentalChip() {
-  const { t } = useTranslation();
-  return (
-    <span className="ml-2 inline-flex h-5 items-center rounded-[5px] px-2 align-[2px] text-[11px] font-medium text-tyba-amber shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-amber-fill)_45%,transparent)]">
-      {t("tailnetExperimental")}
-    </span>
-  );
-}
 
 /**
  * Para que lado vai o acesso, daqui (quadro ParearAparelho22, Q4a: `.chip.acc`

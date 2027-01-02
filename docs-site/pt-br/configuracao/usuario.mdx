@@ -52,6 +52,7 @@ tailnet = false
 sessions_in_daemon = false
 update_packages = false
 remote_cli_full = false
+warm_shell = false
 ```
 
 | Campo | O que faz |
@@ -72,6 +73,7 @@ remote_cli_full = false
 | `experimental.sessions_in_daemon` | Experimental, desligado por padrão. A lista de sessões passa a morar no processo que segura os terminais, para a CLI responder com o app fechado e para o `-S` de outro aparelho. Lido só ao abrir o TYBA; macOS e Linux. Ver [Sessões que continuam](/pt-br/terminal/sessoes-que-continuam). |
 | `experimental.update_packages` | Experimental, desligado por padrão. No Linux, para o TYBA instalado por `.deb` ou `.rpm`: a versão nova é baixada, tem a assinatura conferida e é instalada no seu clique, com o sistema pedindo a senha de administrador. Sem ele, o TYBA só avisa que saiu versão. Lido sem reiniciar. Ver [Versão e diagnóstico](/pt-br/interface/versao-e-diagnostico). |
 | `experimental.remote_cli_full` | Experimental, desligado por padrão. Deixa o `tyba` de uma sessão aberta num aparelho pareado pelo tailnet ler, focar e fechar panes **deste** computador e mandar uma linha a um agente parado daqui; vale para qualquer processo daquela sessão. Sem ele, a sessão remota só alcança os panes da própria máquina. Lido a cada comando, sem reiniciar. Ver "De dentro de uma sessão remota" em [CLI do TYBA](/pt-br/agente/cli). |
+| `experimental.warm_shell` | Experimental, desligado por padrão. Mantém um zsh escondido com o seu `.zshrc` já lido, para o próximo painel abrir com o prompt pronto. Só vale para o zsh local sem perfil de conta; o resto abre como sempre. Mudou um arquivo que o `.zshrc` carrega por `source`? O próximo painel ainda pode vir com a versão antiga. O shell espera na home: os ganchos de `chpwd` (nvm, direnv) rodam quando o painel abre em outra pasta. O `.zshrc` roda de novo a cada reposição, então um que chama `op` ou `ssh-add` pode pedir senha sem você abrir nada. Só tem efeito com a integração do shell ligada: com ela desligada, `warm_shell = true` não faz nada e não avisa. Um shell pronto há mais de 30 minutos é descartado e outro sobe no lugar. Se o `.zshrc` não termina sozinho em 15 s, muda de pasta ou não recebe a pasta do painel, o recurso para. Ele tenta de novo quando um arquivo de partida do zsh ou o ambiente mudam, ao religar a chave ou ao reiniciar o TYBA. Também em Configurações → Terminal. Lido sem reiniciar; macOS e Linux. |
 
 ## Quando o arquivo está errado
 

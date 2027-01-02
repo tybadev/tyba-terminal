@@ -352,8 +352,14 @@ pub fn stale_panes(
 /// Os panes que o acesso total ao disco liberado agora não alcança, sem
 /// ler o sistema de novo (vale a última leitura).
 pub fn stale_now(spawns: &[(SessionId, Option<Instant>)]) -> Vec<SessionId> {
+    stale_panes(full_disk_grant(), spawns)
+}
+
+/// A última passagem do acesso total ao disco a `Granted`, pela última
+/// leitura.
+pub(crate) fn full_disk_grant() -> Option<Grant> {
     let slot = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
-    stale_panes(slot.as_ref().and_then(|w| w.grant), spawns)
+    slot.as_ref().and_then(|w| w.grant)
 }
 
 /// Um "Reabrir" de cada vez: o segundo clique espera o primeiro acabar e

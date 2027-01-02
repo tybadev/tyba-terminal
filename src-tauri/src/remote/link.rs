@@ -1378,7 +1378,7 @@ pub(crate) mod tests {
             .unwrap_or_default();
         assert!(!path.is_empty() && !path.contains(&agent), "PATH: {path:?}");
         // v7: o nome da aba vai ao daemon de lá pela fila da aba.
-        pool.relabel(id, Some("api".into()));
+        pool.relabel(id, Some("api".into())).unwrap();
         let lister = DaemonClient::connect(&_daemon.socket()).unwrap();
         let started = Instant::now();
         while lister
