@@ -30,12 +30,12 @@
   to { opacity: 1; }
 }
 
-.tyba-git-screen { animation: tyba-git-screen-in 340ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
-.tyba-git-screen[data-exiting="true"] { animation: tyba-git-screen-out 260ms cubic-bezier(0.4, 0, 1, 1) both; }
-.tyba-git-in-up { animation: tyba-git-in-up 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
-.tyba-git-in-down { animation: tyba-git-in-down 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
-.tyba-git-in-left { animation: tyba-git-in-left 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
-.tyba-git-in-right { animation: tyba-git-in-right 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-screen { animation: tyba-git-screen-in var(--tyba-duration-fast) cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-screen[data-exiting="true"] { animation: tyba-git-screen-out var(--tyba-duration-exit) cubic-bezier(0.4, 0, 1, 1) both; }
+.tyba-git-in-up { animation: tyba-git-in-up var(--tyba-duration-fast) cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-in-down { animation: tyba-git-in-down var(--tyba-duration-fast) cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-in-left { animation: tyba-git-in-left var(--tyba-duration-fast) cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-in-right { animation: tyba-git-in-right var(--tyba-duration-fast) cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 
 @media (prefers-reduced-motion: reduce) {
   .tyba-git-screen,

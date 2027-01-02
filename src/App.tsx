@@ -576,6 +576,8 @@ import {
   pillTurn,
   roundProgress,
 } from "./lib/agentsDrawer";
+import { closeWithExit, withLeaving, type LeavingPane } from "./lib/closeWithExit";
+import { ENTER_MS, EXIT_MS } from "./lib/motion";
 import { usePresence } from "./lib/usePresence";
 import {
   SPINNER_FRAMES,
@@ -1122,7 +1124,7 @@ const HOSTING_INTRO_TOAST_SEEN_KEY = "tyba.shim-v2-hosting-intro-seen";
 function revealPane(el: HTMLElement, from: string) {
   el.style.animation = "none";
   el.animate([{ clipPath: from }, { clipPath: "inset(0 0 0 0)" }], {
-    duration: 280,
+    duration: ENTER_MS,
     easing: "cubic-bezier(0.16, 1, 0.3, 1)",
   });
 }
@@ -2303,28 +2305,28 @@ export default function App() {
   );
   // Tela cheia de Git: `git:<id>` no slot vira a tela por cima da área
   // principal, não um painel de 380px. Fica montada durante a saída.
-  const gitMotion = usePresence(gitPanelTarget !== null, reducedMotion ? 0 : 260);
+  const gitMotion = usePresence(gitPanelTarget !== null, reducedMotion ? 0 : EXIT_MS);
   const lastGitSessionRef = useRef<Session | null>(null);
   if (gitPanelTarget) lastGitSessionRef.current = gitPanelTarget;
   const gitScreenSession = gitPanelTarget ?? (gitMotion.mounted ? lastGitSessionRef.current : null);
   // Tela cheia de Arquivos: mesma entrada/saída da de Git.
-  const filesMotion = usePresence(filesTarget !== null, reducedMotion ? 0 : 260);
+  const filesMotion = usePresence(filesTarget !== null, reducedMotion ? 0 : EXIT_MS);
   const lastFilesSessionRef = useRef<Session | null>(null);
   if (filesTarget) lastFilesSessionRef.current = filesTarget;
   const filesScreenSession =
     filesTarget ?? (filesMotion.mounted ? lastFilesSessionRef.current : null);
   // Launch config e Configurações entram e saem como as outras telas cheias.
-  const launchMotion = usePresence(launchDraft !== null, reducedMotion ? 0 : 260);
+  const launchMotion = usePresence(launchDraft !== null, reducedMotion ? 0 : EXIT_MS);
   const lastLaunchDraftRef = useRef<LaunchConfigDraftState | null>(null);
   if (launchDraft) lastLaunchDraftRef.current = launchDraft;
   const shownLaunchDraft = launchDraft ?? (launchMotion.mounted ? lastLaunchDraftRef.current : null);
   const [settingsExiting, setSettingsExiting] = useState(false);
-  const dockerMotion = usePresence(dockerPanelTarget !== null, reducedMotion ? 0 : 260);
+  const dockerMotion = usePresence(dockerPanelTarget !== null, reducedMotion ? 0 : EXIT_MS);
   const lastDockerSessionRef = useRef<Session | null>(null);
   if (dockerPanelTarget) lastDockerSessionRef.current = dockerPanelTarget;
   const dockerScreenSession =
     dockerPanelTarget ?? (dockerMotion.mounted ? lastDockerSessionRef.current : null);
-  const servicesMotion = usePresence(servicesTarget !== null, reducedMotion ? 0 : 260);
+  const servicesMotion = usePresence(servicesTarget !== null, reducedMotion ? 0 : EXIT_MS);
   const lastServicesSessionRef = useRef<Session | null>(null);
   if (servicesTarget) lastServicesSessionRef.current = servicesTarget;
   const servicesScreenSession =
@@ -2335,7 +2337,7 @@ export default function App() {
     gitScreenSession || filesScreenSession || dockerScreenSession || servicesScreenSession,
   );
   const agentsSideActive = Boolean(sideView?.startsWith("agents:"));
-  const agentsMotion = usePresence(agentsSideActive, reducedMotion ? 0 : 150);
+  const agentsMotion = usePresence(agentsSideActive, reducedMotion ? 0 : EXIT_MS);
   const lastAgentsSessionRef = useRef<SessionId | null>(null);
   useEffect(() => {
     if (sideView?.startsWith("agents:")) {
@@ -4349,6 +4351,10 @@ export default function App() {
   // caminho e guardar a altura errada. O arrasto do divisor não anima.
   const lastPaneRects = useRef(new Map<string, PaneRect>());
   const closingPanes = useRef(new Set<PaneId>());
+  const [leavingPanes, setLeavingPanes] = useState<LeavingPane[]>([]);
+  const dropLeavingPane = useCallback((pane: PaneId) => {
+    setLeavingPanes((prev) => prev.filter((l) => l.rect.pane !== pane));
+  }, []);
   const paneDragging = useRef(false);
   // Painel novo cujo elemento ainda não montou quando o layout chegou (a
   // sessão vem depois): o `ref` do painel aplica a revelação ao montar.
@@ -4403,7 +4409,7 @@ export default function App() {
           { transformOrigin: "0 0", transform: `translate(${dx}%, ${dy}%) scale(${old.w / p.w}, ${old.h / p.h})` },
           { transformOrigin: "0 0", transform: "none" },
         ],
-        { duration: 280, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+        { duration: ENTER_MS, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
       );
     }
   }, [paneLayout]);
@@ -4538,48 +4544,44 @@ export default function App() {
     );
   };
 
-  /** Fecha um painel com saída: fade e uma escala leve em 160ms, e só então
-   *  pede ao core. Se o core recusar, a animação é desfeita e o painel volta.
-   *  O último painel da aba não anima (fecha a aba inteira).
+  /** Fecha um painel com saída: o core é chamado já, e o painel some por cima
+   *  do vizinho que cresce (`.tyba-pane[data-pane-leaving]`). Se o core
+   *  recusar, o painel volta. O último painel da aba não anima (fecha a aba
+   *  inteira).
    *
-   *  Um painel já pedido não se pede de novo: durante a animação, e até o
-   *  layout novo chegar, o painel ativo ainda é o que está saindo, e cada ⌘W
-   *  a mais pedia o mesmo fechamento — o core respondia "pane não
-   *  encontrado" num toast por tecla. O id só sai da lista se o core recusar,
-   *  para dar para tentar de novo; id de painel nunca se repete. */
-  const closePaneAnimated = useCallback(async (pane: PaneId) => {
-    if (closingPanes.current.has(pane)) return;
-    closingPanes.current.add(pane);
-    const area = paneAreaRef.current;
-    let anim: Animation | null = null;
-    const rects = [...lastPaneRects.current.values()];
-    const session = rects.find((r) => r.pane === pane)?.session;
-    if (
-      area &&
-      session &&
-      rects.length > 1 &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    ) {
-      const el = area.querySelector<HTMLElement>(`[data-pane-session="${session}"]`);
-      if (el) {
-        anim = el.animate(
-          [
-            { opacity: 1, transform: "none" },
-            { opacity: 0, transform: "scale(0.985)" },
-          ],
-          { duration: 160, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" },
-        );
-        await anim.finished.catch(() => {});
+   *  Um painel já pedido não se pede de novo: até o layout novo chegar, o
+   *  painel ativo ainda é o que está saindo, e cada ⌘W a mais pedia o mesmo
+   *  fechamento — o core respondia "pane não encontrado" num toast por tecla.
+   *  O id só sai da lista se o core recusar, para dar para tentar de novo; id
+   *  de painel nunca se repete. */
+  const closePaneAnimated = useCallback(
+    async (pane: PaneId) => {
+      if (closingPanes.current.has(pane)) return;
+      closingPanes.current.add(pane);
+      const rects = [...lastPaneRects.current.values()];
+      const rect = rects.find((r) => r.pane === pane);
+      const session = rect && sessionById.get(rect.session);
+      const animate =
+        rects.length > 1 && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      try {
+        if (!rect || !session || !activeTab || !animate) {
+          await closePane(pane);
+          return;
+        }
+        const leaving = { tab: activeTab.id, rect, session, dimmed: session.id !== activeId };
+        await closeWithExit({
+          close: () => closePane(pane),
+          show: () => setLeavingPanes((prev) => [...prev, leaving]),
+          hide: () => dropLeavingPane(pane),
+          wait: () => new Promise((r) => window.setTimeout(r, EXIT_MS)),
+        });
+      } catch (e) {
+        closingPanes.current.delete(pane);
+        throw e;
       }
-    }
-    try {
-      await closePane(pane);
-    } catch (e) {
-      closingPanes.current.delete(pane);
-      anim?.cancel();
-      throw e;
-    }
-  }, []);
+    },
+    [activeTab, activeId, sessionById, dropLeavingPane],
+  );
 
   // Desfazer fechamento (2.2): o core guarda o pane ou a aba por um minuto,
   // parado, e avisa. O toast some quando o core diz que a espera acabou
@@ -4603,7 +4605,9 @@ export default function App() {
               .then(() => {
                 // O pane volta com o mesmo id: o ⌘W seguinte nele tem de
                 // valer. Só a marca dele sai.
-                if (notice.pane) closingPanes.current.delete(notice.pane);
+                if (!notice.pane) return;
+                closingPanes.current.delete(notice.pane);
+                dropLeavingPane(notice.pane);
               })
               .catch((e) => {
                 // O segundo clique (já desfeito, prazo vencido): nada a dizer.
@@ -4625,7 +4629,7 @@ export default function App() {
       void offParked.then((off) => off());
       void offUnparked.then((off) => off());
     };
-  }, []);
+  }, [dropLeavingPane]);
 
   const startDividerDrag = useCallback(
     (divider: DividerRect) => (e: React.PointerEvent) => {
@@ -5691,26 +5695,29 @@ export default function App() {
     ],
   );
 
-  const toggleSettings = useCallback(() => {
+  const toggleSettings = useCallback(async () => {
     if (activeTab?.view === "settings") {
-      void closeTabAndRefresh(activeTab.id);
+      await closeTabAndRefresh(activeTab.id);
     } else {
-      void openViewTab("settings").catch(() => {});
+      await openViewTab("settings").catch(() => {});
     }
   }, [activeTab, closeTabAndRefresh]);
 
-  // Fechar pelo ✕/Esc toca a saída antes de a aba sumir.
+  // Fechar pelo ✕/Esc: a aba some já, e a tela sai por cima do que voltou. Um
+  // segundo Esc no meio da saída reabriria as Configurações.
   const closeSettingsAnimated = useCallback(() => {
+    if (settingsExiting) return;
     if (reducedMotion) {
-      toggleSettings();
+      void toggleSettings();
       return;
     }
-    setSettingsExiting(true);
-    window.setTimeout(() => {
-      setSettingsExiting(false);
-      toggleSettings();
-    }, 260);
-  }, [reducedMotion, toggleSettings]);
+    void closeWithExit({
+      close: toggleSettings,
+      show: () => setSettingsExiting(true),
+      hide: () => setSettingsExiting(false),
+      wait: () => new Promise((r) => window.setTimeout(r, EXIT_MS)),
+    });
+  }, [reducedMotion, settingsExiting, toggleSettings]);
 
 
   const changeDetailsPref = useCallback((value: DetailsPref) => {
@@ -5879,7 +5886,7 @@ export default function App() {
     if (old === null || old === left) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     el.animate([{ transform: `translateX(${old - left}px)` }, { transform: "none" }], {
-      duration: 280,
+      duration: ENTER_MS,
       easing: "cubic-bezier(0.16, 1, 0.3, 1)",
     });
   }, [sidebar]);
@@ -6161,7 +6168,7 @@ export default function App() {
       } else if (action === "paneBack") {
         void focusBack().catch(() => {});
       } else if (action === "settings") {
-        toggleSettings();
+        void toggleSettings();
       } else if (action === "splitRight") {
         void splitActive("v");
       } else if (action === "splitDown" && orbitOpenRef.current) {
@@ -7998,6 +8005,7 @@ export default function App() {
     s: Session,
     paneRect: NonNullable<typeof paneLayout>["panes"][number] | null,
     orbit: { zoom?: number; hostedAgent?: "claude" | "codex" | null } | null = null,
+    leaving: LeavingPane | null = null,
   ) => {
     const bare = orbit !== null;
     const nodeZoom = orbit?.zoom;
@@ -8059,8 +8067,8 @@ export default function App() {
     // ShellSplit): ícone, nome, estado do agente ou o comando que roda com a
     // porta, e o fechar no hover. Maximizar ainda não existe.
     const splitHeader =
-      !bare && paneRect !== null && (paneLayout?.panes.length ?? 0) > 1;
-    const paneDimmed = splitHeader && s.id !== activeId;
+      !bare && paneRect !== null && (leaving !== null || (paneLayout?.panes.length ?? 0) > 1);
+    const paneDimmed = splitHeader && (leaving ? leaving.dimmed : s.id !== activeId);
     const paneCommand = sessionCommands[s.id]?.running
       ? (sessionCommands[s.id]?.command ?? null)
       : null;
@@ -8108,11 +8116,8 @@ export default function App() {
         // Foco B (dono, 2026-11-18): com o terminal dividido, o painel sem
         // foco fica num papel um tom abaixo e apagado; o com foco não ganha
         // borda nenhuma.
-        data-pane-dim={
-          !bare && paneRect && (paneLayout?.panes.length ?? 0) > 1 && s.id !== activeId
-            ? ""
-            : undefined
-        }
+        data-pane-dim={paneDimmed ? "" : undefined}
+        data-pane-leaving={leaving ? "" : undefined}
         style={
           bare
             ? undefined
@@ -10022,8 +10027,12 @@ export default function App() {
                       />
                     </div>
                   )}
-                  {activeTab?.view === "settings" && (
-                    <div className="tyba-git-screen absolute inset-0 flex" data-exiting={settingsExiting}>
+                  {(activeTab?.view === "settings" || settingsExiting) && (
+                    <div
+                      // Saindo, ela cobre o terminal que já voltou por baixo.
+                      className={`tyba-git-screen absolute inset-0 flex${settingsExiting ? " z-[25]" : ""}`}
+                      data-exiting={settingsExiting}
+                    >
                       <SettingsView
                         initialSection={settingsSection}
                         onClose={closeSettingsAnimated}
@@ -10073,16 +10082,21 @@ export default function App() {
                       />
                     </div>
                   )}
-                  {sessions.map((s) => {
+                  {withLeaving(sessions, leavingPanes).map((s) => {
+                    const leaving =
+                      leavingPanes.find(
+                        (l) => l.session.id === s.id && l.tab === activeTab?.id,
+                      ) ?? null;
                     // Sem painel em aba nenhuma, sem terminal. Ver
                     // `pannedSessions`: a lista de sessões guarda as mortas, e
                     // construir um xterm para cada uma era o grosso do custo
                     // de abertura.
-                    if (!pannedSessions.has(s.id)) return null;
+                    if (!leaving && !pannedSessions.has(s.id)) return null;
                     const paneRect =
                       paneLayout?.panes.find((p) => p.session === s.id) ??
+                      leaving?.rect ??
                       null;
-                    return renderPane(s, paneRect);
+                    return renderPane(s, paneRect, null, leaving);
                   })}
                   {/* Pane de um processo que esta janela não tem (outra
                       instância o abriu no mesmo daemon): só o marcador, sem
