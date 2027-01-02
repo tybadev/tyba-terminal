@@ -227,6 +227,23 @@ export function allowedUnderOrbit(action: KeyAction): boolean {
   );
 }
 
+/**
+ * Com o editor de launch config aberto, a grade de terminais fica escondida
+ * atrás dele. Das ações do app só valem as que não mexem nela: ⌘D dividiria
+ * e ⌘W fecharia um pane que não se vê, ⌘L limparia outro shell. Copiar, colar
+ * e selecionar seguem valendo para os campos do editor.
+ */
+export function allowedUnderLaunchEditor(action: KeyAction): boolean {
+  const category = KEY_ACTION_CATEGORY[action];
+  if (category === "tabs" || category === "panes" || category === "navigation") return false;
+  return (
+    action !== "clear" &&
+    action !== "search" &&
+    action !== "richInput" &&
+    action !== "promptLine"
+  );
+}
+
 export function actionsByCategory(): [KeyCategory, KeyAction[]][] {
   return KEY_CATEGORY_ORDER.map((cat) => [
     cat,
