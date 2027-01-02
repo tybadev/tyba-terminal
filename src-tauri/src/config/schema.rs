@@ -261,6 +261,7 @@ pub const KEY_ACTIONS: &[&str] = &[
     "richInput",
     "promptLine",
     "toggleOrbit",
+    "openConnections",
 ];
 
 /// Atalhos padrão de cada plataforma — espelho de `MAC_BINDINGS` e
@@ -309,6 +310,7 @@ pub const MAC_BINDINGS: &[(&str, &str)] = &[
     ("richInput", "meta+shift+g"),
     ("promptLine", "meta+shift+l"),
     ("toggleOrbit", "meta+shift+m"),
+    ("openConnections", "meta+shift+s"),
 ];
 
 pub const PC_BINDINGS: &[(&str, &str)] = &[
@@ -354,6 +356,7 @@ pub const PC_BINDINGS: &[(&str, &str)] = &[
     ("richInput", "ctrl+shift+g"),
     ("promptLine", "ctrl+shift+l"),
     ("toggleOrbit", "ctrl+alt+m"),
+    ("openConnections", "ctrl+alt+s"),
 ];
 
 /// Os padrões da plataforma em que o core roda — a mesma escolha do `IS_MAC`

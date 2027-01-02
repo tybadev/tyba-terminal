@@ -2472,6 +2472,21 @@ html {
   .tyba-loader-drop { animation: none; left: calc(50% - 28px); }
 }
 
+/* O botão de ações da lateral: no hover a seta sai voando na direção que
+   aponta e volta pelo canto oposto, uma vez. Parada em movimento reduzido. */
+.tyba-nav-btn:hover .tyba-nav-fly {
+  animation: tyba-nav-fly 520ms cubic-bezier(.4, 0, .2, 1);
+}
+@keyframes tyba-nav-fly {
+  0% { transform: translate(0, 0); opacity: 1; }
+  45% { transform: translate(16px, -16px); opacity: 0; }
+  46% { transform: translate(-16px, 16px); opacity: 0; }
+  100% { transform: translate(0, 0); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tyba-nav-btn:hover .tyba-nav-fly { animation: none; }
+}
+
 /* O pulso do ponto do FocusHUD (`.mk-hud-dot::after`, `mk-pulse`): halo da
    cor do ponto, 5px para fora, de .6 a 1.6 em 2s. Parado em movimento
    reduzido. */
