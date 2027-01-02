@@ -1,22 +1,15 @@
 ---
-title: "Quadro e fila de agentes"
-sidebarTitle: "Quadro de agentes"
+title: "Fila de agentes"
 description: "Todos os agentes de todos os workspaces num lugar só, ordenados por quem precisa de você primeiro."
 ---
 
 O estado de um agente sempre existiu **por sessão** — a cor na barra lateral, o selo na aba, a notificação. O que faltava era responder "quem está bloqueado agora, em qualquer worktree" sem trocar de workspace na mão para descobrir.
 
-## Duas superfícies, e elas são diferentes
+## Como abrir
 
-| | O que é | Como abre |
-| --- | --- | --- |
-| **Quadro de agentes** | Uma tela própria, com **todos** os workspaces | Paleta de ações → *Agentes* |
-| **Fila de agentes** | O [painel lateral](/pt-br/interface/abas-e-workspaces#o-painel-lateral) do workspace, com os agentes desta janela | `⌘⇧A` (`Ctrl+Alt+Shift+A` fora do macOS), ou clicando no título **Agentes**, embaixo da lista de workspaces na barra lateral |
+A fila é um [painel lateral](/pt-br/interface/abas-e-workspaces#o-painel-lateral) do workspace. Abre com `⌘⇧A` (`Ctrl+Alt+Shift+A` fora do macOS) ou clicando no título **Agentes**, embaixo da lista de workspaces na barra lateral. O mesmo atalho fecha.
 
-A fila é para o canto do olho enquanto você trabalha: cada linha tem **Ir para**, e sem ninguém esperando ela diz *Ninguém esperando por você.* O quadro é para quando você quer ver tudo. O mesmo atalho fecha a fila.
-
-{/* PRINT: quadro-de-agentes — quadro de agentes no tema claro com dois workspaces fictícios (api, site): um claude em "pede permissão", um codex em "espera você", um em "em andamento", e a seção "Detectados na tela" com um agente digitado
-<Frame>![Quadro de agentes](/images/v2/quadro-de-agentes.png)</Frame> */}
+Ela é para o canto do olho enquanto você trabalha: cada linha tem **Ir para**, que leva à aba, ao painel e ao workspace certos, e sem ninguém esperando ela diz *Ninguém esperando por você.*
 
 ## A ordem não é a de chegada
 
@@ -36,17 +29,17 @@ No empate, a ordem é pelo nome. Os nomes são os mesmos da [barra lateral](/pt-
 Permissão vem antes de pergunta de propósito. As duas travam o agente, mas só uma está esperando que **você decida** — e essa é a que não deve ficar embaixo.
 </Note>
 
-O workspace inteiro herda o pior filho, não a média: um agente bloqueado entre dez torna o workspace bloqueado, porque é para lá que você tem de olhar primeiro.
+Na barra lateral, o workspace inteiro herda o pior filho, não a média: um agente bloqueado entre dez torna o workspace bloqueado, porque é para lá que você tem de olhar primeiro.
 
-### Detectados na tela
+### Agentes sem hooks
 
-Um agente que o TYBA reconhece mas não acompanha pelos hooks — o `codex` digitado, por exemplo, ou um agente adivinhado pelo título do terminal — entra numa seção à parte, **Detectados na tela**, com selo próprio. Fica separado porque o TYBA sabe menos dele: o estado pode faltar ou chegar atrasado.
+Um agente que o TYBA reconhece mas não acompanha pelos hooks — o `codex` digitado, por exemplo, ou um agente adivinhado pelo título do terminal — vem depois dos outros na lista. O TYBA sabe menos dele: o estado pode faltar ou chegar atrasado.
 
-## Ir para o próximo
+## Próximo agente esperando
 
-Dentro do quadro, **Ir para o próximo** leva à próxima sessão que pede atenção e salta para ela — a aba, o painel e o workspace certos.
+`⌘⇧J` (`Ctrl+Alt+Shift+J` fora do macOS), ou **Próximo agente esperando** na [paleta de ações](/pt-br/interface/paleta-de-comandos), salta para a próxima sessão que pede atenção — a aba, o painel e o workspace certos —, sem abrir a fila. Sem ninguém esperando, não faz nada.
 
-Ele **cicla** a partir de onde você está, em vez de ir sempre à mais urgente. Com duas sessões bloqueadas, "sempre a mais urgente" prenderia você na primeira e a segunda nunca seria alcançada.
+Ele **cicla** a partir de onde você está, na ordem da fila, em vez de ir sempre à mais urgente. Com duas sessões bloqueadas, "sempre a mais urgente" prenderia você na primeira e a segunda nunca seria alcançada.
 
 ## Veja também
 

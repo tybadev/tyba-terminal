@@ -520,7 +520,7 @@ fn poll_agent_probers(app: &AppHandle) {
         // mudar sem que a tela tenha mexido. Sem esta cutucada, a thread
         // emissora segue bloqueada no `recv` e o agente que subiu numa tela
         // parada nunca chega à lista — era a discordância entre a faixa âmbar
-        // (que nasce aqui) e o quadro de agentes (que nasce da tela).
+        // (que nasce aqui) e a lista de agentes (que nasce da tela).
         state.pty_pool.nudge_screen(*session_id);
         drive_disk_observer(
             app,
@@ -11763,7 +11763,6 @@ fn open_view_tab(
         && view != layout::VIEW_WORKSPACE
         && view != layout::VIEW_CONNECTIONS
         && view != layout::VIEW_STATS
-        && view != layout::VIEW_AGENT_BOARD
     {
         return Err(format!("view desconhecida: {view}"));
     }

@@ -144,8 +144,9 @@ interface Props {
   onNewTab: () => void;
   onCloseActive: () => void;
   onOpenSettings: () => void;
+  /** Salta para o próximo agente que espera o usuário, em ciclo. */
+  onNextWaitingAgent: () => void;
   /** Telas de baixa frequência: saíram do sidebar e vivem aqui. */
-  onOpenAgentsBoard: () => void;
   onOpenStats: () => void;
   onTogglePanel: () => void;
   onOpenFiles: () => void;
@@ -294,7 +295,7 @@ export function CommandPalette({
   onNewTab,
   onCloseActive,
   onOpenSettings,
-  onOpenAgentsBoard,
+  onNextWaitingAgent,
   onOpenStats,
   onTogglePanel,
   onOpenFiles,
@@ -696,9 +697,10 @@ export function CommandPalette({
               {t("gitLogOpenPalette")}
             </CommandItem>
           )}
-          <CommandItem onSelect={run(onOpenAgentsBoard)}>
+          <CommandItem onSelect={run(onNextWaitingAgent)}>
             <AgentIcon size={15} />
-            {t("agentsBoard")}
+            {t("nextAttentionSessionNav")}
+            <Shortcut combo={bindings.nextWaitingAgent} className="ml-auto" />
           </CommandItem>
           <CommandItem onSelect={run(onOpenStats)}>
             <ChartBar size={15} />

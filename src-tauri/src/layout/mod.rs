@@ -247,6 +247,10 @@ pub struct Tag {
 /// Compose da tela de Docker. Só existe para migrar layout salvo: ao carregar,
 /// a aba some e quem estava nela cai na seção Compose.
 const RETIRED_VIEW_CONTAINERS: &str = "containers";
+/// Tela "Quadro de agentes", removida (a seção Agentes da barra lateral e a
+/// fila cobrem). Só existe para migrar layout salvo: ao carregar, a aba some,
+/// e o workspace que só tinha ela some junto.
+const RETIRED_VIEW_AGENT_BOARD: &str = "agent-board";
 pub const VIEW_SETTINGS: &str = "settings";
 pub const VIEW_WORKSPACE: &str = "workspace";
 pub const VIEW_CONNECTIONS: &str = "connections";
@@ -266,10 +270,6 @@ pub const VIEW_GIT_PREFIX: &str = "git:";
 pub const VIEW_DOCKER_PREFIX: &str = "docker:";
 /// Painel Histórico da sessão: as execuções gravadas (OSC 633).
 pub const VIEW_HISTORY_PREFIX: &str = "history:";
-/// O quadro de agentes de **todos** os workspaces. Nome sem dois-pontos de
-/// propósito: `VIEW_AGENTS_PREFIX` acima é o visualizador de subagente de UMA
-/// sessão, e são coisas diferentes.
-pub const VIEW_AGENT_BOARD: &str = "agent-board";
 /// A fila de agentes, como painel lateral.
 ///
 /// Único `side_view` **sem sessão**: os outros (`diff:`, `files:`, `agents:`)
@@ -3492,6 +3492,9 @@ fn build_tab(row: &TabRow, panes: &[PaneRow], valid: &HashSet<SessionId>) -> Opt
         if view == RETIRED_VIEW_CONTAINERS {
             return None;
         }
+        if view == RETIRED_VIEW_AGENT_BOARD {
+            return None;
+        }
         // Editor de sessão que não voltou: sem a raiz dela, o arquivo não abre.
         if content_view_session(view).is_some_and(|s| !valid.contains(&s)) {
             return None;
@@ -3572,6 +3575,15 @@ fn rows_to_workspaces_with(
                 .filter(|t| t.workspace_id.as_deref() == Some(w.id.as_str()))
                 .collect();
             tab_rows.sort_by_key(|t| t.position);
+            // O workspace próprio do quadro de agentes: sem a tela, sobraria
+            // vazio na barra lateral.
+            if !tab_rows.is_empty()
+                && tab_rows
+                    .iter()
+                    .all(|t| t.view.as_deref() == Some(RETIRED_VIEW_AGENT_BOARD))
+            {
+                return None;
+            }
             let (editor_tabs, tabs): (Vec<Tab>, Vec<Tab>) = tab_rows
                 .into_iter()
                 .filter_map(|t| build_tab(t, &rows.panes, valid))
@@ -4534,6 +4546,99 @@ mod tests {
         assert_eq!(state.workspaces.len(), 1);
         let ws = &state.workspaces[0];
         assert_eq!(ws.kind, WorkspaceKind::Docker);
+        assert_eq!(ws.tabs.len(), 1);
+        assert!(ws.tabs[0].view.is_none());
+        assert_eq!(ws.active_tab, Some(ws.tabs[0].id));
+    }
+
+    #[test]
+    fn retired_agent_board_workspace_is_dropped_on_load() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let s = sid();
+        let user = {
+            let mgr = LayoutManager::new(Arc::clone(&store));
+            let user = mgr.create_workspace("api", None, s).unwrap();
+            // Abrir ativa o workspace da tela: o app fechou no quadro.
+            mgr.open_view_tab(RETIRED_VIEW_AGENT_BOARD).unwrap();
+            assert_eq!(mgr.state().workspaces.len(), 2);
+            assert_ne!(mgr.state().active_workspace, Some(user));
+            user
+        };
+        let mgr = LayoutManager::new(Arc::clone(&store));
+        mgr.load(&HashSet::from([s]));
+        let state = mgr.state();
+        assert_eq!(state.workspaces.len(), 1);
+        assert_eq!(state.workspaces[0].tabs.len(), 1);
+        assert_eq!(state.active_workspace, Some(user));
+        // O que voltou ao disco também já está sem ela.
+        assert!(store
+            .load_layout()
+            .unwrap()
+            .tabs
+            .iter()
+            .all(|t| t.view.is_none()));
+    }
+
+    #[test]
+    fn retired_agent_board_alone_loads_as_an_empty_layout() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        LayoutManager::new(Arc::clone(&store))
+            .open_view_tab(RETIRED_VIEW_AGENT_BOARD)
+            .unwrap();
+        let mgr = LayoutManager::new(Arc::clone(&store));
+        mgr.load(&HashSet::new());
+        let state = mgr.state();
+        assert!(state.workspaces.is_empty());
+        assert_eq!(state.active_workspace, None);
+    }
+
+    /// O mesmo descarte quando o layout vem do registro do daemon.
+    #[test]
+    fn retired_agent_board_is_dropped_from_the_daemon_layout_too() {
+        let s = sid();
+        let before = manager();
+        let user = before.create_workspace("api", None, s).unwrap();
+        before.open_view_tab(RETIRED_VIEW_AGENT_BOARD).unwrap();
+        let from = before.read(Layout::clone);
+        assert_eq!(from.sessions.len(), 2);
+
+        let mgr = manager();
+        mgr.load_remapped_from(&HashSet::from([s]), &HashMap::new(), Some(from));
+        let state = mgr.state();
+        assert_eq!(state.workspaces.len(), 1);
+        assert_eq!(state.workspaces[0].id, user);
+        assert_eq!(state.workspaces[0].tabs.len(), 1);
+        assert!(state.workspaces[0].tabs[0].view.is_none());
+        assert_eq!(state.active_workspace, Some(user));
+    }
+
+    #[test]
+    fn retired_agent_board_tab_goes_but_the_other_tabs_stay() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let s = sid();
+        let mut rows = {
+            let mgr = LayoutManager::new(Arc::clone(&store));
+            mgr.create_workspace("api", None, s).unwrap();
+            workspaces_to_rows(&mgr.state().workspaces)
+        };
+        let board = Uuid::new_v4().to_string();
+        rows.tabs.push(TabRow {
+            id: board.clone(),
+            workspace_id: Some(rows.workspaces[0].id.clone()),
+            title: None,
+            view: Some(RETIRED_VIEW_AGENT_BOARD.to_string()),
+            position: 1,
+            active_pane: None,
+            created_at: Utc::now().to_rfc3339(),
+        });
+        rows.workspaces[0].active_tab = Some(board);
+        store.save_layout(&rows).unwrap();
+
+        let mgr = LayoutManager::new(Arc::clone(&store));
+        mgr.load(&HashSet::from([s]));
+        let state = mgr.state();
+        assert_eq!(state.workspaces.len(), 1);
+        let ws = &state.workspaces[0];
         assert_eq!(ws.tabs.len(), 1);
         assert!(ws.tabs[0].view.is_none());
         assert_eq!(ws.active_tab, Some(ws.tabs[0].id));

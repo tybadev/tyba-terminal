@@ -342,15 +342,10 @@ export const buildRows = (
 };
 
 /**
- * As duas seções numa lista só, gerenciadas primeiro — a ordem que o ciclo do
- * "ir para o próximo" percorre e que o badge conta.
- *
- * **Não é a ordem da tela.** Lá as linhas ainda passam pelo
- * [`groupByWorkspace`], que junta por workspace; aqui a urgência é plana, então
- * com mais de um workspace o ciclo visita numa sequência que a tela não mostra.
- * O que as duas ordens têm em comum — e é o que a fronteira entre as seções
- * existe para garantir — é que nenhum agente sem gate é visitado enquanto um
- * gerenciado ainda pede alguém.
+ * As duas seções numa lista só, gerenciadas primeiro — a ordem que a fila e a
+ * barra lateral mostram, que o badge conta e que o ciclo do "próximo agente
+ * esperando" ([`nextAttention`]) percorre: nenhum agente sem gate é visitado
+ * enquanto um gerenciado ainda pede alguém.
  */
 export const boardOrder = (sections: BoardSections): AgentRow[] => [
   ...sections.managed,
@@ -440,44 +435,6 @@ export const agentForWorkspace = (
   if (!best) return null;
   const { session, visual, observed, remote } = best;
   return remote ? { session, visual, observed, remote } : { session, visual, observed };
-};
-
-export interface WorkspaceGroup {
-  workspaceId: WorkspaceId;
-  workspaceName: string;
-  workspaceColor: string | null;
-  rows: AgentRow[];
-  /** A urgência da linha mais urgente — é ela que o cabeçalho do grupo mostra. */
-  urgency: number;
-}
-
-/**
- * Agrupa por workspace com rollup, como o sidebar do herdr: o estado do grupo é
- * o do pior filho, e não a média nem a contagem. Um agente bloqueado num
- * workspace de dez torna o workspace bloqueado, porque é isso que decide para
- * onde o usuário olha primeiro.
- */
-export const groupByWorkspace = (rows: AgentRow[]): WorkspaceGroup[] => {
-  const groups = new Map<WorkspaceId, WorkspaceGroup>();
-  for (const row of rows) {
-    const existing = groups.get(row.place.workspaceId);
-    if (existing) {
-      existing.rows.push(row);
-      existing.urgency = Math.max(existing.urgency, row.urgency);
-      continue;
-    }
-    groups.set(row.place.workspaceId, {
-      workspaceId: row.place.workspaceId,
-      workspaceName: row.place.workspaceName,
-      workspaceColor: row.place.workspaceColor,
-      rows: [row],
-      urgency: row.urgency,
-    });
-  }
-  return [...groups.values()].sort(
-    (a, b) =>
-      b.urgency - a.urgency || a.workspaceName.localeCompare(b.workspaceName),
-  );
 };
 
 /**
