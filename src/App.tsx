@@ -24,6 +24,7 @@ import {
   Monitor,
   Plug,
   Plus,
+  NavigationArrow,
   Rows,
   Sparkle,
   SquaresFour,
@@ -83,7 +84,7 @@ import { AgentsBoard } from "./components/AgentsBoard";
 import { AgentsQueue } from "./components/AgentsQueue";
 import { AgentsSidebar, RobotIcon } from "./components/AgentsSidebar";
 import { SidebarScroll } from "./components/SidebarScroll";
-import { Input } from "./components/ui/input";
+import { FIELD_SURFACE, Input } from "./components/ui/input";
 import { FilterChip } from "./components/ui/filter-chip";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmHost } from "./components/ConfirmHost";
@@ -6116,6 +6117,8 @@ export default function App() {
         }
       } else if (action === "openFolder") {
         void openProjectFolder();
+      } else if (action === "openConnections") {
+        void openViewTab("connections").catch(() => {});
       } else if (action === "toggleOrbit") {
         // Indo para o Orbit, o terminal de baixo não fica com o foco: as
         // teclas cairiam num xterm escondido.
@@ -7199,6 +7202,20 @@ export default function App() {
   ]);
 
   const open = sidebar === "open";
+  const toggleOrbitFromSidebar = () => {
+    // Indo para o Orbit, o terminal de baixo não fica com o foco: as teclas
+    // cairiam num xterm escondido.
+    if (!orbitOpen) (document.activeElement as HTMLElement | null)?.blur();
+    setMachineScreen(null);
+    setOrbitOpen((o) => !o);
+  };
+  // O que o botão de ações da lateral deixa aceso: o mesmo que acendia as
+  // linhas Orbit e Conexões SSH (dono, 2027-01-01).
+  const connectionsOpen = activeTab?.view === "connections";
+  const sidebarOpenViews = [
+    orbitOpen ? t("orbitView") : null,
+    connectionsOpen ? t("connectionsTitle") : null,
+  ].filter((v): v is string => v !== null);
   const agentQueueOpen =
     activeWorkspace?.side_view === "agent-queue" ||
     !!activeWorkspace?.side_view?.startsWith("agents:");
@@ -9404,17 +9421,85 @@ export default function App() {
                     width: sidebar === "open" ? sidebarWidth : SIDEBAR_WIDTH[sidebar],
                   }}
                 >
-                  {/* A busca é o Input do Muriki com ícone (quadro Sidebar). */}
+                  {/* Lateral aberta: a busca e, ao lado, um botão só que abre
+                      Nova sessão, Orbit e Conexões SSH com os atalhos — a
+                      lista ganha as três linhas (dono, 2027-01-01). */}
                   {open && (
-                    <Input
-                      icon={<MagnifyingGlass size={18} />}
-                      value={sessionQuery}
-                      onChange={(e) => setSessionQuery(e.target.value)}
-                      placeholder={t("searchSessions")}
-                      aria-label={t("searchSessions")}
-                      trail={renderFilterMenu()}
-                      className="mx-3 mt-3 w-auto shrink-0 pr-1.5"
-                    />
+                    <div className="mx-3 mt-3 flex shrink-0 items-center gap-1.5">
+                      <Input
+                        icon={<MagnifyingGlass size={18} />}
+                        value={sessionQuery}
+                        onChange={(e) => setSessionQuery(e.target.value)}
+                        placeholder={t("searchSessions")}
+                        aria-label={t("searchSessions")}
+                        trail={renderFilterMenu()}
+                        className="w-auto min-w-0 flex-1 pr-1 pl-3.5"
+                      />
+                      <DropdownMenu>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <DropdownMenuTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label={
+                                  sidebarOpenViews.length > 0
+                                    ? t("sidebarActionsOpen", {
+                                        views: sidebarOpenViews.join(", "),
+                                      })
+                                    : t("sidebarActions")
+                                }
+                                // A mesma caixa de vidro da busca: os dois leem como um par.
+                                // Aceso (Orbit ou Conexões SSH abertos): a tinta do azul, sem
+                                // placa — o fio e o anel de foco do campo ficam.
+                                className={`${FIELD_SURFACE} tyba-nav-btn grid size-10 shrink-0 place-items-center overflow-hidden ${
+                                  sidebarOpenViews.length > 0
+                                    ? "tyba-nav-on !text-tyba-blue"
+                                    : "!text-tyba-text-muted hover:!text-tyba-text data-[state=open]:!text-tyba-text"
+                                }`}
+                              >
+                                {/* Espelhada por CSS: o WebKit ignora o `transform` no
+                                    <svg> raiz que o `mirrored` do Phosphor usa. */}
+                                <span className="tyba-nav-fly grid place-items-center">
+                                  <NavigationArrow size={18} className="-scale-x-100" />
+                                </span>
+                              </button>
+                            </DropdownMenuTrigger>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom">{t("sidebarActions")}</TooltipContent>
+                        </Tooltip>
+                        <DropdownMenuContent align="end" className="w-[220px]">
+                          <DropdownMenuItem onSelect={() => openNewSession()}>
+                            <Plus size={18} className="shrink-0" />
+                            {t("newSession")}
+                            <Shortcut combo={bindings.newSession} className="ml-auto" />
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onSelect={toggleOrbitFromSidebar}
+                            aria-current={orbitOpen ? "true" : undefined}
+                            className={orbitOpen ? "font-semibold" : undefined}
+                          >
+                            <OrbitIcon
+                              size={18}
+                              className={`shrink-0 ${orbitOpen ? "text-tyba-blue" : ""}`}
+                            />
+                            {t("orbitView")}
+                            <Shortcut combo={bindings.toggleOrbit} className="ml-auto" />
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onSelect={() => void openViewTab("connections").catch(() => {})}
+                            aria-current={connectionsOpen ? "true" : undefined}
+                            className={connectionsOpen ? "font-semibold" : undefined}
+                          >
+                            <Rows
+                              size={18}
+                              className={`shrink-0 ${connectionsOpen ? "text-tyba-blue" : ""}`}
+                            />
+                            {t("connectionsTitle")}
+                            <Shortcut combo={bindings.openConnections} className="ml-auto" />
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
                   )}
                   {/* Só o filtro aceso vira chip sob a busca (quadro
                       SidebarFiltrosV2, F1). */}
@@ -9423,38 +9508,34 @@ export default function App() {
                       {SESSION_FILTER_KEYS.map(renderActiveFilterChip)}
                     </div>
                   )}
-                  <div className={`flex shrink-0 flex-col gap-0.5 ${open ? "mt-1.5 px-3" : "mt-2 px-1"}`}>
-                    <SidebarItem
-                      open={open}
-                      icon={<Plus size={18} />}
-                      label={t("newSession")}
-                      kbd={formatCombo(bindings.newSession)}
-                      onClick={() => openNewSession()}
-                    />
-                    {/* Um item só para o Orbit (dono, 2026-11-02: "a lateral não
-                        pode estar poluída"); aceso enquanto ele está aberto. */}
-                    <SidebarItem
-                      open={open}
-                      active={orbitOpen}
-                      icon={<OrbitIcon size={18} />}
-                      label={t("orbitView")}
-                      kbd={formatCombo(bindings.toggleOrbit)}
-                      onClick={() => {
-                        // Indo para o Orbit, o terminal de baixo não fica com
-                        // o foco: as teclas cairiam num xterm escondido.
-                        if (!orbitOpen) (document.activeElement as HTMLElement | null)?.blur();
-                        setMachineScreen(null);
-                        setOrbitOpen((o) => !o);
-                      }}
-                    />
-                    <SidebarItem
-                      open={open}
-                      active={activeTab?.view === "connections"}
-                      icon={<Rows size={18} />}
-                      label={t("connectionsTitle")}
-                      onClick={() => void openViewTab("connections").catch(() => {})}
-                    />
-                  </div>
+                  {!open && (
+                    <div className={`flex shrink-0 flex-col gap-0.5 ${open ? "mt-1.5 px-3" : "mt-2 px-1"}`}>
+                      <SidebarItem
+                        open={open}
+                        icon={<Plus size={18} />}
+                        label={t("newSession")}
+                        kbd={formatCombo(bindings.newSession)}
+                        onClick={() => openNewSession()}
+                      />
+                      {/* Um item só para o Orbit (dono, 2026-11-02: "a lateral não
+                          pode estar poluída"); aceso enquanto ele está aberto. */}
+                      <SidebarItem
+                        open={open}
+                        active={orbitOpen}
+                        icon={<OrbitIcon size={18} />}
+                        label={t("orbitView")}
+                        kbd={formatCombo(bindings.toggleOrbit)}
+                        onClick={toggleOrbitFromSidebar}
+                      />
+                      <SidebarItem
+                        open={open}
+                        active={connectionsOpen}
+                        icon={<Rows size={18} />}
+                        label={t("connectionsTitle")}
+                        onClick={() => void openViewTab("connections").catch(() => {})}
+                      />
+                    </div>
+                  )}
                   {/* Sessões e Agentes são duas áreas fixas (dono, 2026-11-19):
                       cada uma com o seu título, o seu espaço e a sua rolagem,
                       separadas por uma linha. "Sessões" aparece mesmo vazia,
@@ -9485,7 +9566,7 @@ export default function App() {
                   ) : null}
                   <SidebarScroll
                     as="nav"
-                    className={`min-h-[96px] flex-[3] ${open ? "" : "mt-2"}`}
+                    className={`min-h-[96px] flex-[2] ${open ? "" : "mt-2"}`}
                     scrollClassName={`flex flex-col pb-2 ${open ? "px-3" : "gap-0.5 px-1"}`}
                     showFilete={open}
                   >
@@ -9619,7 +9700,7 @@ export default function App() {
                     })}
                   </SidebarScroll>
                   <div
-                    className={`flex min-h-[96px] flex-[2] flex-col shadow-[inset_0_1px_0_var(--tyba-line)] ${
+                    className={`flex min-h-[96px] flex-[3] flex-col shadow-[inset_0_1px_0_var(--tyba-line)] ${
                       open ? "mx-3" : "mx-1"
                     }`}
                   >

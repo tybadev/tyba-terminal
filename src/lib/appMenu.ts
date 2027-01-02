@@ -182,6 +182,7 @@ export function buildMenuSpec(
           { kind: "separator" },
           action("panel", t, bindings),
           action("toggleOrbit", t, bindings),
+          action("openConnections", t, bindings),
           action("files", t, bindings),
           extra("menu:services", t("servicesTitle")),
         ],
