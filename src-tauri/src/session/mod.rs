@@ -3,6 +3,8 @@ pub mod cwd;
 pub mod prints;
 pub mod redact;
 pub mod store;
+#[cfg(unix)]
+pub(crate) mod warm;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Runtime};
 use uuid::Uuid;
 
 use crate::pty::{PtyError, SharedPtyPool};
@@ -713,6 +715,24 @@ pub struct SessionManager {
     /// quando a pasta privada dele existe. Sem ele, nenhum shell ganha o
     /// gancho.
     gen_file: OnceLock<PathBuf>,
+    /// O shell reserva ([`warm`]).
+    #[cfg(unix)]
+    warm: warm::WarmShell,
+}
+
+/// O comando de um shell local, sem a pasta e sem o env da sessão
+/// ([`SessionManager::prepare_env`]).
+struct ShellCommand {
+    cmd: CommandBuilder,
+    /// O hook foi mesmo injetado? Não basta a preferência estar ligada: a
+    /// integração só existe para `bash` e `zsh`, e mesmo neles depende do
+    /// arquivo ter sido escrito. Num `fish` ou PowerShell nenhum `633;P`
+    /// chega jamais, e quem precisa saber disso é a interface — senão ela
+    /// mostra para sempre uma linha dizendo que o shell está carregando.
+    hook_expected: bool,
+    /// O `ZDOTDIR` do dono, só no zsh com integração.
+    zdotdir: Option<String>,
+    follows_cd: bool,
 }
 
 /// Quanto o `Agent` de uma sessão ainda não registrada espera pelo registro.
@@ -810,6 +830,8 @@ impl SessionManager {
             profile_marks: Default::default(),
             spawned_at: Default::default(),
             gen_file: OnceLock::new(),
+            #[cfg(unix)]
+            warm: Default::default(),
         }
     }
 
@@ -1157,9 +1179,109 @@ impl SessionManager {
         self.profile_marks.lock().insert(id, mark);
     }
 
-    pub fn create_shell_session(
+    /// O comando do shell local `label`, com a integração, o perfil e o modo
+    /// prompt — tudo o que não depende da pasta nem da sessão. O shell reserva
+    /// ([`warm`]) nasce daqui também: o que ficar fora não é comparado.
+    fn shell_command(
         &self,
-        app: AppHandle,
+        program: &Path,
+        pre_args: &[String],
+        label: &str,
+        extra_env: &[(String, String)],
+        profile_env: Option<&crate::account_profile::env::ProfileEnv>,
+        profile_mode: &ProfileMode,
+    ) -> ShellCommand {
+        let integration = self.shell_integration_enabled();
+        let mut cmd = CommandBuilder::new(program);
+        for arg in pre_args {
+            cmd.arg(arg);
+        }
+        // Antes do env do TYBA abaixo: nome reservado já ficou de fora, e o
+        // que o TYBA põe depois sempre vale.
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        // O perfil também antes do env do TYBA: nenhum nome dele é aceito lá.
+        if let Some(env) = profile_env {
+            crate::account_profile::env::apply_to_cmd(&mut cmd, env);
+        }
+
+        let bash_rc = if cfg!(unix) && label == "bash" && integration {
+            bash_integration_file()
+        } else {
+            None
+        };
+        let mut hook_expected = bash_rc.is_some();
+        let mut zdotdir: Option<String> = None;
+
+        if cfg!(unix) {
+            if let Some(rc) = bash_rc {
+                cmd.arg("--rcfile");
+                cmd.arg(rc);
+                cmd.arg("-i");
+                cmd.env("TYBA_LOGIN_SHELL", "1");
+            } else {
+                cmd.arg("-l");
+            }
+        }
+        if label == "zsh" && integration {
+            if let Some(dir) = zsh_integration_dir() {
+                hook_expected = true;
+                let user_zdotdir = std::env::var("ZDOTDIR")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| std::env::var("HOME").ok())
+                    .unwrap_or_default();
+                cmd.env("ZDOTDIR", dir);
+                cmd.env("TYBA_USER_ZDOTDIR", &user_zdotdir);
+                zdotdir = Some(user_zdotdir);
+            }
+        }
+
+        // O rc do usuário roda depois do env do spawn e pode reexportar um
+        // token: o rc do TYBA, que roda por último, reaplica o perfil com
+        // estas cópias (e as apaga). Sem integração não há quem as limpe.
+        if let (Some(env), true) = (profile_env, hook_expected) {
+            for (k, v) in crate::account_profile::env::rc_env(env) {
+                cmd.env(k, v);
+            }
+        }
+        // Automático com integração: o gancho do rc faz o perfil seguir o
+        // `cd` ([`crate::account_profile::follow`]).
+        let follow = follow_env(
+            profile_mode,
+            hook_expected,
+            self.gen_file.get().map(PathBuf::as_path),
+            self.store
+                .load_account_profiles()
+                .is_ok_and(|all| !all.is_empty()),
+        );
+        let follows_cd = follow.is_some();
+        for (k, v) in follow.into_iter().flatten() {
+            cmd.env(k, v);
+        }
+
+        // O modo prompt do TYBA depende inteiramente do hook: sem integração o
+        // `PS1` não sai da tela e a linha do app não pode assumir nada.
+        if wants_prompt_mode(integration, self.prompt_mode_enabled()) {
+            cmd.env("TYBA_PROMPT_MODE", "1");
+            for (key, value) in PROMPT_FRAMEWORK_SYNC {
+                cmd.env(key, value);
+            }
+        }
+
+        ShellCommand {
+            cmd,
+            hook_expected,
+            zdotdir,
+            follows_cd,
+        }
+    }
+
+    pub fn create_shell_session<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
         pty_pool: &SharedPtyPool,
         opts: CreateSessionOpts,
         on_exit: impl FnOnce(SessionId) + Send + 'static,
@@ -1172,9 +1294,9 @@ impl SessionManager {
     /// banco) e `extra_env` (as variáveis do grafo, já filtradas por
     /// [`crate::orbit::env::graph_env`]); a aba Terminal passa vazio.
     #[allow(clippy::too_many_arguments)]
-    pub fn create_shell_session_as(
+    pub fn create_shell_session_as<R: Runtime>(
         &self,
-        app: AppHandle,
+        app: AppHandle<R>,
         pty_pool: &SharedPtyPool,
         mut opts: CreateSessionOpts,
         owner: SessionOwner,
@@ -1201,7 +1323,6 @@ impl SessionManager {
             None => (None, None),
         };
 
-        let integration = self.shell_integration_enabled();
         let (program, pre_args, label): (PathBuf, Vec<String>, String) =
             match opts.shell.as_deref().and_then(resolve_shell) {
                 Some(sh) => (sh.program, sh.args, sh.label),
@@ -1211,16 +1332,6 @@ impl SessionManager {
                     (PathBuf::from(program), Vec::new(), label)
                 }
             };
-        let mut cmd = CommandBuilder::new(&program);
-        for arg in &pre_args {
-            cmd.arg(arg);
-        }
-        // Antes do env do TYBA abaixo: nome reservado já ficou de fora, e o
-        // que o TYBA põe depois sempre vale.
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-
         // Perfil de conta, pela ordem de [`decide_profile_mode`]; no
         // Automático, o da pasta (a do repo, no worktree). Também antes do
         // env do TYBA: nenhum nome dele é aceito no perfil.
@@ -1240,84 +1351,24 @@ impl SessionManager {
             crate::account_profile::shared::prepare(p, &|k| std::env::var(k).ok());
             crate::account_profile::env::profile_env(p, &|k| std::env::var(k).ok())
         });
-        if let Some(env) = &profile_env {
-            crate::account_profile::env::apply_to_cmd(&mut cmd, env);
-        }
-
-        let bash_rc = if cfg!(unix) && label == "bash" && integration {
-            bash_integration_file()
-        } else {
-            None
-        };
-        // O hook foi mesmo injetado? Não basta a preferência estar ligada: a
-        // integração só existe para `bash` e `zsh`, e mesmo neles depende do
-        // arquivo ter sido escrito. Num `fish` ou PowerShell nenhum `633;P`
-        // chega jamais, e quem precisa saber disso é a interface — senão ela
-        // mostra para sempre uma linha dizendo que o shell está carregando.
-        let mut hook_expected = bash_rc.is_some();
-        let mut zdotdir_for_rc: Option<String> = None;
-
-        if cfg!(unix) {
-            if let Some(rc) = bash_rc {
-                cmd.arg("--rcfile");
-                cmd.arg(rc);
-                cmd.arg("-i");
-                cmd.env("TYBA_LOGIN_SHELL", "1");
-            } else {
-                cmd.arg("-l");
-            }
-        }
+        let ShellCommand {
+            mut cmd,
+            hook_expected,
+            zdotdir,
+            follows_cd,
+        } = self.shell_command(
+            &program,
+            &pre_args,
+            &label,
+            extra_env,
+            profile_env.as_ref(),
+            &profile_mode,
+        );
         let cwd = match &worktree {
             Some(wt) => wt.path.clone(),
             None => resolve_cwd(opts.cwd.as_deref()),
         };
         cmd.cwd(strip_verbatim_prefix(&cwd));
-
-        if label == "zsh" && integration {
-            if let Some(dir) = zsh_integration_dir() {
-                hook_expected = true;
-                let user_zdotdir = std::env::var("ZDOTDIR")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| std::env::var("HOME").ok())
-                    .unwrap_or_default();
-                cmd.env("ZDOTDIR", dir);
-                cmd.env("TYBA_USER_ZDOTDIR", &user_zdotdir);
-                zdotdir_for_rc = Some(user_zdotdir);
-            }
-        }
-
-        // O rc do usuário roda depois do env do spawn e pode reexportar um
-        // token: o rc do TYBA, que roda por último, reaplica o perfil com
-        // estas cópias (e as apaga). Sem integração não há quem as limpe.
-        if let (Some(env), true) = (&profile_env, hook_expected) {
-            for (k, v) in crate::account_profile::env::rc_env(env) {
-                cmd.env(k, v);
-            }
-        }
-        // Automático com integração: o gancho do rc faz o perfil seguir o
-        // `cd` ([`crate::account_profile::follow`]).
-        let follow = follow_env(
-            &profile_mode,
-            hook_expected,
-            self.gen_file.get().map(PathBuf::as_path),
-            self.store
-                .load_account_profiles()
-                .is_ok_and(|all| !all.is_empty()),
-        );
-        let follows_cd = follow.is_some();
-        for (k, v) in follow.into_iter().flatten() {
-            cmd.env(k, v);
-        }
-
-        // O modo prompt do TYBA depende inteiramente do hook: sem integração o
-        // `PS1` não sai da tela e a linha do app não pode assumir nada.
-        if wants_prompt_mode(integration, self.prompt_mode_enabled()) {
-            cmd.env("TYBA_PROMPT_MODE", "1");
-            for (key, value) in PROMPT_FRAMEWORK_SYNC {
-                cmd.env(key, value);
-            }
-        }
 
         // Fatia 4 do Orbit: o shell do nó Terminal ganha a função `codex` do
         // rc (só ele: na aba Terminal o `codex` segue intocado). É só a dica
@@ -1333,15 +1384,52 @@ impl SessionManager {
             .title
             .or_else(|| opts.worktree_task.clone())
             .unwrap_or_else(|| label.clone());
-        self.mark_profile(
-            id,
-            ProfileMark {
-                profile: profile.as_ref().map(|p| p.to_ref()),
-                login_for: pick.and_then(|p| p.login_for),
-                profile_mode,
-                follows_cd,
-            },
-        );
+        // O shell reserva só serve ao caso comum: shell zsh da grade com a
+        // integração, sem worktree novo, sem env de grafo e sem perfil. O resto
+        // do comando é conferido em [`Self::take_warm`].
+        #[cfg(unix)]
+        let warm_fits = self.warm.enabled()
+            && matches!(opts.kind, SessionKind::Shell)
+            && owner == SessionOwner::Grid
+            && label == "zsh"
+            && hook_expected
+            && worktree.is_none()
+            && extra_env.is_empty()
+            && profile.is_none();
+        #[cfg(unix)]
+        let warm = warm_fits
+            .then(|| {
+                self.warm.set_size((opts.cols, opts.rows));
+                self.take_warm(pty_pool, &cmd, zdotdir.as_deref(), &cwd, &title)
+            })
+            .flatten();
+        let mark = ProfileMark {
+            profile: profile.as_ref().map(|p| p.to_ref()),
+            login_for: pick.and_then(|p| p.login_for),
+            profile_mode,
+            follows_cd,
+        };
+        #[cfg(unix)]
+        if let Some((reserve, dir)) = warm {
+            let id = reserve.id;
+            self.mark_profile(id, mark.clone());
+            if let Some((session, released)) = self.adopt_warm(
+                &app,
+                pty_pool,
+                reserve,
+                &dir,
+                opts.kind.clone(),
+                title.clone(),
+                cwd,
+                (opts.cols, opts.rows),
+            ) {
+                released.on_exit(move || on_exit(id));
+                self.note_shell_spawned(pty_pool, id, &label, hook_expected, zdotdir.as_deref());
+                self.warm.request_refill(std::time::Duration::ZERO);
+                return Ok(session);
+            }
+        }
+        self.mark_profile(id, mark);
         let result = self.spawn_session(
             app,
             pty_pool,
@@ -1358,29 +1446,11 @@ impl SessionManager {
             on_exit,
         );
         if result.is_ok() {
-            pty_pool.set_hook_expected(id, hook_expected);
-            // Para o religar do daemon (D4), que não tem como saber de outro
-            // jeito. Depois do `spawn_session`: a linha da sessão já existe.
-            if let Err(e) = self.store.set_shell_spawned(id, hook_expected) {
-                eprintln!("sessão {id}: hook do spawn não gravado ({e})");
+            self.note_shell_spawned(pty_pool, id, &label, hook_expected, zdotdir.as_deref());
+            #[cfg(unix)]
+            if warm_fits {
+                self.warm.request_refill(warm::REFILL_AFTER_COLD);
             }
-            let rc = if hook_expected {
-                crate::pty::ShellBoot::rc_label(
-                    &label,
-                    zdotdir_for_rc.as_deref(),
-                    std::env::var("HOME").ok().as_deref(),
-                )
-            } else {
-                None
-            };
-            pty_pool.set_shell_boot(
-                id,
-                crate::pty::ShellBoot {
-                    shell: label.clone(),
-                    rc,
-                    started_at_ms: crate::approvals::now_ms(),
-                },
-            );
         }
         if result.is_err() {
             if let Some(wt) = &worktree {
@@ -1388,6 +1458,265 @@ impl SessionManager {
             }
         }
         result
+    }
+
+    /// O que a tela e o religar do daemon (D4) precisam saber do shell que
+    /// subiu. Depois do registro: a linha da sessão já existe.
+    fn note_shell_spawned(
+        &self,
+        pty_pool: &SharedPtyPool,
+        id: SessionId,
+        label: &str,
+        hook_expected: bool,
+        zdotdir: Option<&str>,
+    ) {
+        pty_pool.set_hook_expected(id, hook_expected);
+        if let Err(e) = self.store.set_shell_spawned(id, hook_expected) {
+            eprintln!("sessão {id}: hook do spawn não gravado ({e})");
+        }
+        let rc = if hook_expected {
+            crate::pty::ShellBoot::rc_label(label, zdotdir, std::env::var("HOME").ok().as_deref())
+        } else {
+            None
+        };
+        pty_pool.set_shell_boot(
+            id,
+            crate::pty::ShellBoot {
+                shell: label.to_string(),
+                rc,
+                started_at_ms: crate::approvals::now_ms(),
+            },
+        );
+    }
+
+    /// O comando que uma reserva subida agora rodaria, ainda sem o env da
+    /// sessão, e a pasta dos arquivos de partida do dono. `None`: o shell
+    /// padrão não é zsh com a integração.
+    #[cfg(unix)]
+    fn warm_command(&self) -> Option<(CommandBuilder, String)> {
+        let program = default_shell();
+        let label = shell_label(&program);
+        if label != "zsh" {
+            return None;
+        }
+        let ShellCommand { cmd, zdotdir, .. } = self.shell_command(
+            Path::new(&program),
+            &[],
+            &label,
+            &[],
+            None,
+            &ProfileMode::Auto,
+        );
+        Some((cmd, zdotdir?))
+    }
+
+    /// A reserva pronta para o pedido que rodaria `cmd` em `cwd`, e a pasta
+    /// absoluta da entrega. `None`: o pedido segue o caminho de sempre.
+    ///
+    /// O pedido que não rodaria o comando de uma reserva subida agora (modo de
+    /// perfil fixo, outro shell ou outros argumentos) fica de fora sem encostar
+    /// nela: a escolha é dele, e a reserva segue boa para o próximo. Só morre
+    /// aqui a que ficou velha (preferência, env ou rc mudaram desde que subiu,
+    /// saiu, passou da idade) e a que não ganha o nome `title` no daemon: sem
+    /// ele seguiria reserva lá (fora da lista, e morta com o app), e não a
+    /// sessão que o dono abriu.
+    #[cfg(unix)]
+    fn take_warm(
+        &self,
+        pty_pool: &SharedPtyPool,
+        cmd: &CommandBuilder,
+        zdotdir: Option<&str>,
+        cwd: &Path,
+        title: &str,
+    ) -> Option<(warm::Reserve, PathBuf)> {
+        let zdotdir = Path::new(zdotdir?);
+        let dir = std::fs::canonicalize(cwd).ok()?;
+        let (mut fresh, _) = self.warm_command()?;
+        // O env que o spawn poria, com um id que não vira sessão.
+        let probe = Uuid::new_v4();
+        let mut wanted = cmd.clone();
+        self.prepare_env(&mut wanted, probe);
+        self.prepare_env(&mut fresh, probe);
+        self.pane_tokens.lock().remove(&probe);
+        let wanted = warm::recipe(&wanted);
+        if wanted != warm::recipe(&fresh) {
+            return None;
+        }
+        match self.warm.take(&wanted, &warm::RcStamp::of(zdotdir)) {
+            warm::Taken::Ready(reserve) => {
+                let name = redact::redact(title).into_owned();
+                if pty_pool.relabel(reserve.id, Some(name)).is_err() {
+                    self.discard_warm(pty_pool, reserve);
+                    return None;
+                }
+                Some((reserve, dir))
+            }
+            warm::Taken::Stale(reserve) => {
+                crate::diag!("pty", "shell reserva {} descartado: não casa", reserve.id);
+                self.discard_warm(pty_pool, reserve);
+                None
+            }
+            warm::Taken::None => None,
+        }
+    }
+
+    /// A reserva vira a sessão: registrada antes de o shell andar, para o
+    /// gancho de perfil já a achar no primeiro `cd`. `None`: o shell saiu neste
+    /// instante ou não leu a entrega; nada dela fica, e o pedido segue o caminho
+    /// de sempre.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_warm<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        pty_pool: &SharedPtyPool,
+        reserve: warm::Reserve,
+        dir: &Path,
+        kind: SessionKind,
+        title: String,
+        cwd: PathBuf,
+        (cols, rows): (u16, u16),
+    ) -> Option<(Session, warm::Released)> {
+        let id = reserve.id;
+        if let Err(e) = pty_pool.resize(id, cols, rows) {
+            eprintln!("sessão {id}: tamanho do shell reserva ({e})");
+        }
+        pty_pool.adopt(id);
+        let session = self.register_spawned(
+            app,
+            id,
+            kind,
+            title,
+            None,
+            None,
+            Some(cwd),
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        );
+        self.spawned_at.lock().insert(id, Some(reserve.spawned_at));
+        match reserve.release(dir) {
+            Ok(released) => Some((session, released)),
+            Err((reserve, why)) => {
+                eprintln!("sessão {id}: shell reserva não entregue ({why:?}); abrindo outro");
+                if why == warm::Undelivered::Ignored {
+                    self.warm.note_ignored(&reserve);
+                }
+                self.dispose_with(pty_pool, id, |pool| {
+                    let killed = pool.kill_checked(id);
+                    warn_warm_kill(id, &killed);
+                    killed
+                });
+                None
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn discard_warm(&self, pty_pool: &SharedPtyPool, reserve: warm::Reserve) {
+        warn_warm_kill(reserve.id, &pty_pool.kill_checked(reserve.id));
+        self.pane_tokens.lock().remove(&reserve.id);
+    }
+
+    /// Enche a vaga do shell reserva, se a flag está ligada e ela está vazia.
+    /// Espera o spawn: quem chama está numa thread de fundo.
+    #[cfg(unix)]
+    pub(crate) fn fill_warm<R: Runtime>(&self, app: &AppHandle<R>, pty_pool: &SharedPtyPool) {
+        let unused = self.warm.fill(|| {
+            let (mut cmd, zdotdir) = self.warm_command()?;
+            cmd.cwd(resolve_cwd(None));
+            let id = Uuid::new_v4();
+            self.prepare_env(&mut cmd, id);
+            let rc = warm::RcStamp::of(Path::new(&zdotdir));
+            if self.warm.gave_up_on(&warm::recipe(&cmd), &rc) {
+                self.pane_tokens.lock().remove(&id);
+                return None;
+            }
+            let spawned = warm::fifo_dir()
+                .map_err(|e| PtyError::Spawn(e.to_string()))
+                .and_then(|dir| {
+                    warm::Reserve::spawn(
+                        app.clone(),
+                        pty_pool,
+                        id,
+                        cmd,
+                        Path::new(&zdotdir),
+                        &dir,
+                        self.warm.size(),
+                    )
+                });
+            match spawned {
+                Ok(reserve) => Some(reserve),
+                Err(e) => {
+                    eprintln!("tyba: shell reserva não subiu ({e})");
+                    self.pane_tokens.lock().remove(&id);
+                    None
+                }
+            }
+        });
+        if let Some(reserve) = unused {
+            self.discard_warm(pty_pool, reserve);
+        }
+    }
+
+    /// Espera a reserva da vaga ficar pronta. A que não vai ficar (passou do
+    /// prazo, saiu no meio do rc, não parou, mudou de pasta) morre aqui, e a vaga só enche
+    /// de novo com outro rc ou env.
+    #[cfg(unix)]
+    pub(crate) fn settle_warm(&self, pty_pool: &SharedPtyPool) {
+        if !self.warm.watch() {
+            return;
+        }
+        loop {
+            match self.warm.settle() {
+                warm::Settled::Waiting => std::thread::sleep(warm::SETTLE_POLL),
+                warm::Settled::GaveUp(reserve, why) => {
+                    crate::diag!("pty", "shell reserva {} desistiu: {why:?}", reserve.id);
+                    return self.discard_warm(pty_pool, *reserve);
+                }
+                warm::Settled::Done => return,
+            }
+        }
+    }
+
+    /// Por que não há shell reserva apesar da flag, para Configurações.
+    #[cfg(unix)]
+    pub(crate) fn warm_gave_up(&self) -> Option<warm::GaveUp> {
+        self.warm.gave_up()
+    }
+
+    /// Quem repõe a reserva em segundo plano, ligado uma vez no `setup`.
+    #[cfg(unix)]
+    pub(crate) fn on_warm_refill(
+        &self,
+        refill: impl Fn(std::time::Duration) + Send + Sync + 'static,
+    ) {
+        self.warm.on_refill(refill);
+    }
+
+    /// A flag `[experimental] warm_shell`: ligar pede uma reserva, desligar
+    /// mata a que houver.
+    #[cfg(unix)]
+    pub(crate) fn set_warm_shell(&self, pty_pool: &SharedPtyPool, on: bool) {
+        if let Some(reserve) = self.warm.set_enabled(on) {
+            self.discard_warm(pty_pool, reserve);
+        }
+        self.warm.request_refill(warm::REFILL_AFTER_BOOT);
+    }
+
+    /// O app está fechando: a reserva morre antes de o pool se desligar do
+    /// daemon, e nenhuma outra nasce.
+    #[cfg(unix)]
+    pub(crate) fn close_warm(&self, pty_pool: &SharedPtyPool) {
+        if let Some(reserve) = self.warm.close() {
+            self.discard_warm(pty_pool, reserve);
+        }
+    }
+
+    /// O id da reserva à espera: está no pool, mas não é sessão de ninguém.
+    #[cfg(unix)]
+    pub(crate) fn warm_id(&self) -> Option<SessionId> {
+        self.warm.id()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1751,9 +2080,9 @@ impl SessionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_session(
+    pub(crate) fn spawn_session<R: Runtime>(
         &self,
-        app: AppHandle,
+        app: AppHandle<R>,
         pty_pool: &SharedPtyPool,
         id: SessionId,
         mut cmd: CommandBuilder,
@@ -2016,9 +2345,9 @@ impl SessionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn register_spawned(
+    fn register_spawned<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         id: SessionId,
         kind: SessionKind,
         title: String,
@@ -2989,6 +3318,16 @@ impl SessionManager {
     }
 
     pub fn dispose(&self, pty_pool: &SharedPtyPool, id: SessionId) {
+        self.dispose_with(pty_pool, id, |pool| pool.kill(id));
+    }
+
+    /// [`Self::dispose`] com o kill de quem chama.
+    fn dispose_with(
+        &self,
+        pty_pool: &SharedPtyPool,
+        id: SessionId,
+        kill: impl FnOnce(&crate::pty::PtyPool) -> Result<(), PtyError>,
+    ) {
         let removed = self.sessions.write().remove(&id);
         crate::agent::asking::book().clear(id);
         crate::agent::prompt_queue::book().forget(id);
@@ -3014,7 +3353,7 @@ impl SessionManager {
         if let Some(panels) = self.remote_files.get() {
             panels.close(id);
         }
-        if pty_pool.kill(id).is_err() {
+        if matches!(kill(pty_pool), Err(PtyError::NotFound(_))) {
             if let (Some(session), Some(hook)) = (&removed, self.orphaned.get()) {
                 hook(session);
             }
@@ -3268,7 +3607,16 @@ fn shell_resume_target_of(s: &Session) -> Result<(String, Option<PathBuf>), Stri
         .ok_or_else(|| refused("session.resume_none"))
 }
 
-pub(crate) fn emit_status(app: &AppHandle, session: &Session) {
+/// O kill do shell reserva `id` falhou: ele pode ter ficado vivo, fora de
+/// qualquer lista. Só o id e o erro do sistema; nada do terminal nem do env.
+#[cfg(unix)]
+fn warn_warm_kill(id: SessionId, killed: &Result<(), PtyError>) {
+    if let Err(PtyError::Io(e)) = killed {
+        eprintln!("tyba: aviso: shell reserva {id} pode ter ficado vivo, o kill falhou ({e})");
+    }
+}
+
+pub(crate) fn emit_status<R: Runtime>(app: &AppHandle<R>, session: &Session) {
     // O `tyba events` vê a mesma cópia que a tela, na mesma ordem.
     crate::cli::events::hub().session_changed(session);
     let _ = app.emit(&format!("session://status/{}", session.id), session.clone());
@@ -3512,6 +3860,15 @@ pub(crate) fn zsh_chain(file: &str) -> String {
 const PROMPT_FRAMEWORK_SYNC: &[(&str, &str)] = &[("SPACESHIP_PROMPT_ASYNC", "false")];
 
 pub(crate) const TYBA_ZSH_RC: &str = include_str!("tyba-zsh-rc.sh");
+/// O ponto de espera do shell reserva, no fim do `.zshrc` local ([`warm`]).
+/// Fora do rc remoto: no host não há reserva.
+const TYBA_ZSH_WARM: &str = include_str!("tyba-zsh-warm.sh");
+/// No começo do `.zshenv`, antes de todo arquivo do usuário: o caminho do FIFO
+/// sai do env e fica só neste shell, com a pasta em que ele nasceu.
+const TYBA_ZSH_WARM_ENV: &str = "\
+[[ -n ${TYBA_WARM_FIFO:-} ]] && typeset -g +x __tyba_warm_fifo=$TYBA_WARM_FIFO __tyba_warm_born=$PWD
+unset TYBA_WARM_FIFO
+";
 
 fn write_zsh_integration() -> std::io::Result<PathBuf> {
     let dir = integration_dir("zsh")?;
@@ -3522,11 +3879,15 @@ fn write_zsh_integration() -> std::io::Result<PathBuf> {
 /// Os arquivos do ZDOTDIR do TYBA em `dir` (o teste do rc usa uma pasta sua).
 pub(crate) fn write_zsh_integration_in(dir: &Path) -> std::io::Result<()> {
     let dir = dir.to_path_buf();
-    write_private(&dir, ".zshenv", &zsh_chain(".zshenv"))?;
+    write_private(
+        &dir,
+        ".zshenv",
+        &format!("{TYBA_ZSH_WARM_ENV}{}", zsh_chain(".zshenv")),
+    )?;
     write_private(&dir, ".zprofile", &zsh_chain(".zprofile"))?;
     write_private(&dir, ".zlogin", &zsh_chain(".zlogin"))?;
 
-    let hooks = format!("\n{TYBA_ZSH_RC}\nZDOTDIR=\"$TYBA_USER_ZDOTDIR\"\n");
+    let hooks = format!("\n{TYBA_ZSH_RC}\nZDOTDIR=\"$TYBA_USER_ZDOTDIR\"\n{TYBA_ZSH_WARM}");
     write_private(&dir, ".zshrc", &format!("{}{}", zsh_chain(".zshrc"), hooks))?;
 
     Ok(())

@@ -201,6 +201,13 @@ pub fn clean_label(label: Option<String>) -> Option<String> {
     })
 }
 
+/// No env de um `Spawn`, diz que o PTY é o shell reserva do app
+/// (`session::warm`), ainda sessão de ninguém. Até o primeiro `Label`, que o
+/// app manda ao entregá-lo, ele fica fora do `List`, qualquer pedido de outro
+/// processo sobre ele é recusado, e ele morre com a última conexão do app que
+/// o criou. Nada muda no fio.
+pub const RESERVE_ENV: &str = "TYBA_WARM_FIFO";
+
 /// Pedido do app. `seq` volta na resposta; eventos (`Output`, `Exit`) não têm.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]

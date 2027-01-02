@@ -52,6 +52,7 @@ tailnet = false
 sessions_in_daemon = false
 update_packages = false
 remote_cli_full = false
+warm_shell = false
 ```
 
 | Campo | Qué hace |
@@ -72,6 +73,7 @@ remote_cli_full = false
 | `experimental.sessions_in_daemon` | Experimental, apagado por defecto. La lista de sesiones pasa a vivir en el proceso que sostiene las terminales, para que la CLI responda con la app cerrada y otro dispositivo la lea con `-S`. Se lee solo al abrir TYBA; macOS y Linux. Ver [Cerrar la app sin matar la terminal](/es/terminal/sesiones-que-siguen). |
 | `experimental.update_packages` | Experimental, apagado por defecto. En Linux, para el TYBA instalado por `.deb` o `.rpm`: la versión nueva se descarga, se le verifica la firma y se instala con tu clic, con el sistema pidiendo la contraseña de administrador. Sin él, TYBA solo avisa que salió una versión. Se lee sin reiniciar. Ver [Versión y diagnóstico](/es/interfaz/version-y-diagnostico). |
 | `experimental.remote_cli_full` | Experimental, apagado por defecto. Deja que el `tyba` de una sesión abierta en un dispositivo emparejado por el tailnet lea, enfoque y cierre paneles de **esta** computadora y envíe una línea a un agente parado de aquí; vale para cualquier proceso de esa sesión. Sin él, la sesión remota solo alcanza los paneles de su propia máquina. Se lee en cada comando, sin reiniciar. Ver "Desde dentro de una sesión remota" en [CLI de TYBA](/es/agente/cli). |
+| `experimental.warm_shell` | Experimental, apagado por defecto. Mantiene un zsh oculto con tu `.zshrc` ya leído, para que el próximo panel abra con el prompt listo. Solo vale para el zsh local sin perfil de cuenta; el resto abre como siempre. ¿Cambiaste un archivo que el `.zshrc` carga con `source`? El próximo panel todavía puede traer la versión anterior. El shell espera en tu carpeta personal: los hooks de `chpwd` (nvm, direnv) se ejecutan cuando el panel abre en otra carpeta. El `.zshrc` se ejecuta de nuevo en cada reposición, así que uno que llama a `op` o `ssh-add` puede pedir la contraseña sin que abras nada. Solo tiene efecto con la integración del shell activada: con ella apagada, `warm_shell = true` no hace nada y no avisa. Un shell listo desde hace más de 30 minutos se descarta y otro ocupa su lugar. Si el `.zshrc` no termina solo en 15 s, cambia de carpeta o no recibe la carpeta del panel, la función se detiene. Vuelve a intentarlo cuando un archivo de inicio de zsh o el entorno cambian, al volver a activar la opción o al reiniciar TYBA. También en Ajustes → Terminal. Se lee sin reiniciar; macOS y Linux. |
 
 ## Cuando el archivo está mal
 

@@ -692,6 +692,9 @@ struct PtyHandle {
     /// varredura, e ninguém varre (nem `killpg`) o pid de um líder já
     /// colhido, cujo número pode ter voltado para outro processo.
     reaped: Arc<Mutex<bool>>,
+    /// O mesmo da thread emissora: a entrega do shell reserva o reinicia.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    first_prompt: FirstPrompt,
 }
 
 /// O ⌘Q com o daemon (D4) e a thread emissora: com `detached` ligado ela sai
@@ -1728,7 +1731,15 @@ struct ActionSink<R: Runtime> {
     /// banco, e o bloco só sai como evento.
     persist: bool,
     prompt_mode_memo: PromptModeMemo,
+    /// O instante do spawn, até o primeiro `633;P` ao vivo: é o que o
+    /// diagnóstico registra como tempo até o primeiro prompt. `None` na sessão
+    /// religada (o prompt dela é antigo) e depois de registrado.
+    first_prompt: FirstPrompt,
 }
+
+/// O relógio do primeiro prompt: desde quando, e de quê (`spawn` ou, no shell
+/// reserva, `entrega`).
+type FirstPrompt = Arc<Mutex<Option<(Instant, &'static str)>>>;
 
 /// O que a captura manda ao banco. Um ponto só: é aqui que o teste vê o que
 /// uma sessão gravaria.
@@ -1898,6 +1909,16 @@ impl<R: Runtime> ActionSink<R> {
                 // saber para sempre — foi o que deixou a linha de comando sem
                 // aparecer.
                 capture::Action::PromptMode(on) => {
+                    if mode == Mode::Live {
+                        if let Some((since, what)) = self.first_prompt.lock().take() {
+                            crate::diag!(
+                                "pty",
+                                "sessão {}: primeiro prompt {} ms depois de {what}",
+                                self.session_id,
+                                crate::diag::ms(since)
+                            );
+                        }
+                    }
                     let _ = self.app.emit(
                         &self.prompt_mode_event,
                         SessionPromptModePayload { prompt_mode: on },
@@ -2611,6 +2632,10 @@ impl PtyPool {
         born: Option<Born>,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), PtyError> {
+        // Só o spawn novo mede o primeiro prompt: o da sessão religada é antigo.
+        let first_prompt: FirstPrompt = Arc::new(Mutex::new(
+            born.is_none().then(|| (Instant::now(), "spawn")),
+        ));
         let inherited = self.inherited_screen(session_id, kind);
         let (cols, rows) = inherited
             .as_ref()
@@ -2884,6 +2909,7 @@ impl PtyPool {
                 on_host,
                 detach,
                 reaped,
+                first_prompt: Arc::clone(&first_prompt),
             },
         );
 
@@ -3085,6 +3111,7 @@ impl PtyPool {
                         record: prompt_mode_recorder,
                         last: Mutex::new(shell_memory.prompt_mode),
                     },
+                    first_prompt,
                 };
                 if replay.done() {
                     if let Some(at) = unsettled.take() {
@@ -3663,16 +3690,16 @@ impl PtyPool {
     /// daemon local, direto, fora do lock `ptys` (um daemon travado não
     /// segura o pool). Sessão fora de daemon: nada a fazer. Quem chama já
     /// redigiu.
-    pub fn relabel(&self, id: PtyId, label: Option<String>) {
+    pub fn relabel(&self, id: PtyId, label: Option<String>) -> Result<(), PtyError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let local = {
             let ptys = self.ptys.lock();
             let Some(handle) = ptys.get(&id) else {
-                return;
+                return Err(PtyError::NotFound(id));
             };
             if let Some(host) = &handle.on_host {
                 host.send(HostOp::Label(label));
-                return;
+                return Ok(());
             }
             let master: &dyn MasterPty = &*handle.master;
             master
@@ -3683,6 +3710,7 @@ impl PtyPool {
         if let Some((client, pty)) = local {
             if let Err(e) = client.set_label(pty, label) {
                 eprintln!("sessão {id}: nome não gravado no daemon ({e})");
+                return Err(PtyError::Spawn(format!("daemon: {e}")));
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3692,6 +3720,7 @@ impl PtyPool {
                 host.send(HostOp::Label(label));
             }
         }
+        Ok(())
     }
 
     /// O shell da sessão está no prompt: a integração (OSC 133) diz que o
@@ -3745,6 +3774,23 @@ impl PtyPool {
         let pane = Arc::clone(&self.screen_of(id)?.lock().pane_cwd);
         let shown = pane.lock().shown().cloned();
         shown
+    }
+
+    /// O shell reserva `id` vira sessão ([`crate::session::warm`]): o relógio
+    /// do primeiro prompt conta daqui, e a pasta que o rc reportou (a home, à
+    /// espera) não é a do pane — vale a do próximo `OSC 7`.
+    #[cfg(unix)]
+    pub(crate) fn adopt(&self, id: PtyId) {
+        let (screen, first_prompt) = {
+            let ptys = self.ptys.lock();
+            let Some(handle) = ptys.get(&id) else {
+                return;
+            };
+            (Arc::clone(&handle.screen), Arc::clone(&handle.first_prompt))
+        };
+        *first_prompt.lock() = Some((Instant::now(), "entrega"));
+        let pane = Arc::clone(&screen.lock().pane_cwd);
+        *pane.lock() = Default::default();
     }
 
     /// A pasta real do agente recém-detectado (fallback: o shell). Passa pela
@@ -3846,14 +3892,22 @@ impl PtyPool {
     }
 
     pub fn kill(&self, id: PtyId) -> Result<(), PtyError> {
+        self.kill_checked(id).or_else(|e| match e {
+            PtyError::Io(_) => Ok(()),
+            e => Err(e),
+        })
+    }
+
+    /// [`Self::kill`] que conta quando o sinal não saiu (`PtyError::Io`). O
+    /// PTY sai do pool do mesmo jeito.
+    pub(crate) fn kill_checked(&self, id: PtyId) -> Result<(), PtyError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.dropped_screens.lock().remove(&id);
         let handle = {
             let mut ptys = self.ptys.lock();
             ptys.remove(&id).ok_or(PtyError::NotFound(id))?
         };
-        kill_handle(handle);
-        Ok(())
+        Ok(try_kill_handle(handle)?)
     }
 
     /// Só no fim do app (⌘Q), depois do [`Self::detach_daemon`]. A sessão de
@@ -4183,13 +4237,19 @@ impl PtyPool {
     }
 }
 
-fn kill_handle(mut handle: PtyHandle) {
+fn kill_handle(handle: PtyHandle) {
+    let _ = try_kill_handle(handle);
+}
+
+/// O kill de sempre; o erro é o do sinal que não saiu (o do grupo, senão o do
+/// processo). Quem já tinha saído não é erro.
+fn try_kill_handle(mut handle: PtyHandle) -> std::io::Result<()> {
     let reaped = Arc::clone(&handle.reaped);
     let mut reaped = reaped.lock();
     // Já colhido (um `terminate` antes): o pid do líder pode ser de outro
     // processo agora. Nem varredura, nem `killpg`.
     if *reaped {
-        return;
+        return Ok(());
     }
     // Sessão efêmera: cada job do shell interativo tem grupo próprio e
     // escaparia do `killpg` do líder logo abaixo (princípio #9).
@@ -4198,16 +4258,22 @@ fn kill_handle(mut handle: PtyHandle) {
     if let Some(host) = &handle.on_host {
         host.kill();
         *reaped = true;
-        return;
+        return Ok(());
     }
     if let Some(sid) = handle.sweep_session {
         sweep_if_ours(sid, handle.leader_start, false);
     }
-    if let Some(pid) = handle.leader_pid.filter(|_| !handle.in_daemon) {
-        let _ = kill_process_group(pid);
-    }
-    let _ = handle.child.kill();
+    let group = match handle.leader_pid.filter(|_| !handle.in_daemon) {
+        Some(pid) => kill_process_group(pid),
+        None => Ok(()),
+    };
+    let child = handle.child.kill().or_else(|e| match e.raw_os_error() {
+        #[cfg(unix)]
+        Some(libc::ESRCH) => Ok(()),
+        _ => Err(e),
+    });
     *reaped = true;
+    group.and(child)
 }
 
 /// Varre a sessão `sid` só se o líder ainda é o NOSSO. Quem chama segura o
@@ -5939,6 +6005,7 @@ mod tests {
             on_host: None,
             detach: Default::default(),
             reaped: Arc::default(),
+            first_prompt: Default::default(),
         };
         pool.ptys.lock().insert(uuid::Uuid::new_v4(), handle);
 
@@ -5982,6 +6049,7 @@ mod tests {
             on_host: None,
             detach: Default::default(),
             reaped: Arc::default(),
+            first_prompt: Default::default(),
         };
         pool.ptys.lock().insert(id, handle);
         id
@@ -6205,6 +6273,7 @@ mod ephemeral_tests {
             prompt_mode_event: "p".into(),
             prompt_mode_memo: Default::default(),
             persist,
+            first_prompt: Default::default(),
         }
     }
 
@@ -6742,6 +6811,80 @@ mod daemon_pool_tests {
         (id, exit_seen)
     }
 
+    /// O shell reserva mora no daemon, que sobrevive ao app: entregue, é uma
+    /// sessão como as outras; se a ponta de escrita do core some antes, sai
+    /// sozinho pelo EOF do FIFO, mesmo com um job do rc em segundo plano.
+    #[test]
+    fn a_warm_reserve_in_the_daemon_is_handed_over_or_dies_with_the_core() {
+        use crate::session::warm::Reserve;
+        if std::process::Command::new("zsh")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let app = tauri::test::mock_app();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let _jobs = crate::session::warm::tests::KillJobs(home.join("jobs"));
+        let zdot = home.join("zdot");
+        crate::session::create_private_dir(&zdot).unwrap();
+        crate::session::write_zsh_integration_in(&zdot).unwrap();
+        std::fs::write(
+            home.join(".zshrc"),
+            "PS1='%# '\nsleep 60 &\nprint $! >> ~/jobs\n",
+        )
+        .unwrap();
+        std::fs::write(home.join(".zlogin"), "print -r -- \"em $PWD\"\n").unwrap();
+        let reserve = || {
+            let mut cmd = CommandBuilder::new("zsh");
+            cmd.arg("-l");
+            cmd.cwd(&home);
+            cmd.env_clear();
+            cmd.env("PATH", "/usr/bin:/bin");
+            cmd.env("HOME", &home);
+            cmd.env("ZDOTDIR", &zdot);
+            cmd.env("TYBA_USER_ZDOTDIR", &home);
+            let id = PtyId::new_v4();
+            let app = app.handle().clone();
+            Reserve::spawn(app, &pool, id, cmd, &home, &home, (200, 24)).expect("sobe")
+        };
+
+        let handed = reserve();
+        let id = handed.id;
+        assert!(pool.in_daemon(id));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !handed.reached() {
+            assert!(Instant::now() < deadline, "não chegou ao FIFO");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listed = |id| table(&daemon).iter().any(|p| p.id == id);
+        assert!(!listed(id), "outro aparelho não vê a reserva");
+        // A ordem da entrega de verdade: o nome, depois a pasta.
+        pool.relabel(id, Some("api".into())).unwrap();
+        assert!(listed(id), "com nome, é uma sessão como as outras");
+        assert!(handed.release(&zdot).is_ok());
+        wait_screen(&pool, id, &format!("em {}", zdot.display()));
+        pool.kill(id).unwrap();
+
+        let orphan = reserve();
+        let id = orphan.id;
+        let pid = pool.leader_pid(id).expect("pid do daemon local") as libc::pid_t;
+        drop(orphan);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // SAFETY: sinal 0 só confere.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "a reserva ficou órfã");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!listed(id), "morta, segue fora da lista");
+        pool.kill_all();
+    }
+
     /// Gate do bloco 6: todo PTY da grade no daemon leva o token do pane como
     /// `meta` — o boot só mata como órfão o PTY sem dono que tem `meta` (o
     /// sem `meta` é de um TYBA de outra máquina). Vale também para o spawn
@@ -6814,7 +6957,7 @@ mod daemon_pool_tests {
         assert_eq!(label(other), None);
         assert!(pool.labels.lock().is_empty(), "consumido pelo spawn");
         // v7: o nome da aba mudou (pasta, renomear) e o daemon acompanha.
-        pool.relabel(other, Some("tyba-terminal".into()));
+        pool.relabel(other, Some("tyba-terminal".into())).unwrap();
         assert_eq!(label(other).as_deref(), Some("tyba-terminal"));
         for id in [id, other] {
             daemon.client.kill(id).expect("mata");

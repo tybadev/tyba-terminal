@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import { LockSimple } from "@phosphor-icons/react";
 
 import { Button } from "@/components/ui/button";
@@ -61,6 +62,16 @@ export function SettingLine({
       {children && <div className="ml-auto flex shrink-0 items-center justify-end gap-2">{children}</div>}
       {below && <div className="w-full">{below}</div>}
     </div>
+  );
+}
+
+/** O selo "Experimental" ao lado do título (quadro `.chip.exp`). */
+export function ExperimentalChip() {
+  const { t } = useTranslation();
+  return (
+    <span className="ml-2 inline-flex h-5 items-center rounded-[5px] px-2 align-[2px] text-[11px] font-medium text-tyba-amber shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-amber-fill)_45%,transparent)]">
+      {t("tailnetExperimental")}
+    </span>
   );
 }
 

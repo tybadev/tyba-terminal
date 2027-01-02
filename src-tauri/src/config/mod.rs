@@ -119,6 +119,8 @@ pub struct Changes {
     pub app_icon: bool,
     /// A flag do tailnet mudou: o serviço liga/desliga em runtime (T7).
     pub tailnet: bool,
+    /// A flag do shell reserva mudou: a reserva nasce ou morre na hora.
+    pub warm_shell: bool,
     /// `Some` só quando a lista de avisos mudou: salvar de novo o mesmo arquivo
     /// com o mesmo erro não vira outro toast.
     pub warnings: Option<Vec<String>>,
@@ -142,17 +144,20 @@ pub struct ConfigManager {
     state: Mutex<State>,
 }
 
-/// (tema, prefs, ícone, tailnet) — cada grupo tem o seu evento.
-fn diff(old: &Values, new: &Values) -> (bool, bool, bool, bool) {
+/// (tema, prefs, ícone, tailnet, shell reserva) — cada grupo tem o seu evento.
+fn diff(old: &Values, new: &Values) -> (bool, bool, bool, bool, bool) {
     let mut theme = false;
     let mut prefs = false;
     let mut app_icon = false;
     let mut tailnet = false;
+    let mut warm_shell = false;
     for key in schema::FILE_KEYS {
         if old.get(key) != new.get(key) {
             if *key == schema::KEY_EXPERIMENTAL_TAILNET {
                 // O serviço liga/desliga na hora (T7): desligar para o nó.
                 tailnet = true;
+            } else if *key == schema::KEY_WARM_SHELL {
+                warm_shell = true;
             } else if *key == schema::KEY_ORBIT_NOTES_DIR
                 || *key == schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER
                 || *key == schema::KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON
@@ -172,7 +177,7 @@ fn diff(old: &Values, new: &Values) -> (bool, bool, bool, bool) {
             }
         }
     }
-    (theme, prefs, app_icon, tailnet)
+    (theme, prefs, app_icon, tailnet, warm_shell)
 }
 
 /// Só as entradas que o arquivo aceita: um atalho antigo estranho no SQLite não
@@ -380,6 +385,7 @@ impl ConfigManager {
                 changes.prefs,
                 changes.app_icon,
                 changes.tailnet,
+                changes.warm_shell,
             ) = diff(&state.values, &values);
             crate::sandbox::git::set_always_caged(crate::sandbox::git::always_caged_from(
                 values
@@ -644,6 +650,7 @@ mod tests {
                 prefs: false,
                 app_icon: false,
                 tailnet: false,
+                warm_shell: false,
                 warnings: None
             }
         );
@@ -655,6 +662,7 @@ mod tests {
                 prefs: true,
                 app_icon: false,
                 tailnet: false,
+                warm_shell: false,
                 warnings: None
             }
         );
@@ -666,6 +674,18 @@ mod tests {
         );
         assert!(cfg.set(KEY_FONT_SIZE, "50").is_err());
         assert_eq!(cfg.get(KEY_FONT_SIZE).as_deref(), Some("16"));
+    }
+
+    /// A do shell reserva vira `warm_shell`, e só ela: começa com `pref.`, mas
+    /// não é preferência de tela.
+    #[test]
+    fn the_warm_shell_flag_is_reported_on_its_own() {
+        let (_d, root, store) = setup();
+        let cfg = ConfigManager::open(root, &store);
+        let ch = cfg.set(KEY_WARM_SHELL, "true").unwrap();
+        assert!(ch.warm_shell && !ch.theme && !ch.prefs && !ch.app_icon && !ch.tailnet);
+        assert!(cfg.set(KEY_WARM_SHELL, "false").unwrap().warm_shell);
+        assert!(!cfg.set(KEY_FONT_SIZE, "15").unwrap().warm_shell);
     }
 
     /// A flag do tailnet vira `tailnet` (o serviço liga/desliga na hora, T7),

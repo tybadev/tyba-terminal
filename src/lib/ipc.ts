@@ -3489,6 +3489,14 @@ export const importThemeCmd = (path: string) =>
 /** Avisos vigentes do `~/.tyba/config.toml` (segunda via do evento). */
 export const configWarnings = () => invoke<string[]>("config_warnings");
 
+/** Por que não há shell pronto apesar da chave ligada (`session::warm::GaveUp`). */
+export type WarmShellGaveUp = "never_ready" | "delivery_unread" | "changes_folder";
+export const warmShellGaveUp = () => invoke<WarmShellGaveUp | null>("warm_shell_gave_up");
+export const onWarmShellGaveUp = (
+  handler: (why: WarmShellGaveUp | null) => void,
+): Promise<UnlistenFn> =>
+  listen<WarmShellGaveUp | null>("warm-shell://gave-up", (e) => handler(e.payload));
+
 /** O core aplicou o `config.toml` e as prefs que moram nele mudaram. */
 export const onConfigPrefs = (
   handler: (prefs: Record<string, string>) => void,

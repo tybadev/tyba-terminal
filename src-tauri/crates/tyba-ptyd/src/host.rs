@@ -345,6 +345,9 @@ struct Pty {
     /// O nome da aba no app (decisão 13 do R2), já conferido; o `Label`
     /// troca.
     label: Mutex<Option<String>>,
+    /// `Some` no shell reserva à espera ([`crate::protocol::RESERVE_ENV`]): o
+    /// pid do app que o criou. O primeiro `Label` (a entrega) o solta.
+    reserve: Mutex<Option<u32>>,
     /// A sessão POSIX que o líder abriu, quando o `sweep` pede varredura.
     /// Enquanto o líder não é colhido (`ChildSlot::reaped`), o número dele —
     /// que é o SID — não volta para processo nenhum. Por isso, com `sid`, a
@@ -420,6 +423,9 @@ pub struct Host {
     relays: Mutex<HashMap<String, PendingRelay>>,
     /// A ordem dos `attach`: o `Relay` vai a quem se ligou por último.
     attach_order: AtomicU64,
+    /// O pid de cada conexão que fez o `hello`: a última de um app que sai
+    /// leva junto o shell reserva dele ([`Host::drop_connection`]).
+    peers: Mutex<HashMap<u64, u32>>,
     /// [`FIRST_ATTACH_WAIT`]; só os testes trocam.
     first_attach_wait: std::time::Duration,
 }
@@ -430,6 +436,7 @@ impl Default for Host {
             ptys: Mutex::default(),
             relays: Mutex::default(),
             attach_order: AtomicU64::default(),
+            peers: Mutex::default(),
             first_attach_wait: FIRST_ATTACH_WAIT,
         }
     }
@@ -457,9 +464,11 @@ pub struct SpawnSpec {
     pub label: Option<String>,
     /// CLI remota: gera o token e o põe em `TYBA_RELAY_TOKEN` no filho.
     pub relay: bool,
+    /// O pid de quem pediu (o do kernel): dono do shell reserva até a entrega.
+    pub creator: u32,
 }
 
-fn not_found(id: Uuid) -> String {
+pub(crate) fn not_found(id: Uuid) -> String {
     format!("pty {id} não existe")
 }
 
@@ -488,6 +497,11 @@ impl Host {
                 cmd.env(k, v);
             }
         }
+        let reserve = spec
+            .env
+            .iter()
+            .any(|(k, _)| k == crate::protocol::RESERVE_ENV)
+            .then_some(spec.creator);
         let relay = if spec.relay {
             let token = crate::relay::new_token()
                 .map_err(|e| SpawnError::Refused(format!("token da CLI remota: {e}")))?;
@@ -522,6 +536,7 @@ impl Host {
             spec.meta,
             spec.sweep,
             crate::protocol::clean_label(spec.label),
+            reserve,
             relay,
         )
     }
@@ -540,6 +555,7 @@ impl Host {
         meta: Option<Opaque>,
         sweep: Sweep,
         label: Option<String>,
+        reserve: Option<u32>,
         relay: Option<[u8; crate::relay::TOKEN_BYTES]>,
     ) -> Result<Option<u32>, SpawnError> {
         let pid = child.process_id();
@@ -581,6 +597,7 @@ impl Host {
             meta,
             sweep,
             label: Mutex::new(label),
+            reserve: Mutex::new(reserve),
             sid,
             started: pid.and_then(leader_started),
             relay: relay.map(|token| RelayGate {
@@ -638,10 +655,29 @@ impl Host {
     }
 
     /// Troca o nome da aba (v7). Fora do formato, apaga: o nome velho já não
-    /// é o da aba.
+    /// é o da aba. O shell reserva que ganha nome virou sessão.
     pub fn set_label(&self, id: Uuid, label: Option<String>) -> Result<(), String> {
-        *self.get(id)?.label.lock() = crate::protocol::clean_label(label);
+        // Sob a trava da tabela: ou a entrega vem antes de
+        // [`Self::kill_reserves_left_by`], ou não acha mais o PTY.
+        let ptys = self.ptys.lock();
+        let pty = ptys.get(&id).ok_or_else(|| not_found(id))?;
+        *pty.label.lock() = crate::protocol::clean_label(label);
+        *pty.reserve.lock() = None;
         Ok(())
+    }
+
+    /// `false`: `id` é um shell reserva ainda não entregue, e `peer` não é o
+    /// app que o criou. Para `peer`, ele não existe.
+    pub fn reachable(&self, id: Uuid, peer: u32) -> bool {
+        self.ptys
+            .lock()
+            .get(&id)
+            .is_none_or(|pty| pty.reserve.lock().is_none_or(|creator| creator == peer))
+    }
+
+    /// A conexão `conn` é do processo `pid`.
+    pub fn connected(&self, conn: u64, pid: u32) {
+        self.peers.lock().insert(conn, pid);
     }
 
     pub fn resize(&self, id: Uuid, cols: u16, rows: u16) -> Result<(), String> {
@@ -677,11 +713,14 @@ impl Host {
         self.fail_relays_with(RELAY_ENDED, |_| true);
     }
 
+    /// O shell reserva à espera fica de fora, vivo ou morto: ainda não é
+    /// sessão de ninguém.
     pub fn list(&self) -> Vec<PtyInfo> {
         let mut out: Vec<PtyInfo> = self
             .ptys
             .lock()
             .iter()
+            .filter(|(_, pty)| pty.reserve.lock().is_none())
             .map(|(id, pty)| {
                 let (cols, rows) = *pty.size.lock();
                 let output = pty.output.lock();
@@ -823,6 +862,39 @@ impl Host {
         // `rid` no mapa (sob o lock da saída) e falha aqui; um que vem
         // depois não a acha mais.
         self.fail_relays(|p| p.conn == conn);
+        self.kill_reserves_left_by(conn);
+    }
+
+    /// Era a última conexão do app: o shell reserva dele não vai ser entregue
+    /// a ninguém, e morre aqui.
+    fn kill_reserves_left_by(&self, conn: u64) {
+        let gone = {
+            let mut peers = self.peers.lock();
+            let Some(pid) = peers.remove(&conn) else {
+                return;
+            };
+            if peers.values().any(|p| *p == pid) {
+                return;
+            }
+            pid
+        };
+        // Conferida e tirada da tabela sob a mesma trava: a que acabou de ser
+        // entregue não entra.
+        let left: Vec<(Uuid, Arc<Pty>)> = {
+            let mut ptys = self.ptys.lock();
+            let ids: Vec<Uuid> = ptys
+                .iter()
+                .filter(|(_, pty)| *pty.reserve.lock() == Some(gone))
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| Some((id, ptys.remove(&id)?)))
+                .collect()
+        };
+        for (id, pty) in left {
+            kill_tree(&pty);
+            self.fail_relays_with(RELAY_ENDED, |p| p.pty == id);
+        }
     }
 
     /// Grupo em primeiro plano do terminal e se o terminal ecoa a linha.
@@ -1645,6 +1717,7 @@ mod tests {
             Sweep::Never,
             None,
             None,
+            None,
         );
 
         assert!(matches!(result, Err(SpawnError::Aborted(_))), "{result:?}");
@@ -1923,10 +1996,85 @@ mod tests {
             sweep: Sweep::Never,
             label: None,
             relay: false,
+            creator: 7,
         })
         .unwrap();
         let pty = host.get(id).unwrap();
         (host, id, pty)
+    }
+
+    /// O shell reserva não existe para ninguém além do app 7, que o criou, até
+    /// ganhar nome: com ou sem assinante, vivo ou morto.
+    #[test]
+    fn a_reserve_exists_only_to_its_app_until_the_first_label() {
+        let host = Host::new();
+        let id = spawn_reserve(&host, "read line; exit 3");
+        let hidden = |when: &str| {
+            assert!(host.list().is_empty(), "{when}");
+            assert!(host.reachable(id, 7) && !host.reachable(id, 8), "{when}");
+        };
+        hidden("sem assinante");
+        let (outbox, queue) = channel(64);
+        host.attach(id, 1, 1, &outbox, false).unwrap();
+        hidden("com assinante");
+        host.detach(id, 1, None);
+        hidden("o assinante saiu");
+        host.attach(id, 2, 1, &outbox, false).unwrap();
+        host.write(id, b"\n").unwrap();
+        while !matches!(
+            queue
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .header,
+            Reply::Exit { .. }
+        ) {}
+        hidden("morto");
+        host.set_label(id, Some("api".into())).unwrap();
+        assert_eq!(host.list()[0].label.as_deref(), Some("api"), "entregue");
+        assert!(host.reachable(id, 8));
+        host.kill(id).unwrap();
+    }
+
+    /// A última conexão do app caiu: a reserva dele morre ali. A entregue e a
+    /// de outro app ficam.
+    #[test]
+    fn a_reserve_dies_with_the_last_connection_of_its_app() {
+        let host = Host::new();
+        for (conn, pid) in [(1, 7), (2, 7), (3, 8)] {
+            host.connected(conn, pid);
+        }
+        let waiting = spawn_reserve(&host, "sleep 30");
+        let handed = spawn_reserve(&host, "sleep 30");
+        host.set_label(handed, None).unwrap();
+        let pid = host.get(waiting).unwrap().pid.unwrap() as libc::pid_t;
+        let alive = || unsafe { libc::kill(pid, 0) == 0 };
+        host.drop_connection(3);
+        host.drop_connection(1);
+        assert!(alive(), "ainda há a conexão 2");
+        host.drop_connection(2);
+        assert!(!alive(), "morto e colhido");
+        assert!(host.get(waiting).is_err());
+        assert_eq!(host.list().len(), 1, "a entregue segue");
+        host.kill(handed).unwrap();
+    }
+
+    fn spawn_reserve(host: &Host, script: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: vec![(crate::protocol::RESERVE_ENV.into(), "/x/fifo".into())],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: Some("shell reserva".into()),
+            relay: false,
+            creator: 7,
+        })
+        .unwrap();
+        id
     }
 
     /// O `seen` do `Attached` de uma ligação nova (que sai sem contar nada).
@@ -1962,6 +2110,7 @@ mod tests {
             sweep: Sweep::Never,
             label: None,
             relay: false,
+            creator: 7,
         })
         .unwrap();
         let (outbox, queue) = channel(64);
@@ -2019,6 +2168,7 @@ mod tests {
             sweep: Sweep::Never,
             label: None,
             relay: false,
+            creator: 7,
         })
         .unwrap();
         let pty = host.get(id).unwrap();
@@ -2095,6 +2245,7 @@ mod tests {
             sweep: Sweep::Never,
             label: None,
             relay: false,
+            creator: 7,
         })
         .unwrap();
         let pty = host.get(id).unwrap();
@@ -2498,6 +2649,7 @@ mod tests {
             sweep: Sweep::Never,
             label: None,
             relay: true,
+            creator: 7,
         })
         .unwrap();
         let pty = host.get(id).unwrap();

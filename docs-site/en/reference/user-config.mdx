@@ -52,6 +52,7 @@ tailnet = false
 sessions_in_daemon = false
 update_packages = false
 remote_cli_full = false
+warm_shell = false
 ```
 
 | Field | What it does |
@@ -72,6 +73,7 @@ remote_cli_full = false
 | `experimental.sessions_in_daemon` | Experimental, off by default. The session list moves into the process that holds the terminals, so the CLI answers with the app closed and another device can read it with `-S`. Read only when TYBA opens; macOS and Linux. See [Quit the app without killing the terminal](/en/terminal/sessions-keep-running). |
 | `experimental.update_packages` | Experimental, off by default. On Linux, for a TYBA installed from a `.deb` or `.rpm`: the new version is downloaded, has its signature checked and is installed on your click, with the system asking for the administrator password. Without it, TYBA only lets you know a version is out. Read without a restart. See [Version and diagnostics](/en/interface/version-and-diagnostics). |
 | `experimental.remote_cli_full` | Experimental, off by default. Lets `tyba` in a session opened on a device paired over the tailnet read, focus and close panes of **this** computer and send one line to an idle agent here; it applies to any process in that session. Without it, the remote session only reaches the panes of its own machine. Read on every command, without a restart. See [From inside a remote session](/en/agent/cli#from-inside-a-remote-session). |
+| `experimental.warm_shell` | Experimental, off by default. Keeps one hidden zsh with your `.zshrc` already loaded, so the next pane opens with the prompt ready. Only for the local zsh without an account profile; everything else opens as usual. If you changed a file your `.zshrc` sources, the next pane may still have the old version. The shell waits in your home folder: `chpwd` hooks (nvm, direnv) run when the pane opens in another folder. Your `.zshrc` runs again every time the shell is replaced, so one that calls `op` or `ssh-add` may ask for a password without you opening anything. It only takes effect with shell integration on: with it off, `warm_shell = true` does nothing and shows no warning. A ready shell older than 30 minutes is discarded and a new one takes its place. If your `.zshrc` doesn't finish on its own within 15 s, changes folder, or doesn't pick up the pane's folder, the feature stops. It tries again when a zsh startup file or the environment changes, when you turn the switch off and on, or when you restart TYBA. Also in Settings → Terminal. Read without a restart; macOS and Linux. |
 
 ## When the file is wrong
 

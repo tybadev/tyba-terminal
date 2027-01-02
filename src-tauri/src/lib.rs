@@ -4729,7 +4729,8 @@ async fn session_set_label(
 ) -> Result<(), crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || {
         let label = session::redact::redact(&label).into_owned();
-        app.state::<AppState>().pty_pool.relabel(id, Some(label));
+        // A falha já foi ao log: o nome no daemon é só para outro TYBA.
+        let _ = app.state::<AppState>().pty_pool.relabel(id, Some(label));
     })
     .await
     .map_err(|e| crate::error::AppError::new("session.label_failed").with("detail", e.to_string()))
@@ -9440,6 +9441,26 @@ fn config_warnings(state: State<'_, AppState>) -> Vec<String> {
     warnings
 }
 
+/// A flag `[experimental] warm_shell`, que a chave em Configurações → Terminal
+/// também grava; ausente = desligada.
+#[cfg(unix)]
+fn warm_shell_on(config: &config::ConfigManager) -> bool {
+    config.get(config::schema::KEY_WARM_SHELL).as_deref() == Some("true")
+}
+
+/// Por que não há shell reserva apesar da flag ([`session::warm::GaveUp`]);
+/// `null` se não há o que dizer. O `warm-shell://gave-up` leva o mesmo.
+#[tauri::command]
+fn warm_shell_gave_up(state: State<'_, AppState>) -> serde_json::Value {
+    #[cfg(unix)]
+    return serde_json::json!(state.sessions.warm_gave_up());
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        serde_json::Value::Null
+    }
+}
+
 /// Publica o que um reload ou uma gravação do `config.toml` mudou: o tema pelo
 /// evento de sempre, as prefs e os avisos pelos do [`config`].
 fn emit_config_changes(
@@ -9464,6 +9485,15 @@ fn emit_config_changes(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if changes.tailnet {
         tailnet::commands::flag_changed(app, config.clone());
+    }
+    // O shell reserva: ligar cria, desligar mata.
+    #[cfg(unix)]
+    if changes.warm_shell {
+        if let Some(state) = app.try_state::<AppState>() {
+            state
+                .sessions
+                .set_warm_shell(&state.pty_pool, warm_shell_on(config));
+        }
     }
     if changes.theme {
         let slots = themes.slot_warnings();
@@ -16714,6 +16744,14 @@ fn run_boot(
 
     total.end();
 
+    // Depois do `ready`: a reserva disputa CPU com os shells que reabrem.
+    #[cfg(unix)]
+    session::warm::sweep_leftovers();
+    #[cfg(unix)]
+    if let Some(state) = app.try_state::<AppState>() {
+        sessions.set_warm_shell(&pty_pool, warm_shell_on(&state.config));
+    }
+
     // Daqui para baixo é manutenção, fora do tempo de arranque — e depois do
     // `ready` de propósito, para não empurrá-lo.
 
@@ -17030,6 +17068,8 @@ impl KillAllCount {
             .into_iter()
             // O guardado para o "Desfazer" fecha no fim do prazo dele.
             .filter(|id| !ssh.contains(id) && !parked::holds(*id))
+            // O shell reserva não é sessão de ninguém.
+            .filter(|id| state.sessions.warm_id() != Some(*id))
             .collect();
         let runs = app
             .try_state::<orbit::run::SharedRuns>()
@@ -17807,6 +17847,21 @@ pub fn run() {
                 Ok(file) => sessions.set_gen_file(file),
                 Err(e) => eprintln!("[tyba] perfil que segue o cd desligado ({e})"),
             }
+            #[cfg(unix)]
+            {
+                let handle = app.handle().clone();
+                sessions.on_warm_refill(move |after| {
+                    let app = handle.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(after);
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.sessions.fill_warm(&app, &state.pty_pool);
+                            state.sessions.settle_warm(&state.pty_pool);
+                            let _ = app.emit("warm-shell://gave-up", state.sessions.warm_gave_up());
+                        }
+                    });
+                });
+            }
             let host_queries: crate::ssh::query::SharedHostQueries =
                 Arc::new(crate::ssh::query::HostQueries::new());
             // Quem morre é a sessão, e quem sabe disso é o `SessionManager`: o
@@ -18299,6 +18354,7 @@ pub fn run() {
             get_app_icon,
             set_app_icon,
             config_warnings,
+            warm_shell_gave_up,
             boot_gate,
             agent_binary_available,
             handoff_targets,
@@ -18832,6 +18888,9 @@ fn shutdown_for_exit(app_handle: &AppHandle) {
         // S3b: a gravação do layout em segundo plano não
         // sobrevive ao processo — o que está à espera vai agora.
         state.layout.flush_now();
+        // O shell reserva não é sessão: não pode seguir vivo no daemon.
+        #[cfg(unix)]
+        state.sessions.close_warm(&state.pty_pool);
         // D4: o que mora no daemon só desliga — o processo segue
         // lá e o próximo boot o religa (as do Orbit também, ao
         // nó delas: D5).
@@ -18924,6 +18983,34 @@ mod pref_key_tests {
             read_pref(&cfg, &store, KEY_SECURITY_GIT_JAIL),
             Ok(Some("true".into()))
         );
+    }
+
+    /// A chave do shell reserva em Configurações grava no `config.toml`, e é
+    /// dele que se lê: uma linha velha no SQLite não liga nada.
+    #[test]
+    fn warm_shell_is_read_from_and_written_to_the_file() {
+        use config::schema::KEY_WARM_SHELL;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".tyba");
+        let store = Store::open_in_memory().unwrap();
+        let cfg = config::ConfigManager::open(root.clone(), &store);
+        store.set_setting(KEY_WARM_SHELL, "true").unwrap();
+        assert_eq!(read_pref(&cfg, &store, KEY_WARM_SHELL), Ok(None));
+        for (value, line) in [
+            ("true", "warm_shell = true"),
+            ("false", "warm_shell = false"),
+        ] {
+            assert!(cfg.set(KEY_WARM_SHELL, value).unwrap().warm_shell);
+            assert_eq!(
+                read_pref(&cfg, &store, KEY_WARM_SHELL),
+                Ok(Some(value.into()))
+            );
+            let text = std::fs::read_to_string(root.join(config::FILE_NAME)).unwrap();
+            assert!(
+                text.contains("[experimental]") && text.contains(line),
+                "{text}"
+            );
+        }
     }
 
     #[test]

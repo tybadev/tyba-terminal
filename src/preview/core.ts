@@ -438,6 +438,9 @@ const handlers: Record<string, Handler> = {
   ],
   list_launch_configs: () => [],
   command_history_total: () => 0,
+  // Sem ele a página Terminal das Configurações não abre no preview.
+  snippet_invite_refusals: () => [],
+  warm_shell_gave_up: () => null,
   scan_shell_history_sources: () => [],
   // Quadro SettingsSpecimen: "Permitidos." e "Dois aprovados."
   notification_permission: () => "granted",
