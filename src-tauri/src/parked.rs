@@ -213,6 +213,7 @@ pub fn park(
     window: Option<String>,
     now: Instant,
 ) -> Option<Uuid> {
+    let _t = crate::gesture_perf::time("park");
     for (i, s) in sessions.iter().enumerate() {
         if hands.hold(*s, true).is_err() {
             for stopped in &sessions[..i] {

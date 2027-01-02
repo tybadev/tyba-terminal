@@ -18,6 +18,7 @@ pub mod editor;
 pub mod error;
 pub mod files;
 pub mod forge;
+pub mod gesture_perf;
 pub mod history;
 pub mod hook_ipc;
 pub mod launch_config;
@@ -827,6 +828,7 @@ pub(crate) fn reveal_for_owner(app: &AppHandle, session: SessionId) {
 }
 
 fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
+    let _t = gesture_perf::time("emit_layout");
     let (generation, snapshot) = state.layout.versioned_state();
     // Toda mudança de layout passa aqui: seguidor de logs sem aba morre.
     state
@@ -8198,6 +8200,7 @@ fn resize_session(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
+    let _t = gesture_perf::time("resize_session");
     state
         .pty_pool
         .resize(id, cols, rows)
@@ -8948,6 +8951,7 @@ fn create_tab(
     session_id: SessionId,
     workspace_id: Option<layout::WorkspaceId>,
 ) -> Result<layout::TabId, String> {
+    let _t = gesture_perf::time("create_tab");
     // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
     let _in_window = layout::in_window(window.label());
     let id = state
@@ -8960,6 +8964,7 @@ fn create_tab(
 
 #[tauri::command]
 fn close_tab(app: AppHandle, state: State<'_, AppState>, id: layout::TabId) -> Result<(), String> {
+    let _t = gesture_perf::time("close_tab");
     let view = state
         .layout
         .state()
@@ -9756,6 +9761,7 @@ fn split_pane(
     kind: layout::SplitKind,
     session_id: SessionId,
 ) -> Result<layout::PaneId, String> {
+    let _t = gesture_perf::time("split_pane");
     // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
     let _in_window = layout::in_window(window.label());
     let id = state
@@ -9772,6 +9778,7 @@ fn close_pane(
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
+    let _t = gesture_perf::time("close_pane");
     close_pane_now(&app, &state, pane_id)
 }
 
@@ -14389,6 +14396,13 @@ async fn diagnostic_ipc_error(command: String, code: Option<String>, detail_len:
     );
 }
 
+/// Um gesto de painel medido pelo webview ([`gesture_perf`]): nome e etapas de
+/// lista fechada e milissegundos. O front só chama com o modo ligado.
+#[tauri::command]
+async fn diagnostic_gesture(name: String, steps: Vec<(String, u32)>) -> Result<(), String> {
+    gesture_perf::record(&name, &steps).map_err(Into::into)
+}
+
 /// "Abrir no editor" do `.md` da nota: a aba de editor de uma sessão local
 /// cuja pasta contém o arquivo. Sessão SSH nunca: o caminho é desta máquina,
 /// e o prefixo dele pode casar com um caminho do remoto.
@@ -18623,6 +18637,7 @@ pub fn run() {
             diagnostic_mode_set,
             diagnostic_reveal_logs,
             diagnostic_ipc_error,
+            diagnostic_gesture,
             orbit_note_open_editor,
             orbit_note_remove,
             orbit_run_start,
