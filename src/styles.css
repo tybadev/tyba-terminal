@@ -2461,6 +2461,11 @@ html {
   from { opacity: 0; }
   to { opacity: 1; }
 }
+/* O esqueleto de "abrindo" só aparece se o shell demora: invisível por
+   800 ms, depois entra. `both` segura o 0 durante a espera. */
+.tyba-boot-late {
+  animation: tyba-boot-late 120ms ease-out 800ms both;
+}
 
 /* O pulso do ponto do FocusHUD (`.mk-hud-dot::after`, `mk-pulse`): halo da
    cor do ponto, 5px para fora, de .6 a 1.6 em 2s. Parado em movimento
