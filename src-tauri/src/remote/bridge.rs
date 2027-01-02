@@ -235,6 +235,11 @@ mod tests {
             let status = Command::new(&exe)
                 .arg("-c")
                 .arg(&line)
+                // Env limpo: rodando de um pane do TYBA o `ZDOTDIR` herdado
+                // aponta para a pasta real do dono, e o zsh leria o `.zshenv`
+                // dele em vez do HOME do teste.
+                .env_clear()
+                .env("PATH", &path)
                 .env("HOME", home.path())
                 .stdin(Stdio::null())
                 .status()

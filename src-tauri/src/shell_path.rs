@@ -177,6 +177,19 @@ fn with_process_fallback(
 }
 
 fn resolve_login_env() -> Option<LoginEnv> {
+    // Em teste nunca se roda o shell de login de quem está na máquina: o
+    // `-lic` executaria o `.zshenv`/`.zshrc` reais e traria o env inteiro do
+    // dono (tokens inclusive) para dentro da suíte. Quem testa a resolução usa
+    // `resolve_login_env_with` com um shell falso; o resto cai no env do
+    // processo.
+    if cfg!(test) {
+        return None;
+    }
+    resolve_real_login_env()
+}
+
+/// A resolução sem a trava de teste: roda o `$SHELL` de verdade.
+fn resolve_real_login_env() -> Option<LoginEnv> {
     let shell = std::env::var("SHELL").ok()?;
     resolve_login_env_with(Path::new(&shell), RESOLVE_TIMEOUT)
 }
@@ -492,9 +505,9 @@ mod launchd_regression {
     /// Reproduz o cenário do app lançado pelo Dock: PATH do launchd, onde
     /// nenhum binário de agente existe. A detecção precisa achá-los mesmo assim.
     #[test]
-    #[ignore = "depende dos agentes instalados na máquina do dev"]
+    #[ignore = "roda o shell de login real; depende dos agentes instalados na máquina do dev"]
     fn acha_os_agentes_mesmo_com_o_path_do_launchd() {
-        use crate::agent::{binary_available, runner_binary};
+        use crate::agent::runner_binary;
         use crate::session::AgentRunnerKind;
 
         let launchd = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -504,10 +517,13 @@ mod launchd_regression {
             "pré-condição: os agentes não moram no PATH do launchd"
         );
 
+        let path = super::resolve_real_login_env()
+            .and_then(|env| env.path)
+            .expect("o shell de login não respondeu");
         for kind in [AgentRunnerKind::ClaudeCode, AgentRunnerKind::Codex] {
             let binary = runner_binary(&kind).unwrap();
             assert!(
-                binary_available(&kind),
+                std::env::split_paths(&path).any(|dir| dir.join(binary).is_file()),
                 "`{binary}` não foi encontrado — o app lançado pelo Dock não conseguiria subir esse agente"
             );
         }
