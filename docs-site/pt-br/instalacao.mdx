@@ -23,12 +23,12 @@ sudo dnf install ./Tyba-2.2.0-1.x86_64.rpm  # Fedora
 No Arch e derivadas, use o `.AppImage`: não há pacote no AUR.
 
 <Warning>
-**`bubblewrap` é obrigatório.** O TYBA roda dentro dele o `git` que ele mesmo usa (status, diff, revisão) e os language servers do painel de arquivos. Sem ele, esses recursos não funcionam. Os agentes não dependem dele: rodam livres, como no seu terminal.
+**`bubblewrap` é obrigatório.** O TYBA roda dentro dele o `git` que ele mesmo usa (status, diff, revisão) e os language servers do painel de arquivos. Sem ele, os language servers não sobem e o git é recusado em repositório cuja configuração manda o git executar comandos; nos outros repositórios, o git roda fora da jaula. Os agentes não dependem dele: rodam livres, como no seu terminal.
 
 O `.deb` e o `.rpm` já o instalam. Com o AppImage, instale você: `apt install bubblewrap` (ou `pacman -S bubblewrap` no Arch).
 </Warning>
 
-Se a sua distribuição desabilita namespaces de usuário não-privilegiados — alguns kernels endurecidos, ou Debian com `kernel.unprivileged_userns_clone=0` — esses mesmos recursos falham com uma mensagem explicando o motivo. A jaula nunca degrada em silêncio.
+Se a sua distribuição desabilita namespaces de usuário não-privilegiados — alguns kernels endurecidos, ou Debian com `kernel.unprivileged_userns_clone=0` — acontece o mesmo, e a recusa vem com uma mensagem explicando o motivo.
 
 Em várias combinações de Wayland e driver de vídeo, o renderer DMABUF do WebKit deixava a janela toda preta. Por isso o TYBA o desliga por padrão no Linux (`WEBKIT_DISABLE_DMABUF_RENDERER=1`), e o WebKit desenha pelo caminho antigo, um pouco mais lento e estável. Se você já define essa variável, o TYBA respeita o seu valor; para ter o DMABUF de volta, abra o app com `WEBKIT_DISABLE_DMABUF_RENDERER=0`.
 </Tab>
