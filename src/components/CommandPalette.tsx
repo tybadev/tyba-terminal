@@ -127,11 +127,14 @@ const THEME_LABEL_KEYS: Record<ThemeMode, string> = {
   system: "themeSystem",
 };
 
+/** Ação sem função não aparece: não tem efeito no contexto atual. */
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   mode: PaletteMode;
   onModeChange: (mode: PaletteMode) => void;
+  /** Os modos disponíveis agora. */
+  modes: PaletteMode[];
   searchFiles: (query: string) => Promise<FileSearchResult>;
   onOpenFile: (rel: string) => void;
   workspaces: Workspace[];
@@ -139,25 +142,25 @@ interface Props {
   bindings: Bindings;
   theme: ThemeMode;
   onChangeTheme: (mode: ThemeMode) => void;
-  onNewSession: () => void;
-  onNewWorktreeSession: () => void;
+  onNewSession?: () => void;
+  onNewWorktreeSession?: () => void;
   onNewTab: () => void;
   onCloseActive: () => void;
   onOpenSettings: () => void;
   /** Telas de baixa frequência: saíram do sidebar e vivem aqui. */
-  onOpenAgentsBoard: () => void;
-  onOpenStats: () => void;
+  onOpenAgentsBoard?: () => void;
+  onOpenStats?: () => void;
   onTogglePanel: () => void;
-  onOpenFiles: () => void;
+  onOpenFiles?: () => void;
   /** Tela de Serviços e portas da sessão em foco. */
-  onOpenServices: () => void;
+  onOpenServices?: () => void;
   /** Só com a sessão ativa num repo git. */
   onOpenGitHistory?: () => void;
   onGoToWorkspace: (id: WorkspaceId) => void;
   launchConfigs: LaunchConfig[];
-  onApplyLaunchConfig: (id: LaunchConfigId) => void;
-  onNewLaunchConfig: () => void;
-  onSaveWorkspaceAsLaunchConfig: () => void;
+  onApplyLaunchConfig?: (id: LaunchConfigId) => void;
+  onNewLaunchConfig?: () => void;
+  onSaveWorkspaceAsLaunchConfig?: () => void;
   /** Escopo do ranking do histórico: onde a sessão ativa está agora. */
   historyScope: {
     cwd: string | null;
@@ -167,7 +170,7 @@ interface Props {
   onPickHistory: (command: string) => void;
   /** ⌘S no modo Histórico (quadro C2): salvar o item como snippet. */
   onSaveHistorySnippet: (command: string) => void;
-  onPickSnippet: (snippet: Snippet) => void;
+  onPickSnippet?: (snippet: Snippet) => void;
   /** "Passar para outro agente" (HandoffAgentes H4): só em sessão de agente.
    *  `detail` é o texto da direita; desligado enquanto o turno está aberto. */
   handoff?: { detail: string; disabled: boolean; onRun: () => void };
@@ -282,6 +285,7 @@ export function CommandPalette({
   onOpenChange,
   mode,
   onModeChange,
+  modes,
   searchFiles,
   onOpenFile,
   workspaces,
@@ -463,7 +467,7 @@ export function CommandPalette({
     }
     if (e.key !== "Tab") return;
     e.preventDefault();
-    onModeChange(nextPaletteMode(mode, e.shiftKey ? -1 : 1));
+    onModeChange(nextPaletteMode(mode, e.shiftKey ? -1 : 1, modes));
   };
 
   const run = (fn: () => void) => () => {
@@ -499,9 +503,7 @@ export function CommandPalette({
           modos seguem no Tab e nos atalhos, e o placeholder diz em qual se
           está. */}
       <div className="tyba-mk-hide flex items-center gap-1 tyba-divide-b px-2 py-1.5">
-        {(
-          ["actions", "files", "sessions", "history", "snippets"] as const
-        ).map((m) => {
+        {modes.map((m) => {
           const Icon = MODE_ICONS[m];
           const label = t(MODE_LABEL_KEYS[m]);
           const combo = bindings[MODE_BINDINGS[m]];
@@ -615,8 +617,9 @@ export function CommandPalette({
         )}
 
         {/* No ⌘P só com busca: vazia, a paleta de ações fica como era. */}
-        {(mode === "snippets" ||
-          (mode === "actions" && query.trim() !== "" && snippets.length > 0)) && (
+        {onPickSnippet &&
+          (mode === "snippets" ||
+            (mode === "actions" && query.trim() !== "" && snippets.length > 0)) && (
           <CommandGroup heading={t("paletteSnippets")}>
             {snippets.map((snippet) => (
               <CommandItem
@@ -641,25 +644,31 @@ export function CommandPalette({
 
         {mode === "actions" && (
         <CommandGroup heading={t("actions")}>
-          <CommandItem onSelect={run(onNewSession)}>
-            <Plus size={15} />
-            {t("newSession")}
-          </CommandItem>
-          <CommandItem onSelect={run(onNewLaunchConfig)}>
-            <Stack size={15} />
-            {t("launchConfigNew")}
-          </CommandItem>
-          {activeWorkspace && (
+          {onNewSession && (
+            <CommandItem onSelect={run(onNewSession)}>
+              <Plus size={15} />
+              {t("newSession")}
+            </CommandItem>
+          )}
+          {onNewLaunchConfig && (
+            <CommandItem onSelect={run(onNewLaunchConfig)}>
+              <Stack size={15} />
+              {t("launchConfigNew")}
+            </CommandItem>
+          )}
+          {activeWorkspace && onSaveWorkspaceAsLaunchConfig && (
             <CommandItem onSelect={run(onSaveWorkspaceAsLaunchConfig)}>
               <Stack size={15} />
               {t("launchSaveWorkspaceAs")}
             </CommandItem>
           )}
-          <CommandItem onSelect={run(onNewWorktreeSession)}>
-            <GitBranch size={15} />
-            {t("worktreeNewSession")}
-            <Shortcut combo={bindings.newWorktreeSession} className="ml-auto" />
-          </CommandItem>
+          {onNewWorktreeSession && (
+            <CommandItem onSelect={run(onNewWorktreeSession)}>
+              <GitBranch size={15} />
+              {t("worktreeNewSession")}
+              <Shortcut combo={bindings.newWorktreeSession} className="ml-auto" />
+            </CommandItem>
+          )}
           <CommandItem onSelect={run(onNewTab)}>
             <Plus size={15} />
             {t("newTab")}
@@ -677,14 +686,14 @@ export function CommandPalette({
             {t("togglePanel")}
             <Shortcut combo={bindings.panel} className="ml-auto" />
           </CommandItem>
-          {activeWorkspace && (
+          {activeWorkspace && onOpenFiles && (
             <CommandItem onSelect={run(onOpenFiles)}>
               <FolderOpen size={15} />
               {t("filesPanel")}
               <Shortcut combo={bindings.files} className="ml-auto" />
             </CommandItem>
           )}
-          {activeWorkspace && (
+          {activeWorkspace && onOpenServices && (
             <CommandItem onSelect={run(onOpenServices)}>
               <Plug size={15} />
               {t("servicesTitle")}
@@ -696,14 +705,18 @@ export function CommandPalette({
               {t("gitLogOpenPalette")}
             </CommandItem>
           )}
-          <CommandItem onSelect={run(onOpenAgentsBoard)}>
-            <AgentIcon size={15} />
-            {t("agentsBoard")}
-          </CommandItem>
-          <CommandItem onSelect={run(onOpenStats)}>
-            <ChartBar size={15} />
-            {t("statsTitle")}
-          </CommandItem>
+          {onOpenAgentsBoard && (
+            <CommandItem onSelect={run(onOpenAgentsBoard)}>
+              <AgentIcon size={15} />
+              {t("agentsBoard")}
+            </CommandItem>
+          )}
+          {onOpenStats && (
+            <CommandItem onSelect={run(onOpenStats)}>
+              <ChartBar size={15} />
+              {t("statsTitle")}
+            </CommandItem>
+          )}
           <CommandItem onSelect={run(onOpenSettings)}>
             <GearSix size={15} />
             {t("settings")}
@@ -729,7 +742,7 @@ export function CommandPalette({
         </CommandGroup>
         )}
 
-        {mode === "actions" && launchConfigs.length > 0 && (
+        {mode === "actions" && onApplyLaunchConfig && launchConfigs.length > 0 && (
           <CommandGroup heading={t("launchApply")}>
             {launchConfigs.map((config) => (
               <CommandItem

@@ -27,9 +27,12 @@ import {
   PTY_NEWLINE,
   ptyEnterFor,
   tabDigitCombo,
-  allowedUnderLaunchEditor,
+  isTextSelectionCombo,
+  launchEditorRoute,
+  GRID_PATHS,
   allowedUnderOrbit,
   type Bindings,
+  type LaunchEditorPath,
 } from "./keys";
 
 const MODIFIERS = ["meta", "ctrl", "alt", "shift"];
@@ -397,39 +400,55 @@ describe("tabBackRoute", () => {
   });
 });
 
-describe("com o editor de launch config aberto, a grade escondida não recebe atalho", () => {
-  it("dividir, abrir e fechar aba, navegar e limpar não valem", () => {
-    for (const a of [
-      "splitRight",
-      "splitDown",
-      "newTab",
-      "closePane",
-      "nextTab",
-      "paneLeft",
-      "paneZoom",
-      "nextSession",
-      "clear",
-      "search",
-      "richInput",
-      "promptLine",
-    ] as const) {
-      expect(allowedUnderLaunchEditor(a)).toBe(false);
+describe("com o editor de launch config aberto, o atalho age no rascunho, não na grade escondida", () => {
+  const draft: LaunchEditorPath[] = ["splitRight", "splitDown", "newTab", "closePane", "prevTab", "nextTab", "nextPane", "goToTab"];
+
+  it("dividir, abrir, fechar e trocar de aba ou pane vão ao rascunho", () => {
+    const paths: LaunchEditorPath[] = [...KEY_ACTIONS, ...GRID_PATHS];
+    const routed = paths.filter((a) => launchEditorRoute(a).to === "draft");
+    expect([...routed].sort()).toEqual([...draft].sort());
+  });
+
+  it("o que só existe na grade fica bloqueado", () => {
+    for (const a of ["paneLeft", "paneZoom", "nextSession", "clear", "search", "richInput", "promptLine"] as const) {
+      expect(launchEditorRoute(a).to).toBe("blocked");
     }
+  });
+
+  it("voltar de aba, sessão nova e abrir pasta ou Arquivos ficam bloqueados", () => {
+    for (const a of ["tabBack", "newSession", "newWorktreeSession", "openFolder", "files"] as const) {
+      expect(launchEditorRoute(a).to).toBe("blocked");
+    }
+  });
+
+  it("fora da tabela de atalhos, ⌘1…9 vai ao rascunho e o resto fica bloqueado", () => {
+    expect(launchEditorRoute("goToTab")).toEqual({ to: "draft", action: "goToTab" });
+    const blocked = GRID_PATHS.filter((p) => launchEditorRoute(p).to === "blocked");
+    expect(blocked).toEqual(GRID_PATHS.filter((p) => p !== "goToTab"));
   });
 
   it("paleta, configurações, janela nova e a área de transferência seguem valendo", () => {
     for (const a of ["paletteActions", "settings", "newWindow", "copy", "paste", "selectAll"] as const) {
-      expect(allowedUnderLaunchEditor(a)).toBe(true);
+      expect(launchEditorRoute(a).to).toBe("app");
     }
   });
 
-  it("toda ação de abas, panes e navegação fica de fora", () => {
+  it("nenhuma ação de abas, panes e navegação chega à grade", () => {
     for (const a of KEY_ACTIONS) {
       const category = KEY_ACTION_CATEGORY[a];
       if (category === "tabs" || category === "panes" || category === "navigation") {
-        expect(allowedUnderLaunchEditor(a)).toBe(false);
+        expect(launchEditorRoute(a).to).not.toBe("app");
       }
     }
+  });
+
+  it("⇧+seta é seleção de texto do campo; dividir, abrir e fechar não", () => {
+    expect(isTextSelectionCombo(MAC_BINDINGS.prevTab)).toBe(true);
+    expect(isTextSelectionCombo(MAC_BINDINGS.nextTab)).toBe(true);
+    for (const a of ["splitRight", "splitDown", "newTab", "closePane", "nextPane", "paneLeft"] as const) {
+      expect(isTextSelectionCombo(MAC_BINDINGS[a])).toBe(false);
+    }
+    expect(isTextSelectionCombo(PC_BINDINGS.nextTab)).toBe(false);
   });
 });
 

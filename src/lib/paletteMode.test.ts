@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { nextPaletteMode, PALETTE_MODES } from "./paletteMode";
+import { LAUNCH_EDITOR_PALETTE_MODES, nextPaletteMode, PALETTE_MODES } from "./paletteMode";
 
 describe("nextPaletteMode", () => {
   it("cicla para frente actions → files → sessions → history → snippets → actions", () => {
@@ -17,6 +17,11 @@ describe("nextPaletteMode", () => {
     expect(nextPaletteMode("history", -1)).toBe("sessions");
     expect(nextPaletteMode("sessions", -1)).toBe("files");
     expect(nextPaletteMode("files", -1)).toBe("actions");
+  });
+
+  it("com o editor de launch config aberto, Tab fica nas ações", () => {
+    expect(nextPaletteMode("actions", 1, LAUNCH_EDITOR_PALETTE_MODES)).toBe("actions");
+    expect(nextPaletteMode("actions", -1, LAUNCH_EDITOR_PALETTE_MODES)).toBe("actions");
   });
 
   it("mantém os modos na ordem esperada", () => {

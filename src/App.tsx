@@ -744,7 +744,10 @@ import {
   parseBindings,
   bindingOverrides,
   BINDINGS_PREF_KEY,
-  allowedUnderLaunchEditor,
+  isTextSelectionCombo,
+  launchEditorRoute,
+  type LaunchEditorPath,
+  type LaunchDraftAction,
   allowedUnderOrbit,
   isTerminalAction,
   isPaneResizeChord,
@@ -754,7 +757,11 @@ import {
   type Bindings,
   type KeyAction,
 } from "./lib/keys";
-import { type PaletteMode } from "./lib/paletteMode";
+import {
+  LAUNCH_EDITOR_PALETTE_MODES,
+  PALETTE_MODES,
+  type PaletteMode,
+} from "./lib/paletteMode";
 import {
   buildMenuSpec,
   isMenuExtraId,
@@ -1137,6 +1144,15 @@ const remoteGuardQuietKey = (hostId: string) => `pref.remote_guard_quiet.${hostI
 const remoteGuardHookedSeenKey = (hostId: string) =>
   `pref.remote_guard_hooked_seen.${hostId}`;
 
+/** Fora do mouse, do teclado e do foco (o React 18 não tipa `inert`). */
+const inertWhen = (on: boolean) => (on ? { inert: "" } : {});
+
+/** O foco está num campo de texto do editor de launch config. */
+function inLaunchEditorField(): boolean {
+  const el = document.activeElement;
+  return inTextField(el) && el?.closest("[data-launch-editor]") != null;
+}
+
 export default function App() {
   const { t, i18n } = useTranslation();
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -1261,6 +1277,26 @@ export default function App() {
   const [launchConfigs, setLaunchConfigs] = useState<LaunchConfig[]>([]);
   const [launchDraft, setLaunchDraft] =
     useState<LaunchConfigDraftState | null>(null);
+  const launchActionRef = useRef<
+    ((action: LaunchDraftAction, tabIndex?: number) => void) | null
+  >(null);
+  // Com o editor de launch config aberto a grade fica escondida atrás dele.
+  // O guarda único: todo caminho que mexe nela pergunta aqui, e a regra é a
+  // `launchEditorRoute`.
+  const launchEditing = launchDraft !== null;
+  const launchBlocks = useCallback(
+    (path: LaunchEditorPath) => launchEditing && launchEditorRoute(path).to === "blocked",
+    [launchEditing],
+  );
+  // Para os "ir para a sessão" (avisos, Inbox): recusa dizendo por quê.
+  const launchRefuses = useCallback(
+    (path: LaunchEditorPath) => {
+      if (!launchBlocks(path)) return false;
+      pushToast({ title: t("launchEditorBusy"), detail: t("launchEditorBusyDetail") });
+      return true;
+    },
+    [launchBlocks, t],
+  );
   const agentReadyCancels = useRef<Map<string, () => void>>(new Map());
   const [agentReadyWarnings, setAgentReadyWarnings] = useState<
     Record<SessionId, boolean>
@@ -1653,10 +1689,14 @@ export default function App() {
     };
   }, []);
 
-  const openPalette = useCallback((mode: PaletteMode) => {
-    setPaletteMode(mode);
-    setPaletteOpen(true);
-  }, []);
+  const paletteModes = launchEditing ? LAUNCH_EDITOR_PALETTE_MODES : PALETTE_MODES;
+  const openPalette = useCallback(
+    (mode: PaletteMode) => {
+      setPaletteMode(paletteModes.includes(mode) ? mode : "actions");
+      setPaletteOpen(true);
+    },
+    [paletteModes],
+  );
 
   const changeTheme = useCallback((next: ThemeMode) => {
     setThemeMode(next);
@@ -2677,11 +2717,11 @@ export default function App() {
   const goToSession = useCallback(
     (sessionId: SessionId) => {
       const location = findSessionLocation(layout.workspaces, sessionId);
-      if (!location) return;
+      if (!location || launchRefuses("goToSession")) return;
       void activateWorkspace(location.workspaceId);
       void activateTab(location.tabId);
     },
-    [layout.workspaces],
+    [layout.workspaces, launchRefuses],
   );
 
   // "Abrir no TYBA" do rodapé das Configurações: o `config.toml` abre no
@@ -2727,9 +2767,10 @@ export default function App() {
   const jumpToAgent = useCallback(
     (sessionId: SessionId, place: SessionPlace) => {
       goToSession(sessionId);
+      if (launchBlocks("goToSession")) return;
       void focusPane(place.paneId).catch(() => {});
     },
-    [goToSession],
+    [goToSession, launchBlocks],
   );
 
   // Linha de subagente na gaveta (4E): abre o detalhe dele na lateral,
@@ -5035,9 +5076,9 @@ export default function App() {
   const goToRemote = useCallback(
     (hostId: string, sessionId: SessionId) => {
       if (findSessionLocation(layout.workspaces, sessionId)) goToSession(sessionId);
-      else void openRemoteSession(hostId, sessionId);
+      else if (!launchRefuses("openRemote")) void openRemoteSession(hostId, sessionId);
     },
-    [layout.workspaces, goToSession, openRemoteSession],
+    [layout.workspaces, goToSession, openRemoteSession, launchRefuses],
   );
   const inboxHosts = useMemo(
     () => Object.fromEntries(sshHosts.map((h) => [h.id, { alias: h.alias, color: h.color }])),
@@ -5496,6 +5537,8 @@ export default function App() {
   // (`attach_existing`, sem worktree), host pelo `connect_host`.
   const launchFromEmpty = useCallback(
     (plan: LaunchPlan) => {
+      // O ⌘⏎ da tela inicial escuta a janela inteira, mesmo coberta.
+      if (launchBlocks("newSession")) return;
       const run = async () => {
         if (plan.kind === "ssh") return connectToHost(plan.host);
         if (plan.cwd) void setPref("pref.last_session_dir", plan.cwd).catch(() => {});
@@ -5507,7 +5550,7 @@ export default function App() {
       };
       void run().catch((e) => toastError(t("startFailed"), e));
     },
-    [connectToHost, newSession, spawnAgentSession, t],
+    [connectToHost, newSession, spawnAgentSession, launchBlocks, t],
   );
 
   const confirmCloseWithRunningAgent = useCallback(
@@ -5702,6 +5745,8 @@ export default function App() {
 
   // Fechar pelo ✕/Esc toca a saída antes de a aba sumir.
   const closeSettingsAnimated = useCallback(() => {
+    // Configurações atrás do editor de launch config: o Esc é dele.
+    if (launchEditing) return;
     if (reducedMotion) {
       toggleSettings();
       return;
@@ -5711,7 +5756,7 @@ export default function App() {
       setSettingsExiting(false);
       toggleSettings();
     }, 260);
-  }, [reducedMotion, toggleSettings]);
+  }, [launchEditing, reducedMotion, toggleSettings]);
 
 
   const changeDetailsPref = useCallback((value: DetailsPref) => {
@@ -6074,14 +6119,30 @@ export default function App() {
 
   // O Orbit aberto (declarado mais abaixo): o ⌘⇧G vai para o compositor.
   const orbitOpenRef = useRef(false);
+  // Devolve `true` quando o editor de launch config ficou com o caminho: agiu
+  // no rascunho, ou em nada, nunca na grade que não se vê.
+  const toLaunchEditor = useCallback(
+    (path: LaunchEditorPath, tabIndex?: number): boolean => {
+      if (!launchEditing) return false;
+      const route = launchEditorRoute(path);
+      // O Orbit aberto cobre também o editor: aí o rascunho não se vê.
+      if (route.to === "draft" && !orbitOpenRef.current) {
+        launchActionRef.current?.(route.action, tabIndex);
+      }
+      return route.to !== "app";
+    },
+    [launchEditing],
+  );
   // Despacho único das ações: o teclado e o menu nativo do macOS entram por
   // aqui. Duas cópias desta lista divergiriam no primeiro atalho novo.
   const runAction = useCallback(
     (action: KeyAction) => {
-      // Com o editor de launch config aberto a grade fica escondida atrás
-      // dele: atalho, menu ou paleta não dividem, fecham nem trocam o que
-      // não se vê.
-      if (launchDraft !== null && !allowedUnderLaunchEditor(action)) return;
+      // ⇧+seta num campo do editor é seleção de texto, não troca de aba — pelo
+      // menu nativo o acelerador chega aqui sem passar pelo keydown.
+      if (launchEditing && inLaunchEditorField() && isTextSelectionCombo(bindings[action])) {
+        return;
+      }
+      if (toLaunchEditor(action)) return;
       if (action === "paletteActions") {
         openPalette("actions");
       } else if (action === "paletteSessions") {
@@ -6197,7 +6258,9 @@ export default function App() {
       }
     },
     [
-      launchDraft,
+      launchEditing,
+      toLaunchEditor,
+      bindings,
       activeId,
       fileSessionId,
       openPalette,
@@ -6441,7 +6504,8 @@ export default function App() {
     gitScreenSession !== null ||
     filesScreenSession !== null ||
     dockerScreenSession !== null ||
-    servicesScreenSession !== null;
+    servicesScreenSession !== null ||
+    launchEditing;
   // O Orbit cobre a área inteira: o teclado é dele enquanto estiver aberto.
   const [orbitOpen, setOrbitOpenNow] = useState(false);
   orbitOpenRef.current = orbitOpen;
@@ -6463,6 +6527,7 @@ export default function App() {
   const focusSessionOrNode = useCallback(
     (id: SessionId) => {
       if (findSessionLocation(layout.workspaces, id)) {
+        if (launchRefuses("goToSession")) return;
         setOrbitOpen(false);
         goToSession(id);
         return;
@@ -6472,7 +6537,7 @@ export default function App() {
       setOrbitOpen(true);
       setOrbitFocus((f) => ({ sessionId: id, nonce: (f?.nonce ?? 0) + 1 }));
     },
-    [layout.workspaces, goToSession],
+    [layout.workspaces, goToSession, launchRefuses],
   );
   // Clicou no aviso do sistema de um nó que espera você: vai ao nó (o core
   // decide se o foco da janela foi esse clique).
@@ -6957,13 +7022,14 @@ export default function App() {
       } else if (id === "menu:issues") {
         void openExternalUrl(`${REPO_URL}/issues/new`).catch(() => {});
       } else if (id === "menu:services") {
+        if (launchBlocks("openScreen")) return;
         if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
       } else if (id === "menu:renameWindow") {
         // O core manda o clique do menu à janela em foco: é esta.
         setRenamingWindow(true);
       }
     },
-    [i18n.language, openViewTab, fileSessionId, applyUpdate],
+    [i18n.language, openViewTab, fileSessionId, applyUpdate, launchBlocks],
   );
 
   // O menu nativo espelha os atalhos e o idioma correntes: rebind e troca de
@@ -7073,6 +7139,7 @@ export default function App() {
       }
       const combo = comboOf(e);
       if (!combo) return;
+      if (isTextSelectionCombo(combo) && inLaunchEditorField()) return;
       // ⌘[ é "voltar de aba" — menos dentro do editor de código, onde é do
       // CodeMirror (desindentar); lá o voltar é ⌘⌥←.
       const backRoute = tabBackRoute(
@@ -7086,12 +7153,15 @@ export default function App() {
       if (backRoute === "back") {
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) void backTab().catch(() => {});
+        if (!e.repeat) runAction("tabBack");
         return;
       }
       const action = (Object.keys(bindings) as KeyAction[]).find(
         (a) => bindings[a] === combo,
       );
+      // Copiar, colar e selecionar no editor de launch config são do campo em
+      // foco, nunca do terminal atrás dele.
+      if (launchEditing && action && isTerminalAction(action)) return;
       // Blocos marcados fazem o ⌘C copiar os blocos. Perde para quem tem
       // seleção de texto de verdade: quem destacou algo quer aquilo, não o
       // cartão que ficou aceso de antes.
@@ -7170,12 +7240,14 @@ export default function App() {
         if (key === "arrowleft" || key === "arrowright") {
           e.preventDefault();
           e.stopPropagation();
+          if (toLaunchEditor("resizePane")) return;
           resizeActivePane("v", key === "arrowright" ? 0.05 : -0.05);
           return;
         }
         if (key === "arrowup" || key === "arrowdown") {
           e.preventDefault();
           e.stopPropagation();
+          if (toLaunchEditor("resizePane")) return;
           resizeActivePane("h", key === "arrowdown" ? 0.05 : -0.05);
           return;
         }
@@ -7186,7 +7258,9 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
         if (e.repeat) return;
-        const target = activeWorkspace?.tabs[Number(e.key) - 1];
+        const index = Number(e.key) - 1;
+        if (toLaunchEditor("goToTab", index)) return;
+        const target = activeWorkspace?.tabs[index];
         if (target) void activateTab(target.id);
         return;
       }
@@ -7200,6 +7274,8 @@ export default function App() {
     pasteFromClipboard,
     bindings,
     runAction,
+    launchEditing,
+    toLaunchEditor,
     resizeActivePane,
     activeWorkspace,
   ]);
@@ -8097,6 +8173,8 @@ export default function App() {
       // de altura, nunca por comando.
       <div
         key={`pane-${s.id}`}
+        // Atrás do editor de launch config o pane não recebe foco nem tecla.
+        {...inertWhen(launchEditing && !bare)}
         className={bare ? "absolute inset-0 flex flex-col" : "tyba-pane flex flex-col"}
         data-pane-session={bare ? undefined : s.id}
         data-drop-target={!bare && dropTarget === s.id ? "" : undefined}
@@ -8579,6 +8657,7 @@ export default function App() {
           {!bare &&
             !screenOverTerminal &&
             !orbitOpen &&
+            !launchEditing &&
             paneRect &&
             s.id === activeId &&
             hasAgentDrawer(s.kind.type, detected !== null) && (
@@ -8812,6 +8891,12 @@ export default function App() {
     ).catch((error) => toastError(t("windowCloseFailed"), error));
   };
 
+  // As abas, os ícones do painel e a lateral seguem à vista ao lado do editor
+  // de launch config, mas mexeriam na grade atrás dele: apagados e sem clique,
+  // arrasto nem foco. Com o Orbit por cima o cabeçalho é dele.
+  const behindLaunchEditor = launchEditing && !orbitOpen;
+  const behindLaunchClass = behindLaunchEditor ? " opacity-50" : "";
+
   return (
     <TooltipProvider delayDuration={400}>
       <ErrorBoundary region="notificações">
@@ -8884,6 +8969,7 @@ export default function App() {
         onOpenChange={setPaletteOpen}
         mode={paletteMode}
         onModeChange={setPaletteMode}
+        modes={paletteModes}
         searchFiles={searchFilesForPalette}
         onOpenFile={openFileFromFinder}
         workspaces={layout.workspaces}
@@ -8893,38 +8979,56 @@ export default function App() {
         bindings={bindings}
         theme={theme}
         onChangeTheme={changeTheme}
-        onNewSession={() => openNewSession()}
-        onNewWorktreeSession={() => openNewSession(true)}
-        onNewTab={() => void newTab()}
-        onCloseActive={() => void closeActivePane()}
+        onNewSession={launchBlocks("newSession") ? undefined : () => openNewSession()}
+        onNewWorktreeSession={launchBlocks("newWorktreeSession") ? undefined : () => openNewSession(true)}
+        onNewTab={() => runAction("newTab")}
+        onCloseActive={() => runAction("closePane")}
         onOpenSettings={() => void openViewTab("settings").catch(() => {})}
-        onOpenAgentsBoard={() =>
-          void openViewTab("agent-board").catch(() => {})
+        onOpenAgentsBoard={
+          launchBlocks("openScreen")
+            ? undefined
+            : () => void openViewTab("agent-board").catch(() => {})
         }
-        onOpenStats={() => void openViewTab("stats").catch(() => {})}
+        onOpenStats={launchBlocks("openScreen") ? undefined : () => void openViewTab("stats").catch(() => {})}
         onTogglePanel={toggleSidebar}
-        onOpenFiles={() => {
-          if (fileSessionId) void openFilesPanel(fileSessionId).catch(() => {});
-        }}
-        onOpenServices={() => {
-          if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
-        }}
+        onOpenFiles={
+          launchBlocks("files")
+            ? undefined
+            : () => {
+                if (fileSessionId) void openFilesPanel(fileSessionId).catch(() => {});
+              }
+        }
+        onOpenServices={
+          launchBlocks("openScreen")
+            ? undefined
+            : () => {
+                if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
+              }
+        }
         onOpenGitHistory={
-          activeId && activeGitStatus
+          activeId && activeGitStatus && !launchBlocks("openScreen")
             ? () => void openHistoryTab(activeId).catch(() => {})
             : undefined
         }
         onGoToWorkspace={(id) => void activateWorkspace(id)}
         launchConfigs={launchConfigs}
-        onApplyLaunchConfig={applyLaunchConfigById}
-        onNewLaunchConfig={newLaunchConfig}
-        onSaveWorkspaceAsLaunchConfig={saveWorkspaceAsLaunchConfig}
+        onApplyLaunchConfig={
+          launchBlocks("applyLaunchConfig") ? undefined : applyLaunchConfigById
+        }
+        onNewLaunchConfig={launchBlocks("newLaunchConfig") ? undefined : newLaunchConfig}
+        onSaveWorkspaceAsLaunchConfig={
+          launchBlocks("newLaunchConfig") ? undefined : saveWorkspaceAsLaunchConfig
+        }
         historyScope={historyScope}
         onPickHistory={injectIntoActive}
         onSaveHistorySnippet={saveHistorySnippet}
-        onPickSnippet={pickSnippet}
-        handoff={paletteHandoff}
-        onOpenRemote={(hostId, id) => void openRemoteSession(hostId, id)}
+        onPickSnippet={launchBlocks("insertLine") ? undefined : pickSnippet}
+        handoff={launchBlocks("handoff") ? undefined : paletteHandoff}
+        onOpenRemote={
+          launchBlocks("openRemote")
+            ? undefined
+            : (hostId, id) => void openRemoteSession(hostId, id)
+        }
         hereIds={hereSessionIds}
       />
       <HostFormDialog
@@ -9127,7 +9231,8 @@ export default function App() {
 
           <nav
             aria-label={t("breadcrumb")}
-            className="flex min-w-0 items-center gap-[var(--tyba-mk-hd-gap,8px)] text-[13px] font-medium text-tyba-text-faint"
+            {...inertWhen(behindLaunchEditor)}
+            className={`flex min-w-0 items-center gap-[var(--tyba-mk-hd-gap,8px)] text-[13px] font-medium text-tyba-text-faint${behindLaunchClass}`}
           >
             {/* O modo atual (Terminal ou Workspace/Orbit). Quem troca de modo é
                 a lateral — o item Workspace (dono, 2026-11-02); clicar aqui no
@@ -9221,7 +9326,10 @@ export default function App() {
 
           {/* Ícones do painel lateral: soltos na barra (opção G). No claro,
               a 4px um do outro, como no quadro Header. */}
-          <div className="flex items-center gap-[var(--tyba-mk-hd-icons-gap,2px)]">
+          <div
+            {...inertWhen(behindLaunchEditor)}
+            className={`flex items-center gap-[var(--tyba-mk-hd-icons-gap,2px)]${behindLaunchClass}`}
+          >
             {orbitOpen ? (
               // No Orbit não há sessão à vista: Serviços abre a tela da
               // máquina por cima dele (os túneis são uma seção dela); o que
@@ -9405,7 +9513,8 @@ export default function App() {
                   // Barra lateral do quadro Sidebar (aprovada em 2026-11-15):
                   // busca, Nova sessão/Orbit/Conexões SSH, Sessões por grupo,
                   // Agentes em cartões e, no pé, Inbox e Configurações.
-                  className="tyba-section tyba-mk-sidebar tyba-sidebar-in flex shrink-0 flex-col overflow-hidden"
+                  {...inertWhen(behindLaunchEditor)}
+                  className={`tyba-section tyba-mk-sidebar tyba-sidebar-in flex shrink-0 flex-col overflow-hidden${behindLaunchClass}`}
                   style={{
                     width: sidebar === "open" ? sidebarWidth : SIDEBAR_WIDTH[sidebar],
                   }}
@@ -10018,10 +10127,12 @@ export default function App() {
                     <div
                       className="tyba-git-screen absolute inset-0 z-30 flex"
                       data-exiting={launchMotion.exiting}
+                      data-launch-editor
                     >
                       <LaunchConfigScreen
                         key={shownLaunchDraft.id ?? "nova"}
                         draft={shownLaunchDraft}
+                        actionRef={launchActionRef}
                         onClose={() => setLaunchDraft(null)}
                         onSaved={refreshLaunchConfigs}
                         onOpen={(id) => void applyLaunchConfigById(id)}
@@ -10234,7 +10345,9 @@ export default function App() {
                     );
                     return (
                       <div
-                        className="absolute z-40 px-4 pb-4"
+                        // Flutua acima do editor de launch config: sai da vista
+                        // sem desmontar, para o rascunho dela ficar.
+                        className={`absolute z-40 px-4 pb-4${launchEditing ? " hidden" : ""}`}
                         style={
                           rect
                             ? {
@@ -10304,12 +10417,13 @@ export default function App() {
                         worktreeSessionOf(activeWorkspace)?.worktree,
                     )}
                     onOpenDiff={() => {
+                      if (launchBlocks("openScreen")) return;
                       const target = activeSession?.worktree
                         ? activeSession
                         : (worktreeSessionOf(activeWorkspace) ?? activeSession);
                       if (target) void openDiffContentTab(target.id).catch(() => {});
                     }}
-                    showRichInput={richInputEligible && !richInputVisible}
+                    showRichInput={richInputEligible && !richInputVisible && !launchEditing}
                     richInputCombo={bindings.richInput}
                     onOpenRichInput={() => {
                       if (activeId) openRichInput(activeId);

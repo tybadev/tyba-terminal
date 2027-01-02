@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useImperativeHandle, useMemo, useState, type Ref } from "react";
 import { useTranslation } from "react-i18next";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Plus, Stack, Warning, X } from "@phosphor-icons/react";
@@ -11,7 +11,17 @@ import { Textarea } from "@/components/ui/textarea";
 import { LaunchCanvas } from "@/components/LaunchCanvas";
 import * as ipc from "@/lib/ipc";
 import type { LaunchSlot, SlotId, SlotNode, SplitKind } from "@/lib/ipc";
-import { countPanes, findPaneOfSlot, removePane, slotIds, splitPane } from "@/lib/slotTree";
+import type { LaunchDraftAction } from "@/lib/keys";
+import {
+  closeDraftPane,
+  cycleDraftTab,
+  nextDraftPane,
+  removeDraftPane,
+  removeDraftTab,
+  selectDraftTab,
+  type DraftLayout,
+} from "@/lib/launchDraft";
+import { countPanes, findPaneOfSlot, slotIds, splitPane } from "@/lib/slotTree";
 
 export interface LaunchConfigDraftState {
   id?: ipc.LaunchConfigId;
@@ -31,11 +41,14 @@ const CLAUDE_MODELS = ["opus", "sonnet", "haiku"] as const;
  */
 export function LaunchConfigScreen({
   draft,
+  actionRef,
   onClose,
   onSaved,
   onOpen,
 }: {
   draft: LaunchConfigDraftState;
+  /** Por onde o `App` entrega os atalhos que agem no rascunho. */
+  actionRef: Ref<(action: LaunchDraftAction, tabIndex?: number) => void>;
   onClose: () => void;
   onSaved: (saved: ipc.SavedLaunchConfig) => void;
   /** "Salvar e abrir": aplica a config logo depois de salvar. */
@@ -112,16 +125,14 @@ export function LaunchConfigScreen({
     updateRoot(splitPane(tab.root, pane, "v", uid(), copy.id, uid()));
     setSelected(copy.id);
   };
-  const doRemove = () => {
-    if (!tab || !selected) return;
-    const pane = findPaneOfSlot(tab.root, selected);
-    if (!pane || countPanes(tab.root) < 2) return;
-    const next = removePane(tab.root, pane);
-    if (!next) return;
-    setSlots((prev) => prev.filter((s) => s.id !== selected));
-    updateRoot(next);
-    setSelected(slotIds(next)[0] ?? null);
+  const layout: DraftLayout = { slots, tabs, activeTab, selected };
+  const apply = (next: DraftLayout) => {
+    setSlots(next.slots);
+    setTabs(next.tabs);
+    setActiveTab(next.activeTab);
+    setSelected(next.selected);
   };
+  const doRemove = () => apply(removeDraftPane(layout));
   const addTab = () => {
     const fresh = blankSlot();
     setSlots((prev) => [...prev, fresh]);
@@ -132,16 +143,17 @@ export function LaunchConfigScreen({
     setActiveTab(tabs.length);
     setSelected(fresh.id);
   };
-  const removeTab = (index: number) => {
-    if (tabs.length < 2) return;
-    const orphaned = new Set(slotIds(tabs[index].root));
-    const nextTabs = tabs.filter((_, i) => i !== index);
-    setTabs(nextTabs);
-    setSlots((prev) => prev.filter((s) => !orphaned.has(s.id)));
-    const nextIndex = Math.min(index, nextTabs.length - 1);
-    setActiveTab(nextIndex);
-    setSelected(slotIds(nextTabs[nextIndex].root)[0] ?? null);
-  };
+  const removeTab = (index: number) => apply(removeDraftTab(layout, index));
+  // Os atalhos do app, repassados pelo `App`: as mesmas funções dos botões.
+  useImperativeHandle(actionRef, () => (action: LaunchDraftAction, tabIndex?: number) => {
+    if (action === "splitRight") doSplit("v");
+    else if (action === "splitDown") doSplit("h");
+    else if (action === "newTab") addTab();
+    else if (action === "closePane") apply(closeDraftPane(layout));
+    else if (action === "nextPane") apply(nextDraftPane(layout));
+    else if (action === "goToTab") apply(selectDraftTab(layout, tabIndex ?? -1));
+    else apply(cycleDraftTab(layout, action === "nextTab" ? 1 : -1));
+  });
   const pickFolder = async () => {
     const dir = await openFileDialog({ directory: true, multiple: false });
     if (typeof dir === "string") setRepoRoot(dir);
@@ -282,10 +294,7 @@ export function LaunchConfigScreen({
                 }`}
               >
                 <button
-                  onClick={() => {
-                    setActiveTab(index);
-                    setSelected(slotIds(item.root)[0] ?? null);
-                  }}
+                  onClick={() => apply(selectDraftTab(layout, index))}
                 >
                   {item.title?.trim() ? item.title : t("launchTabLabel", { n: index + 1 })}
                   <span className="text-tyba-text-faint"> · {t("launchPanesCount", { count: countPanes(item.root) })}</span>

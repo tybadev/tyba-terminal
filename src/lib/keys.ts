@@ -228,20 +228,84 @@ export function allowedUnderOrbit(action: KeyAction): boolean {
 }
 
 /**
- * Com o editor de launch config aberto, a grade de terminais fica escondida
- * atrás dele. Das ações do app só valem as que não mexem nela: ⌘D dividiria
- * e ⌘W fecharia um pane que não se vê, ⌘L limparia outro shell. Copiar, colar
- * e selecionar seguem valendo para os campos do editor.
+ * O que mexe na grade, nas abas ou na sessão ativa sem ser um `KeyAction`:
+ * acorde fora da tabela de atalhos, item da paleta, botão, aviso.
  */
-export function allowedUnderLaunchEditor(action: KeyAction): boolean {
+export const GRID_PATHS = [
+  /** ⌘1…9. */
+  "goToTab",
+  "resizePane",
+  "goToSession",
+  "openRemote",
+  /** Histórico e snippets: escrevem na linha do pane ativo. */
+  "insertLine",
+  "openFile",
+  /** Git, Docker, Serviços, Estatísticas, quadro de agentes. */
+  "openScreen",
+  "applyLaunchConfig",
+  /** Abrir outro rascunho descartaria o que está na tela. */
+  "newLaunchConfig",
+  "handoff",
+] as const;
+
+export type GridPath = (typeof GRID_PATHS)[number];
+export type LaunchEditorPath = KeyAction | GridPath;
+
+function isGridPath(path: LaunchEditorPath): path is GridPath {
+  return (GRID_PATHS as readonly LaunchEditorPath[]).includes(path);
+}
+
+/** As ações que, no editor de launch config, agem no rascunho. */
+const LAUNCH_DRAFT_ACTIONS = [
+  "splitRight",
+  "splitDown",
+  "newTab",
+  "closePane",
+  "prevTab",
+  "nextTab",
+  "nextPane",
+  "goToTab",
+] as const satisfies readonly LaunchEditorPath[];
+
+export type LaunchDraftAction = (typeof LAUNCH_DRAFT_ACTIONS)[number];
+
+function isLaunchDraftAction(path: LaunchEditorPath): path is LaunchDraftAction {
+  return (LAUNCH_DRAFT_ACTIONS as readonly LaunchEditorPath[]).includes(path);
+}
+
+/**
+ * Com o editor de launch config aberto, a grade de terminais fica escondida
+ * atrás dele. Para onde vai cada ação do app — a única regra, para teclado,
+ * menu nativo, paleta, botões e avisos:
+ * - `draft`: age no rascunho (⌘D divide o pane do desenho, não o escondido);
+ * - `blocked`: mexeria na grade que não se vê (⌘L limparia outro shell);
+ * - `app`: segue o caminho normal (paleta, configurações, área de transferência).
+ */
+export function launchEditorRoute(
+  action: LaunchEditorPath,
+): { to: "draft"; action: LaunchDraftAction } | { to: "blocked" } | { to: "app" } {
+  if (isLaunchDraftAction(action)) return { to: "draft", action };
+  if (isGridPath(action)) return { to: "blocked" };
   const category = KEY_ACTION_CATEGORY[action];
-  if (category === "tabs" || category === "panes" || category === "navigation") return false;
-  return (
-    action !== "clear" &&
-    action !== "search" &&
-    action !== "richInput" &&
-    action !== "promptLine"
-  );
+  const blocked =
+    category === "tabs" ||
+    category === "panes" ||
+    category === "navigation" ||
+    (category === "sessions" && action !== "newWindow") ||
+    action === "files" ||
+    action === "clear" ||
+    action === "search" ||
+    action === "richInput" ||
+    action === "promptLine";
+  return { to: blocked ? "blocked" : "app" };
+}
+
+/**
+ * ⇧+seta com ⌘/Ctrl num campo de texto é seleção de texto (⌘⇧← vai ao começo
+ * da linha): no editor de launch config o campo fica com ela, não o atalho.
+ */
+export function isTextSelectionCombo(combo: string): boolean {
+  return /\bshift\+arrow(left|right|up|down)$/.test(combo);
 }
 
 export function actionsByCategory(): [KeyCategory, KeyAction[]][] {
