@@ -27,8 +27,10 @@ use uuid::Uuid;
 
 use crate::session::SessionId;
 
-/// Quanto tempo o fechado espera o "Desfazer".
-pub const HOLD: Duration = Duration::from_secs(60);
+/// Quanto tempo o fechado espera o "Desfazer" — e o toast fica na tela, que
+/// some quando o prazo vence. Eram 60s: o toast parecia preso (dono,
+/// 2027-01-01).
+pub const HOLD: Duration = Duration::from_secs(5);
 /// Um pane ou uma aba acabou de ser guardado ([`Notice`]).
 pub const EVENT_PARKED: &str = "layout://parked";
 /// O guardado saiu da espera (desfeito, prazo, morte): o id dele.
@@ -478,7 +480,7 @@ mod tests {
                 id,
                 what: What::Pane,
                 pane: Some(pane),
-                hold_ms: 60_000,
+                hold_ms: HOLD.as_millis() as u64,
                 window: None,
             })
         );

@@ -4581,7 +4581,7 @@ export default function App() {
     }
   }, []);
 
-  // Desfazer fechamento (2.2): o core guarda o pane ou a aba por um minuto,
+  // Desfazer fechamento (2.2): o core guarda o pane ou a aba por 5 s,
   // parado, e avisa. O toast some quando o core diz que a espera acabou
   // (desfeito, prazo vencido, processo morto). O mapa vive num ref: trocar o
   // idioma recria os listeners, não esquece os toasts abertos.
