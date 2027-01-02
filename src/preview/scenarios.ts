@@ -7,7 +7,7 @@ import { EditorView } from "@codemirror/view";
 import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
-import type { NotificationEntry, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
+import type { NotificationEntry, RecentFolder, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
 import { CLI_INSTALL, PERMISSIONS, PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
@@ -271,8 +271,23 @@ function longOutput() {
   setTimeout(() => void emit(`pty://output/${ID.claudeApi}`, { data }), 600);
 }
 
+const HOUR = 3_600_000;
+const START_FOLDERS: RecentFolder[] = [
+  { path: "~/tyba-service", last_opened_at_ms: Date.now() - 2 * HOUR, kind: { type: "agent", runner: "claude_code" } },
+  { path: "~/work/billing-api", last_opened_at_ms: Date.now() - 5 * HOUR, kind: { type: "agent", runner: "codex" } },
+  { path: "~/work/clients/storefront/packages/checkout-web", last_opened_at_ms: Date.now() - 26 * HOUR, kind: { type: "shell" } },
+  { path: "~/docs-site", last_opened_at_ms: Date.now() - 72 * HOUR, kind: { type: "agent", runner: "claude_code" } },
+];
+const START_HOSTS = { hosts: SSH_HOSTS, groups: SSH_HOST_GROUPS };
+
 /** Estado inicial do core falso por cenário (antes do app montar). */
 export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
+  // Tela inicial sem sessão: com recentes, com um host escolhido no
+  // formulário, com workspace sem aba e no primeiro uso.
+  start: { start: { folders: START_FOLDERS }, hosts: START_HOSTS },
+  "start-host": { start: { folders: START_FOLDERS }, hosts: START_HOSTS },
+  "start-workspace": { start: { folders: START_FOLDERS, emptyWorkspace: true }, hosts: START_HOSTS },
+  "start-first": { start: { folders: [] }, hosts: { hosts: [], groups: [] } },
   main: { branch: "main" },
   sidebar: { branch: "main" },
   header: { branch: "main" },
@@ -712,6 +727,12 @@ async function sendDesign() {
 }
 
 export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
+  start: () => {},
+  "start-host": async () => {
+    (await waitFor(() => byText('[role="radio"]', /^Host SSH$/))).click();
+  },
+  "start-workspace": () => {},
+  "start-first": () => {},
   "focus-hud": () => focusTurn(false),
   "focus-hud-paused": () => focusTurn(true),
   main: () => {},
@@ -1213,6 +1234,11 @@ export async function runScenario(name: string): Promise<void> {
   const run = SCENARIOS[name];
   if (!run) {
     console.warn(`[preview] tela desconhecida: ${name}. Opções: ${Object.keys(SCENARIOS).join(", ")}`);
+    return;
+  }
+  // A tela inicial não tem sessão para esperar.
+  if (SCENARIO_SETUP[name]?.start) {
+    await run();
     return;
   }
   // O app pronto: a barra lateral já listou as sessões.

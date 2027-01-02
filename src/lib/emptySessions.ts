@@ -2,11 +2,13 @@
 // poder testar sem DOM. O cartão de lançamento só escolhe; quem abre é o App,
 // com as intenções que já existem (sessão de shell, de agente, `connect_host`).
 
-import type { Host } from "./ipc";
+import { errorCode } from "./errors";
+import type { AgentRunner, Host, RecentFolder } from "./ipc";
 import { compactPath } from "./workspaceCwd";
 
-/** Quantos itens cada coluna de recentes mostra: a tela cabe em 900px. */
-export const RECENT_MAX = 3;
+/** Quantos itens cada coluna de recentes mostra: a tela cabe em 780px,
+ *  a altura padrão da janela. */
+export const RECENT_MAX = 5;
 
 /**
  * Os hosts SSH usados por último, do mais recente para o mais antigo. Host que
@@ -20,6 +22,12 @@ export function recentHosts(hosts: Host[], max = RECENT_MAX): Host[] {
       (b.last_connected_at ?? "").localeCompare(a.last_connected_at ?? ""),
     )
     .slice(0, max);
+}
+
+/** O core recusa a segunda abertura enquanto a primeira desta janela não
+ *  termina (`session::start_gate`). Não é falha: a tela ignora em silêncio. */
+export function isStartInProgress(err: unknown): boolean {
+  return errorCode(err) === "session.start_in_progress";
 }
 
 /** `user@host:porta`, só com o que o host tem. */
@@ -76,13 +84,13 @@ export function launchSummary(
     return { what, place: choice.folder ? compactPath(choice.folder) : null };
   }
   const host = chosenHost(choice, hosts);
-  return { what, place: host ? hostAddress(host) : null };
+  return { what, place: host ? host.alias : null };
 }
 
 /** O que "Abrir sessão" pede ao App; `null` = falta escolher o alvo. */
 export type LaunchPlan =
   | { kind: "shell"; cwd: string | null }
-  | { kind: "agent"; runner: "claude_code" | "codex"; cwd: string | null }
+  | { kind: "agent"; runner: AgentRunner; cwd: string | null }
   | { kind: "ssh"; host: Host };
 
 export function launchPlan(choice: LaunchChoice, hosts: Host[]): LaunchPlan | null {
@@ -103,12 +111,27 @@ export function launchPlan(choice: LaunchChoice, hosts: Host[]): LaunchPlan | nu
   };
 }
 
-/** Clicar numa pasta recente escolhe o Onde (não abre). */
+/** A pasta recente reabre no modo em que foi aberta por último. */
+export function recentPlan(f: RecentFolder): LaunchPlan {
+  return f.kind.type === "agent"
+    ? { kind: "agent", runner: f.kind.runner, cwd: f.path }
+    : { kind: "shell", cwd: f.path };
+}
+
+/** O comando com que a pasta recente reabre: `shell`, `claude`, `codex`… */
+export function recentWhat(f: RecentFolder): string {
+  if (f.kind.type !== "agent") return "shell";
+  const { runner } = f.kind;
+  if (runner === "claude_code") return "claude";
+  return typeof runner === "string" ? runner : runner.custom;
+}
+
+/** A pasta escolhida no diálogo vira o Onde. */
 export function pickFolder(choice: LaunchChoice, path: string): LaunchChoice {
   return { ...choice, where: "folder", folder: path };
 }
 
-/** Clicar num host recente escolhe o Onde (não conecta). */
+/** O host vira o Onde (não conecta). */
 export function pickHost(choice: LaunchChoice, hostId: string): LaunchChoice {
   return { ...choice, where: "host", hostId };
 }

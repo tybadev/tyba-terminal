@@ -1,16 +1,19 @@
 import { describe, expect, test } from "bun:test";
 
-import type { Host } from "./ipc";
+import type { Host, RecentFolder } from "./ipc";
 import {
   INITIAL_CHOICE,
   agentsAllowed,
   effectiveWhat,
   hostAddress,
+  isStartInProgress,
   launchPlan,
   launchSummary,
   pickFolder,
   pickHost,
   recentHosts,
+  recentPlan,
+  recentWhat,
   type LaunchChoice,
 } from "./emptySessions";
 
@@ -36,7 +39,7 @@ const FOLDER = "/Users/fulano/projetos/loja";
 const choice = (c: Partial<LaunchChoice>): LaunchChoice => ({ ...INITIAL_CHOICE, ...c });
 
 describe("recentHosts", () => {
-  test("ordena do mais recente, tira quem nunca conectou e corta em 3", () => {
+  test("ordena do mais recente, tira quem nunca conectou e corta no máximo", () => {
     const hosts = [
       host("a", "2026-10-01T00:00:00Z"),
       host("never", null),
@@ -44,7 +47,7 @@ describe("recentHosts", () => {
       host("c", "2026-09-01T00:00:00Z"),
       host("d", "2026-10-15T00:00:00Z"),
     ];
-    expect(recentHosts(hosts).map((h) => h.id)).toEqual(["b", "d", "a"]);
+    expect(recentHosts(hosts, 3).map((h) => h.id)).toEqual(["b", "d", "a"]);
   });
 
   test("não muda a lista recebida", () => {
@@ -81,10 +84,10 @@ describe("resumo dinâmico", () => {
     });
   });
 
-  test("host mostra o endereço e o shell, mesmo com agente escolhido antes", () => {
+  test("host mostra o alias (nunca o endereço) e o shell, mesmo com agente escolhido antes", () => {
     expect(launchSummary(choice({ where: "host", what: "codex", hostId: "staging" }), hosts)).toEqual({
       what: "shell",
-      place: "deploy@staging.example.test",
+      place: "staging",
     });
   });
 
@@ -141,13 +144,40 @@ describe("launchPlan", () => {
   });
 });
 
-describe("clicar em recente escolhe o Onde", () => {
-  test("pasta recente escolhe a pasta e mantém o Com quê", () => {
+describe("pasta recente reabre no último modo", () => {
+  const recent = (kind: RecentFolder["kind"]): RecentFolder => ({
+    path: "~/tyba-service",
+    last_opened_at_ms: 1,
+    kind,
+  });
+
+  test("shell abre shell", () => {
+    const f = recent({ type: "shell" });
+    expect(recentPlan(f)).toEqual({ kind: "shell", cwd: "~/tyba-service" });
+    expect(recentWhat(f)).toBe("shell");
+  });
+
+  test("agente abre o mesmo agente na pasta", () => {
+    const claude = recent({ type: "agent", runner: "claude_code" });
+    expect(recentPlan(claude)).toEqual({
+      kind: "agent",
+      runner: "claude_code",
+      cwd: "~/tyba-service",
+    });
+    expect(recentWhat(claude)).toBe("claude");
+    const codex = recent({ type: "agent", runner: "codex" });
+    expect(recentPlan(codex)).toEqual({ kind: "agent", runner: "codex", cwd: "~/tyba-service" });
+    expect(recentWhat(codex)).toBe("codex");
+  });
+});
+
+describe("escolher o Onde", () => {
+  test("escolher pasta guarda a pasta e mantém o Com quê", () => {
     const c = pickFolder(choice({ what: "codex" }), FOLDER);
     expect(c).toEqual({ where: "folder", what: "codex", folder: FOLDER, hostId: null });
   });
 
-  test("host recente escolhe o host", () => {
+  test("escolher host guarda o host", () => {
     const c = pickHost(choice({ where: "folder", folder: FOLDER }), "staging");
     expect(c.where).toBe("host");
     expect(c.hostId).toBe("staging");
@@ -159,5 +189,14 @@ describe("clicar em recente escolhe o Onde", () => {
     const before = choice({});
     pickHost(before, "staging");
     expect(before).toEqual(INITIAL_CHOICE);
+  });
+});
+
+describe("isStartInProgress", () => {
+  test("só a recusa do portão do core é ignorada", () => {
+    const refused = JSON.stringify({ code: "session.start_in_progress", params: {} });
+    expect(isStartInProgress(refused)).toBe(true);
+    expect(isStartInProgress(JSON.stringify({ code: "ssh.host_not_found", params: {} }))).toBe(false);
+    expect(isStartInProgress("git: not a repository")).toBe(false);
   });
 });

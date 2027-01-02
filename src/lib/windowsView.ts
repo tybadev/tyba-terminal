@@ -55,12 +55,3 @@ export function moveTargets(
 export function windowName(view: WindowsView | null, id: string): string | null {
   return view?.windows.find((w) => w.id === id)?.name ?? null;
 }
-
-/** Quantas sessões contam para o seletor da janela vazia (Q2): as desta
- * janela, com a janela separada; senão todas (o comportamento de antes). */
-export function sessionCountForPrompt(
-  total: number,
-  view: WindowsView | null,
-): number {
-  return isSeparate(view) ? view.sessions.length : total;
-}

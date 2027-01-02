@@ -9,28 +9,6 @@ export function parseStartupMode(raw: string | null | undefined): StartupMode {
   return "resume";
 }
 
-/**
- * Abrir o modal de "nova sessão" no boot?
- *
- * A pergunta é "não há workspace nenhum?", e ela só tem resposta quando o core
- * terminou de carregar.
- *
- * > [!warning] `ready: false` não é layout vazio. A thread de boot responde
- * > `boot_snapshot` antes de o `load_remapped` rodar, e nesse intervalo
- * > `workspaces` vem vazio por ainda não ter sido lido — não por não haver
- * > nada. Decidir por esse valor abre o modal por cima dos workspaces que estão
- * > voltando; e como a decisão vale uma vez só por janela, ela nunca se
- * > reavaliaria quando o layout real chegasse.
- */
-export function shouldPromptNewSession(input: {
-  ready: boolean;
-  workspaces: number;
-  prompted: boolean;
-}): boolean {
-  if (!input.ready || input.prompted) return false;
-  return input.workspaces === 0;
-}
-
 /** O que uma resposta do core que carrega `ready` muda no estado do boot. */
 export interface BootUpdate<T> {
   /** `ready` depois desta resposta. */

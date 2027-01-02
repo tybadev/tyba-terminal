@@ -341,7 +341,8 @@ CREATE TABLE IF NOT EXISTS orbit_run (
 CREATE INDEX IF NOT EXISTS orbit_run_by_graph ON orbit_run (graph_id, started_at_ms);
 CREATE TABLE IF NOT EXISTS recent_folder (
     path TEXT PRIMARY KEY,
-    last_opened_at_ms INTEGER NOT NULL
+    last_opened_at_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT '{\"type\":\"shell\"}'
 );
 CREATE TABLE IF NOT EXISTS account_profile (
     id TEXT PRIMARY KEY,
@@ -370,6 +371,8 @@ const RECENT_FOLDERS_SHOWN: usize = 8;
 pub struct RecentFolder {
     pub path: String,
     pub last_opened_at_ms: i64,
+    /// Com o que a pasta foi aberta por último: é como o recente reabre.
+    pub kind: SessionKind,
 }
 
 /// Teto do histórico. Sem ele a tabela cresce com o uso e nunca encolhe: é a
@@ -681,6 +684,10 @@ pub enum StoreError {
 ///     `sessions.profile_born_in` (o perfil do spawn): o shell religado do
 ///     daemon depois de reabrir o app continua seguindo o `cd`. Conferido em
 ///     2026-12-15: nenhuma branch remota usava 17.
+/// 18 — `recent_folder.kind` entra: com o que a pasta foi aberta por último
+///     (o JSON do [`SessionKind`], como em `sessions.kind`). Linha antiga vale
+///     shell, que é como o recente abria. Conferido em 2027-01-01: nenhuma
+///     branch local nem remota usava 18.
 ///
 /// Degrau próprio para cada um, e nunca linha nova na [`BASELINE_COLUMNS`]: a
 /// base só roda em banco na versão 0, então quem já subiu de versão nunca mais
@@ -692,7 +699,7 @@ pub enum StoreError {
 /// `from >= SCHEMA_VERSION` antes de olhar degrau nenhum. O teste discriminante
 /// de cada um passa isolado, porque simula o banco na versão anterior, que é
 /// justamente o caso em que ambos rodam.
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 /// Colunas da versão 1, na ordem em que nasceram. Guardadas por `table_info` em
 /// vez de tentadas às cegas porque os três estados possíveis convergem aqui: o
@@ -940,6 +947,18 @@ fn migrate_profile_mode_column(conn: &Connection) -> Result<(), StoreError> {
     }
     if !has_column(conn, "sessions", "profile_born_in")? {
         conn.execute("ALTER TABLE sessions ADD COLUMN profile_born_in TEXT", [])?;
+    }
+    Ok(())
+}
+
+/// Degrau 18: com o que cada pasta recente foi aberta. Linha antiga = shell.
+fn migrate_recent_folder_kind(conn: &Connection) -> Result<(), StoreError> {
+    if !has_column(conn, "recent_folder", "kind")? {
+        conn.execute(
+            "ALTER TABLE recent_folder
+             ADD COLUMN kind TEXT NOT NULL DEFAULT '{\"type\":\"shell\"}'",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -1400,6 +1419,18 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
         true
     };
 
+    let recent_folder_kind_applied = if from < 18 {
+        match migrate_recent_folder_kind(conn) {
+            Ok(()) => true,
+            Err(e) => {
+                skipped.push(format!("recent_folder.kind (degrau 18): {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
     let reached = match (
         baseline_applied,
         scrollback_applied,
@@ -1417,8 +1448,10 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
         orbit_tables_applied,
         profile_columns_applied,
         profile_mode_applied,
+        recent_folder_kind_applied,
     ) {
         (
+            true,
             true,
             true,
             true,
@@ -1452,7 +1485,27 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
             true,
             true,
             true,
+            true,
             false,
+        ) => 17,
+        (
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            _,
         ) => 16,
         (
             true,
@@ -1471,6 +1524,7 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
             true,
             false,
             _,
+            _,
         ) => 15,
         (
             true,
@@ -1487,6 +1541,7 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
             true,
             true,
             false,
+            _,
             _,
             _,
         ) => 14,
@@ -1507,19 +1562,38 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
             _,
             _,
             _,
+            _,
         ) => 13,
-        (true, true, true, true, true, true, true, true, true, true, true, false, _, _, _, _) => 12,
-        (true, true, true, true, true, true, true, true, true, true, false, _, _, _, _, _) => 11,
-        (true, true, true, true, true, true, true, true, true, false, _, _, _, _, _, _) => 10,
-        (true, true, true, true, true, true, true, true, false, _, _, _, _, _, _, _) => 9,
-        (true, true, true, true, true, true, true, false, _, _, _, _, _, _, _, _) => 8,
-        (true, true, true, true, true, true, false, _, _, _, _, _, _, _, _, _) => 7,
-        (true, true, true, true, true, false, _, _, _, _, _, _, _, _, _, _) => 5,
-        (true, true, true, true, false, _, _, _, _, _, _, _, _, _, _, _) => 4,
-        (true, true, true, false, _, _, _, _, _, _, _, _, _, _, _, _) => 3,
-        (true, true, false, _, _, _, _, _, _, _, _, _, _, _, _, _) => 2,
-        (true, false, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 1,
-        (false, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => from,
+        (
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            _,
+            _,
+            _,
+            _,
+            _,
+        ) => 12,
+        (true, true, true, true, true, true, true, true, true, true, false, _, _, _, _, _, _) => 11,
+        (true, true, true, true, true, true, true, true, true, false, _, _, _, _, _, _, _) => 10,
+        (true, true, true, true, true, true, true, true, false, _, _, _, _, _, _, _, _) => 9,
+        (true, true, true, true, true, true, true, false, _, _, _, _, _, _, _, _, _) => 8,
+        (true, true, true, true, true, true, false, _, _, _, _, _, _, _, _, _, _) => 7,
+        (true, true, true, true, true, false, _, _, _, _, _, _, _, _, _, _, _) => 5,
+        (true, true, true, true, false, _, _, _, _, _, _, _, _, _, _, _, _) => 4,
+        (true, true, true, false, _, _, _, _, _, _, _, _, _, _, _, _, _) => 3,
+        (true, true, false, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 2,
+        (true, false, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 1,
+        (false, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => from,
     };
     if reached > from {
         conn.pragma_update(None, "user_version", reached)?;
@@ -3814,13 +3888,24 @@ impl Store {
     }
 
     /// Põe `path` no topo das pastas recentes (upsert pelo caminho) e poda o
-    /// que passou de [`RECENT_FOLDERS_KEPT`], os mais antigos primeiro.
-    pub fn touch_recent_folder(&self, path: &str, at_ms: i64) -> Result<(), StoreError> {
+    /// que passou de [`RECENT_FOLDERS_KEPT`], os mais antigos primeiro. `kind`
+    /// toma o lugar do modo anterior; `None` mantém o que a pasta tinha (shell,
+    /// se ela é nova na lista).
+    pub fn touch_recent_folder(
+        &self,
+        path: &str,
+        at_ms: i64,
+        kind: Option<&SessionKind>,
+    ) -> Result<(), StoreError> {
+        let new_kind = kind.map(serde_json::to_string).transpose()?;
+        let shell = serde_json::to_string(&SessionKind::Shell)?;
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO recent_folder (path, last_opened_at_ms) VALUES (?1, ?2)
-             ON CONFLICT(path) DO UPDATE SET last_opened_at_ms = excluded.last_opened_at_ms",
-            params![path, at_ms],
+            "INSERT INTO recent_folder (path, last_opened_at_ms, kind) VALUES (?1, ?2, COALESCE(?3, ?4))
+             ON CONFLICT(path) DO UPDATE SET
+                last_opened_at_ms = excluded.last_opened_at_ms,
+                kind = COALESCE(?3, recent_folder.kind)",
+            params![path, at_ms, new_kind, shell],
         )?;
         conn.execute(
             "DELETE FROM recent_folder WHERE path NOT IN (
@@ -3840,15 +3925,26 @@ impl Store {
     pub fn list_recent_folders(&self) -> Result<Vec<RecentFolder>, StoreError> {
         let rows = {
             let conn = self.conn.lock();
-            let mut stmt = conn.prepare(
-                "SELECT path, last_opened_at_ms FROM recent_folder
+            // Sem a coluna (o degrau 18 falhou), tudo abre como shell: a lista
+            // não pode sumir por isso.
+            let kind = if has_column(&conn, "recent_folder", "kind")? {
+                "kind"
+            } else {
+                "''"
+            };
+            let mut stmt = conn.prepare(&format!(
+                "SELECT path, last_opened_at_ms, {kind} FROM recent_folder
                  ORDER BY last_opened_at_ms DESC, path ASC",
-            )?;
+            ))?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok(RecentFolder {
                         path: row.get(0)?,
                         last_opened_at_ms: row.get(1)?,
+                        // Tipo que este binário não conhece abre como shell:
+                        // não pode derrubar a lista inteira.
+                        kind: serde_json::from_str(&row.get::<_, String>(2)?)
+                            .unwrap_or(SessionKind::Shell),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -5416,6 +5512,7 @@ impl RawHostGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::AgentRunnerKind;
 
     /// D6 (gate da fatia 2): o banco de memória não conta como lido, e a
     /// sessão que não foi gravada fica marcada fora do banco até o daemon
@@ -6263,6 +6360,7 @@ mod tests {
         (14, "launch_config_slot", "model"),
         (16, "sessions", "profile"),
         (17, "sessions", "profile_mode"),
+        (18, "recent_folder", "kind"),
     ];
 
     /// Colunas que nascem num degrau que já tem linha em [`STEP_COLUMNS`]. Lista
@@ -9706,9 +9804,17 @@ mod tests {
         let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
         let store = Store::open_in_memory().unwrap();
 
-        store.touch_recent_folder(&a, 1).unwrap();
-        store.touch_recent_folder(&b, 2).unwrap();
-        store.touch_recent_folder(&a, 3).unwrap();
+        let claude = SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        };
+        let codex = SessionKind::Agent {
+            runner: AgentRunnerKind::Codex,
+        };
+        store
+            .touch_recent_folder(&a, 1, Some(&SessionKind::Shell))
+            .unwrap();
+        store.touch_recent_folder(&b, 2, Some(&codex)).unwrap();
+        store.touch_recent_folder(&a, 3, Some(&claude)).unwrap();
 
         let list = store.list_recent_folders().unwrap();
         assert_eq!(
@@ -9716,13 +9822,97 @@ mod tests {
             vec![
                 RecentFolder {
                     path: a.to_string(),
-                    last_opened_at_ms: 3
+                    last_opened_at_ms: 3,
+                    kind: claude,
                 },
                 RecentFolder {
                     path: b.to_string(),
-                    last_opened_at_ms: 2
+                    last_opened_at_ms: 2,
+                    kind: codex,
                 },
             ]
+        );
+    }
+
+    /// Banco na 17 ganha `recent_folder.kind`: a linha que já existia abre
+    /// shell, e a próxima abertura grava o modo.
+    #[test]
+    fn step_18_adds_the_recent_folder_kind_as_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let folder = dir.path().join("tyba-service");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.to_string_lossy();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch("ALTER TABLE recent_folder DROP COLUMN kind;")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO recent_folder (path, last_opened_at_ms) VALUES (?1, 1)",
+                params![folder],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 17).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert!(store.degraded().is_none());
+        assert_eq!(
+            store.list_recent_folders().unwrap(),
+            vec![RecentFolder {
+                path: folder.to_string(),
+                last_opened_at_ms: 1,
+                kind: SessionKind::Shell,
+            }]
+        );
+
+        let claude = SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        };
+        store
+            .touch_recent_folder(&folder, 2, Some(&claude))
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.list_recent_folders().unwrap()[0].kind, claude);
+    }
+
+    #[test]
+    fn recent_folders_read_as_shell_without_the_kind_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        {
+            let conn = store.conn.lock();
+            conn.execute_batch("ALTER TABLE recent_folder DROP COLUMN kind;")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO recent_folder (path, last_opened_at_ms) VALUES (?1, 1)",
+                params![dir.path().to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let list = store.list_recent_folders().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, SessionKind::Shell);
+    }
+
+    #[test]
+    fn recent_folder_with_unknown_kind_reads_as_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO recent_folder (path, last_opened_at_ms, kind)
+                 VALUES (?1, 1, '{\"type\":\"from_the_future\"}')",
+                params![dir.path().to_string_lossy()],
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_recent_folders().unwrap()[0].kind,
+            SessionKind::Shell
         );
     }
 
@@ -9733,7 +9923,9 @@ mod tests {
         for i in 0..25 {
             let p = dir.path().join(format!("p{i:02}"));
             std::fs::create_dir(&p).unwrap();
-            store.touch_recent_folder(&p.to_string_lossy(), i).unwrap();
+            store
+                .touch_recent_folder(&p.to_string_lossy(), i, Some(&SessionKind::Shell))
+                .unwrap();
         }
 
         let list = store.list_recent_folders().unwrap();
@@ -9761,10 +9953,10 @@ mod tests {
         let gone = dir.path().join("sumiu");
         let store = Store::open_in_memory().unwrap();
         store
-            .touch_recent_folder(&alive.to_string_lossy(), 1)
+            .touch_recent_folder(&alive.to_string_lossy(), 1, Some(&SessionKind::Shell))
             .unwrap();
         store
-            .touch_recent_folder(&gone.to_string_lossy(), 2)
+            .touch_recent_folder(&gone.to_string_lossy(), 2, Some(&SessionKind::Shell))
             .unwrap();
 
         let list = store.list_recent_folders().unwrap();

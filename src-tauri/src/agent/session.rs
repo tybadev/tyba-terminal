@@ -3214,6 +3214,7 @@ pub fn resume_agent_session(
         attach_existing: true,
         shell: None,
         inherit_cwd_from: None,
+        opened_from: None,
         initial_prompt: None,
         agent_model: None,
         agent_command: None,

@@ -184,7 +184,6 @@ import {
   isSeparate,
   moveTargets,
   otherWindowName,
-  sessionCountForPrompt,
   windowName,
   windowWorkspaces,
 } from "./lib/windowsView";
@@ -415,6 +414,7 @@ import {
   resumeShellConversation,
   dismissShellResumeOffer,
   type AgentRunner,
+  type OpenedFrom,
   onAgentDetected,
   type AgentDetectedPayload,
   type DetectedAgent,
@@ -593,7 +593,6 @@ import {
   mergeLoaded,
   nextBootPoll,
   parseStartupMode,
-  shouldPromptNewSession,
   SPLASH_DONE_EVENT,
 } from "./lib/startup";
 import {
@@ -603,7 +602,7 @@ import {
   workspaceMatchDir,
 } from "./lib/workspaceCwd";
 import { findSessionLocation } from "./lib/sessionLocation";
-import type { LaunchPlan } from "./lib/emptySessions";
+import { isStartInProgress, type LaunchPlan } from "./lib/emptySessions";
 import { chipText, workspacePorts } from "./lib/services";
 import { useSessionPorts } from "./lib/useSessionPorts";
 import {
@@ -1563,30 +1562,6 @@ export default function App() {
       ),
     [applyUpdate],
   );
-  const booted = useRef(false);
-
-  // A decisão nasce em dois pontos — no snapshot, quando ele já vem pronto, e
-  // no `app://ready`, quando não vinha — e vale uma vez só. O ref é o que
-  // garante a unicidade; `shouldPromptNewSession` é quem decide.
-  //
-  // Janela separada (item 21, Q2): o que conta são as sessões DESTA janela —
-  // a ⌘⇧N nasce vazia com sessões nas outras, e abre o seletor como o app
-  // já faz com zero sessões. Quem diz quais são é o core (`windows_state`).
-  const promptNewSessionIfEmpty = useCallback(
-    (ready: boolean, workspaces: number) => {
-      if (booted.current) return;
-      void (async () => {
-        const view = ready && workspaces > 0 ? await windowsState().catch(() => null) : null;
-        const count = sessionCountForPrompt(workspaces, view);
-        const prompted = booted.current;
-        if (!shouldPromptNewSession({ ready, workspaces: count, prompted })) return;
-        booted.current = true;
-        setNewSessionOpen(true);
-      })();
-    },
-    [],
-  );
-
   // Janela separada (item 21): a vista que o core manda a ESTA janela — as
   // sessões da lateral, as janelas abertas e o dono de cada sessão. O evento
   // primeiro, a leitura depois: uma mudança entre os dois não se perde.
@@ -1819,10 +1794,9 @@ export default function App() {
         const loaded = acceptLoaded(next);
         if (!loaded) return;
         setLayout(loaded);
-        promptNewSessionIfEmpty(true, loaded.workspaces.length);
       })
       .catch(() => {});
-  }, [acceptLoaded, promptNewSessionIfEmpty]);
+  }, [acceptLoaded]);
 
   /**
    * As 16 preferências, aplicadas de uma vez — e recuperáveis.
@@ -2136,7 +2110,6 @@ export default function App() {
       if (loaded) {
         setSessions(loaded.sessions);
         setLayout(loaded.layout);
-        promptNewSessionIfEmpty(true, loaded.layout.workspaces.length);
         // As prefs não vêm no portão, e o mount pode não tê-las trazido — a
         // chamada dele rejeita inteira quando o `store.prefs()` falha.
         recoverPrefs();
@@ -2888,6 +2861,7 @@ export default function App() {
       title: string,
       cwd: string,
       runner?: AgentRunner,
+      openedFrom?: OpenedFrom,
     ) => {
       const fresh = await createSession({
         kind: { type: "agent", runner: runner ?? runnerFromCommand(reviewAgent) },
@@ -2895,6 +2869,7 @@ export default function App() {
         cwd,
         title,
         attach_existing: true,
+        opened_from: openedFrom,
         cols: 100,
         rows: 30,
       });
@@ -4670,6 +4645,7 @@ export default function App() {
       worktreeTask?: string,
       shell?: string,
       profileMode?: ProfileMode,
+      openedFrom?: OpenedFrom,
     ) => {
       const session = await createSession({
         kind: { type: "shell" },
@@ -4679,6 +4655,7 @@ export default function App() {
         worktree_task: worktreeTask,
         shell,
         profile_mode: profileMode,
+        opened_from: openedFrom,
       });
       setSessions((prev) => upsertSession(prev, session));
       try {
@@ -4845,11 +4822,17 @@ export default function App() {
     [accountProfiles, refreshSessions, sessionCwds, t],
   );
 
-  /** `replace`: o shell do `ssh` digitado que a sessão integrada substitui. */
-  const connectToHost = useCallback(async (host: Host, replace: SessionId | null = null) => {
+  /** `replace`: o shell do `ssh` digitado que a sessão integrada substitui.
+   *  `fromStart`: o clique veio da tela de início, onde a falha não teria outro
+   *  lugar para aparecer. */
+  const connectToHost = useCallback(async (
+    host: Host,
+    replace: SessionId | null = null,
+    fromStart = false,
+  ) => {
     setConnectRequests((prev) => new Set(prev).add(host.id));
     try {
-      const result = await connectHost(host.id, replace);
+      const result = await connectHost(host.id, replace, fromStart);
       if (result.type === "opened") {
         const { session, replaced } = result;
         setSessions((prev) =>
@@ -4864,7 +4847,8 @@ export default function App() {
       }
     } catch (e) {
       console.error("connect_host", e);
-      if (replace) toastError(t("connectionsActionFailed"), translateError(e, t));
+      if (isStartInProgress(e)) return;
+      if (replace || fromStart) toastError(t("connectionsActionFailed"), translateError(e, t));
     } finally {
       setConnectRequests((prev) => {
         const next = new Set(prev);
@@ -5280,9 +5264,10 @@ export default function App() {
 
       let session: Session;
       try {
-        session = await createSession(
-          buildAgentSessionOpts({ cwd, task: name, runner, profileMode }),
-        );
+        session = await createSession({
+          ...buildAgentSessionOpts({ cwd, task: name, runner, profileMode }),
+          opened_from: "new_session",
+        });
       } catch (e) {
         disposeEarly();
         throw e;
@@ -5487,24 +5472,27 @@ export default function App() {
     const dir = await openFileDialog({ directory: true, multiple: false });
     if (typeof dir !== "string") return;
     void setPref("pref.last_session_dir", dir).catch(() => {});
-    await newSession(dir, basename(dir));
+    await newSession(dir, basename(dir), undefined, undefined, undefined, undefined, "open_folder");
   }, [newSession]);
 
   // "Abrir sessão" da tela inicial: cada combinação pela intenção que já
   // existe — shell como o "Abrir pasta", agente na pasta como o review
   // (`attach_existing`, sem worktree), host pelo `connect_host`.
   const launchFromEmpty = useCallback(
-    (plan: LaunchPlan) => {
+    async (plan: LaunchPlan) => {
       const run = async () => {
-        if (plan.kind === "ssh") return connectToHost(plan.host);
+        if (plan.kind === "ssh") return connectToHost(plan.host, null, true);
         if (plan.cwd) void setPref("pref.last_session_dir", plan.cwd).catch(() => {});
         if (plan.kind === "shell") {
-          return newSession(plan.cwd, plan.cwd ? basename(plan.cwd) : "shell");
+          const name = plan.cwd ? basename(plan.cwd) : "shell";
+          return newSession(plan.cwd, name, undefined, undefined, undefined, undefined, "start");
         }
         const cwd = plan.cwd ?? (await homeDir());
-        await spawnAgentSession(dirLabel(cwd), cwd, plan.runner);
+        await spawnAgentSession(dirLabel(cwd), cwd, plan.runner, "start");
       };
-      void run().catch((e) => toastError(t("startFailed"), e));
+      await run().catch((e) => {
+        if (!isStartInProgress(e)) toastError(t("startFailed"), e);
+      });
     },
     [connectToHost, newSession, spawnAgentSession, t],
   );
@@ -5969,19 +5957,12 @@ export default function App() {
         setSessions(loaded.sessions);
         setLayout(loaded.layout);
       }
-      // Só o layout que valeu como estado decide o modal. Resposta atrasada não
-      // decide nada: quem decidiu foi o handler do `app://ready`, com o layout
-      // que ele mesmo reconsultou.
-      promptNewSessionIfEmpty(
-        loaded !== null,
-        loaded?.layout.workspaces.length ?? 0,
-      );
     })();
     return () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [acceptLoaded, refreshSessions, promptNewSessionIfEmpty, applyPrefs]);
+  }, [acceptLoaded, refreshSessions, applyPrefs]);
 
   // Texto que a linha do TYBA recebeu de fora — paste, histórico, snippet.
   // Declarado aqui, e não junto do resto da linha lá embaixo, porque o
@@ -9007,7 +8988,15 @@ export default function App() {
             setWorktreeDir(cwd);
             return;
           }
-          void newSession(cwd, name, pendingGroup, undefined, shell ?? undefined, profileMode);
+          void newSession(
+            cwd,
+            name,
+            pendingGroup,
+            undefined,
+            shell ?? undefined,
+            profileMode,
+            "new_session",
+          );
         }}
       />
       <WorktreeCreateDialog
@@ -9030,7 +9019,15 @@ export default function App() {
                 worktreeProfileMode,
               );
             } else {
-              await newSession(dir, task, pendingGroup, task, undefined, worktreeProfileMode);
+              await newSession(
+                dir,
+                task,
+                pendingGroup,
+                task,
+                undefined,
+                worktreeProfileMode,
+                "new_session",
+              );
             }
           }
           setWorktreeDir(null);
@@ -10211,11 +10208,6 @@ export default function App() {
                             ? setHostPickerOpen(true)
                             : void openViewTab("connections").catch(() => {})
                         }
-                        onOrbit={() => {
-                          (document.activeElement as HTMLElement | null)?.blur();
-                          setOrbitOpen(true);
-                        }}
-                        onPalette={() => openPalette("actions")}
                       />
                     </div>
                   )}

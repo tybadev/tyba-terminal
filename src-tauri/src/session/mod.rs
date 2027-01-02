@@ -2,6 +2,7 @@ pub mod cano;
 pub mod cwd;
 pub mod prints;
 pub mod redact;
+pub mod start_gate;
 pub mod store;
 
 use std::collections::HashMap;
@@ -24,7 +25,7 @@ use crate::worktree::Worktree;
 
 pub type SessionId = Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionKind {
     Shell,
@@ -407,6 +408,43 @@ fn reset_pause(s: &mut Session) {
     s.paused_ms = 0;
 }
 
+/// Os pontos da interface em que a pessoa escolhe a pasta da sessão, e por isso
+/// contam para as pastas recentes (ver [`RecentVisit::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenedFrom {
+    /// Tela de início: o formulário ou o clique num recente.
+    Start,
+    /// O diálogo de nova sessão (⌘N), isolada ou não.
+    NewSession,
+    /// "Abrir pasta": escolhe só a pasta, não com o que abrir.
+    OpenFolder,
+}
+
+/// O que uma sessão nova grava nas pastas recentes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentVisit {
+    folder: Option<PathBuf>,
+    kind: SessionKind,
+    /// `false`: só a data. O modo que a pasta já tinha continua valendo.
+    records_kind: bool,
+}
+
+impl RecentVisit {
+    /// `None` quando ninguém escolheu a pasta ([`CreateSessionOpts::opened_from`]).
+    /// Sessão isolada num worktree novo não grava o modo: reabrir a pasta nele
+    /// poria o agente no checkout principal.
+    pub fn of(opts: &CreateSessionOpts) -> Option<Self> {
+        let from = opts.opened_from?;
+        let isolated = opts.worktree_task.is_some() && !opts.attach_existing;
+        Some(Self {
+            folder: opts.cwd.clone(),
+            kind: opts.kind.clone(),
+            records_kind: from != OpenedFrom::OpenFolder && !isolated,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionOpts {
     pub kind: SessionKind,
@@ -429,6 +467,10 @@ pub struct CreateSessionOpts {
     /// `cwd`. Sem processo vivo ou sem leitura, vale `cwd`.
     #[serde(default)]
     pub inherit_cwd_from: Option<SessionId>,
+    /// Onde a pessoa escolheu a pasta. `None` (aba nova, split, review,
+    /// conflitos, launch config…): a sessão não mexe nas pastas recentes.
+    #[serde(default)]
+    pub opened_from: Option<OpenedFrom>,
     #[serde(default)]
     pub initial_prompt: Option<String>,
     /// Alias de modelo do slot da launch config (`opus`/`sonnet`/`haiku`). Dado
@@ -2943,11 +2985,14 @@ impl SessionManager {
     }
 
     /// Grava a pasta em que o usuário abriu uma sessão local nas pastas
-    /// recentes da tela inicial. Só a pasta com que a sessão nasce: o `cd` do
-    /// shell (OSC 7) não passa por aqui. Ver [`recent_folder_candidate`].
-    pub fn remember_recent_folder(&self, kind: &SessionKind, requested: Option<&Path>) {
+    /// recentes da tela inicial, com o modo (shell ou agente) quando a visita
+    /// o grava. Só a pasta com que a sessão nasce: o `cd` do shell (OSC 7) não
+    /// passa por aqui. Ver [`recent_folder_candidate`].
+    pub fn remember_recent_folder(&self, visit: &RecentVisit) {
         let home = std::env::var("HOME").ok().map(PathBuf::from);
-        let Some(folder) = recent_folder_candidate(kind, requested, home.as_deref()) else {
+        let Some(folder) =
+            recent_folder_candidate(&visit.kind, visit.folder.as_deref(), home.as_deref())
+        else {
             return;
         };
         // Worktree que o próprio TYBA criou (review, conflito) não é pasta
@@ -2958,10 +3003,11 @@ impl SessionManager {
             return;
         }
         let at_ms = crate::approvals::now_ms() as i64;
-        if let Err(e) = self
-            .store
-            .touch_recent_folder(&folder.to_string_lossy(), at_ms)
-        {
+        if let Err(e) = self.store.touch_recent_folder(
+            &folder.to_string_lossy(),
+            at_ms,
+            visit.records_kind.then_some(&visit.kind),
+        ) {
             eprintln!("tyba: pasta recente não gravada: {e}");
         }
     }
@@ -4108,11 +4154,115 @@ pub(crate) mod tests {
         let ssh = SessionKind::Ssh {
             host_id: "host-sintetico".into(),
         };
-        manager.remember_recent_folder(&ssh, Some(dir.path()));
+        manager.remember_recent_folder(&visit(&opened(ssh, dir.path(), "start")));
         assert!(store.list_recent_folders().unwrap().is_empty());
 
-        manager.remember_recent_folder(&SessionKind::Shell, Some(dir.path()));
+        manager.remember_recent_folder(&visit(&opened(SessionKind::Shell, dir.path(), "start")));
         assert_eq!(store.list_recent_folders().unwrap().len(), 1);
+    }
+
+    /// As opções como o webview manda, com o `opened_from` dado.
+    fn opened(kind: SessionKind, cwd: &Path, from: &str) -> CreateSessionOpts {
+        serde_json::from_value(serde_json::json!({
+            "kind": kind, "cwd": cwd, "cols": 80, "rows": 24, "opened_from": from,
+        }))
+        .unwrap()
+    }
+
+    fn visit(opts: &CreateSessionOpts) -> RecentVisit {
+        RecentVisit::of(opts).unwrap()
+    }
+
+    #[test]
+    fn recent_folder_keeps_the_last_mode_it_was_opened_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let agent = |runner| SessionKind::Agent { runner };
+        for (kind, from) in [
+            (SessionKind::Shell, "start"),
+            (agent(AgentRunnerKind::ClaudeCode), "new_session"),
+            (agent(AgentRunnerKind::Codex), "start"),
+            (SessionKind::Shell, "new_session"),
+        ] {
+            manager.remember_recent_folder(&visit(&opened(kind.clone(), dir.path(), from)));
+            let list = store.list_recent_folders().unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].kind, kind);
+        }
+    }
+
+    /// Worktree novo e "Abrir pasta" sobem a pasta na lista sem trocar o modo:
+    /// com o agente isolado gravado, o clique no recente o abriria no checkout
+    /// principal.
+    #[test]
+    fn isolated_session_and_open_folder_keep_the_recorded_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, other) = (root.path().join("repo"), root.path().join("other"));
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let agent = |runner| SessionKind::Agent { runner };
+        let codex = agent(AgentRunnerKind::Codex);
+        let isolated = |kind, cwd: &Path| CreateSessionOpts {
+            worktree_task: Some("fix the watcher".into()),
+            ..opened(kind, cwd, "new_session")
+        };
+
+        // Pasta que ainda não estava na lista: entra como shell.
+        manager
+            .remember_recent_folder(&visit(&isolated(agent(AgentRunnerKind::ClaudeCode), &repo)));
+        assert_eq!(
+            store.list_recent_folders().unwrap()[0].kind,
+            SessionKind::Shell
+        );
+
+        manager.remember_recent_folder(&visit(&opened(codex.clone(), &repo, "start")));
+        for opts in [
+            isolated(agent(AgentRunnerKind::ClaudeCode), &repo),
+            isolated(SessionKind::Shell, &repo),
+            opened(SessionKind::Shell, &repo, "open_folder"),
+        ] {
+            let other_path = strip_verbatim_prefix(&crate::repo::canonicalize_or(&other));
+            store
+                .touch_recent_folder(
+                    &other_path.to_string_lossy(),
+                    crate::approvals::now_ms() as i64,
+                    None,
+                )
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            manager.remember_recent_folder(&visit(&opts));
+            let list = store.list_recent_folders().unwrap();
+            assert!(list[0].path.ends_with("repo"), "a data tem de subir");
+            assert_eq!(list[0].kind, codex);
+        }
+    }
+
+    /// Sem `opened_from` (o padrão) nada é gravado: aba auxiliar, split,
+    /// review e conflitos.
+    #[test]
+    fn session_nobody_chose_a_folder_for_stays_out_of_recents() {
+        let from_webview = |extra: serde_json::Value| {
+            let mut opts = serde_json::json!({
+                "kind": { "type": "shell" }, "cwd": "/work/repo", "cols": 80, "rows": 24,
+            });
+            opts.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<CreateSessionOpts>(opts).unwrap()
+        };
+        let extra_tab = from_webview(serde_json::json!({}));
+        let split = from_webview(serde_json::json!({ "inherit_cwd_from": Uuid::new_v4() }));
+        let review = from_webview(serde_json::json!({
+            "kind": { "type": "agent", "runner": "claude_code" },
+            "attach_existing": true,
+            "agent_command": "claude",
+        }));
+        for opts in [extra_tab, split, review] {
+            assert_eq!(RecentVisit::of(&opts), None);
+        }
     }
 
     #[test]
