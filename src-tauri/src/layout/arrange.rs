@@ -190,16 +190,45 @@ pub(super) fn remember_zoom_leaves(layout: &Layout, extras: &mut Extras) {
 
 /// Registra no histórico do "voltar" toda troca de foco desde a última
 /// mutação, venha de onde vier (clique, split, fechar, trocar de aba,
-/// swap, move).
+/// swap, move), e tira dele o pane que já não existe.
 pub(super) fn track_focus(layout: &Layout, extras: &mut Extras) {
     let now = layout.focused_pane();
-    if now == extras.last_focused {
-        return;
+    if now != extras.last_focused {
+        if let Some(now) = now {
+            record_focus(extras, extras.last_focused, now);
+        }
+        extras.last_focused = now;
     }
-    if let Some(now) = now {
-        record_focus(extras, extras.last_focused, now);
+    extras
+        .focus_history
+        .retain(|p| locate(layout, *p).is_some());
+}
+
+/// Fecha `pane` com `close`. Se ele era o ativo da aba, o ativo passa a ser
+/// o último da MESMA aba que teve o foco antes dele; sem histórico (app
+/// reaberto, aba desfeita), o vizinho no split. Aba e workspace ativos não
+/// mudam por causa disto.
+pub(super) fn close_to_previous<R>(
+    layout: &mut Layout,
+    extras: &Extras,
+    pane: PaneId,
+    close: impl FnOnce(&mut Layout) -> Result<R, tyba_registry::RegistryError>,
+) -> Result<R, LayoutError> {
+    let heir = locate(layout, pane).and_then(|(wi, ti)| {
+        let tab = &layout.sessions[wi].tabs[ti];
+        let root = tab.root.as_ref()?;
+        if tab.active_pane != Some(pane) {
+            return None;
+        }
+        let mut used = extras.focus_history.iter().rev().copied();
+        used.find(|p| *p != pane && root.is_leaf(*p))
+            .or_else(|| root.close_hint(pane).map(|(_, neighbor)| neighbor))
+    });
+    let out = close(layout)?;
+    if let Some((heir, (wi, ti))) = heir.and_then(|h| Some((h, locate(layout, h)?))) {
+        layout.sessions[wi].tabs[ti].active_pane = Some(heir);
     }
-    extras.last_focused = now;
+    Ok(out)
 }
 
 /// O que o storage grava: `{ <tab>: <pane> }` das abas com zoom.

@@ -2877,8 +2877,9 @@ impl LayoutManager {
     pub fn close_pane(&self, pane: PaneId) -> Result<Vec<SessionId>, LayoutError> {
         self.mutate_as(
             |_| Some(tyba_registry::Change::ClosePane { pane }),
-            |layout, _| {
-                let bound = layout.close_pane(pane)?;
+            |layout, extras| {
+                let bound =
+                    arrange::close_to_previous(layout, extras, pane, |l| l.close_pane(pane))?;
                 drop_stale_diff_views(layout);
                 Ok(bound)
             },
@@ -2889,8 +2890,8 @@ impl LayoutManager {
     pub fn park_pane(&self, pane: PaneId) -> Result<(Vec<SessionId>, Hole), LayoutError> {
         self.mutate_as(
             |_| Some(tyba_registry::Change::ClosePane { pane }),
-            |layout, _| {
-                let out = layout.take_pane(pane)?;
+            |layout, extras| {
+                let out = arrange::close_to_previous(layout, extras, pane, |l| l.take_pane(pane))?;
                 drop_stale_diff_views(layout);
                 Ok(out)
             },
