@@ -9095,7 +9095,8 @@ export default function App() {
           // Barra B do quadro PropostaClaro: seção de vidro na largura toda,
           // semáforos, marca, migalha, branch e, à direita, os ícones do painel.
           // Os semáforos nativos ficam dentro dela (`trafficLightPosition`,
-          // centrado nos 52px do `.hd` do quadro Header, em todo tema).
+          // centrado nos 52px do `.hd` do quadro Header, em todo tema; mudou a
+          // altura, mude o `HEADER_HEIGHT` de `src-tauri/src/traffic_lights.rs`).
           className={`tyba-section tyba-mk-glass tyba-bar flex h-[52px] shrink-0 items-center gap-2.5 pr-2.5 ${
             IS_MAC ? "pl-[84px]" : "pl-2.5"
           }`}
