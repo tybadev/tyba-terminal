@@ -5,6 +5,7 @@ import {
   DEFAULT_BINDINGS,
   TAB_BACK_EDITOR_COMBO,
   tabBackRoute,
+  KEY_ACTION_CATEGORY,
   KEY_ACTIONS,
   MAC_BINDINGS,
   OPEN_LATEST_SESSION_COMBO,
@@ -26,6 +27,7 @@ import {
   PTY_NEWLINE,
   ptyEnterFor,
   tabDigitCombo,
+  allowedUnderLaunchEditor,
   allowedUnderOrbit,
   type Bindings,
 } from "./keys";
@@ -392,6 +394,42 @@ describe("tabBackRoute", () => {
     expect(tabBackRoute(TAB_BACK_EDITOR_COMBO, b, false)).toBeNull();
     expect(tabBackRoute(null, b, true)).toBeNull();
     expect(tabBackRoute(b.newTab, b, true)).toBeNull();
+  });
+});
+
+describe("com o editor de launch config aberto, a grade escondida não recebe atalho", () => {
+  it("dividir, abrir e fechar aba, navegar e limpar não valem", () => {
+    for (const a of [
+      "splitRight",
+      "splitDown",
+      "newTab",
+      "closePane",
+      "nextTab",
+      "paneLeft",
+      "paneZoom",
+      "nextSession",
+      "clear",
+      "search",
+      "richInput",
+      "promptLine",
+    ] as const) {
+      expect(allowedUnderLaunchEditor(a)).toBe(false);
+    }
+  });
+
+  it("paleta, configurações, janela nova e a área de transferência seguem valendo", () => {
+    for (const a of ["paletteActions", "settings", "newWindow", "copy", "paste", "selectAll"] as const) {
+      expect(allowedUnderLaunchEditor(a)).toBe(true);
+    }
+  });
+
+  it("toda ação de abas, panes e navegação fica de fora", () => {
+    for (const a of KEY_ACTIONS) {
+      const category = KEY_ACTION_CATEGORY[a];
+      if (category === "tabs" || category === "panes" || category === "navigation") {
+        expect(allowedUnderLaunchEditor(a)).toBe(false);
+      }
+    }
   });
 });
 

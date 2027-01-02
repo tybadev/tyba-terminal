@@ -744,6 +744,7 @@ import {
   parseBindings,
   bindingOverrides,
   BINDINGS_PREF_KEY,
+  allowedUnderLaunchEditor,
   allowedUnderOrbit,
   isTerminalAction,
   isPaneResizeChord,
@@ -6077,6 +6078,10 @@ export default function App() {
   // aqui. Duas cópias desta lista divergiriam no primeiro atalho novo.
   const runAction = useCallback(
     (action: KeyAction) => {
+      // Com o editor de launch config aberto a grade fica escondida atrás
+      // dele: atalho, menu ou paleta não dividem, fecham nem trocam o que
+      // não se vê.
+      if (launchDraft !== null && !allowedUnderLaunchEditor(action)) return;
       if (action === "paletteActions") {
         openPalette("actions");
       } else if (action === "paletteSessions") {
@@ -6192,6 +6197,7 @@ export default function App() {
       }
     },
     [
+      launchDraft,
       activeId,
       fileSessionId,
       openPalette,
