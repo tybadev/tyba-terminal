@@ -99,10 +99,14 @@ impl Bench {
     }
 
     fn reserve(&self) -> Reserve {
+        self.reserve_as(SessionId::new_v4())
+    }
+
+    fn reserve_as(&self, id: SessionId) -> Reserve {
         Reserve::spawn(
             self.app.clone(),
             &self.pool,
-            SessionId::new_v4(),
+            id,
             self.cmd(),
             &self.home,
             &self.fifos,
@@ -188,7 +192,7 @@ fn a_request_during_the_rc_never_gets_the_reserve() {
     let warm = WarmShell::default();
     let (wanted, rc) = (recipe(&b.cmd()), RcStamp::of(&b.home));
     assert!(warm.set_enabled(true).is_none());
-    assert!(warm.fill(|| Some(b.reserve())).is_none());
+    assert!(warm.fill(|_| Some(b.reserve())).is_none());
     let fifo = warm.slot.lock().reserve.as_ref().unwrap().handoff.fifo();
     let _leaked = hold_reader(&fifo);
     assert!(matches!(warm.take(&wanted, &rc), Taken::None));
@@ -391,7 +395,7 @@ fn a_reserve_that_leaves_the_fifo_is_given_up() {
     let b = bench("PS1='%# '\n");
     let warm = WarmShell::default();
     assert!(warm.set_enabled(true).is_none());
-    assert!(warm.fill(|| Some(b.ready())).is_none());
+    assert!(warm.fill(|_| Some(b.ready())).is_none());
     assert!(warm.watch() && !warm.watch(), "um posto só");
     assert!(matches!(warm.settle(), Settled::Done));
     // Um leitor que não é o shell toma a entrega dele: ele segue sem a vaga.
@@ -412,7 +416,7 @@ fn a_reserve_that_leaves_the_fifo_is_given_up() {
             why = Some(reason);
             true
         }
-        Settled::Done => true,
+        Settled::Exited(_) | Settled::Done => true,
     });
     assert_eq!(why, Some(GaveUp::NeverReady));
     assert!(warm.watch(), "livre de novo");
@@ -501,20 +505,138 @@ fn a_reserve_past_its_age_is_not_handed_over() {
     let (wanted, rc) = (recipe(&b.cmd()), RcStamp::of(&b.home));
     assert!(warm.set_enabled(true).is_none());
     let born = |warm: &WarmShell| {
-        assert!(warm.fill(|| Some(b.ready())).is_none());
+        assert!(warm.fill(|_| Some(b.ready())).is_none());
         warm.slot.lock().reserve.as_ref().unwrap().spawned_at
     };
     let at = born(&warm) + MAX_AGE;
-    let Taken::Stale(old) = warm.take_at(&wanted, &rc, at + Duration::from_secs(1)) else {
+    let Taken::Stale(old) = warm.take_at(&wanted, &rc, at + Duration::from_secs(1), None) else {
         panic!("velha demais");
     };
     b.pool.kill(old.id).unwrap();
     assert_eq!(warm.id(), None);
     let at = born(&warm) + MAX_AGE;
-    let Taken::Ready(fresh) = warm.take_at(&wanted, &rc, at) else {
+    let Taken::Ready(fresh) = warm.take_at(&wanted, &rc, at, None) else {
         panic!("no limite ainda serve");
     };
     b.pool.kill(fresh.id).unwrap();
+}
+
+/// A reserva que subiu antes do acesso total ao disco não o tem: não é
+/// entregue, pelo mesmo critério que lista os panes a reabrir.
+#[test]
+fn a_reserve_from_before_the_disk_grant_is_not_handed_over() {
+    if !has_zsh() {
+        return;
+    }
+    let b = bench("PS1='%# '\n");
+    let warm = WarmShell::default();
+    let (wanted, rc) = (recipe(&b.cmd()), RcStamp::of(&b.home));
+    assert!(warm.set_enabled(true).is_none());
+    for (after_birth, fits) in [
+        (Some(Duration::from_millis(1)), false),
+        (Some(Duration::ZERO), true),
+        (None, true),
+    ] {
+        assert!(warm.fill(|_| Some(b.ready())).is_none());
+        let born = warm.slot.lock().reserve.as_ref().unwrap().spawned_at;
+        // `None`: liberado antes desta execução, e a reserva é sempre dela.
+        let grant = after_birth.map_or(Grant::BeforeRun, |d| Grant::At(born + d));
+        let now = born + Duration::from_secs(1);
+        let (reserve, handed) = match warm.take_at(&wanted, &rc, now, Some(grant)) {
+            Taken::Ready(r) => (r, true),
+            Taken::Stale(r) => (r, false),
+            Taken::None => panic!("pronta: {grant:?}"),
+        };
+        b.pool.kill(reserve.id).unwrap();
+        assert_eq!(handed, fits, "{grant:?}");
+        assert_eq!(warm.id(), None);
+    }
+}
+
+/// O PTY da reserva entra no pool antes de ela entrar na vaga: o id já é o da
+/// vaga, senão o "Encerrar todas" a mataria como sessão do dono.
+#[test]
+fn a_reserve_still_rising_is_already_known_by_its_id() {
+    if !has_zsh() {
+        return;
+    }
+    let b = bench("PS1='%# '\n");
+    let warm = WarmShell::default();
+    assert!(warm.set_enabled(true).is_none());
+    let mut rising = None;
+    assert!(warm
+        .fill(|id| {
+            let reserve = b.reserve_as(id);
+            assert!(b.pool.ids().contains(&id));
+            assert_eq!(warm.id(), Some(id), "no pool e fora da vaga");
+            rising = Some(id);
+            Some(reserve)
+        })
+        .is_none());
+    assert_eq!(warm.id(), rising);
+    b.pool.kill(warm.close().unwrap().id).unwrap();
+    assert_eq!(warm.id(), None);
+
+    // O spawn que falha não deixa id para trás.
+    let warm = WarmShell::default();
+    assert!(warm.set_enabled(true).is_none());
+    assert!(warm.fill(|_| None).is_none());
+    assert_eq!(warm.id(), None);
+}
+
+/// Morta de fora antes do `ready`, a reserva não acusa o rc: a próxima tenta de
+/// novo. Só [`MAX_EARLY_EXITS`] seguidas desistem, e um `ready` zera a conta.
+#[test]
+fn a_reserve_killed_before_it_is_ready_does_not_blame_the_rc() {
+    if !has_zsh() {
+        return;
+    }
+    let b = bench("while [[ ! -e ~/go ]]; do sleep 0.02; done\n");
+    let go = b.home.join("go");
+    let warm = WarmShell::default();
+    assert!(warm.set_enabled(true).is_none());
+    // `true`: a vaga desistiu do rc.
+    let killed = || {
+        assert!(warm.fill(|_| Some(b.reserve())).is_none());
+        let pid = b.pool.leader_pid(warm.id().unwrap()).unwrap();
+        // SAFETY: o shell que a fixture subiu.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let mut blamed = None;
+        until("a morte chegar", || {
+            let (reserve, gave_up) = match warm.settle() {
+                Settled::Waiting => return false,
+                Settled::Exited(r) => (r, false),
+                Settled::GaveUp(r, why) => {
+                    assert_eq!(why, GaveUp::NeverReady);
+                    (r, true)
+                }
+                Settled::Done => panic!("nunca ficou pronta"),
+            };
+            b.pool.kill(reserve.id).unwrap();
+            blamed = Some(gave_up);
+            true
+        });
+        assert_eq!(warm.gave_up().is_some(), blamed.unwrap());
+        blamed.unwrap()
+    };
+    for _ in 1..MAX_EARLY_EXITS {
+        assert!(!killed());
+    }
+
+    std::fs::write(&go, "").unwrap();
+    assert!(warm.fill(|_| Some(b.ready())).is_none());
+    assert!(matches!(warm.settle(), Settled::Done));
+    let (wanted, rc) = (recipe(&b.cmd()), RcStamp::of(&b.home));
+    let Taken::Ready(reserve) = warm.take(&wanted, &rc) else {
+        panic!("pronta");
+    };
+    b.pool.kill(reserve.id).unwrap();
+    std::fs::remove_file(&go).unwrap();
+
+    for _ in 1..MAX_EARLY_EXITS {
+        assert!(!killed(), "o `ready` zerou a conta");
+    }
+    assert!(killed(), "seguidas demais");
 }
 
 /// Liga a vaga com a reserva de `b` e espera o veredito. `expired`: o prazo já
@@ -522,7 +644,7 @@ fn a_reserve_past_its_age_is_not_handed_over() {
 fn verdict(b: &Bench, expired: bool) -> (WarmShell, Option<GaveUp>) {
     let warm = WarmShell::default();
     assert!(warm.set_enabled(true).is_none());
-    assert!(warm.fill(|| Some(b.reserve())).is_none());
+    assert!(warm.fill(|_| Some(b.reserve())).is_none());
     if expired {
         // O rc chegou ao que o prende antes de o prazo vencer.
         until("o rc rodar", || b.home.join("rc-ran").exists());
@@ -540,6 +662,13 @@ fn verdict(b: &Bench, expired: bool) -> (WarmShell, Option<GaveUp>) {
             }
             why = Some(reason);
             true
+        }
+        // Uma saída só não acusa o rc: a próxima reposição.
+        Settled::Exited(reserve) => {
+            b.pool.kill(reserve.id).unwrap();
+            assert_eq!(warm.gave_up(), None);
+            assert!(warm.fill(|_| Some(b.reserve())).is_none());
+            false
         }
         Settled::Done => true,
     });
@@ -623,11 +752,11 @@ fn the_slot_holds_one_reserve_and_gives_back_what_no_longer_fits() {
     let wanted = recipe(&b.cmd());
     let discard = |r: Reserve| b.pool.kill(r.id).unwrap();
 
-    assert!(warm.fill(|| panic!("desligada não sobe nada")).is_none());
+    assert!(warm.fill(|_| panic!("desligada não sobe nada")).is_none());
     assert!(warm.set_enabled(true).is_none());
-    assert!(warm.fill(|| Some(b.reserve())).is_none());
+    assert!(warm.fill(|_| Some(b.reserve())).is_none());
     let id = warm.id().unwrap();
-    assert!(warm.fill(|| panic!("já há uma")).is_none());
+    assert!(warm.fill(|_| panic!("já há uma")).is_none());
 
     // Lendo o rc: não serve ainda, mas fica.
     assert!(matches!(warm.take(&wanted, &rc), Taken::None));
@@ -644,19 +773,19 @@ fn the_slot_holds_one_reserve_and_gives_back_what_no_longer_fits() {
     // Env diferente, rc editado, shell que saiu: nenhum serve.
     let mut other = b.cmd();
     other.env("EDITOR", "outro");
-    assert!(warm.fill(|| Some(b.ready())).is_none());
+    assert!(warm.fill(|_| Some(b.ready())).is_none());
     let Taken::Stale(r) = warm.take(&recipe(&other), &rc) else {
         panic!("env diferente");
     };
     discard(r);
-    assert!(warm.fill(|| Some(b.ready())).is_none());
+    assert!(warm.fill(|_| Some(b.ready())).is_none());
     std::fs::write(b.home.join(".zshrc"), "sleep 0.1 # editado\n").unwrap();
     let edited = RcStamp::of(&b.home);
     let Taken::Stale(r) = warm.take(&wanted, &edited) else {
         panic!("rc editado");
     };
     discard(r);
-    assert!(warm.fill(|| Some(b.ready())).is_none());
+    assert!(warm.fill(|_| Some(b.ready())).is_none());
     b.pool.terminate(warm.id().unwrap()).unwrap();
     until("a saída chegar", || {
         warm.slot
@@ -674,7 +803,7 @@ fn the_slot_holds_one_reserve_and_gives_back_what_no_longer_fits() {
     discard(r);
 
     // Desligada ou fechada no meio do spawn: a reserva volta para morrer.
-    let lost = warm.fill(|| {
+    let lost = warm.fill(|_| {
         let r = b.reserve();
         assert!(warm.set_enabled(false).is_none());
         Some(r)
@@ -682,7 +811,7 @@ fn the_slot_holds_one_reserve_and_gives_back_what_no_longer_fits() {
     discard(lost.expect("devolvida"));
     assert!(warm.set_enabled(true).is_none());
     assert!(warm.close().is_none());
-    assert!(warm.fill(|| panic!("fechando")).is_none());
+    assert!(warm.fill(|_| panic!("fechando")).is_none());
     assert_eq!(b.fifo_count(), 0, "nenhum FIFO fica");
 }
 
@@ -990,6 +1119,35 @@ fn child_gives_up() {
     let (id, _) = w.fill();
     w.sessions.settle_warm(&w.pool);
     assert_eq!(w.sessions.warm_gave_up(), None);
+    assert_eq!(w.open(&w.home).0.id, id);
+    w.pool.kill_all();
+}
+
+/// Pela sessão: a reserva morta de fora no meio do rc sai sem deixar token nem
+/// PTY, e a próxima reposição sobe outra.
+#[test]
+fn a_session_refills_after_the_reserve_is_killed_from_outside() {
+    run_child("session::warm::tests::child_killed_outside");
+}
+
+#[test]
+#[ignore = "roda só pelo `run_child`"]
+fn child_killed_outside() {
+    let w = world();
+    let rc = w.home.join(".zshrc");
+    let slow = format!("while [[ ! -e ~/go ]]; do sleep 0.02; done\n{RC}");
+    std::fs::write(&rc, slow).unwrap();
+    w.sessions.set_warm_shell(&w.pool, true);
+    w.sessions.fill_warm(&w.app, &w.pool);
+    let pid = w.pool.leader_pid(w.sessions.warm_id().unwrap()).unwrap();
+    // SAFETY: o shell que a fixture subiu.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    w.sessions.settle_warm(&w.pool);
+    assert_eq!(w.sessions.warm_gave_up(), None);
+    assert_eq!(w.sessions.warm_id(), None);
+    assert!(w.sessions.pane_tokens.lock().is_empty() && w.pool.ids().is_empty());
+    std::fs::write(w.home.join("go"), "").unwrap();
+    let (id, _) = w.fill();
     assert_eq!(w.open(&w.home).0.id, id);
     w.pool.kill_all();
 }

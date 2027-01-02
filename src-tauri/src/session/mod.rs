@@ -1517,8 +1517,8 @@ impl SessionManager {
     /// perfil fixo, outro shell ou outros argumentos) fica de fora sem encostar
     /// nela: a escolha é dele, e a reserva segue boa para o próximo. Só morre
     /// aqui a que ficou velha (preferência, env ou rc mudaram desde que subiu,
-    /// saiu, passou da idade) e a que não ganha o nome `title` no daemon: sem
-    /// ele seguiria reserva lá (fora da lista, e morta com o app), e não a
+    /// saiu, passou da idade, é anterior ao acesso total ao disco) e a que não
+    /// ganha o nome `title` no daemon: sem ele seguiria reserva lá (fora da lista, e morta com o app), e não a
     /// sessão que o dono abriu.
     #[cfg(unix)]
     fn take_warm(
@@ -1622,10 +1622,9 @@ impl SessionManager {
     /// Espera o spawn: quem chama está numa thread de fundo.
     #[cfg(unix)]
     pub(crate) fn fill_warm<R: Runtime>(&self, app: &AppHandle<R>, pty_pool: &SharedPtyPool) {
-        let unused = self.warm.fill(|| {
+        let unused = self.warm.fill(|id| {
             let (mut cmd, zdotdir) = self.warm_command()?;
             cmd.cwd(resolve_cwd(None));
-            let id = Uuid::new_v4();
             self.prepare_env(&mut cmd, id);
             let rc = warm::RcStamp::of(Path::new(&zdotdir));
             if self.warm.gave_up_on(&warm::recipe(&cmd), &rc) {
@@ -1660,8 +1659,8 @@ impl SessionManager {
     }
 
     /// Espera a reserva da vaga ficar pronta. A que não vai ficar (passou do
-    /// prazo, saiu no meio do rc, não parou, mudou de pasta) morre aqui, e a vaga só enche
-    /// de novo com outro rc ou env.
+    /// prazo, saiu no meio do rc, não parou, mudou de pasta) morre aqui. Se a vaga
+    /// desistiu do rc, ela só enche de novo com outro rc ou env.
     #[cfg(unix)]
     pub(crate) fn settle_warm(&self, pty_pool: &SharedPtyPool) {
         if !self.warm.watch() {
@@ -1672,6 +1671,14 @@ impl SessionManager {
                 warm::Settled::Waiting => std::thread::sleep(warm::SETTLE_POLL),
                 warm::Settled::GaveUp(reserve, why) => {
                     crate::diag!("pty", "shell reserva {} desistiu: {why:?}", reserve.id);
+                    return self.discard_warm(pty_pool, *reserve);
+                }
+                warm::Settled::Exited(reserve) => {
+                    crate::diag!(
+                        "pty",
+                        "shell reserva {} saiu antes de ficar pronto",
+                        reserve.id
+                    );
                     return self.discard_warm(pty_pool, *reserve);
                 }
                 warm::Settled::Done => return,
@@ -1713,7 +1720,8 @@ impl SessionManager {
         }
     }
 
-    /// O id da reserva à espera: está no pool, mas não é sessão de ninguém.
+    /// O id da reserva à espera, ou subindo: está no pool, mas não é sessão de
+    /// ninguém.
     #[cfg(unix)]
     pub(crate) fn warm_id(&self) -> Option<SessionId> {
         self.warm.id()

@@ -14,8 +14,8 @@
 //!
 //! **O que não equivale a um shell novo não vira reserva.** O rc que não chega
 //! ao ponto de espera em [`READY_WITHIN`] (pergunta algo, troca de shell com
-//! `exec`), que sai antes dele, que não para nele ou que muda de pasta sozinho faz a vaga desistir
-//! ([`GaveUp`]): a reserva morre e outra só nasce quando o rc ou o env mudar, ou
+//! `exec`), que sai antes dele [`MAX_EARLY_EXITS`] vezes seguidas, que não para
+//! nele ou que muda de pasta sozinho faz a vaga desistir ([`GaveUp`]): a reserva morre e outra só nasce quando o rc ou o env mudar, ou
 //! quando o dono desligar e ligar a chave.
 //!
 //! **Sem o core, a reserva sai.** Ele segura a única ponta de escrita do FIFO:
@@ -42,6 +42,7 @@ use parking_lot::Mutex;
 use portable_pty::CommandBuilder;
 use tauri::{AppHandle, Runtime};
 
+use crate::permissions::{self, Grant};
 use crate::pty::{PtyError, PtyPool};
 use crate::session::{SessionId, SessionKind};
 
@@ -74,20 +75,32 @@ const LEFT_GRACE: Duration = Duration::from_secs(1);
 /// A reserva mais velha que isto não é entregue: o que o rc exportou ao subir
 /// (token, `SSH_AUTH_SOCK`) pode já não valer. Conferida na entrega, sem timer.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(30 * 60);
+/// Quantas reservas seguidas podem sair antes do `ready` até a vaga culpar o rc.
+/// Uma só não o acusa: o daemon conta a morte por sinal (`killall zsh`) e a
+/// própria queda com o código de um `exit 1`.
+const MAX_EARLY_EXITS: u8 = 3;
 pub(crate) const SETTLE_POLL: Duration = Duration::from_millis(100);
 
 /// Por que o rc do dono não serve para o shell reserva.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GaveUp {
-    /// Não parou no ponto de espera: passou do prazo, saiu antes ou seguiu sem
-    /// entrega.
+    /// Não parou no ponto de espera: passou do prazo, saiu antes
+    /// [`MAX_EARLY_EXITS`] vezes seguidas ou seguiu sem entrega.
     NeverReady,
     /// Parou, recebeu a pasta e não a leu: ficou no FIFO além do prazo da
     /// entrega, ou o largou sem o recibo.
     DeliveryUnread,
     /// Terminou em outra pasta: num pane comum o `cd` dele venceria a pedida.
     ChangesFolder,
+}
+
+/// Por que uma reserva não serve ([`Reserve::failure`]).
+enum Failure {
+    /// O rc não serve.
+    Rc(GaveUp),
+    /// Saiu antes do `ready`: o rc a encerrou, ou alguém a matou.
+    EarlyExit,
 }
 
 /// O comando sem o que é de cada sessão.
@@ -339,33 +352,48 @@ impl Reserve {
         self.handoff.reached()
     }
 
-    /// O rc não serve para reserva? `None` também na que ainda o está lendo.
-    fn failure(&mut self) -> Option<GaveUp> {
+    /// O shell já criou o aviso `name`?
+    fn told(&self, name: &str) -> bool {
+        self.handoff.dir.join(name).exists()
+    }
+
+    /// Não serve para reserva? `None` também na que ainda está lendo o rc.
+    fn failure(&mut self) -> Option<Failure> {
         // Lida antes dos avisos: quem saiu já os deixou.
         let exited = self.exit.lock().exited;
-        let told = |name| self.handoff.dir.join(name).exists();
-        if told(MOVED) {
-            return Some(GaveUp::ChangesFolder);
+        if self.told(MOVED) {
+            return Some(Failure::Rc(GaveUp::ChangesFolder));
         }
         let now = Instant::now();
-        let never = if !told(READY) {
-            exited || now >= self.ready_by
+        let never = if !self.told(READY) {
+            if exited {
+                return Some(Failure::EarlyExit);
+            }
+            now >= self.ready_by
         } else if exited || self.handoff.has_reader() {
             self.left = None;
             false
         } else {
             now.duration_since(*self.left.get_or_insert(now)) >= LEFT_GRACE
         };
-        never.then_some(GaveUp::NeverReady)
+        never.then_some(Failure::Rc(GaveUp::NeverReady))
     }
 
     /// Serve a quem pede agora (`now`)? Não a que saiu, a de outro comando ou
-    /// rc, nem a que passou de [`MAX_AGE`].
-    fn fits(&self, recipe: &CommandBuilder, rc: &RcStamp, now: Instant) -> bool {
+    /// rc, a que passou de [`MAX_AGE`], nem a que subiu antes do acesso total ao
+    /// disco (`grant`), que não vale para ela.
+    fn fits(
+        &self,
+        recipe: &CommandBuilder,
+        rc: &RcStamp,
+        now: Instant,
+        grant: Option<Grant>,
+    ) -> bool {
         !self.exit.lock().exited
             && self.recipe == *recipe
             && self.rc == *rc
             && now.saturating_duration_since(self.spawned_at) <= MAX_AGE
+            && permissions::stale_panes(grant, &[(self.id, Some(self.spawned_at))]).is_empty()
     }
 
     /// Solta o shell na pasta `dir` (absoluta) e confere que ele a leu. Quem
@@ -397,25 +425,44 @@ impl Released {
 #[derive(Default)]
 struct Slot {
     reserve: Option<Reserve>,
-    filling: bool,
+    /// O id da reserva que está subindo: o PTY dela entra no pool antes de ela
+    /// entrar na vaga.
+    filling: Option<SessionId>,
     /// O app está fechando: nada mais nasce.
     closed: bool,
     /// O comando e o rc de que a vaga desistiu, e por quê.
     gave_up: Option<(CommandBuilder, RcStamp, GaveUp)>,
+    /// Reservas seguidas que saíram antes do `ready`.
+    early_exits: u8,
     /// Já há quem acompanhe a vaga ([`WarmShell::watch`]).
     watched: bool,
 }
 
 impl Slot {
-    /// Tira da vaga a reserva cujo rc não serve e guarda o porquê.
-    fn give_up(&mut self) -> Option<(Reserve, GaveUp)> {
-        let why = self.reserve.as_mut()?.failure()?;
+    /// Tira da vaga a reserva que não serve. Com o porquê, a vaga desistiu do
+    /// rc; sem ele, a próxima reposição tenta de novo.
+    fn give_up(&mut self) -> Option<(Reserve, Option<GaveUp>)> {
+        let reserve = self.reserve.as_mut()?;
+        let failure = reserve.failure();
+        if reserve.told(READY) {
+            self.early_exits = 0;
+        }
+        let why = match failure? {
+            Failure::Rc(why) => Some(why),
+            Failure::EarlyExit => {
+                self.early_exits += 1;
+                (self.early_exits >= MAX_EARLY_EXITS).then_some(GaveUp::NeverReady)
+            }
+        };
         let reserve = self.reserve.take()?;
-        self.note(&reserve, why);
+        if let Some(why) = why {
+            self.note(&reserve, why);
+        }
         Some((reserve, why))
     }
 
     fn note(&mut self, reserve: &Reserve, why: GaveUp) {
+        self.early_exits = 0;
         self.gave_up = Some((reserve.recipe.clone(), reserve.rc.clone(), why));
     }
 }
@@ -427,6 +474,8 @@ pub(crate) enum Settled {
     Waiting,
     /// O rc não serve: quem chama a mata.
     GaveUp(Box<Reserve>, GaveUp),
+    /// Saiu antes do `ready`, sem acusar o rc ainda: quem chama a descarta.
+    Exited(Box<Reserve>),
     /// Pronta, ou já fora da vaga.
     Done,
 }
@@ -448,8 +497,8 @@ pub(crate) struct WarmShell {
 /// O que a vaga respondeu a um pedido.
 pub(crate) enum Taken {
     Ready(Reserve),
-    /// Não serve mais (outro env, rc editado, shell que saiu, velha demais):
-    /// quem chama mata.
+    /// Não serve mais (outro env, rc editado, shell que saiu, velha demais,
+    /// anterior ao acesso total ao disco): quem chama mata.
     Stale(Reserve),
     /// Sem reserva, ou ainda lendo o rc: esta fica na vaga.
     None,
@@ -481,6 +530,7 @@ impl WarmShell {
         } else {
             // Ligar de novo é pedir outra tentativa.
             slot.gave_up = None;
+            slot.early_exits = 0;
             slot.reserve.take()
         }
     }
@@ -501,26 +551,34 @@ impl WarmShell {
         *self.size.lock() = Some(size);
     }
 
+    /// A reserva da vaga, ou a que está subindo para ela.
     pub(crate) fn id(&self) -> Option<SessionId> {
-        self.slot.lock().reserve.as_ref().map(|r| r.id)
+        let slot = self.slot.lock();
+        slot.reserve.as_ref().map(|r| r.id).or(slot.filling)
     }
 
     /// A reserva para quem rodaria `recipe` com o rc `rc`. O pedido que difere
     /// da reserva por escolha dele não chega aqui ([`super::SessionManager`]):
     /// aqui, o que não casa é a reserva que ficou velha.
     pub(crate) fn take(&self, recipe: &CommandBuilder, rc: &RcStamp) -> Taken {
-        self.take_at(recipe, rc, Instant::now())
+        self.take_at(recipe, rc, Instant::now(), permissions::full_disk_grant())
     }
 
-    /// [`Self::take`] com o relógio de quem chama.
-    fn take_at(&self, recipe: &CommandBuilder, rc: &RcStamp, now: Instant) -> Taken {
+    /// [`Self::take`] com o relógio e a liberação do disco de quem chama.
+    fn take_at(
+        &self,
+        recipe: &CommandBuilder,
+        rc: &RcStamp,
+        now: Instant,
+        grant: Option<Grant>,
+    ) -> Taken {
         let mut slot = self.slot.lock();
         if let Some((reserve, _)) = slot.give_up() {
             return Taken::Stale(reserve);
         }
         match slot.reserve.take() {
             None => Taken::None,
-            Some(r) if !r.fits(recipe, rc, now) => Taken::Stale(r),
+            Some(r) if !r.fits(recipe, rc, now, grant) => Taken::Stale(r),
             Some(r) if !r.reached() => {
                 slot.reserve = Some(r);
                 Taken::None
@@ -539,7 +597,8 @@ impl WarmShell {
     pub(crate) fn settle(&self) -> Settled {
         let mut slot = self.slot.lock();
         let settled = match (slot.give_up(), &slot.reserve) {
-            (Some((reserve, why)), _) => Settled::GaveUp(Box::new(reserve), why),
+            (Some((reserve, Some(why))), _) => Settled::GaveUp(Box::new(reserve), why),
+            (Some((reserve, None)), _) => Settled::Exited(Box::new(reserve)),
             (None, Some(r)) if !r.reached() && !r.exit.lock().exited => return Settled::Waiting,
             _ => Settled::Done,
         };
@@ -570,21 +629,23 @@ impl WarmShell {
         same
     }
 
-    /// Enche a vaga com `spawn`, se ela está ligada, vazia e ninguém a enche.
+    /// Enche a vaga com `spawn`, que recebe o id da reserva, se ela está
+    /// ligada, vazia e ninguém a enche.
     /// Devolve a reserva que perdeu a vaga no meio (flag desligada, app
     /// fechando), para quem chama matar.
     #[must_use]
-    pub(crate) fn fill(&self, spawn: impl FnOnce() -> Option<Reserve>) -> Option<Reserve> {
+    pub(crate) fn fill(&self, spawn: impl FnOnce(SessionId) -> Option<Reserve>) -> Option<Reserve> {
+        let id = SessionId::new_v4();
         {
             let mut slot = self.slot.lock();
-            if !self.enabled() || slot.closed || slot.filling || slot.reserve.is_some() {
+            if !self.enabled() || slot.closed || slot.filling.is_some() || slot.reserve.is_some() {
                 return None;
             }
-            slot.filling = true;
+            slot.filling = Some(id);
         }
-        let fresh = spawn();
+        let fresh = spawn(id);
         let mut slot = self.slot.lock();
-        slot.filling = false;
+        slot.filling = None;
         if !self.enabled() || slot.closed {
             return fresh;
         }
