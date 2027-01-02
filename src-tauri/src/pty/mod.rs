@@ -4267,8 +4267,9 @@ fn try_kill_handle(mut handle: PtyHandle) -> std::io::Result<()> {
         Some(pid) => kill_process_group(pid),
         None => Ok(()),
     };
-    let child = handle.child.kill().or_else(|e| match e.raw_os_error() {
-        #[cfg(unix)]
+    let child = handle.child.kill();
+    #[cfg(unix)]
+    let child = child.or_else(|e| match e.raw_os_error() {
         Some(libc::ESRCH) => Ok(()),
         _ => Err(e),
     });
