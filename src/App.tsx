@@ -39,7 +39,6 @@ import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { Button } from "@/components/ui/button";
-import { Loader } from "@/components/ui/loader";
 import { FocusHUD } from "@/components/ui/focus-hud";
 import {
   DropdownMenu,
@@ -8208,8 +8207,10 @@ export default function App() {
                 </div>
               );
             })()}
-          {/* Sessão abrindo (o shell ainda não chegou ao prompt): o Loader do
-              quadro Main no meio do painel, com a etapa que o core mandou. */}
+          {/* Sessão abrindo (o shell ainda não chegou ao prompt): um esqueleto
+              onde o prompt vai nascer, com a etapa que o core mandou. Só
+              aparece se o shell demora (`.tyba-boot-late`): no split comum o
+              prompt chega antes e o painel abre sem piscar um carregando. */}
           {!bare &&
             showsBootLoader({
               kind: s.kind,
@@ -8221,7 +8222,7 @@ export default function App() {
               agentRunning: detectedBySession.has(s.id),
               boot: shellBoots[s.id],
             }) && (
-              <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center">
+              <div className="tyba-boot-late pointer-events-none absolute inset-0 z-20 px-2.5 pt-2">
                 {(() => {
                   const step = shellBootStep(
                     shellBoots[s.id] ?? null,
@@ -8230,7 +8231,17 @@ export default function App() {
                           ?.alias ?? null)
                       : null,
                   );
-                  return <Loader label={t(step.key, step.params)} />;
+                  // Esqueleto no lugar do prompt (dono, 2027-01-01): a barra no
+                  // meio puxava o olho para longe de onde o prompt nasce.
+                  return (
+                    <div role="status" className="flex items-center gap-2.5">
+                      <span aria-hidden className="tyba-skeleton h-2.5 w-[90px] rounded-full" />
+                      <span aria-hidden className="tyba-skeleton h-2.5 w-[46px] rounded-full" />
+                      <span className="truncate font-mono text-[12px] text-tyba-text-faint">
+                        {t(step.key, step.params)}
+                      </span>
+                    </div>
+                  );
                 })()}
               </div>
             )}
