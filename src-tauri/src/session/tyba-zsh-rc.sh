@@ -60,6 +60,64 @@ if [[ -o interactive ]] && autoload -Uz add-zsh-hook 2>/dev/null; then
     unset __tyba_saved_async
   }
 
+  # Spaceship sincrono roda TODAS as secoes (git, node...) no precmd dele, e no
+  # modo prompt o PS1 que sai dali e jogado fora: ~0,7 s por prompt a toa. Quem
+  # as roda e o `spaceship::core::start`: no modo, a versao daqui nao faz nada.
+  # As variaveis e os hooks do usuario ficam como estao.
+  #
+  # O prompt do usuario nunca pode pagar por isso. `reached` diz se a ultima fila
+  # de precmd chegou ao `__tyba_precmd`, que troca o PS1. Um precmd que falha no
+  # meio deixa na tela o PS1 do Spaceship: as secoes puladas sao calculadas no
+  # line-init, e a fila seguinte ja as roda.
+  #
+  # `functions -c` (zsh 5.8+), e nao o texto da funcao: reler o texto expandiria
+  # os aliases do usuario. Sem ele, o Spaceship fica como e.
+  if [[ -n ${functions[spaceship::core::start]-} \
+    && ${functions[spaceship::core::start]} != *__tyba_spaceship_start* ]] \
+    && builtin functions -c spaceship::core::start __tyba_spaceship_start 2>/dev/null; then
+    typeset -g __tyba_spaceship_reached=1 __tyba_spaceship_stale=0
+    function spaceship::core::start {
+      if [[ $__tyba_prompt_mode == 1 && $__tyba_spaceship_reached == 1 ]]; then
+        typeset -g __tyba_spaceship_reached=0 __tyba_spaceship_stale=1
+        return 0
+      fi
+      typeset -g __tyba_spaceship_reached=0 __tyba_spaceship_stale=0
+      __tyba_spaceship_start "$@"
+    }
+  fi
+
+  # Calcula as secoes puladas: o PS1 do Spaceship so le o cache delas. Erro de la
+  # nao sai daqui nem vai para a tela; o Enter seguinte roda tudo de novo.
+  __tyba_spaceship_refresh() {
+    [[ ${__tyba_spaceship_stale:-0} == 1 ]] || return 0
+    typeset -g __tyba_spaceship_stale=0
+    {
+      () {
+        emulate -L zsh
+        if [[ $__tyba_prompt_mode == 0 && -n ${functions[spaceship::worker::init]-} ]] \
+          && spaceship::is_prompt_async; then
+          # Saiu do modo com o async ligado: as secoes lentas vao para o worker
+          # dele, como no precmd do Spaceship, e a linha nao espera.
+          spaceship::worker::init
+        else
+          # Sincrono: o cache sai daqui completo.
+          local SPACESHIP_PROMPT_ASYNC=false
+        fi
+        __tyba_spaceship_start
+      } >/dev/null 2>&1
+    } always {
+      TRY_BLOCK_ERROR=0
+    }
+    return 0
+  }
+
+  __tyba_spaceship_repair() {
+    [[ $__tyba_prompt_mode == 1 && $__tyba_spaceship_reached == 0 \
+      && $__tyba_spaceship_stale == 1 ]] || return 0
+    __tyba_spaceship_refresh
+    zle reset-prompt
+  }
+
   __tyba_prompt_apply() {
     if [[ $__tyba_prompt_saved == 0 ]]; then
       __tyba_saved_ps1=$PS1
@@ -87,9 +145,15 @@ if [[ -o interactive ]] && autoload -Uz add-zsh-hook 2>/dev/null; then
       __tyba_prompt_restore
     else
       __tyba_prompt_mode=1
+      # Job ainda correndo no worker devolveria o PS1 do Spaceship ao terminar.
+      if (( ${+__tyba_spaceship_reached} && ${+functions[spaceship::worker::flush]} )); then
+        spaceship::worker::flush >/dev/null 2>&1 || :
+      fi
       __tyba_prompt_apply
     fi
     __tyba_esc "633;P;tyba-prompt=$__tyba_prompt_mode"
+    # So depois do PS1 devolvido e da marca: a saida do modo nao depende disto.
+    [[ $__tyba_prompt_mode == 1 ]] || __tyba_spaceship_refresh
     zle && zle reset-prompt
   }
   zle -N __tyba_prompt_toggle
@@ -158,6 +222,7 @@ if [[ -o interactive ]] && autoload -Uz add-zsh-hook 2>/dev/null; then
     else
       __tyba_ps1b
     fi
+    (( ${+__tyba_spaceship_reached} )) && typeset -g __tyba_spaceship_reached=1
     __tyba_osc7
     __tyba_esc "633;P;tyba-prompt=$__tyba_prompt_mode"
     # Nos DOIS primeiros prompts, nao no primeiro. Framework de prompt que
@@ -187,9 +252,14 @@ if [[ -o interactive ]] && autoload -Uz add-zsh-hook 2>/dev/null; then
   # O keymap do editor vai para o core a cada linha e a cada troca: no modo de
   # comando do vi o core nao digita nada no shell (retomar conversa recusa).
   __tyba_keymap() { __tyba_esc "633;P;tyba-keymap=$KEYMAP"; }
-  if autoload -Uz add-zle-hook-widget 2>/dev/null; then
-    add-zle-hook-widget line-init __tyba_keymap
+  # O `autoload` aceita funcao que nao existe; quem diz se ha o arquivo e a
+  # primeira chamada.
+  if autoload -Uz add-zle-hook-widget 2>/dev/null \
+    && add-zle-hook-widget line-init __tyba_keymap 2>/dev/null; then
     add-zle-hook-widget keymap-select __tyba_keymap
+    if (( ${+__tyba_spaceship_reached} )); then
+      add-zle-hook-widget line-init __tyba_spaceship_repair
+    fi
   fi
   zle -N __tyba_kill_line
   bindkey -M emacs '\e=' __tyba_kill_line
