@@ -52,15 +52,16 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-/// O agente recebe o PATH do shell de LOGIN (`shell_path::agent_path`), que é onde
-/// mora o git de verdade. Forçar `PATH=/usr/bin` no teste obriga o shim do Xcode —
-/// um caminho que o produto não usa e que num runner sem Command Line Tools nem
-/// existe. O teste passa a espelhar o produto: o dir do git real entra no PATH e
+/// No app o agente recebe o PATH do shell de login (`shell_path::agent_path`), que é
+/// onde mora o git de verdade. Em teste o shell de login não roda e `agent_path` é o
+/// PATH do processo: o git de verdade tem de estar nele. Forçar `PATH=/usr/bin` no
+/// teste obriga o shim do Xcode — um caminho que o produto não usa e que num runner
+/// sem Command Line Tools nem existe. O teste passa a espelhar o produto: o dir do git real entra no PATH e
 /// nos `exec_path_dirs` (que a política libera pra leitura).
 fn real_git_dir() -> Option<PathBuf> {
-    let from_login_shell = crate::shell_path::agent_path();
+    let from_agent_path = crate::shell_path::agent_path();
     let from_process = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&from_login_shell)
+    std::env::split_paths(&from_agent_path)
         .chain(std::env::split_paths(&from_process))
         .find(|dir| {
             // `/usr/bin/git` é o shim do Xcode: sem Command Line Tools ele precisa
