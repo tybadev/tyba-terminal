@@ -294,7 +294,10 @@
 
   /* ---------- Movimento ---------- */
   --tyba-ease: cubic-bezier(0.2, 0, 0, 1);
+  /* `fast` é a entrada de painel e tela; `exit`, a saída. O JS espera a
+     saída: par em src/lib/motion.ts. */
   --tyba-duration-fast: 120ms;
+  --tyba-duration-exit: 90ms;
   --tyba-duration-base: 200ms;
 
   /* ---------- Ponte semântica shadcn/ui → tokens TYBA ----------
@@ -1099,8 +1102,8 @@
   --color-tyba-neutral-tint: var(--tyba-neutral-tint);
 
   --animate-tyba-pop-in: tyba-pop-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
-  --animate-tyba-panel-in: tyba-panel-in 360ms cubic-bezier(0.16, 1, 0.3, 1);
-  --animate-tyba-panel-up: tyba-panel-up 360ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-tyba-panel-in: tyba-panel-in var(--tyba-duration-fast) cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-tyba-panel-up: tyba-panel-up var(--tyba-duration-fast) cubic-bezier(0.16, 1, 0.3, 1);
   --animate-tyba-detail-swap: tyba-detail-swap 220ms cubic-bezier(0.16, 1, 0.3, 1);
   --animate-tyba-node-in: tyba-node-in 440ms cubic-bezier(0.16, 1, 0.3, 1) both;
 
@@ -1672,7 +1675,7 @@ samp {
 }
 
 .tyba-panel-exit {
-  animation: tyba-panel-out 150ms ease forwards;
+  animation: tyba-panel-out var(--tyba-duration-exit) ease forwards;
 }
 
 /* O painel de agentes embaixo dos panes (aba dividida): sobe em vez de
@@ -2285,15 +2288,23 @@ html {
    FLIP em JS (App.tsx, `lastPaneRects`); aqui só a entrada do painel novo,
    com fade e uma escala leve, e o fade do divisor. */
 .tyba-pane {
-  animation: tyba-pane-in 280ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: tyba-pane-in var(--tyba-duration-fast) cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* Painel fechado: o core já o tirou, e ele some por cima do vizinho que
+   cresce. `!important` porque `revealPane` deixa `animation: none` inline no
+   painel que nasceu de uma divisão. */
+.tyba-pane[data-pane-leaving] {
+  z-index: 1;
+  pointer-events: none;
+  animation: tyba-pane-out var(--tyba-duration-exit) cubic-bezier(0.4, 0, 1, 1) forwards !important;
 }
 .tyba-pane-divider {
-  animation: tyba-pane-divider-in 280ms ease-out;
+  animation: tyba-pane-divider-in var(--tyba-duration-fast) ease-out;
 }
 /* Barra lateral voltando no ⌘B: desliza da esquerda com fade; a área
    principal acompanha por FLIP (App.tsx, `mainLeft`). */
 .tyba-sidebar-in {
-  animation: tyba-sidebar-in 280ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: tyba-sidebar-in var(--tyba-duration-fast) cubic-bezier(0.16, 1, 0.3, 1);
 }
 @keyframes tyba-sidebar-in {
   from {
@@ -2303,6 +2314,12 @@ html {
 }
 @keyframes tyba-pane-in {
   from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+@keyframes tyba-pane-out {
+  to {
     opacity: 0;
     transform: scale(0.985);
   }
