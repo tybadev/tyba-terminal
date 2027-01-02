@@ -11,6 +11,7 @@ import type { MenuSpec } from "./appMenu";
 import type { QueueState } from "./promptQueue";
 import type { ProfileRef } from "./accountProfile";
 import { errorCode, errorDetailLength } from "./errors";
+import { setGesturePerf, type GestureName, type GestureSteps } from "./gesturePerf";
 
 // Modo diagnóstico: com ele ligado, o command que falha vai também ao log do
 // core (`diagnostic_ipc_error`) — só o nome, o `code` do erro e o tamanho do
@@ -4054,16 +4055,21 @@ export interface BuildInfo {
 
 export const appBuildInfo = () => invoke<BuildInfo>("app_build_info");
 
+const sendGesture = (name: GestureName, panes: number, steps: GestureSteps) =>
+  void rawInvoke("diagnostic_gesture", { name, panes, steps }).catch(() => {});
+
 /** Modo diagnóstico (log detalhado em arquivo, no core). */
 export const diagnosticModeGet = () =>
   invoke<boolean>("diagnostic_mode_get").then((on) => {
     reportIpcErrors = on;
+    setGesturePerf(on ? sendGesture : null);
     return on;
   });
 
 export const diagnosticModeSet = (enabled: boolean) =>
   invoke<void>("diagnostic_mode_set", { enabled }).then(() => {
     reportIpcErrors = enabled;
+    setGesturePerf(enabled ? sendGesture : null);
   });
 
 /** Revela o arquivo de log (ou abre a pasta) no gerenciador de arquivos. */

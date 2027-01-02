@@ -5,6 +5,7 @@
 
 import { useSyncExternalStore } from "react";
 
+import { gestureIpc, startGesture } from "./gesturePerf";
 import { openGitPanel, type Session, type SessionId } from "./ipc";
 
 export type GitSection = "changes" | "turn" | "review" | "history" | "prs" | "ci";
@@ -100,6 +101,7 @@ export function openGitScreen(
   pr: number | null = null,
   path: string | null = null,
 ): Promise<void> {
+  const g = startGesture("git_abrir");
   setGitPlace(session, { section, pr, path });
-  return openGitPanel(session);
+  return gestureIpc(g, openGitPanel(session));
 }

@@ -581,8 +581,9 @@ export function NotificationsInbox({
                   onClick={(ev) => {
                     ev.stopPropagation();
                     markRead(e);
-                    void openGitScreen(e.session_id, diffTarget).catch(() => {});
+                    // Fecha antes: o gesto medido é o último a começar, o do Git.
                     onOpenChange(false);
+                    void openGitScreen(e.session_id, diffTarget).catch(() => {});
                   }}
                 >
                   <GithubLogo size={16} />

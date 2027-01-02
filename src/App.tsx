@@ -248,6 +248,16 @@ import { PrListView } from "./components/PrListView";
 import { GitScreen } from "./components/GitScreen";
 import { activeFile, allScreenEditors, closeTarget, screenOf, sideSlotView, sshTunnelTargets } from "./lib/screens";
 import { openGitScreen } from "./lib/gitScreen";
+import {
+  gestureCommit,
+  gestureIpc,
+  gestureLayout,
+  markGesture,
+  resumeGesture,
+  setGesturePanes,
+  startGesture,
+  startPanelGesture,
+} from "./lib/gesturePerf";
 import { PrDetailView } from "./components/PrDetailView";
 import { SubagentDetail } from "./components/SubagentViewer";
 import {
@@ -1136,6 +1146,12 @@ const remoteGuardQuietKey = (hostId: string) => `pref.remote_guard_quiet.${hostI
 const remoteGuardHookedSeenKey = (hostId: string) =>
   `pref.remote_guard_hooked_seen.${hostId}`;
 
+const openSettingsTab = () =>
+  gestureIpc(startGesture("config_abrir"), openViewTab("settings"));
+/** Configurações é uma aba: fechá-la tem nome próprio, por qualquer caminho. */
+const startTabCloseGesture = (tab: { view?: string | null } | undefined) =>
+  tab?.view === "settings" ? resumeGesture("config_fechar") : startGesture("aba_fechar");
+
 export default function App() {
   const { t, i18n } = useTranslation();
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -1532,7 +1548,13 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(getThemeMode);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const sessionPorts = useSessionPorts();
-  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxOpen, setInboxOpenNow] = useState(false);
+  const inboxOpenRef = useRef(false);
+  inboxOpenRef.current = inboxOpen;
+  const setInboxOpen = useCallback((open: boolean) => {
+    if (open !== inboxOpenRef.current) startGesture(open ? "inbox_abrir" : "inbox_fechar");
+    setInboxOpenNow(open);
+  }, []);
   const [inboxBadge, setInboxBadge] = useState(0);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [version, setVersion] = useState("");
@@ -2742,11 +2764,12 @@ export default function App() {
         snap?.focused === agentId &&
         !snap.following;
       if (open && activeWorkspace) {
-        void closeSideView(activeWorkspace.id).catch(() => {});
+        void gestureIpc(startPanelGesture("fechar", sideView), closeSideView(activeWorkspace.id)).catch(() => {});
         return;
       }
+      const g = startGesture("subagente_abrir");
       void focusSubagent(sessionId, agentId)
-        .then(() => openAgentsPanel(sessionId))
+        .then(() => gestureIpc(g, openAgentsPanel(sessionId)))
         .catch(() => {});
     },
     [activeWorkspace, sideView, subagentsBySession],
@@ -2757,8 +2780,9 @@ export default function App() {
   const openSubagentFromSidebar = useCallback(
     (sessionId: SessionId, place: SessionPlace, agentId: string) => {
       jumpToAgent(sessionId, place);
+      const g = startGesture("subagente_abrir");
       void focusSubagent(sessionId, agentId)
-        .then(() => openAgentsPanel(sessionId))
+        .then(() => gestureIpc(g, openAgentsPanel(sessionId)))
         .catch(() => {});
     },
     [jumpToAgent],
@@ -3506,7 +3530,7 @@ export default function App() {
   const onPanelClick = (kind: PanelKind) => {
     if (!fileSessionId || !activeWorkspace) return;
     if (panelClick(kind, sideView, fileSessionId) === "close") {
-      void closeSideView(activeWorkspace.id).catch(() => {});
+      void gestureIpc(startPanelGesture("fechar", sideView), closeSideView(activeWorkspace.id)).catch(() => {});
       return;
     }
     const open = {
@@ -3518,7 +3542,7 @@ export default function App() {
       // O Diff abre a tela de Git na seção Revisar, não um painel lateral.
       diff: openDiffContentTab,
     }[kind];
-    void open(fileSessionId).catch(() => {});
+    void gestureIpc(startPanelGesture("abrir", kind), open(fileSessionId)).catch(() => {});
   };
 
   useEffect(() => {
@@ -4228,6 +4252,7 @@ export default function App() {
   const splitActive = useCallback(
     async (kind: SplitKind) => {
       if (!activeWorkspace || !activeTab?.active_pane) return;
+      const g = startGesture(kind === "v" ? "split_direita" : "split_abaixo");
       const hostId = workspaceSshHostId(activeWorkspace);
       // Aparelho do tailnet: o split abre outra sessão lá (o caminho do R2),
       // nunca SSH com esse id nem um shell local.
@@ -4240,9 +4265,10 @@ export default function App() {
           toastError(t("remoteOpenFailed"), translateError(e, t));
           return;
         }
+        markGesture("sessao_ok", g);
         setSessions((prev) => applySessionFromCommand(prev, session));
         try {
-          await splitPane(activeTab.active_pane as string, kind, session.id);
+          await gestureIpc(g, splitPane(activeTab.active_pane as string, kind, session.id));
         } catch {
           void disposeSession(session.id).catch(() => {});
         }
@@ -4255,9 +4281,10 @@ export default function App() {
         cols: 80,
         rows: 24,
       });
+      markGesture("sessao_ok", g);
       setSessions((prev) => upsertSession(prev, session));
       try {
-        await splitPane(activeTab.active_pane as string, kind, session.id);
+        await gestureIpc(g, splitPane(activeTab.active_pane as string, kind, session.id));
       } catch {
         void disposeSession(session.id).catch(() => {});
       }
@@ -4550,6 +4577,7 @@ export default function App() {
   const closePaneAnimated = useCallback(async (pane: PaneId) => {
     if (closingPanes.current.has(pane)) return;
     closingPanes.current.add(pane);
+    const g = startGesture("pane_fechar");
     const area = paneAreaRef.current;
     let anim: Animation | null = null;
     const rects = [...lastPaneRects.current.values()];
@@ -4570,10 +4598,11 @@ export default function App() {
           { duration: 160, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" },
         );
         await anim.finished.catch(() => {});
+        markGesture("anim_fim", g);
       }
     }
     try {
-      await closePane(pane);
+      await gestureIpc(g, closePane(pane));
     } catch (e) {
       closingPanes.current.delete(pane);
       anim?.cancel();
@@ -4747,12 +4776,12 @@ export default function App() {
   }, [activeView]);
   const openSshSettings = useCallback(() => {
     setSettingsSection("ssh");
-    void openViewTab("settings").catch(() => {});
+    void openSettingsTab().catch(() => {});
   }, []);
   // Perfis (P3): "Voltar a Perfis" da aba de login.
   const openProfileSettings = useCallback(() => {
     setSettingsSection("profiles");
-    void openViewTab("settings").catch(() => {});
+    void openSettingsTab().catch(() => {});
   }, []);
   // Perfis: as duas ações do detalhe que abrem sessão. O perfil da sessão é
   // decidido pelo core (pela pasta, ou pela aba de login); aqui só se abre.
@@ -5379,6 +5408,7 @@ export default function App() {
       openNewSession();
       return;
     }
+    const g = startGesture("aba_nova");
     const hostId = workspaceSshHostId(activeWorkspace);
     // Aparelho do tailnet: a aba nova é outra sessão lá (o caminho do R2).
     const device = hostId ? null : workspaceTailnetHostId(activeWorkspace);
@@ -5390,9 +5420,10 @@ export default function App() {
         toastError(t("remoteOpenFailed"), translateError(e, t));
         return;
       }
+      markGesture("sessao_ok", g);
       setSessions((prev) => applySessionFromCommand(prev, session));
       try {
-        await createTab(session.id, activeWorkspace.id);
+        await gestureIpc(g, createTab(session.id, activeWorkspace.id));
       } catch {
         void disposeSession(session.id).catch(() => {});
       }
@@ -5404,9 +5435,10 @@ export default function App() {
       cols: 100,
       rows: 30,
     });
+    markGesture("sessao_ok", g);
     setSessions((prev) => upsertSession(prev, session));
     try {
-      await createTab(session.id, activeWorkspace.id);
+      await gestureIpc(g, createTab(session.id, activeWorkspace.id));
     } catch {
       void disposeSession(session.id).catch(() => {});
     }
@@ -5613,7 +5645,7 @@ export default function App() {
       if (closeTarget(screen.kind, file) === "file" && file) {
         await closeScreenFile(activeWorkspace.id, file);
       } else {
-        await closeSideView(activeWorkspace.id).catch(() => {});
+        await gestureIpc(startPanelGesture("fechar", sideView), closeSideView(activeWorkspace.id)).catch(() => {});
       }
       return;
     }
@@ -5642,7 +5674,7 @@ export default function App() {
       if (!(await confirmCloseWithRunningAgent(running))) return;
       if (activeTab.root && !(await confirmCloseRemote(leafSessions(activeTab.root)))) return;
       try {
-        await closeTab(activeTab.id);
+        await gestureIpc(startTabCloseGesture(activeTab), closeTab(activeTab.id));
       } catch (e) {
         toastError(t("closeFailed"), translateError(e, t));
         return;
@@ -5672,8 +5704,9 @@ export default function App() {
       if (!(await confirmCloseWithRunningAgent(running))) return;
       if (tab && !(await confirmCloseDirtyEditors(tab))) return;
       if (tab?.root && !(await confirmCloseRemote(leafSessions(tab.root)))) return;
+      const g = startTabCloseGesture(tab);
       try {
-        await closeTab(id);
+        await gestureIpc(g, closeTab(id));
       } catch (e) {
         toastError(t("closeFailed"), translateError(e, t));
         return;
@@ -5695,7 +5728,7 @@ export default function App() {
     if (activeTab?.view === "settings") {
       void closeTabAndRefresh(activeTab.id);
     } else {
-      void openViewTab("settings").catch(() => {});
+      void openSettingsTab().catch(() => {});
     }
   }, [activeTab, closeTabAndRefresh]);
 
@@ -5705,8 +5738,10 @@ export default function App() {
       toggleSettings();
       return;
     }
+    const g = startGesture("config_fechar");
     setSettingsExiting(true);
     window.setTimeout(() => {
+      markGesture("anim_fim", g);
       setSettingsExiting(false);
       toggleSettings();
     }, 260);
@@ -5813,6 +5848,7 @@ export default function App() {
   // ⌘B só mostra ou esconde a barra inteira (dono, 2026-11-19: o modo "só
   // ícones" não precisa existir).
   const toggleSidebar = useCallback(() => {
+    startGesture("barra_lateral");
     setSidebar((current) => (current === "open" ? "hidden" : "open"));
   }, []);
 
@@ -5921,6 +5957,7 @@ export default function App() {
     void (async () => {
       const un = await onLayoutChanged((state) => {
         if (cancelled) return;
+        gestureLayout();
         const lost = layoutLostSession(layoutRef.current.workspaces, state.workspaces);
         setLayout(state);
         const known = sessionIdsRef.current;
@@ -6088,7 +6125,7 @@ export default function App() {
       } else if (action === "panel") {
         toggleSidebar();
       } else if (action === "files") {
-        if (fileSessionId) void openFilesPanel(fileSessionId).catch(() => {});
+        if (fileSessionId) void gestureIpc(startGesture("arquivos_abrir"), openFilesPanel(fileSessionId)).catch(() => {});
       } else if (action === "clear") {
         // Manda `clear` para o shell em vez de limpar por conta própria: esse
         // caminho já existe e já leva os BLOCOS junto (`Action::Wipe`), que em
@@ -6439,11 +6476,20 @@ export default function App() {
   // O Orbit cobre a área inteira: o teclado é dele enquanto estiver aberto.
   const [orbitOpen, setOrbitOpenNow] = useState(false);
   orbitOpenRef.current = orbitOpen;
+  useLayoutEffect(
+    () => setGesturePanes(activeTab?.root ? leafSessions(activeTab.root).length : 0),
+    [activeTab],
+  );
+  useLayoutEffect(gestureCommit, [layout, sidebar, inboxOpen, orbitOpen]);
   // B7 (D2): fechar o Orbit com marcas no Design Mode pergunta antes; o
   // "Descartar" fecha.
   const setOrbitOpen = useCallback((next: boolean | ((open: boolean) => boolean)) => {
     const value = typeof next === "function" ? next(orbitOpenRef.current) : next;
-    if (!value && orbitOpenRef.current && guardDesignExit(() => setOrbitOpenNow(false))) return;
+    if (!value && orbitOpenRef.current && guardDesignExit(() => {
+      startGesture("orbit_fechar");
+      setOrbitOpenNow(false);
+    })) return;
+    if (value !== orbitOpenRef.current) startGesture(value ? "orbit_abrir" : "orbit_fechar");
     setOrbitOpenNow(value);
   }, []);
   // Serviços e portas / Túneis abertos pelo Orbit: a tela da máquina,
@@ -6943,7 +6989,7 @@ export default function App() {
         // Abre as Configurações junto: sem versão nova o toast não aparece, e
         // um item de menu que não responde parece quebrado.
         void updateCheck().then(applyUpdate).catch(() => {});
-        void openViewTab("settings").catch(() => {});
+        void openSettingsTab().catch(() => {});
       } else if (id === "menu:docs") {
         void openExternalUrl(docsUrl(i18n.language)).catch(() => {});
       } else if (id === "menu:changelog") {
@@ -8891,14 +8937,14 @@ export default function App() {
         onNewWorktreeSession={() => openNewSession(true)}
         onNewTab={() => void newTab()}
         onCloseActive={() => void closeActivePane()}
-        onOpenSettings={() => void openViewTab("settings").catch(() => {})}
+        onOpenSettings={() => void openSettingsTab().catch(() => {})}
         onOpenAgentsBoard={() =>
           void openViewTab("agent-board").catch(() => {})
         }
         onOpenStats={() => void openViewTab("stats").catch(() => {})}
         onTogglePanel={toggleSidebar}
         onOpenFiles={() => {
-          if (fileSessionId) void openFilesPanel(fileSessionId).catch(() => {});
+          if (fileSessionId) void gestureIpc(startGesture("arquivos_abrir"), openFilesPanel(fileSessionId)).catch(() => {});
         }}
         onOpenServices={() => {
           if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
@@ -9265,7 +9311,7 @@ export default function App() {
               onClick={onPanelClick}
               onEscape={() => {
                 if (activeWorkspace) {
-                  void closeSideView(activeWorkspace.id).catch(() => {});
+                  void gestureIpc(startPanelGesture("fechar", sideView), closeSideView(activeWorkspace.id)).catch(() => {});
                 }
               }}
             />
@@ -9288,9 +9334,9 @@ export default function App() {
                 // ícone fecha a tela.
                 onClick={() => {
                   if (filesTarget && activeWorkspace) {
-                    void closeSideView(activeWorkspace.id).catch(() => {});
+                    void gestureIpc(startPanelGesture("fechar", sideView), closeSideView(activeWorkspace.id)).catch(() => {});
                   } else {
-                    void openFilesPanel(fileSessionId).catch(() => {});
+                    void gestureIpc(startGesture("arquivos_abrir"), openFilesPanel(fileSessionId)).catch(() => {});
                   }
                 }}
               >
@@ -9310,7 +9356,7 @@ export default function App() {
                 <Button
                   variant="ghost"
                   size="icon"
-                  onClick={() => setInboxOpen((o) => !o)}
+                  onClick={() => setInboxOpen(!inboxOpen)}
                   aria-label={inboxBadge > 0 ? t("notifAria", { count: inboxBadge }) : t("inbox")}
                   aria-pressed={inboxOpen}
                   className={`relative size-[34px] rounded-[10px] text-tyba-text-muted hover:text-tyba-text ${
@@ -9340,7 +9386,7 @@ export default function App() {
                 {accountName.trim() && (
                   <div className="px-2 py-1.5 text-[13px] font-semibold text-tyba-text">{accountName.trim()}</div>
                 )}
-                <DropdownMenuItem onSelect={() => void openViewTab("settings").catch(() => {})}>
+                <DropdownMenuItem onSelect={() => void openSettingsTab().catch(() => {})}>
                   <GearSix size={16} />
                   <span className="flex-1">{t("settings")}</span>
                   <span className="text-[12px] text-tyba-text-faint">{formatCombo(bindings.settings)}</span>
@@ -9720,7 +9766,7 @@ export default function App() {
                     exiting={gitMotion.exiting}
                     editor={editorPref}
                     suggestAgent={reviewAgent.trim() === "codex" ? "codex" : "claude"}
-                    onClose={() => void closeSideView(activeWorkspace.id).catch(() => {})}
+                    onClose={() => void gestureIpc(startPanelGesture("fechar", sideView), closeSideView(activeWorkspace.id)).catch(() => {})}
                     onFocusSession={goToSession}
                     findSession={(id) => sessionById.get(id)}
                     onSendToAgent={sendReviewToAgent}
@@ -9747,7 +9793,7 @@ export default function App() {
                       return s ? isFinishedStatus(s.status) : false;
                     }}
                     onSessionsChanged={() => void refreshSessions()}
-                    onClose={() => void closeSideView(activeWorkspace.id).catch(() => {})}
+                    onClose={() => void gestureIpc(startPanelGesture("fechar", sideView), closeSideView(activeWorkspace.id)).catch(() => {})}
                   />
                 )}
                 {servicesScreenSession && activeWorkspace && (
@@ -9791,7 +9837,7 @@ export default function App() {
                       return root ? baseName(root.replace(/[/\\]+$/, "")) : (ws?.name ?? "");
                     }}
                     onClose={() =>
-                      activeWorkspace && void closeSideView(activeWorkspace.id).catch(() => {})
+                      activeWorkspace && void gestureIpc(startPanelGesture("fechar", sideView), closeSideView(activeWorkspace.id)).catch(() => {})
                     }
                     onOpenDiff={(sid) => void openDiffContentTab(sid).catch(() => {})}
                     // O terminal novo nasce debaixo da tela: fecha ela para ele aparecer.
@@ -10411,9 +10457,10 @@ export default function App() {
                               target.tagName === "SELECT",
                           })
                         ) {
-                          void closeSideView(activeWorkspace.id).catch(
-                            () => {},
-                          );
+                          void gestureIpc(
+                            startPanelGesture("fechar", sideView),
+                            closeSideView(activeWorkspace.id),
+                          ).catch(() => {});
                         }
                       }}
                     >
@@ -10475,9 +10522,10 @@ export default function App() {
                               ).catch(() => {})
                             }
                             onClose={() =>
-                              void closeSideView(activeWorkspace.id).catch(
-                                () => {},
-                              )
+                              void gestureIpc(
+                                startPanelGesture("fechar", sideView),
+                                closeSideView(activeWorkspace.id),
+                              ).catch(() => {})
                             }
                             onStep={(agentId) =>
                               void focusSubagent(agentsTarget.id, agentId).catch(

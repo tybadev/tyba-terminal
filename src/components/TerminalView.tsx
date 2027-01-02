@@ -19,6 +19,7 @@ import i18n from "../i18n";
 import { CanoStatus } from "./CanoStatus";
 import { SessionNoticeBar } from "./SessionNoticeBar";
 import { AgentAccountNotice } from "./AgentAccountNotice";
+import { markGesture } from "../lib/gesturePerf";
 import type { ProfileColor } from "../lib/accountProfile";
 import { ApprovalPanel } from "./ApprovalPanel";
 import type { AgentRunner, ApprovalRequest, RemoteInstall } from "../lib/ipc";
@@ -804,6 +805,7 @@ export function TerminalView({
       openFrame = 0;
       if (disposed) return;
       term.open(el);
+      markGesture("xterm_open");
       opened = true;
       syncWebglRef.current?.();
       // Por `refit()`, não `fit.fit()` cru: é o único jeito do PTY saber o
@@ -1153,6 +1155,7 @@ export function TerminalView({
         return; // dimensões ainda não prontas — o ResizeObserver refaz
       }
       fitted = true;
+      markGesture("fit");
       if (term.cols !== lastCols || term.rows !== lastRows) {
         const rowsChanged = term.rows !== lastRows;
         const cols = term.cols;
@@ -1208,6 +1211,7 @@ export function TerminalView({
     const schedule = () => {
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(refit, 80);
+      markGesture("fit_agendado");
     };
     const syncWebgl = () => {
       if (disposed || !opened) return;
