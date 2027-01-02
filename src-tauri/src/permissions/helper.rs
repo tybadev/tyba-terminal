@@ -65,25 +65,25 @@ pub fn has_helper(id: PermissionId) -> bool {
     )
 }
 
-/// O macOS dá o estado desta permissão. Sem isso a janelinha não espera
-/// confirmação: pede "Pronto, liguei", que só fecha.
-pub fn readable(id: PermissionId) -> bool {
-    !matches!(
-        id,
-        PermissionId::AppData | PermissionId::LocalNetwork | PermissionId::DeveloperTools
-    )
+/// Além de esperar o macOS, a janelinha dá a saída "Pronto, liguei", que só
+/// fecha: a leitura de Ferramentas de desenvolvedor pode mudar só depois de
+/// reabrir o TYBA (não confirmado). O que chegar primeiro encerra a espera.
+pub fn manual_exit(id: PermissionId) -> bool {
+    id == PermissionId::DeveloperTools
 }
 
 /// O que a página desenha.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct HelperView {
     pub id: PermissionId,
-    pub readable: bool,
+    /// Mostrar "Pronto, liguei" ([`manual_exit`]).
+    pub manual: bool,
     /// O macOS confirmou (M2b).
     pub granted: bool,
     /// Segundos até voltar ao TYBA sozinho; `None`: esperando.
     pub return_in: Option<u8>,
-    /// Panes abertos que não ganham o acesso (só o disco conta).
+    /// Panes abertos antes do acesso: o que já rodava neles segue sem (só o
+    /// disco conta).
     pub stale_panes: u32,
 }
 
@@ -99,19 +99,18 @@ impl HelperView {
     pub fn new(id: PermissionId) -> Self {
         Self {
             id,
-            readable: readable(id),
+            manual: manual_exit(id),
             granted: false,
             return_in: None,
             stale_panes: 0,
         }
     }
 
-    /// Uma leitura por segundo. `state`: `None` quando o macOS não informa.
-    /// Confirmada, a contagem começa em [`RETURN_SECS`] e desce uma por
+    /// Uma leitura por segundo. Confirmada, a contagem começa em [`RETURN_SECS`] e desce uma por
     /// leitura; uma vez confirmada, não volta atrás.
-    pub fn tick(&mut self, state: Option<PermissionState>, stale_panes: u32) -> Step {
+    pub fn tick(&mut self, state: PermissionState, stale_panes: u32) -> Step {
         if !self.granted {
-            if self.readable && state == Some(PermissionState::Granted) {
+            if state == PermissionState::Granted {
                 self.granted = true;
                 self.return_in = Some(RETURN_SECS);
                 self.stale_panes = stale_panes;
@@ -414,14 +413,13 @@ where
         else {
             return;
         };
-        let reading = readable(id).then(|| read(id));
+        let (state, stale_panes) = read(id);
         let step = {
             let mut slot = current();
             let Some(cur) = slot.as_mut().filter(|c| c.generation == generation) else {
                 return;
             };
-            cur.view
-                .tick(reading.map(|r| r.0), reading.map_or(0, |r| r.1))
+            cur.view.tick(state, stale_panes)
         };
         if step == Step::Return {
             finish(app, generation, true);
@@ -886,32 +884,40 @@ mod tests {
     #[test]
     fn waits_until_macos_confirms_then_counts_down() {
         let mut v = HelperView::new(PermissionId::FullDiskAccess);
-        assert!(v.readable);
-        assert_eq!(v.tick(Some(PermissionState::Denied), 4), Step::Wait);
+        assert!(!v.manual);
+        assert_eq!(v.tick(PermissionState::Denied, 4), Step::Wait);
         assert!(!v.granted);
         assert_eq!(v.return_in, None);
-        assert_eq!(v.tick(Some(PermissionState::Granted), 3), Step::Wait);
+        assert_eq!(v.tick(PermissionState::Granted, 3), Step::Wait);
         assert!(v.granted);
         assert_eq!(v.stale_panes, 3);
         assert_eq!(v.return_in, Some(3));
-        assert_eq!(v.tick(Some(PermissionState::Granted), 0), Step::Wait);
+        assert_eq!(v.tick(PermissionState::Granted, 0), Step::Wait);
         assert_eq!(v.return_in, Some(2));
         // Confirmada não volta atrás, nem perde a contagem dos panes.
-        assert_eq!(v.tick(Some(PermissionState::Denied), 0), Step::Wait);
+        assert_eq!(v.tick(PermissionState::Denied, 0), Step::Wait);
         assert_eq!(v.return_in, Some(1));
         assert!(v.granted);
         assert_eq!(v.stale_panes, 3);
-        assert_eq!(v.tick(None, 0), Step::Return);
+        assert_eq!(v.tick(PermissionState::Unknown, 0), Step::Return);
     }
 
+    /// Ferramentas de desenvolvedor: com a saída manual desde o começo, e a
+    /// leitura, se chegar, ainda encerra a espera.
     #[test]
-    fn unreadable_permission_never_confirms_by_itself() {
+    fn developer_tools_can_be_closed_by_hand_or_confirmed_by_macos() {
         let mut v = HelperView::new(PermissionId::DeveloperTools);
-        assert!(!v.readable);
-        for _ in 0..5 {
-            assert_eq!(v.tick(Some(PermissionState::Granted), 0), Step::Wait);
+        assert!(v.manual);
+        for state in [PermissionState::NotAsked, PermissionState::Denied] {
+            assert_eq!(v.tick(state, 0), Step::Wait);
+            assert!(!v.granted);
         }
-        assert!(!v.granted);
+        assert_eq!(v.tick(PermissionState::Granted, 0), Step::Wait);
+        assert!(v.granted);
+        assert_eq!(v.return_in, Some(RETURN_SECS));
+        // As outras com janelinha só esperam o macOS.
+        assert!(!HelperView::new(PermissionId::FullDiskAccess).manual);
+        assert!(!HelperView::new(PermissionId::ScreenCapture).manual);
     }
 
     #[test]
@@ -1000,7 +1006,7 @@ mod tests {
             serde_json::to_value(&v).unwrap(),
             serde_json::json!({
                 "id": "full_disk_access",
-                "readable": true,
+                "manual": false,
                 "granted": false,
                 "return_in": null,
                 "stale_panes": 0,

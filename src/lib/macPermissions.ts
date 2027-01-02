@@ -32,11 +32,11 @@ export function groupPermissions(report: PermissionsReport): {
 
 export type PermissionAction = "open" | "open_files" | "request";
 
-/** O botão da linha: concedida não tem; "Não pedido" de microfone e de
+/** O botão da linha: concedida e confirmada pelo dono não têm; "Não pedido" de microfone e de
  *  notificações pede ao próprio macOS (os Ajustes nem listam o app antes do
  *  primeiro pedido); Dados de outros apps abre Arquivos e pastas. */
 export function permissionAction(item: PermissionItem): PermissionAction | null {
-  if (item.state === "granted") return null;
+  if (item.state === "granted" || item.state === "confirmed") return null;
   if (item.state === "not_asked" && (item.id === "microphone" || item.id === "notifications")) {
     return "request";
   }

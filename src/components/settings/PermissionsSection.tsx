@@ -15,6 +15,7 @@ import {
 } from "@phosphor-icons/react";
 
 import {
+  permissionsConfirm,
   permissionsOpen,
   permissionsReopenStale,
   permissionsRequest,
@@ -147,6 +148,9 @@ export function PermissionsSection() {
       case "unknown":
         // Quadro: "Sem leitura" sem ponto, 500.
         return <span className="text-[13px] font-medium whitespace-nowrap text-tyba-text-faint">{t("permUnknown")}</span>;
+      case "confirmed":
+        // Palavra do dono, não leitura: sem o verde de "Ligado".
+        return <SettingStatus tone="faint">{t("permConfirmed")}</SettingStatus>;
     }
   };
 
@@ -158,6 +162,25 @@ export function PermissionsSection() {
       <SettingButton onClick={() => act(item)}>
         {t("permTurnOn")}
         {action !== "request" && <ArrowUpRight size={16} />}
+      </SettingButton>
+    );
+  };
+
+  // Sem nenhuma forma de leitura, quem diz que ligou é o dono; o core diz em
+  // quais vale, guarda e dá para desfazer.
+  const confirmButton = (item: PermissionItem) => {
+    if (!report.confirmable.includes(item.id)) return null;
+    if (item.state !== "unknown" && item.state !== "confirmed") return null;
+    const confirmed = item.state === "unknown";
+    return (
+      <SettingButton
+        onClick={() =>
+          void permissionsConfirm(item.id, confirmed)
+            .then(load)
+            .catch((e) => toastError(t("permConfirmFailed"), e))
+        }
+      >
+        {t(confirmed ? "permConfirm" : "permConfirmUndo")}
       </SettingButton>
     );
   };
@@ -182,11 +205,12 @@ export function PermissionsSection() {
     >
       {status(item, item.id === fresh)}
       {button(item)}
+      {confirmButton(item)}
     </SettingLine>
   );
 
   // M4: a linha que acabou de virar, com o contorno inteiro (nunca barra de um
-  // lado só) e, se for o disco, quantos panes abertos ainda rodam sem.
+  // lado só) e, se for o disco, em quantos panes o que já rodava segue sem.
   const freshBlock = (item: PermissionItem) => {
     const stale = item.id === "full_disk_access" ? report.stale_panes.length : 0;
     return (

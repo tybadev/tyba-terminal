@@ -11520,10 +11520,47 @@ async fn cli_install_skill() -> Result<(), String> {
 #[tauri::command]
 async fn permissions_status(app: AppHandle) -> Result<permissions::PermissionsReport, String> {
     off_main(app, |app, state| {
-        permissions::status(
+        let mut report = permissions::status(
             &state.sessions.live_local_spawns(),
             permissions_data_dir(app).as_deref(),
-        )
+        );
+        permissions::settle_full_disk(&state.store, &report.items);
+        permissions::apply_confirmed(&state.store, &mut report.items);
+        report
+    })
+    .await
+}
+
+/// "Já liguei" / "Desfazer" numa permissão que o macOS não deixa conferir.
+#[tauri::command]
+async fn permissions_confirm(
+    app: AppHandle,
+    id: permissions::PermissionId,
+    confirmed: bool,
+) -> Result<(), String> {
+    off_main(app, move |_, state| {
+        permissions::set_confirmed(&state.store, id, confirmed)
+    })
+    .await?
+}
+
+/// Na abertura: o acesso total ao disco pedido antes de o macOS reiniciar o
+/// app foi concedido? Uma vez só, com quantos panes abriram antes dele. Espera
+/// o boot religar as sessões do daemon: antes disso a conta daria zero.
+#[tauri::command]
+async fn permissions_full_disk_notice(app: AppHandle) -> Result<Option<u32>, String> {
+    let boot = Arc::clone(&app.state::<AppState>().boot);
+    if !wait_for_boot(boot).await {
+        return Ok(None);
+    }
+    off_main(app, |app, state| {
+        permissions::take_full_disk_notice(&state.store, || {
+            permissions::status_of(
+                permissions::PermissionId::FullDiskAccess,
+                &state.sessions.live_local_spawns(),
+                permissions_data_dir(app).as_deref(),
+            )
+        })
     })
     .await
 }
@@ -11540,6 +11577,9 @@ async fn permissions_open(
     tauri::async_runtime::spawn_blocking(move || permissions::open(id))
         .await
         .map_err(|e| e.to_string())??;
+    if id == permissions::PermissionId::FullDiskAccess {
+        permissions::mark_full_disk_pending(&app.state::<AppState>().store);
+    }
     let reader = app.clone();
     permissions::helper::open(&app, id, window.label(), move |id| {
         let state = reader.state::<AppState>();
@@ -11548,6 +11588,7 @@ async fn permissions_open(
             &state.sessions.live_local_spawns(),
             permissions_data_dir(&reader).as_deref(),
         );
+        permissions::settle_full_disk(&state.store, &report.items);
         let read = report
             .items
             .first()
@@ -11600,7 +11641,7 @@ fn permission_helper_fit(window: tauri::WebviewWindow, height: f64) -> Result<()
 }
 
 /// A janelinha das permissões: o ícone começou a ser arrastado. Síncrono de
-/// propósito: roda na main thread, com o evento do mouse ainda corrente.
+/// propósito: roda na main thread, a única onde o AppKit começa um arraste.
 #[tauri::command]
 fn permission_helper_drag(window: tauri::WebviewWindow) -> Result<(), String> {
     permissions::helper::drag(&window)
@@ -18784,6 +18825,8 @@ pub fn run() {
             permissions_open,
             permissions_request,
             permissions_reopen_stale,
+            permissions_confirm,
+            permissions_full_disk_notice,
             permission_helper_view,
             permission_helper_act,
             permission_helper_fit,

@@ -14,7 +14,7 @@ The **Mac permissions** screen puts all of this in one place. It only shows up o
 
 ## The screen
 
-**Settings → Mac permissions**. Each row shows the state macOS reports: **On**, **Off**, **Not asked yet** or **No reading**. The state is read again when the screen opens and when you come back from System Settings.
+**Settings → Mac permissions**. Each row shows the state macOS reports: **On**, **Off**, **Not asked yet** or **No reading**. **Local network**, which macOS doesn't report, can also say **Confirmed by you**. The state keeps being re-read while the screen is open.
 
 {/* PRINT: configuracoes-permissoes — Settings › Mac permissions in the light theme: Recommended group with Full Disk Access (Off, Turn on ↗ button), Notifications (On) and Other apps' data (No reading, Turn on ↗); When you need it group with the other four and the scope note at the end.
 <Frame>![Settings › Mac permissions](/images/v2/configuracoes-permissoes.png)</Frame> */}
@@ -36,11 +36,14 @@ The **Mac permissions** screen puts all of this in one place. It only shows up o
 | **Local network** | Commands that talk to devices on your network: printer, home server, another Mac. |
 | **Developer tools** | A freshly built binary runs without the Gatekeeper check on every run, as in Terminal. |
 
-Every row that isn't on has a **Turn on** button. With the arrow (↗), it opens that permission's pane in System Settings; for **Other apps' data**, it opens **Files and Folders**, which is where that permission lives. Without the arrow, for **Microphone** and **Notifications** that haven't been asked yet, macOS itself asks (before the first request, System Settings doesn't even list the app).
+Every row that isn't on has a **Turn on** button. With the arrow (↗), it opens that permission's pane in System Settings; for **Other apps' data**, it opens **Files and Folders**, which is where that permission lives; for **Local network**, it opens **Privacy & Security**, and from there you go to **Local Network**. Without the arrow, for **Microphone** and **Notifications** that haven't been asked yet, macOS itself asks (before the first request, System Settings doesn't even list the app).
 
-<Note>
-For **Other apps' data**, **Local network** and **Developer tools**, macOS doesn't tell whether the permission was given, and the row shows **No reading**. TYBA doesn't guess a state the system didn't give; check in System Settings.
-</Note>
+### When a row says "No reading"
+
+TYBA doesn't guess a state the system didn't give. Two rows usually stay at **No reading**:
+
+- **Local network**: macOS offers no way to read it. After turning it on in System Settings, click **I turned it on**: the row changes to **Confirmed by you**, without the green of **On**, because it is your word and not a reading. The confirmation is kept between TYBA launches; **Undo** takes the row back to **No reading**.
+- **Other apps' data**: TYBA only checks when you click **Turn on**, and only with 1Password installed. The result lasts until you quit TYBA. Otherwise, check in System Settings.
 
 ## The small window that shows where to click
 
@@ -60,11 +63,17 @@ Full Disk Access, Screen Recording and Developer Tools are panes with a list and
 
 The window follows System Settings: it sits right beside its window (or along the bottom, with System Settings maximized), stays on top only while System Settings is in front, hides when you minimize it and closes when you close it. Clicking or dragging it doesn't bring TYBA forward. If you drag it somewhere else, it stops following System Settings.
 
-While it waits, it says *Waiting for macOS…*, with **Cancel**. Once the system confirms, it shows the check and *Back to TYBA in 3 s*, with **Stay** (closes and leaves you in System Settings) and **Back now**. For Developer Tools, which macOS doesn't report, you confirm with **Done, it's on**. Only **Back now** and the end of the countdown bring TYBA back; **Stay**, **Cancel** and **Done, it's on** close the window without taking you out of System Settings.
+While it waits, it says *Waiting for macOS…*, with **Cancel**. Once the system confirms, it shows the check and *Back to TYBA in 3 s*, with **Stay** (closes and leaves you in System Settings) and **Back now**. For **Developer tools**, macOS may not report it right away: besides waiting, the window has **Done, it's on**, so you can check the switch and close it without waiting. The button only closes the window; the row still shows what macOS reports. Only **Back now** and the end of the countdown bring TYBA back; **Stay**, **Cancel** and **Done, it's on** close the window without taking you out of System Settings.
 
 ## Panes that were already open
 
-**Full Disk Access** applies to **new** commands. A shell that was already open keeps running without it until it is reopened. When the permission has just flipped, the row says **On just now** with a green outline, counts how many panes still run without it and offers **Reopen the N panes**. Panes with a running agent are left out so the work isn't interrupted: reopen them when the agent finishes.
+**Full Disk Access** applies per process. A new command already has access, even in a pane that was open. Whatever was **already running** when you turned it on (the shell or the agent) only gets it once reopened.
+
+If the permission flips while the **Mac permissions** screen is open, the row says **On just now** with a green outline, counts how many panes had something already running and offers **Reopen the N panes**. Each pane reopens with a new shell in the same folder, and what was running in it is ended. Panes with a running agent are left out so the work isn't interrupted: reopen them when the agent finishes.
+
+### When macOS restarts TYBA
+
+When you grant Full Disk Access, macOS may quit and reopen TYBA, and the small window closes with it. If you started from TYBA's **Turn on**, the next launch with access already granted shows the notice **Full Disk Access granted**, only once. If any pane was already running before the access, the notice says how many: close and open those panes when you can. The notice doesn't show up if the screen or the small window already showed the permission as on, or if more than 7 days have passed since **Turn on**.
 
 ## The first-launch invite
 

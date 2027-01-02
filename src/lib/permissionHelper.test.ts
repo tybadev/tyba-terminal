@@ -5,7 +5,7 @@ import { helperFooter, movedEnough, returnBar } from "./permissionHelper";
 
 const view = (over: Partial<PermissionHelperView> = {}): PermissionHelperView => ({
   id: "full_disk_access",
-  readable: true,
+  manual: false,
   granted: false,
   return_in: null,
   stale_panes: 0,
@@ -13,12 +13,13 @@ const view = (over: Partial<PermissionHelperView> = {}): PermissionHelperView =>
 });
 
 describe("helperFooter", () => {
-  it("espera o macOS quando ele informa o estado", () => {
+  it("só espera o macOS quando a leitura basta", () => {
     expect(helperFooter(view())).toBe("waiting");
   });
 
-  it("pede 'Pronto, liguei' quando o macOS não informa", () => {
-    expect(helperFooter(view({ id: "developer_tools", readable: false }))).toBe("manual");
+  it("dá 'Pronto, liguei' quando o core pede, até o macOS confirmar", () => {
+    expect(helperFooter(view({ id: "developer_tools", manual: true }))).toBe("manual");
+    expect(helperFooter(view({ id: "developer_tools", manual: true, granted: true, return_in: 3 }))).toBe("done");
   });
 
   it("vira 'Pronto' depois da confirmação, com ou sem contagem", () => {

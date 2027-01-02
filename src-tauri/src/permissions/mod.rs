@@ -12,6 +12,7 @@ mod helper_macos;
 mod macos;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -50,6 +51,9 @@ pub enum PermissionState {
     NotAsked,
     /// O macOS não informa.
     Unknown,
+    /// O macOS não informa e o dono disse que ligou ([`set_confirmed`]). Nunca
+    /// é uma leitura: qualquer leitura de verdade passa na frente.
+    Confirmed,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -68,9 +72,13 @@ pub struct PermissionsReport {
     /// de Dados de outros apps explica o `op` e as duas linhas a ligar.
     pub onepassword: bool,
     /// Panes vivos abertos antes da última passagem de FullDiskAccess a
-    /// `Granted` (o acesso não vale para eles), vista nesta execução ou na
+    /// `Granted`, vista nesta execução ou na
     /// virada de uma execução para a outra ([`Grant`]). Vazio se nunca passou.
+    /// O acesso vale por processo: comando novo nesses panes já nasce com ele;
+    /// o que já rodava (o shell, o agente) só ao reabrir.
     pub stale_panes: Vec<SessionId>,
+    /// As que aceitam "Já liguei" ([`CONFIRMABLE`]).
+    pub confirmable: &'static [PermissionId],
 }
 
 /// O painel dos Ajustes de cada permissão. URL fixa por id: nada que vem do
@@ -92,9 +100,10 @@ pub fn settings_url(id: PermissionId) -> &'static str {
         PermissionId::Microphone => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
         }
-        PermissionId::LocalNetwork => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
-        }
+        // Rede local não tem âncora: a extensão dos Ajustes do macOS 27 traz
+        // as outras `Privacy_*` daqui, mas não uma dela. Abre Privacidade e
+        // Segurança inteiro, em vez de um link morto.
+        PermissionId::LocalNetwork => "x-apple.systempreferences:com.apple.preference.security",
         PermissionId::DeveloperTools => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_DevTools"
         }
@@ -131,7 +140,8 @@ pub fn from_notify(
     }
 }
 
-/// `AVAuthorizationStatus`: 0 não perguntado, 1 restrito, 2 negado, 3 ok.
+/// `AVAuthorizationStatus` e `EPDeveloperToolStatus` (mesmos valores): 0 não
+/// perguntado, 1 restrito, 2 negado, 3 ok.
 pub fn from_av_status(status: isize) -> PermissionState {
     match status {
         0 => PermissionState::NotAsked,
@@ -415,6 +425,7 @@ fn report_from(
         local_signature,
         onepassword,
         stale_panes: stale_panes(grant, spawns),
+        confirmable: CONFIRMABLE,
     }
 }
 
@@ -534,6 +545,149 @@ pub fn take_invite(store: &crate::session::store::Store, items: &[PermissionStat
     store.set_setting(INVITE_SHOWN_KEY, "1").is_ok() && invite_due(false, items)
 }
 
+/// A chave (tabela `settings`) do pedido de acesso total ao disco em aberto:
+/// o macOS encerra e reabre o app ao conceder, e a janelinha morre antes de
+/// mostrar "Pronto". Guarda quando foi pedido (segundos Unix); vazia, nada em
+/// aberto.
+pub const FULL_DISK_PENDING_KEY: &str = "permissions.full_disk_pending";
+
+/// Quanto o pedido em aberto vale, em segundos (7 dias): passado disso, o aviso
+/// já não responde a nada que o dono acabou de fazer.
+const PENDING_MAX_AGE: u64 = 7 * 24 * 60 * 60;
+
+/// A abertura desta execução já conferiu o pedido: janela nova depois dela não
+/// avisa.
+static NOTICE_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Uma decisão por vez: a seção lendo junto com a abertura daria dois avisos.
+static PENDING: Mutex<()> = Mutex::new(());
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn flag(store: &crate::session::store::Store, key: &str) -> bool {
+    store
+        .get_setting(key)
+        .is_ok_and(|v| v.is_some_and(|v| !v.is_empty()))
+}
+
+fn full_disk_granted(items: &[PermissionStatus]) -> bool {
+    items
+        .iter()
+        .any(|i| i.id == PermissionId::FullDiskAccess && i.state == PermissionState::Granted)
+}
+
+/// O dono foi ligar o acesso total ao disco: guarda quando pediu.
+pub fn mark_full_disk_pending(store: &crate::session::store::Store) {
+    mark_pending(store, unix_now());
+}
+
+fn mark_pending(store: &crate::session::store::Store, now: u64) {
+    let _one = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = store.set_setting(FULL_DISK_PENDING_KEY, &now.to_string());
+}
+
+/// A seção ou a janelinha mostrou o acesso concedido: baixa o pedido, seja de
+/// qual execução for, e não há mais o que avisar na abertura.
+pub fn settle_full_disk(store: &crate::session::store::Store, items: &[PermissionStatus]) {
+    if !full_disk_granted(items) {
+        return;
+    }
+    let _one = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if flag(store, FULL_DISK_PENDING_KEY) {
+        let _ = store.set_setting(FULL_DISK_PENDING_KEY, "");
+    }
+}
+
+/// Na abertura: avisar que o acesso total ao disco pedido antes foi concedido?
+/// `Some` uma vez só, com quantos panes abriram antes do acesso. `read` só roda
+/// com pedido em aberto e dentro do prazo ([`PENDING_MAX_AGE`]); ainda sem o
+/// acesso, o pedido continua ("Encerrar depois"). Sem conseguir apagar a
+/// chave, não avisa: o aviso voltaria a cada abertura.
+pub fn take_full_disk_notice(
+    store: &crate::session::store::Store,
+    read: impl FnOnce() -> PermissionsReport,
+) -> Option<u32> {
+    take_notice(store, &NOTICE_CHECKED, unix_now(), read)
+}
+
+fn take_notice(
+    store: &crate::session::store::Store,
+    checked: &AtomicBool,
+    now: u64,
+    read: impl FnOnce() -> PermissionsReport,
+) -> Option<u32> {
+    let _one = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if checked.swap(true, Ordering::AcqRel) || !flag(store, FULL_DISK_PENDING_KEY) {
+        return None;
+    }
+    let asked_at = store
+        .get_setting(FULL_DISK_PENDING_KEY)
+        .ok()?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if now.saturating_sub(asked_at) > PENDING_MAX_AGE {
+        let _ = store.set_setting(FULL_DISK_PENDING_KEY, "");
+        return None;
+    }
+    let report = read();
+    if !full_disk_granted(&report.items) {
+        return None;
+    }
+    store.set_setting(FULL_DISK_PENDING_KEY, "").ok()?;
+    Some(report.stale_panes.len() as u32)
+}
+
+/// As permissões sem nenhuma forma de leitura: só nelas vale a palavra do dono
+/// ("Já liguei"). Dados de outros apps fica fora: o clique em "Ligar" sonda.
+pub const CONFIRMABLE: &[PermissionId] = &[PermissionId::LocalNetwork];
+
+/// A chave (tabela `settings`) de "o dono disse que ligou", por permissão.
+fn confirmed_key(id: PermissionId) -> String {
+    let id = serde_json::to_value(id).unwrap_or_default();
+    format!("permissions.confirmed.{}", id.as_str().unwrap_or_default())
+}
+
+/// "Já liguei" (`true`) ou "Desfazer" (`false`), só nas [`CONFIRMABLE`]. Banco
+/// caído para a memória não guarda a resposta entre aberturas: erro, em vez de
+/// um "Confirmado" que some.
+pub fn set_confirmed(
+    store: &crate::session::store::Store,
+    id: PermissionId,
+    confirmed: bool,
+) -> Result<(), String> {
+    if !CONFIRMABLE.contains(&id) {
+        return Err("o TYBA confere esta permissão sozinho".into());
+    }
+    if !store.is_on_disk() {
+        return Err("o banco do TYBA não está no disco".into());
+    }
+    store
+        .set_setting(&confirmed_key(id), if confirmed { "1" } else { "" })
+        .map_err(|e| e.to_string())
+}
+
+/// Troca "o macOS não informa" por "confirmado por você" nas [`CONFIRMABLE`]
+/// que o dono confirmou. Leitura de verdade (`Granted` ou `Denied`) vence e
+/// apaga a confirmação gravada, para ela não voltar noutra execução.
+pub fn apply_confirmed(store: &crate::session::store::Store, items: &mut [PermissionStatus]) {
+    for item in items {
+        let key = confirmed_key(item.id);
+        match item.state {
+            PermissionState::Unknown if CONFIRMABLE.contains(&item.id) && flag(store, &key) => {
+                item.state = PermissionState::Confirmed;
+            }
+            PermissionState::Granted | PermissionState::Denied if flag(store, &key) => {
+                let _ = store.set_setting(&key, "");
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +786,192 @@ mod tests {
         assert!(invite_pending(&store));
     }
 
+    fn disk_report(state: PermissionState, stale: usize) -> PermissionsReport {
+        PermissionsReport {
+            items: vec![item(PermissionId::FullDiskAccess, state)],
+            local_signature: false,
+            onepassword: false,
+            stale_panes: (0..stale).map(|_| SessionId::new_v4()).collect(),
+            confirmable: CONFIRMABLE,
+        }
+    }
+
+    /// A abertura de uma execução nova (a trava de "já conferiu" começa solta).
+    fn boot_notice(
+        store: &crate::session::store::Store,
+        now: u64,
+        read: impl FnOnce() -> PermissionsReport,
+    ) -> Option<u32> {
+        take_notice(store, &AtomicBool::new(false), now, read)
+    }
+
+    const ASKED: u64 = 1_800_000_000;
+
+    #[test]
+    fn full_disk_granted_across_the_restart_is_told_once() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let store = Store::open(&path).unwrap();
+        // Sem pedido, nem lê o sistema.
+        assert_eq!(
+            boot_notice(&store, ASKED, || panic!("leu sem pedido")),
+            None
+        );
+        mark_pending(&store, ASKED);
+        drop(store);
+
+        // O macOS encerrou e reabriu o app; ainda desligado, o pedido segue.
+        let store = Store::open(&path).unwrap();
+        let checked = AtomicBool::new(false);
+        assert_eq!(
+            take_notice(&store, &checked, ASKED, || disk_report(Denied, 0)),
+            None
+        );
+        // Janela nova na mesma execução não é abertura: não avisa.
+        assert_eq!(
+            take_notice(&store, &checked, ASKED, || panic!("leu fora da abertura")),
+            None
+        );
+        // Abertura seguinte, concedido: avisa com os panes velhos, uma vez só.
+        assert_eq!(
+            boot_notice(&store, ASKED, || disk_report(Granted, 2)),
+            Some(2)
+        );
+        assert_eq!(boot_notice(&store, ASKED, || panic!("já avisou")), None);
+    }
+
+    #[test]
+    fn full_disk_notice_without_stale_panes_counts_zero() {
+        let (_dir, store) = disk_store();
+        mark_pending(&store, ASKED);
+        assert_eq!(
+            boot_notice(&store, ASKED, || disk_report(PermissionState::Granted, 0)),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn full_disk_seen_granted_in_any_run_leaves_no_notice() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let store = Store::open(&path).unwrap();
+        mark_pending(&store, ASKED);
+        settle_full_disk(&store, &disk_report(Denied, 0).items);
+        assert!(flag(&store, FULL_DISK_PENDING_KEY));
+        drop(store);
+        // Execução que não pediu nada: a seção mostra concedido e baixa.
+        let store = Store::open(&path).unwrap();
+        settle_full_disk(&store, &disk_report(Granted, 0).items);
+        assert!(!flag(&store, FULL_DISK_PENDING_KEY));
+        assert_eq!(boot_notice(&store, ASKED, || panic!("já mostrado")), None);
+    }
+
+    #[test]
+    fn full_disk_pending_expires_after_seven_days() {
+        use PermissionState::*;
+        let (_dir, store) = disk_store();
+        mark_pending(&store, ASKED);
+        assert_eq!(
+            boot_notice(&store, ASKED + PENDING_MAX_AGE, || disk_report(Granted, 0)),
+            Some(0),
+            "no limite ainda vale"
+        );
+        mark_pending(&store, ASKED);
+        assert_eq!(
+            boot_notice(&store, ASKED + PENDING_MAX_AGE + 1, || panic!("venceu")),
+            None
+        );
+        assert!(!flag(&store, FULL_DISK_PENDING_KEY), "vencido é apagado");
+    }
+
+    #[test]
+    fn confirmed_by_the_user_only_fills_a_missing_reading() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let store = Store::open(&path).unwrap();
+        set_confirmed(&store, PermissionId::LocalNetwork, true).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let apply = |state| {
+            let mut items = [item(PermissionId::LocalNetwork, state)];
+            apply_confirmed(&store, &mut items);
+            items[0].state
+        };
+        assert_eq!(apply(Unknown), Confirmed);
+        set_confirmed(&store, PermissionId::LocalNetwork, false).unwrap();
+        assert_eq!(apply(Unknown), Unknown);
+        assert_eq!(serde_json::to_string(&Confirmed).unwrap(), "\"confirmed\"");
+    }
+
+    #[test]
+    fn only_permissions_without_any_reading_can_be_confirmed() {
+        use PermissionState::*;
+        let (_dir, store) = disk_store();
+        for id in ORDER {
+            assert_eq!(
+                set_confirmed(&store, id, true).is_ok(),
+                id == PermissionId::LocalNetwork,
+                "{id:?}"
+            );
+        }
+        // Confirmação gravada por uma versão anterior não vale mais.
+        store
+            .set_setting(&confirmed_key(PermissionId::AppData), "1")
+            .unwrap();
+        let mut items = [item(PermissionId::AppData, Unknown)];
+        apply_confirmed(&store, &mut items);
+        assert_eq!(items[0].state, Unknown);
+    }
+
+    #[test]
+    fn a_real_reading_erases_the_confirmation_across_runs() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        for reading in [Granted, Denied] {
+            let store = Store::open(&path).unwrap();
+            set_confirmed(&store, PermissionId::LocalNetwork, true).unwrap();
+            let mut items = [item(PermissionId::LocalNetwork, reading)];
+            apply_confirmed(&store, &mut items);
+            assert_eq!(items[0].state, reading);
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            let mut items = [item(PermissionId::LocalNetwork, Unknown)];
+            apply_confirmed(&store, &mut items);
+            assert_eq!(items[0].state, Unknown);
+        }
+    }
+
+    #[test]
+    fn confirming_on_a_memory_store_is_an_error() {
+        let store = crate::session::store::Store::open_in_memory().unwrap();
+        assert!(set_confirmed(&store, PermissionId::LocalNetwork, true).is_err());
+        assert!(!flag(&store, &confirmed_key(PermissionId::LocalNetwork)));
+    }
+
+    /// `EPDeveloperToolStatus` (e o -1 de quando a classe não carrega).
+    #[test]
+    fn developer_tool_status_maps_to_a_state() {
+        use PermissionState::*;
+        for (status, state) in [
+            (-1, Unknown),
+            (0, NotAsked),
+            (1, Denied),
+            (2, Denied),
+            (3, Granted),
+            (4, Unknown),
+        ] {
+            assert_eq!(from_av_status(status), state, "{status}");
+        }
+    }
+
     #[test]
     fn serializes_snake_case() {
         assert_eq!(
@@ -658,11 +998,15 @@ mod tests {
             settings_url(PermissionId::Notifications),
             "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
         );
+        // Sem âncora conhecida: o painel geral.
+        assert_eq!(
+            settings_url(PermissionId::LocalNetwork),
+            "x-apple.systempreferences:com.apple.preference.security"
+        );
         for (id, pane) in [
             (PermissionId::AppData, "Privacy_FilesAndFolders"),
             (PermissionId::ScreenCapture, "Privacy_ScreenCapture"),
             (PermissionId::Microphone, "Privacy_Microphone"),
-            (PermissionId::LocalNetwork, "Privacy_LocalNetwork"),
             (PermissionId::DeveloperTools, "Privacy_DevTools"),
         ] {
             assert_eq!(
@@ -976,6 +1320,7 @@ mod tests {
                 local_signature: false,
                 onepassword: false,
                 stale_panes: Vec::new(),
+                confirmable: CONFIRMABLE,
             }
         );
         #[cfg(not(target_os = "macos"))]

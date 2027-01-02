@@ -16,6 +16,7 @@ const M3: PermissionsReport = {
   local_signature: false,
   onepassword: false,
   stale_panes: [],
+  confirmable: ["local_network"],
 };
 
 const render = (report: PermissionsReport) =>

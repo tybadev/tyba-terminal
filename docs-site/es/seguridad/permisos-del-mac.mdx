@@ -14,7 +14,7 @@ La pantalla **Mac permissions** junta todo esto en un solo lugar. Solo aparece e
 
 ## La pantalla
 
-**Settings → Mac permissions**. Cada fila muestra el estado que informa macOS: **On**, **Off**, **Not asked yet** o **No reading**. El estado se vuelve a leer cuando la pantalla se abre y cuando vuelves de los Ajustes.
+**Settings → Mac permissions**. Cada fila muestra el estado que informa macOS: **On**, **Off**, **Not asked yet** o **No reading**. En **Local network**, que macOS no informa, existe también **Confirmed by you**. El estado se vuelve a leer todo el tiempo mientras la pantalla está abierta.
 
 {/* PRINT: configuracoes-permissoes — Settings › Mac permissions en el tema claro: grupo Recommended con Full Disk Access (Off, botón Turn on ↗), Notifications (On) y Other apps' data (No reading, Turn on ↗); grupo When you need it con los otros cuatro y la nota de alcance al final.
 <Frame>![Settings › Mac permissions](/images/v2/configuracoes-permissoes.png)</Frame> */}
@@ -36,11 +36,14 @@ La pantalla **Mac permissions** junta todo esto en un solo lugar. Solo aparece e
 | **Local network** | Comandos que hablan con aparatos de tu red: impresora, servidor de casa, otro Mac. |
 | **Developer tools** | Un binario recién compilado corre sin el chequeo de Gatekeeper en cada ejecución, como en Terminal. |
 
-Toda fila que no está encendida tiene el botón **Turn on**. Con la flecha (↗), abre el panel de ese permiso en los Ajustes del Sistema; en **Other apps' data**, abre **Archivos y carpetas**, que es donde vive ese permiso. Sin la flecha, en **Microphone** y **Notifications** que todavía no se pidieron, pregunta el propio macOS (antes del primer pedido, los Ajustes ni siquiera listan la app).
+Toda fila que no está encendida tiene el botón **Turn on**. Con la flecha (↗), abre el panel de ese permiso en los Ajustes del Sistema; en **Other apps' data**, abre **Archivos y carpetas**, que es donde vive ese permiso; en **Local network**, abre **Privacidad y seguridad**, y desde ahí entras en **Red local**. Sin la flecha, en **Microphone** y **Notifications** que todavía no se pidieron, pregunta el propio macOS (antes del primer pedido, los Ajustes ni siquiera listan la app).
 
-<Note>
-Para **Other apps' data**, **Local network** y **Developer tools**, macOS no dice si el permiso se dio, y la fila muestra **No reading**. TYBA no inventa un estado que el sistema no dio; revísalo en los Ajustes.
-</Note>
+### Cuando la fila dice "No reading"
+
+TYBA no inventa un estado que el sistema no dio. Dos filas suelen quedar en **No reading**:
+
+- **Local network**: macOS no ofrece una lectura de él. Después de activarlo en los Ajustes, haz clic en **I turned it on**: la fila pasa a **Confirmed by you**, sin el verde de **On**, porque es tu palabra y no una lectura. La confirmación se guarda entre aperturas de TYBA; **Undo** devuelve la fila a **No reading**.
+- **Other apps' data**: TYBA solo lo comprueba cuando haces clic en **Turn on**, y solo con 1Password instalado. El resultado vale hasta que cierras TYBA. Fuera de eso, revísalo en los Ajustes.
 
 ## La ventanita que muestra dónde hacer clic
 
@@ -60,11 +63,17 @@ Full Disk Access, Screen Recording y Developer Tools son paneles con una lista y
 
 La ventanita acompaña a los Ajustes: queda pegada al lado de su ventana (o abajo, con los Ajustes maximizados), encima solo mientras ellos están al frente, se oculta cuando los minimizas y se cierra cuando los cierras. Hacer clic o arrastrarla no trae TYBA al frente. Si la arrastras a otro lugar, deja de seguir a los Ajustes.
 
-Mientras espera, dice *Waiting for macOS…*, con **Cancel**. Cuando el sistema confirma, muestra el check y *Back to TYBA in 3 s*, con **Stay** (cierra y te deja en los Ajustes) y **Back now**. En Developer Tools, que macOS no informa, confirmas con **Done, it's on**. Solo **Back now** y el fin de la cuenta regresiva traen TYBA; **Stay**, **Cancel** y **Done, it's on** cierran la ventanita sin sacarte de los Ajustes.
+Mientras espera, dice *Waiting for macOS…*, con **Cancel**. Cuando el sistema confirma, muestra el check y *Back to TYBA in 3 s*, con **Stay** (cierra y te deja en los Ajustes) y **Back now**. En **Developer tools**, macOS puede no avisar en el momento: además de esperar, la ventanita trae **Done, it's on**, para que revises el interruptor y la cierres sin aguardar. El botón solo cierra; el estado de la fila sigue siendo el que informa macOS. Solo **Back now** y el fin de la cuenta regresiva traen TYBA; **Stay**, **Cancel** y **Done, it's on** cierran la ventanita sin sacarte de los Ajustes.
 
 ## Los panes que ya estaban abiertos
 
-**Full Disk Access** vale para los **próximos** comandos. Un shell que ya estaba abierto sigue sin él hasta que se reabre. Cuando el permiso acaba de cambiar, la fila dice **On just now** con un contorno verde, cuenta cuántos panes todavía corren sin él y ofrece **Reopen the N panes**. Los panes con un agente corriendo quedan afuera para no interrumpir el trabajo: reábrelos cuando el agente termine.
+**Full Disk Access** vale por proceso. Un comando nuevo ya tiene el acceso, incluso en un pane que estaba abierto. Lo que **ya corría** cuando lo activaste (el shell o el agente) solo lo obtiene al reabrirse.
+
+Si el permiso cambia con la pantalla **Mac permissions** abierta, la fila dice **On just now** con un contorno verde, cuenta en cuántos panes ya corría algo y ofrece **Reopen the N panes**. Cada pane se reabre con un shell nuevo en la misma carpeta, y lo que corría en él se termina. Los panes con un agente corriendo quedan afuera para no interrumpir el trabajo: reábrelos cuando el agente termine.
+
+### Cuando macOS reinicia TYBA
+
+Al conceder Full Disk Access, macOS puede cerrar y volver a abrir TYBA, y la ventanita se cierra con él. Si empezaste por el **Turn on** de TYBA, la siguiente apertura con el acceso ya concedido muestra el aviso **Full Disk Access granted**, una sola vez. Si algún pane ya corría antes del acceso, el aviso dice cuántos son: ciérralos y ábrelos de nuevo cuando puedas. El aviso no aparece si la pantalla o la ventanita ya mostró el permiso activado, ni si pasaron más de 7 días desde el **Turn on**.
 
 ## La invitación de la primera apertura
 

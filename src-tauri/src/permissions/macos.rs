@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::msg_send;
-use objc2::runtime::{AnyClass, Bool};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{ns_string, NSBundle, NSError, NSString, NSURL};
 
@@ -26,6 +27,10 @@ extern "C" {
 extern "C" {
     static AVMediaTypeAudio: &'static NSString;
 }
+
+// Só para carregar a classe `EPDeveloperTool` (macOS 10.15+).
+#[link(name = "ExecutionPolicy", kind = "framework")]
+extern "C" {}
 
 #[link(name = "Security", kind = "framework")]
 extern "C" {
@@ -58,7 +63,22 @@ pub fn read(id: PermissionId) -> PermissionState {
         // pedir sozinho (ver `APP_DATA`).
         PermissionId::AppData => super::app_data_last(),
         // Sem API de leitura: não chutar.
-        PermissionId::LocalNetwork | PermissionId::DeveloperTools => PermissionState::Unknown,
+        PermissionId::LocalNetwork => PermissionState::Unknown,
+        PermissionId::DeveloperTools => super::from_av_status(developer_tool_status()),
+    }
+}
+
+/// `EPDeveloperToolStatus` deste processo. Um objeto por leitura: cada um
+/// abre a própria conexão com o sistema.
+fn developer_tool_status() -> isize {
+    let Some(cls) = AnyClass::get(c"EPDeveloperTool") else {
+        return -1;
+    };
+    // SAFETY: `+new` devolve o objeto retido (ou nil) e `-authorizationStatus`
+    // um `NSInteger`; só lê, não pede.
+    unsafe {
+        let tool: Option<Retained<AnyObject>> = msg_send![cls, new];
+        tool.map_or(-1, |t| msg_send![&*t, authorizationStatus])
     }
 }
 

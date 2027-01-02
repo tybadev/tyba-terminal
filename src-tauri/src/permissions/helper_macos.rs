@@ -12,11 +12,11 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-    NSDraggingSource, NSEventType, NSPanel, NSRunningApplication, NSScreen, NSWindow,
-    NSWindowStyleMask, NSWorkspace,
+    NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType, NSPanel, NSRunningApplication,
+    NSScreen, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSBundle, NSObjectProtocol, NSPoint, NSRect, NSSize, NSURL,
+    ns_string, NSArray, NSBundle, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSURL,
 };
 
 use super::helper::{top_origin, Rect, Settings};
@@ -377,23 +377,44 @@ fn app_bundle_path() -> Option<Retained<objc2_foundation::NSString>> {
 
 /// Começa a arrastar o TYBA.app (a URL do arquivo, que a lista dos Ajustes e
 /// o painel do "+" aceitam) a partir do ponto do clique na janelinha. Só na
-/// main thread e com o botão do mouse apertado (o evento corrente é um
-/// clique ou arraste do botão esquerdo).
+/// main thread e com o botão esquerdo do mouse apertado agora.
+///
+/// O pedido chega da página por IPC, fora do despacho do evento do mouse: o
+/// evento corrente do app pode já ser outro (gesto ou pressão do trackpad), e
+/// exigir que ele fosse o clique fazia o arraste não pegar. O que decide é o
+/// estado do botão; sem evento de mouse à mão, o arraste parte de um evento
+/// montado na posição atual do cursor.
 pub fn drag_app_bundle(ns_window: *mut c_void) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("fora da main thread")?;
+    if NSEvent::pressedMouseButtons() & 1 == 0 {
+        return Err("sem clique em andamento".into());
+    }
+    let path = app_bundle_path().ok_or("o TYBA não está rodando de um .app")?;
+    // SAFETY: `ns_window` é a NSWindow viva da janelinha (vem do Tauri, na
+    // main thread).
+    let window: &NSWindow = unsafe { &*ns_window.cast::<NSWindow>() };
     let event = NSApplication::sharedApplication(mtm)
         .currentEvent()
         .filter(|e| {
             matches!(
                 e.r#type(),
                 NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
+            ) && e.windowNumber() == window.windowNumber()
+        })
+        .or_else(|| {
+            NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                NSEventType::LeftMouseDragged,
+                window.mouseLocationOutsideOfEventStream(),
+                NSEventModifierFlags::empty(),
+                NSProcessInfo::processInfo().systemUptime(),
+                window.windowNumber(),
+                None,
+                0,
+                1,
+                1.0,
             )
         })
         .ok_or("sem clique em andamento")?;
-    let path = app_bundle_path().ok_or("o TYBA não está rodando de um .app")?;
-    // SAFETY: `ns_window` é a NSWindow viva da janelinha (vem do Tauri, na
-    // main thread).
-    let window: &NSWindow = unsafe { &*ns_window.cast::<NSWindow>() };
     let view = window.contentView().ok_or("janela sem conteúdo")?;
     let url = NSURL::fileURLWithPath(&path);
     let item = NSDraggingItem::initWithPasteboardWriter(

@@ -8,6 +8,7 @@ const report = (states: Partial<Record<PermissionId, PermissionState>>): Permiss
   local_signature: false,
   onepassword: false,
   stale_panes: [],
+  confirmable: ["local_network"],
 });
 
 // O estado do quadro M1.
@@ -44,6 +45,9 @@ describe("permissionAction", () => {
   test("concedida não tem botão", () => {
     expect(permissionAction({ id: "notifications", state: "granted" })).toBeNull();
   });
+  test("confirmada pelo dono não tem botão de ligar", () => {
+    expect(permissionAction({ id: "local_network", state: "confirmed" })).toBeNull();
+  });
   test("microfone e notificações não pedidos pedem ao macOS", () => {
     expect(permissionAction({ id: "microphone", state: "not_asked" })).toBe("request");
     expect(permissionAction({ id: "notifications", state: "not_asked" })).toBe("request");
@@ -79,6 +83,10 @@ describe("newlyGranted", () => {
     const next = report({ notifications: "granted", full_disk_access: "denied" });
     expect(newlyGranted(M1, next)).toEqual([]);
     expect(newlyGranted(next, report({ notifications: "denied" }))).toEqual([]);
+  });
+
+  test("confirmada pelo dono não conta como concedida", () => {
+    expect(newlyGranted(M1, report({ local_network: "confirmed" }))).toEqual([]);
   });
 
   test("a que não vinha na leitura anterior não acende", () => {
