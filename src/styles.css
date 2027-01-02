@@ -2105,11 +2105,10 @@ html {
   --tyba-mk-field-size: 14px;
   --tyba-mk-knob-press: 28px;
   --tyba-mk-knob-press-x: 15px;
-  /* Header (`.hd`): gap de 10, wordmark 700, fio de 1×20 em glass-line. */
+  /* Header (`.hd`): gap de 10, fio de 1×20 em glass-line. */
   --tyba-mk-glass-line: rgba(10, 24, 48, 0.08);
   --tyba-mk-hd-gap: 10px;
   --tyba-mk-hd-sep: 20px;
-  --tyba-mk-wordmark-weight: 700;
   /* Ícones da direita a 4px; botão só de ícone (Nova aba) 34×34, raio 10. */
   --tyba-mk-hd-icons-gap: 4px;
   --tyba-mk-ib: 34px;
@@ -2470,6 +2469,12 @@ html {
 }
 @media (prefers-reduced-motion: reduce) {
   .tyba-loader-drop { animation: none; left: calc(50% - 28px); }
+}
+
+/* A marca do cabeçalho no claro: sobre o fundo claro as cores dela lavam,
+   então escurece e satura. No escuro fica como é. */
+[data-theme='light'] .tyba-hd-mark {
+  filter: saturate(1.5) brightness(0.72) contrast(1.2);
 }
 
 /* O pulso do ponto do FocusHUD (`.mk-hud-dot::after`, `mk-pulse`): halo da

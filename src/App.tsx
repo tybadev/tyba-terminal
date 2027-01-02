@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from "react-i18next";
 import {
   AppWindow,
+  Bell,
   ArrowBendUpLeft,
   CaretDown,
   CaretRight,
@@ -16,6 +17,7 @@ import {
   FolderSimple,
   Funnel,
   GearSix,
+  ListMagnifyingGlass,
   GitDiff,
   GithubLogo,
   HardDrives,
@@ -31,7 +33,6 @@ import {
   Terminal as TerminalGlyph,
   TextT,
   Trash,
-  Tray,
   X,
 } from "@phosphor-icons/react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
@@ -134,6 +135,7 @@ import { useNow } from "./components/ui/loading";
 import { ShortcutsPanel } from "./components/ShortcutsPanel";
 import { EmptySessions } from "./components/EmptySessions";
 import { OrbitIcon } from "./components/icons/OrbitIcon";
+import { TybaMark } from "./components/icons/TybaMark";
 import { ShellGlyph } from "./components/icons/ShellGlyph";
 import { agentGlyph } from "./components/icons/agentGlyph";
 import { ConnectionsView } from "./components/ConnectionsView";
@@ -9098,22 +9100,31 @@ export default function App() {
             IS_MAC ? "pl-[84px]" : "pl-2.5"
           }`}
         >
-          {/* Só o wordmark, como no quadro Header. Sem eventos: o clique cai no header, que
+          {/* Só a marca. Sem eventos: o clique cai no header, que
               arrasta a janela. */}
-          {/* Quadro Header: wordmark 14/700 e o fio de 1×20 a 10px, no claro
-              (`--tyba-mk-hd-*`); os outros temas ficam no 600 e no 1×18 a 12px. */}
+          {/* Quadro Header: o fio de 1×20 a 10px, no claro (`--tyba-mk-hd-*`);
+              os outros temas ficam no 1×18 a 12px. */}
           <span className="pointer-events-none flex shrink-0 items-center gap-[var(--tyba-mk-hd-gap,12px)]">
-            <span className="font-sans text-[14px] [font-weight:var(--tyba-mk-wordmark-weight,600)] tracking-[0.02em] text-tyba-text">
-              TYBA
+            {/* A marca no lugar do nome por extenso (dono, 2027-01-01). */}
+            <span className="tyba-hd-mark grid shrink-0 place-items-center">
+              <TybaMark size={22} />
             </span>
             {headerName && (
               // Item 21 (Q2): o nome da janela ao lado da marca, só com 2+
               // janelas. Duplo clique renomeia (Q3).
+              // Pastilha no lugar do "Janela N" por extenso (dono, 2027-01-01): o
+              // ícone de janela e o N; renomeada, o nome.
               <span
-                className="pointer-events-auto cursor-default select-none font-sans text-[13px] font-medium text-tyba-text-faint"
+                role="img"
+                aria-label={headerName}
+                title={headerName}
+                className="pointer-events-auto flex h-[22px] max-w-[160px] cursor-default select-none items-center gap-1 rounded-full border border-[var(--tyba-line)] px-2 font-sans text-[12px] font-semibold text-tyba-text-muted"
                 onDoubleClick={() => setRenamingWindow(true)}
               >
-                {headerName}
+                <AppWindow size={13} className="shrink-0" />
+                <span className="truncate">
+                  {windowView?.renamed || windowView?.number == null ? headerName : windowView.number}
+                </span>
               </span>
             )}
             <span aria-hidden className="h-[var(--tyba-mk-hd-sep,18px)] w-px bg-[var(--tyba-mk-glass-line,var(--tyba-border))]" />
@@ -9301,8 +9312,8 @@ export default function App() {
             )}
           </div>
 
-          {/* Fixos no header (dono, 2026-11-19): só o Inbox e o avatar. As
-              Configurações moram no menu do avatar; a barra lateral fica com
+          {/* Fixos no header: só o Inbox e a paleta. As
+              Configurações abrem pela paleta e pelo atalho; a barra lateral fica com
               Nova sessão, Orbit, SSH, Sessões e Agentes. */}
           <div className="flex items-center gap-1 pl-1">
             <Tooltip>
@@ -9317,7 +9328,7 @@ export default function App() {
                     inboxOpen ? "tyba-icon-on" : ""
                   }`}
                 >
-                  <Tray size={18} />
+                  <Bell size={18} />
                   {inboxBadge > 0 && (
                     <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-tyba-amber-fill px-1 text-[10px] font-bold text-[var(--tyba-on-spark,color-mix(in_srgb,var(--tyba-amber-fill)_16%,black))]">
                       {inboxBadge > 9 ? "9+" : inboxBadge}
@@ -9327,26 +9338,24 @@ export default function App() {
               </TooltipTrigger>
               <TooltipContent side="bottom">{t("inbox")}</TooltipContent>
             </Tooltip>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  aria-label={t("accountMenu")}
-                  className="grid size-[30px] place-items-center rounded-full bg-tyba-blue-tint text-[12px] font-bold text-tyba-blue outline-none focus-visible:[box-shadow:var(--tyba-focus-ring)]"
+            {/* No lugar do avatar (dono, 2027-01-01): a paleta, que já leva a
+                tudo — Configurações inclusive. */}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => openPalette("actions")}
+                  aria-label={t("commandPalette")}
+                  className="size-[34px] rounded-[10px] text-tyba-text-muted hover:text-tyba-text"
                 >
-                  {(accountName.trim()[0] ?? "?").toUpperCase()}
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-[220px]">
-                {accountName.trim() && (
-                  <div className="px-2 py-1.5 text-[13px] font-semibold text-tyba-text">{accountName.trim()}</div>
-                )}
-                <DropdownMenuItem onSelect={() => void openViewTab("settings").catch(() => {})}>
-                  <GearSix size={16} />
-                  <span className="flex-1">{t("settings")}</span>
-                  <span className="text-[12px] text-tyba-text-faint">{formatCombo(bindings.settings)}</span>
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+                  <ListMagnifyingGlass size={18} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {t("commandPalette")} · {formatCombo(bindings.paletteActions)}
+              </TooltipContent>
+            </Tooltip>
           </div>
 
           <WindowControls />

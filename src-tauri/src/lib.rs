@@ -9106,7 +9106,10 @@ fn build_layout_window(app: &AppHandle, label: &str, focused: bool) -> Result<()
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true);
+        .hidden_title(true)
+        // A mesma posição da janela principal (`tauri.macos.conf.json`): sem
+        // ela os botões do sistema ficam no alto, desalinhados do cabeçalho.
+        .traffic_light_position(tauri::LogicalPosition::new(14.0, 28.0));
     #[cfg(not(target_os = "macos"))]
     let builder = builder.decorations(false);
     #[cfg(target_os = "macos")]

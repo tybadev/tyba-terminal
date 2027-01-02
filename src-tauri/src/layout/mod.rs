@@ -566,6 +566,10 @@ pub struct WindowsView {
     pub name: Option<String>,
     /// O nome vai no cabeçalho: só com 2+ janelas (Q2).
     pub show_name: bool,
+    /// O N de "Janela N" desta janela; `None` fora da conta.
+    pub number: Option<u32>,
+    /// A janela foi renomeada: o cabeçalho mostra o nome; senão, só o N.
+    pub renamed: bool,
     /// As sessões que a lateral desta janela lista, na ordem da lateral.
     /// Com [`SEPARATE_WINDOWS`] desligada, todas.
     pub sessions: Vec<WorkspaceId>,
@@ -786,6 +790,11 @@ fn windows_view_of(windows: &windows::Windows, label: &str, ids: &[WorkspaceId])
         })
         .collect();
     let name = windows.owners.window(label).map(|w| w.name.clone());
+    let number = windows.owners.window(label).map(|w| w.number);
+    let renamed = windows
+        .owners
+        .window(label)
+        .is_some_and(|w| w.name != owners::default_name(w.number));
     let sessions = if windows.separate && name.is_some() {
         windows.owners.sessions_of(label, ids)
     } else {
@@ -795,6 +804,8 @@ fn windows_view_of(windows: &windows::Windows, label: &str, ids: &[WorkspaceId])
         id: label.to_string(),
         show_name: list.len() > 1,
         name,
+        number,
+        renamed,
         sessions,
         windows: list,
         owners: windows

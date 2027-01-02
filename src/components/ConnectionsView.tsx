@@ -859,7 +859,9 @@ export function ConnectionsView({
             onChange={(e) => setFilter(e.target.value)}
             placeholder={t("connectionsFilter")}
             aria-label={t("connectionsFilter")}
-            className="w-[220px]"
+            // Na altura dos botões ao lado (32): com os 40 do campo padrão ele
+            // encostava nas duas bordas da barra de 46.
+            className="h-8 w-[220px]"
           />
           {tailnet && (
             <Button size="sm" variant="outline" onClick={() => setPairing(true)}>
