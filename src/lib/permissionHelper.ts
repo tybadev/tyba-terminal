@@ -15,14 +15,15 @@ export const DRAG_THRESHOLD = 4;
 export type HelperFooter =
   /** Esperando o macOS confirmar: spinner, "Aguardando o macOS…" e "Cancelar". */
   | "waiting"
-  /** O macOS não informa: aviso, "Cancelar" e "Pronto, liguei". */
+  /** Espera o macOS e também aceita a pessoa dizer que ligou: aviso,
+   *  "Cancelar" e "Pronto, liguei". */
   | "manual"
   /** Confirmada: contagem (se houver), "Ficar" e "Voltar agora". */
   | "done";
 
 export function helperFooter(view: PermissionHelperView): HelperFooter {
   if (view.granted) return "done";
-  return view.readable ? "waiting" : "manual";
+  return view.manual ? "manual" : "waiting";
 }
 
 /**

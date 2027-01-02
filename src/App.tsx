@@ -505,6 +505,7 @@ import {
   setSessionProfile,
   type ProfileMode,
   diagnosticModeGet,
+  permissionsFullDiskNotice,
 } from "./lib/ipc";
 import { useDaemonLabels } from "./lib/daemonLabels";
 import { bootFailureTitleKey } from "./lib/bootFailure";
@@ -2059,6 +2060,24 @@ export default function App() {
       void unlisten.then((off) => off());
     };
   }, [t]);
+
+  // O macOS reinicia o app ao conceder o acesso total ao disco: na volta, o
+  // core diz uma vez só se o pedido que ficou em aberto foi concedido.
+  useEffect(() => {
+    void permissionsFullDiskNotice()
+      .then((stale) => {
+        if (stale === null) return;
+        pushToast({
+          tone: "success",
+          title: i18n.t("permFullDiskNotice"),
+          detail:
+            stale > 0
+              ? i18n.t("permStalePanes", { count: stale })
+              : i18n.t("permHelperDoneSub_full_disk_access"),
+        });
+      })
+      .catch(() => {});
+  }, []);
 
   // `agent://alert` (proposta 4 da ia-v2): falha de turno e limite de uso
   // viram toast. O aviso do sistema, fora de foco e conforme a preferência,

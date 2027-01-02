@@ -1308,16 +1308,19 @@ export type PermissionId =
   | "microphone"
   | "local_network"
   | "developer_tools";
-/** `unknown`: o macOS não tem API de leitura para ela ("O macOS não informa"). */
-export type PermissionState = "granted" | "denied" | "not_asked" | "unknown";
+/** `unknown`: o macOS não informa. `confirmed`: não informa e o dono disse que
+ *  ligou; nunca é uma leitura. */
+export type PermissionState = "granted" | "denied" | "not_asked" | "unknown" | "confirmed";
 export interface PermissionsReport {
   items: { id: PermissionId; state: PermissionState }[];
   /** Build com assinatura local: a liberação de Dados de outros apps some no próximo. */
   local_signature: boolean;
   /** O 1Password está instalado: a linha de Dados de outros apps explica o `op`. */
   onepassword: boolean;
-  /** Panes abertos antes do acesso total ao disco, que ainda rodam sem. */
+  /** Panes abertos antes do acesso total ao disco: o que já rodava neles segue sem. */
   stale_panes: SessionId[];
+  /** As que aceitam "Já liguei": o macOS não dá nenhuma leitura delas. */
+  confirmable: PermissionId[];
 }
 /** O estado de cada permissão, lido do sistema agora (macOS). */
 export const permissionsStatus = () => invoke<PermissionsReport>("permissions_status");
@@ -1326,6 +1329,12 @@ export const permissionsOpen = (id: PermissionId) => invoke<void>("permissions_o
 /** Mostra o pedido do próprio macOS (só microfone e notificações). */
 export const permissionsRequest = (id: PermissionId) =>
   invoke<PermissionState>("permissions_request", { id });
+/** "Já liguei" / "Desfazer"; o core só aceita as de `confirmable`. */
+export const permissionsConfirm = (id: PermissionId, confirmed: boolean) =>
+  invoke<void>("permissions_confirm", { id, confirmed });
+/** O acesso total ao disco pedido antes do reinício foi concedido? Uma vez só:
+ *  quantos panes abriram antes dele; `null`, nada a avisar. */
+export const permissionsFullDiskNotice = () => invoke<number | null>("permissions_full_disk_notice");
 /** Reabre os panes que abriram antes do acesso total ao disco; pane com
  * agente rodando fica de fora e é contado. */
 export interface ReopenReport {
@@ -1369,8 +1378,8 @@ export const permissionsInvite = () => invoke<PermissionsReport | null>("permiss
  * estado vem pronto do core, a cada segundo. */
 export interface PermissionHelperView {
   id: PermissionId;
-  /** O macOS informa o estado; senão o botão é "Pronto, liguei". */
-  readable: boolean;
+  /** Além de esperar o macOS, mostra "Pronto, liguei". */
+  manual: boolean;
   /** O macOS confirmou (M2b). */
   granted: boolean;
   /** Segundos até voltar ao TYBA sozinho; `null`: não volta. */

@@ -215,6 +215,7 @@ export const PERMISSIONS = {
   local_signature: true,
   onepassword: true,
   stale_panes: [] as string[],
+  confirmable: ["local_network"],
 };
 /** Quadro "Configurações › CLI · 2.2": S1 de partida; os cenários S2 e S3 trocam. */
 export const CLI_INSTALL: CliInstallReport = {
@@ -456,6 +457,8 @@ const handlers: Record<string, Handler> = {
     return null;
   },
   permissions_open: () => null,
+  permissions_confirm: () => null,
+  permissions_full_disk_notice: () => null,
   permissions_request: () => "granted",
   list_approved_configs: () => [
     { repo_root: "~/tyba-service/api", decided_at: "2026-11-02T14:00:00Z", current: true },

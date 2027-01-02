@@ -77,7 +77,8 @@ function PermissionHelper() {
         </div>
         <div className="text-center text-[14px] font-bold whitespace-nowrap">{t(`permHelperDone_${view.id}`)}</div>
         <div className="-mt-1.5 text-center text-[13px] leading-normal text-tyba-text-muted">
-          {t(`permHelperDoneSub_${view.id}`)}
+          {/* Com panes velhos, "agentes já leem" seria falso: o aviso abaixo completa. */}
+          {t(view.stale_panes > 0 ? "permHelperDoneSubStale" : `permHelperDoneSub_${view.id}`)}
         </div>
         {view.stale_panes > 0 && (
           <div className={TIP}>
@@ -108,14 +109,26 @@ function PermissionHelper() {
   // O arraste de verdade é nativo (o caminho do .app): começa quando o mouse
   // anda com o botão apertado, para o AppKit receber um evento de arraste.
   const onPointerDown = (e: React.PointerEvent) => {
-    if (e.button === 0) press.current = { x: e.clientX, y: e.clientY };
+    if (e.button !== 0) return;
+    press.current = { x: e.clientX, y: e.clientY };
+    // O cursor sai do ícone logo no começo do gesto: com a captura os
+    // movimentos continuam chegando e uma recusa tenta de novo.
+    e.currentTarget.setPointerCapture(e.pointerId);
   };
   // O core só aceita com um clique em andamento; se recusar (arraste rápido
   // demais), o gesto tenta de novo no próximo movimento e a falha aparece.
   const onPointerMove = (e: React.PointerEvent) => {
     const start = press.current;
+    const icon = e.currentTarget;
+    const pointer = e.pointerId;
+    // O arraste nativo engole o pointerup: sem soltar a captura, o próximo
+    // clique (em "Cancelar") iria para o ícone.
+    const release = () => {
+      if (icon.hasPointerCapture(pointer)) icon.releasePointerCapture(pointer);
+    };
     if (!start || (e.buttons & 1) === 0) {
       press.current = null;
+      release();
       return;
     }
     if (dragging.current || !movedEnough(start, { x: e.clientX, y: e.clientY })) return;
@@ -123,8 +136,11 @@ function PermissionHelper() {
     void permissionHelperDrag()
       .then(() => {
         press.current = null;
+        release();
         setDragFailed(false);
       })
+      // Recusado, o gesto segue: a captura fica para tentar de novo, e o
+      // pointerup, que aí chega, a solta.
       .catch((err) => {
         console.warn("[tyba] arraste do app recusado:", err);
         setDragFailed(true);
