@@ -29,9 +29,10 @@ import {
   tabDigitCombo,
   isTextSelectionCombo,
   launchEditorRoute,
+  GRID_PATHS,
   allowedUnderOrbit,
   type Bindings,
-  type KeyAction,
+  type LaunchEditorPath,
 } from "./keys";
 
 const MODIFIERS = ["meta", "ctrl", "alt", "shift"];
@@ -400,10 +401,11 @@ describe("tabBackRoute", () => {
 });
 
 describe("com o editor de launch config aberto, o atalho age no rascunho, não na grade escondida", () => {
-  const draft: KeyAction[] = ["splitRight", "splitDown", "newTab", "closePane", "prevTab", "nextTab", "nextPane"];
+  const draft: LaunchEditorPath[] = ["splitRight", "splitDown", "newTab", "closePane", "prevTab", "nextTab", "nextPane", "goToTab"];
 
   it("dividir, abrir, fechar e trocar de aba ou pane vão ao rascunho", () => {
-    const routed = KEY_ACTIONS.filter((a) => launchEditorRoute(a).to === "draft");
+    const paths: LaunchEditorPath[] = [...KEY_ACTIONS, ...GRID_PATHS];
+    const routed = paths.filter((a) => launchEditorRoute(a).to === "draft");
     expect([...routed].sort()).toEqual([...draft].sort());
   });
 
@@ -411,6 +413,18 @@ describe("com o editor de launch config aberto, o atalho age no rascunho, não n
     for (const a of ["paneLeft", "paneZoom", "nextSession", "clear", "search", "richInput", "promptLine"] as const) {
       expect(launchEditorRoute(a).to).toBe("blocked");
     }
+  });
+
+  it("voltar de aba, sessão nova e abrir pasta ou Arquivos ficam bloqueados", () => {
+    for (const a of ["tabBack", "newSession", "newWorktreeSession", "openFolder", "files"] as const) {
+      expect(launchEditorRoute(a).to).toBe("blocked");
+    }
+  });
+
+  it("fora da tabela de atalhos, ⌘1…9 vai ao rascunho e o resto fica bloqueado", () => {
+    expect(launchEditorRoute("goToTab")).toEqual({ to: "draft", action: "goToTab" });
+    const blocked = GRID_PATHS.filter((p) => launchEditorRoute(p).to === "blocked");
+    expect(blocked).toEqual(GRID_PATHS.filter((p) => p !== "goToTab"));
   });
 
   it("paleta, configurações, janela nova e a área de transferência seguem valendo", () => {

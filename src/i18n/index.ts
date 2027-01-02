@@ -421,6 +421,8 @@ const resources = {
       launchPanesCount_other: "{{count}} panes",
       launchAddTabShort: "aba",
       launchPickPaneHint: "clique num pane para escolher o que roda nele",
+      launchEditorBusy: "O editor de launch config está aberto",
+      launchEditorBusyDetail: "Salve ou cancele para ir até a sessão.",
       launchPane: "Pane",
       launchAgentRunsHint:
         "claude e codex sobem livres, como o digitado: a permissão é do prompt do próprio agente (no codex, também o sandbox dele). O TYBA observa e recusa push para main/master e merge de PR.",
@@ -4440,6 +4442,8 @@ const resources = {
       launchPanesCount_other: "{{count}} panes",
       launchAddTabShort: "tab",
       launchPickPaneHint: "click a pane to choose what runs in it",
+      launchEditorBusy: "The launch config editor is open",
+      launchEditorBusyDetail: "Save or cancel it to go to the session.",
       launchPane: "Pane",
       launchAgentRunsHint:
         "claude and codex run free, like the typed ones: permission is the agent's own prompt (for codex, its own sandbox too). TYBA watches and refuses push to main/master and PR merge.",

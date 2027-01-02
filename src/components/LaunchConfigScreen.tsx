@@ -48,7 +48,7 @@ export function LaunchConfigScreen({
 }: {
   draft: LaunchConfigDraftState;
   /** Por onde o `App` entrega os atalhos que agem no rascunho. */
-  actionRef: Ref<(action: LaunchDraftAction) => void>;
+  actionRef: Ref<(action: LaunchDraftAction, tabIndex?: number) => void>;
   onClose: () => void;
   onSaved: (saved: ipc.SavedLaunchConfig) => void;
   /** "Salvar e abrir": aplica a config logo depois de salvar. */
@@ -145,12 +145,13 @@ export function LaunchConfigScreen({
   };
   const removeTab = (index: number) => apply(removeDraftTab(layout, index));
   // Os atalhos do app, repassados pelo `App`: as mesmas funções dos botões.
-  useImperativeHandle(actionRef, () => (action: LaunchDraftAction) => {
+  useImperativeHandle(actionRef, () => (action: LaunchDraftAction, tabIndex?: number) => {
     if (action === "splitRight") doSplit("v");
     else if (action === "splitDown") doSplit("h");
     else if (action === "newTab") addTab();
     else if (action === "closePane") apply(closeDraftPane(layout));
     else if (action === "nextPane") apply(nextDraftPane(layout));
+    else if (action === "goToTab") apply(selectDraftTab(layout, tabIndex ?? -1));
     else apply(cycleDraftTab(layout, action === "nextTab" ? 1 : -1));
   });
   const pickFolder = async () => {

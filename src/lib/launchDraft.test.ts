@@ -5,6 +5,7 @@ import {
   cycleDraftTab,
   nextDraftPane,
   removeDraftTab,
+  selectDraftTab,
   type DraftLayout,
 } from "./launchDraft";
 
@@ -86,6 +87,20 @@ describe("navegar no rascunho", () => {
       activeTab: 0,
       selected: "a",
     });
+  });
+
+  it("⌘1…9 vai à aba N e escolhe o primeiro pane dela", () => {
+    expect(selectDraftTab(draft(), 1)).toMatchObject({ activeTab: 1, selected: "c" });
+    expect(selectDraftTab(draft({ activeTab: 1, selected: "c" }), 0)).toMatchObject({
+      activeTab: 0,
+      selected: "a",
+    });
+  });
+
+  it("⌘N de uma aba que não existe não muda nada", () => {
+    const two = draft();
+    expect(selectDraftTab(two, 8)).toBe(two);
+    expect(selectDraftTab(two, -1)).toBe(two);
   });
 
   it("o próximo pane segue a ordem da árvore e dá a volta", () => {
