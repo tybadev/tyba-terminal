@@ -341,6 +341,113 @@ fn focus_back_without_history_changes_nothing() {
     assert_eq!(mgr.focus_back().unwrap(), None);
 }
 
+// ======================= fechar devolve o foco =======================
+
+/// Uma aba com `n` panes, cada um aberto do anterior; o foco no último.
+fn opened(n: usize) -> (LayoutManager, Vec<PaneId>) {
+    let mgr = LayoutManager::new(mem());
+    let s = sid();
+    mgr.create_workspace("dev", None, s).unwrap();
+    let mut panes = vec![mgr.pane_of_session(s).unwrap()];
+    for i in 1..n {
+        let kind = [SplitKind::V, SplitKind::H][i % 2];
+        panes.push(mgr.split_pane(panes[i - 1], kind, sid()).unwrap());
+    }
+    (mgr, panes)
+}
+
+/// Dono, 2027-01-02: com 5 panes, fechar jogava o foco sempre no primeiro.
+#[test]
+fn closing_in_a_row_walks_back_the_opening_order() {
+    for n in [2, 3, 5, 8] {
+        for park in [false, true] {
+            let (mgr, panes) = opened(n);
+            for i in (1..n).rev() {
+                if park {
+                    mgr.park_pane(panes[i]).unwrap();
+                } else {
+                    mgr.close_pane(panes[i]).unwrap();
+                }
+                assert_eq!(focused(&mgr), Some(panes[i - 1]), "{n} panes, fechou {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn closing_goes_to_the_pane_used_before_not_to_the_neighbor() {
+    let (mgr, p) = opened(5);
+    mgr.focus_pane(p[1]).unwrap();
+    mgr.focus_pane(p[3]).unwrap();
+    // Fechar um que não tem o foco não o move, e ele sai do histórico.
+    mgr.close_pane(p[4]).unwrap();
+    assert_eq!(focused(&mgr), Some(p[3]));
+    mgr.close_pane(p[3]).unwrap();
+    assert_eq!(focused(&mgr), Some(p[1]));
+    mgr.close_pane(p[1]).unwrap();
+    assert_eq!(focused(&mgr), Some(p[2]));
+}
+
+#[test]
+fn closing_never_takes_the_focus_to_another_tab() {
+    let (mgr, p) = opened(4);
+    let first = tab(&mgr.state()).id;
+    let other = sid();
+    mgr.create_tab(other, None).unwrap();
+    let alone = mgr.pane_of_session(other).unwrap();
+    // O pane usado logo antes de p[3] é o da outra aba.
+    mgr.focus_pane(p[3]).unwrap();
+    mgr.close_pane(p[3]).unwrap();
+    assert_eq!(tab(&mgr.state()).id, first);
+    assert_eq!(focused(&mgr), Some(p[2]));
+    // Fechar numa aba de fundo (o shell saiu) não traz a aba para a frente.
+    mgr.focus_pane(alone).unwrap();
+    mgr.close_pane(p[2]).unwrap();
+    assert_eq!(focused(&mgr), Some(alone));
+    mgr.activate_tab(first).unwrap();
+    assert_eq!(focused(&mgr), Some(p[1]));
+}
+
+#[test]
+fn undo_then_close_again_returns_to_the_same_pane() {
+    let (mgr, p) = opened(5);
+    let (_, hole) = mgr.park_pane(p[4]).unwrap();
+    mgr.put_back(hole).unwrap();
+    assert_eq!(focused(&mgr), Some(p[4]));
+    for i in (1..5).rev() {
+        mgr.close_pane(p[i]).unwrap();
+        assert_eq!(focused(&mgr), Some(p[i - 1]));
+    }
+}
+
+/// Aba desfeita e app reaberto: sem histórico, o foco vai para o vizinho.
+#[test]
+fn without_history_closing_goes_to_the_neighbor() {
+    let (mgr, p) = opened(5);
+    let (_, hole) = mgr.park_tab(tab(&mgr.state()).id).unwrap();
+    mgr.put_back(hole).unwrap();
+    mgr.close_pane(p[4]).unwrap();
+    assert_eq!(focused(&mgr), Some(p[3]));
+}
+
+#[test]
+fn closing_the_zoomed_pane_returns_the_focus_without_zoom() {
+    let (mgr, p) = opened(5);
+    mgr.toggle_zoom(p[4]).unwrap();
+    mgr.close_pane(p[4]).unwrap();
+    assert_eq!(focused(&mgr), Some(p[3]));
+    assert_eq!(tab(&mgr.state()).zoomed, None);
+}
+
+#[test]
+fn the_focus_history_only_keeps_living_panes() {
+    let (mgr, p) = opened(5);
+    for pane in &p[1..] {
+        mgr.close_pane(*pane).unwrap();
+    }
+    assert!(mgr.extras.read().focus_history.iter().all(|x| *x == p[0]));
+}
+
 // ======================= achados do gate (2026-12-05) =======================
 
 #[test]

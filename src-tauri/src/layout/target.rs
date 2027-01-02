@@ -2094,6 +2094,25 @@ mod tests {
         assert!(mgr.activate_tab(Uuid::new_v4()).is_err());
     }
 
+    /// O `ClosePane` do registro não conhece o histórico de foco: o pane que
+    /// herdou o foco na tela é o que fica gravado no daemon.
+    #[test]
+    fn the_focus_after_closing_reaches_the_daemon() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        let mut panes = vec![mgr.focused_pane().unwrap()];
+        for _ in 0..3 {
+            let last = *panes.last().unwrap();
+            let kind = tyba_registry::SplitKind::V;
+            panes.push(mgr.split_pane(last, kind, Uuid::new_v4()).unwrap());
+        }
+        mgr.close_pane(panes[3]).unwrap();
+        assert_eq!(mgr.focused_pane(), Some(panes[2]));
+        let saved = daemon.client().registry_get().unwrap().1;
+        assert_eq!(saved.focused_pane(), Some(panes[2]));
+        assert!(!mgr.extras.read().unsaved());
+    }
+
     /// Gate da S2b-2b: o daemon recusa uma `Change` — ela sai da fila, a
     /// tela volta ao registro para ela, o dono é avisado e a fila segue.
     #[test]
