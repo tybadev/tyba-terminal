@@ -44,9 +44,13 @@ const STEPS: &[&str] = &[
     "commit",
     "primeiro_quadro",
     "xterm_open",
+    "fit_agendado",
     "fit",
     "anim_fim",
 ];
+
+/// Teto de panes numa aba; acima disso o número não é uma contagem real.
+const MAX_PANES: u32 = 99;
 
 /// Teto de linhas do webview por [`RATE_WINDOW`].
 const RATE_MAX: u32 = 30;
@@ -73,14 +77,17 @@ impl Rate {
 static RATE: Mutex<Rate> = Mutex::new(Rate(None));
 
 /// A linha do gesto, ou a recusa.
-fn front_line(name: &str, steps: &[(String, u32)]) -> Result<String, &'static str> {
+fn front_line(name: &str, panes: u32, steps: &[(String, u32)]) -> Result<String, &'static str> {
     if !GESTURES.contains(&name) {
         return Err("gesto desconhecido");
+    }
+    if panes > MAX_PANES {
+        return Err("panes demais");
     }
     if steps.len() > STEPS.len() {
         return Err("etapas demais");
     }
-    let mut line = format!("front {name}");
+    let mut line = format!("front {name} panes={panes}");
     for (step, ms) in steps {
         if !STEPS.contains(&step.as_str()) {
             return Err("etapa desconhecida");
@@ -91,11 +98,11 @@ fn front_line(name: &str, steps: &[(String, u32)]) -> Result<String, &'static st
 }
 
 /// Um gesto medido pelo webview.
-pub fn record(name: &str, steps: &[(String, u32)]) -> Result<(), &'static str> {
+pub fn record(name: &str, panes: u32, steps: &[(String, u32)]) -> Result<(), &'static str> {
     if !crate::diag::enabled() {
         return Ok(());
     }
-    let line = front_line(name, steps)?;
+    let line = front_line(name, panes, steps)?;
     if !RATE.lock().allow(Instant::now()) {
         return Err("gestos demais");
     }
@@ -132,12 +139,14 @@ mod tests {
     #[test]
     fn only_allowlisted_names_and_numbers_reach_the_log() {
         let capture = crate::diag::TestCapture::start();
-        record("pane_fechar", &steps(&[("gesto", 0), ("ipc_ok", 171)])).unwrap();
+        record("pane_fechar", 3, &steps(&[("gesto", 0), ("ipc_ok", 171)])).unwrap();
+        record("aba_fechar", MAX_PANES, &[]).unwrap();
         let refused = [
-            record("/home/fulano/segredo", &steps(&[("gesto", 0)])),
-            record("pane_fechar\nforjada", &[]),
-            record("pane_fechar", &steps(&[("titulo-da-sessao", 1)])),
-            record("pane_fechar", &steps(&[("fit", 1); 10])),
+            record("/home/fulano/segredo", 1, &steps(&[("gesto", 0)])),
+            record("pane_fechar\nforjada", 1, &[]),
+            record("pane_fechar", 1, &steps(&[("titulo-da-sessao", 1)])),
+            record("pane_fechar", 1, &steps(&[("fit", 1); 11])),
+            record("pane_fechar", MAX_PANES + 1, &[]),
         ];
         for r in refused {
             let e = r.unwrap_err();
@@ -148,7 +157,14 @@ mod tests {
             .lines()
             .filter_map(|l| l.split_once("[gesto] front ").map(|(_, rest)| rest))
             .collect();
-        assert_eq!(front, ["pane_fechar gesto=0 ipc_ok=171"], "{text}");
+        assert_eq!(
+            front,
+            [
+                "pane_fechar panes=3 gesto=0 ipc_ok=171",
+                "aba_fechar panes=99"
+            ],
+            "{text}"
+        );
         for leaked in ["fulano", "forjada", "titulo"] {
             assert!(!text.contains(leaked), "{text}");
         }

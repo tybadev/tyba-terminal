@@ -9,6 +9,7 @@ import { requestConfirm } from "../lib/confirm";
 import { openExternalUrl, writeClipboardText } from "../lib/clipboard";
 import { compactSpan, formatBytes, formatCpu } from "../lib/dockerPanel";
 import { translateError } from "../lib/errors";
+import { gestureIpc, startGesture } from "../lib/gesturePerf";
 import {
   dockerListContainers,
   dockerScreenShow,
@@ -535,6 +536,7 @@ export function ServicesScreen({
   /** Porta do Docker: o TYBA não encerra o daemon; leva ao container certo. */
   const openInDocker = async (port: number) => {
     if (!session || !workspaceId) return;
+    const g = startGesture("docker_abrir");
     try {
       const containers = await dockerListContainers(null, false, null);
       const c = containerForPort(containers, port);
@@ -543,7 +545,7 @@ export function ServicesScreen({
         return;
       }
       await dockerScreenShow(workspaceId, c.id, "details");
-      await openDockerPanel(session.id);
+      await gestureIpc(g, openDockerPanel(session.id));
     } catch (e) {
       setError(translateError(e, t));
     }

@@ -38,6 +38,7 @@ export const STEPS = [
   "commit",
   "primeiro_quadro",
   "xterm_open",
+  "fit_agendado",
   "fit",
   "anim_fim",
 ] as const;
@@ -46,11 +47,13 @@ export type GestureName = (typeof GESTURES)[number];
 export type GestureStep = (typeof STEPS)[number];
 /** Etapa e milissegundos desde o gesto, em ordem de tempo. */
 export type GestureSteps = [GestureStep, number][];
-type Send = (name: GestureName, steps: GestureSteps) => void;
+type Send = (name: GestureName, panes: number, steps: GestureSteps) => void;
 
 export interface Gesture {
   name: GestureName;
   start: number;
+  /** Panes da aba ativa quando o gesto começou. */
+  panes: number;
   at: Partial<Record<GestureStep, number>>;
   /** O pedido de layout já saiu: um `layout://changed` de antes não é dele. */
   asked: boolean;
@@ -66,6 +69,12 @@ const MAX_ANIM_MS = 1000;
 
 let send: Send | null = null;
 let current: Gesture | null = null;
+let activePanes = 0;
+
+/** Panes da aba ativa no layout em tela; o gesto guarda o valor ao começar. */
+export function setGesturePanes(n: number) {
+  activePanes = n;
+}
 
 /** Liga (com o envio ao core) ou desliga (`null`); desligar larga o gesto. */
 export function setGesturePerf(next: Send | null) {
@@ -85,6 +94,7 @@ function finish(g: Gesture) {
   const steps = Object.entries(g.at) as GestureSteps;
   send?.(
     g.name,
+    g.panes,
     steps.sort((a, b) => a[1] - b[1]),
   );
 }
@@ -96,6 +106,7 @@ export function startGesture(name: GestureName): Gesture | null {
   const g: Gesture = {
     name,
     start: performance.now(),
+    panes: activePanes,
     at: { gesto: 0 },
     asked: false,
     timer: undefined,
@@ -132,11 +143,12 @@ export function startPanelGesture(
   }
 }
 
-/** Sem `g`, marca no gesto em curso. A primeira marca vale, menos no `fit`:
- *  nele vale a última, o fim da cascata. */
+/** Sem `g`, marca no gesto em curso. A primeira marca vale, menos no `fit`
+ *  e no `fit_agendado` (o debounce de 80 ms do terminal, que se re-arma):
+ *  neles vale a última, o fim da cascata. */
 export function markGesture(step: GestureStep, g: Gesture | null = current) {
   if (!g || g !== current) return;
-  if (g.at[step] !== undefined && step !== "fit") return;
+  if (g.at[step] !== undefined && step !== "fit" && step !== "fit_agendado") return;
   g.at[step] = Math.round(performance.now() - g.start);
 }
 

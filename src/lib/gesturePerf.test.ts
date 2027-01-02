@@ -11,6 +11,7 @@ import {
   gestureLayout,
   markGesture,
   resumeGesture,
+  setGesturePanes,
   setGesturePerf,
   startGesture,
   startPanelGesture,
@@ -18,10 +19,15 @@ import {
 } from "./gesturePerf";
 
 let sent: [string, GestureSteps][];
+let panes: number[];
 let now: number;
 let frames: (() => void)[];
 let animations: unknown[];
-const on = () => setGesturePerf((name, steps) => void sent.push([name, steps]));
+const on = () =>
+  setGesturePerf((name, n, steps) => {
+    sent.push([name, steps]);
+    panes.push(n);
+  });
 const names = () => sent.map(([name]) => name);
 
 /** Os dois `requestAnimationFrame` até o primeiro quadro. */
@@ -37,6 +43,8 @@ const real = {
 
 beforeEach(() => {
   sent = [];
+  panes = [];
+  setGesturePanes(0);
   now = 100;
   frames = [];
   animations = [];
@@ -89,7 +97,11 @@ describe("tempo de gesto", () => {
     markGesture("fit");
     now = 150;
     paint();
-    now = 230;
+    now = 145;
+    markGesture("fit_agendado");
+    now = 155;
+    markGesture("fit_agendado");
+    now = 235;
     markGesture("fit");
     jest.advanceTimersByTime(SETTLE_MS);
     jest.advanceTimersByTime(ABANDON_MS);
@@ -104,7 +116,8 @@ describe("tempo de gesto", () => {
           ["commit", 35],
           ["xterm_open", 40],
           ["primeiro_quadro", 50],
-          ["fit", 130],
+          ["fit_agendado", 55],
+          ["fit", 135],
         ],
       ],
     ]);
@@ -166,6 +179,17 @@ describe("tempo de gesto", () => {
     setGesturePerf(null);
     expect(jest.getTimerCount()).toBe(0);
     expect(sent).toHaveLength(1);
+  });
+
+  test("panes é a contagem de quando o gesto começou, não a do layout novo", () => {
+    on();
+    setGesturePanes(3);
+    startGesture("barra_lateral");
+    setGesturePanes(2);
+    gestureCommit();
+    paint();
+    jest.advanceTimersByTime(SETTLE_MS);
+    expect(panes).toEqual([3]);
   });
 
   test("gesto seguinte fecha o que já chegou à tela", () => {

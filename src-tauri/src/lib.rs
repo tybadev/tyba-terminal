@@ -14397,10 +14397,14 @@ async fn diagnostic_ipc_error(command: String, code: Option<String>, detail_len:
 }
 
 /// Um gesto de painel medido pelo webview ([`gesture_perf`]): nome e etapas de
-/// lista fechada e milissegundos. O front só chama com o modo ligado.
+/// lista fechada, número de panes e milissegundos. O front só chama com o modo ligado.
 #[tauri::command]
-async fn diagnostic_gesture(name: String, steps: Vec<(String, u32)>) -> Result<(), String> {
-    gesture_perf::record(&name, &steps).map_err(Into::into)
+async fn diagnostic_gesture(
+    name: String,
+    panes: u32,
+    steps: Vec<(String, u32)>,
+) -> Result<(), String> {
+    gesture_perf::record(&name, panes, &steps).map_err(Into::into)
 }
 
 /// "Abrir no editor" do `.md` da nota: a aba de editor de uma sessão local

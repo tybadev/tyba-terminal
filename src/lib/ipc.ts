@@ -4055,8 +4055,8 @@ export interface BuildInfo {
 
 export const appBuildInfo = () => invoke<BuildInfo>("app_build_info");
 
-const sendGesture = (name: GestureName, steps: GestureSteps) =>
-  void rawInvoke("diagnostic_gesture", { name, steps }).catch(() => {});
+const sendGesture = (name: GestureName, panes: number, steps: GestureSteps) =>
+  void rawInvoke("diagnostic_gesture", { name, panes, steps }).catch(() => {});
 
 /** Modo diagnóstico (log detalhado em arquivo, no core). */
 export const diagnosticModeGet = () =>

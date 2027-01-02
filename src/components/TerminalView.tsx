@@ -1211,6 +1211,7 @@ export function TerminalView({
     const schedule = () => {
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(refit, 80);
+      markGesture("fit_agendado");
     };
     const syncWebgl = () => {
       if (disposed || !opened) return;

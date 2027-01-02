@@ -254,6 +254,7 @@ import {
   gestureLayout,
   markGesture,
   resumeGesture,
+  setGesturePanes,
   startGesture,
   startPanelGesture,
 } from "./lib/gesturePerf";
@@ -1144,6 +1145,12 @@ const remoteGuardQuietKey = (hostId: string) => `pref.remote_guard_quiet.${hostI
 // "Não avisar" âmbar; o core a esquece junto quando o destino muda.
 const remoteGuardHookedSeenKey = (hostId: string) =>
   `pref.remote_guard_hooked_seen.${hostId}`;
+
+const openSettingsTab = () =>
+  gestureIpc(startGesture("config_abrir"), openViewTab("settings"));
+/** Configurações é uma aba: fechá-la tem nome próprio, por qualquer caminho. */
+const startTabCloseGesture = (tab: { view?: string | null } | undefined) =>
+  tab?.view === "settings" ? resumeGesture("config_fechar") : startGesture("aba_fechar");
 
 export default function App() {
   const { t, i18n } = useTranslation();
@@ -4769,12 +4776,12 @@ export default function App() {
   }, [activeView]);
   const openSshSettings = useCallback(() => {
     setSettingsSection("ssh");
-    void openViewTab("settings").catch(() => {});
+    void openSettingsTab().catch(() => {});
   }, []);
   // Perfis (P3): "Voltar a Perfis" da aba de login.
   const openProfileSettings = useCallback(() => {
     setSettingsSection("profiles");
-    void openViewTab("settings").catch(() => {});
+    void openSettingsTab().catch(() => {});
   }, []);
   // Perfis: as duas ações do detalhe que abrem sessão. O perfil da sessão é
   // decidido pelo core (pela pasta, ou pela aba de login); aqui só se abre.
@@ -5667,7 +5674,7 @@ export default function App() {
       if (!(await confirmCloseWithRunningAgent(running))) return;
       if (activeTab.root && !(await confirmCloseRemote(leafSessions(activeTab.root)))) return;
       try {
-        await gestureIpc(startGesture("aba_fechar"), closeTab(activeTab.id));
+        await gestureIpc(startTabCloseGesture(activeTab), closeTab(activeTab.id));
       } catch (e) {
         toastError(t("closeFailed"), translateError(e, t));
         return;
@@ -5697,7 +5704,7 @@ export default function App() {
       if (!(await confirmCloseWithRunningAgent(running))) return;
       if (tab && !(await confirmCloseDirtyEditors(tab))) return;
       if (tab?.root && !(await confirmCloseRemote(leafSessions(tab.root)))) return;
-      const g = tab?.view === "settings" ? resumeGesture("config_fechar") : startGesture("aba_fechar");
+      const g = startTabCloseGesture(tab);
       try {
         await gestureIpc(g, closeTab(id));
       } catch (e) {
@@ -5721,7 +5728,7 @@ export default function App() {
     if (activeTab?.view === "settings") {
       void closeTabAndRefresh(activeTab.id);
     } else {
-      void gestureIpc(startGesture("config_abrir"), openViewTab("settings")).catch(() => {});
+      void openSettingsTab().catch(() => {});
     }
   }, [activeTab, closeTabAndRefresh]);
 
@@ -6469,12 +6476,19 @@ export default function App() {
   // O Orbit cobre a área inteira: o teclado é dele enquanto estiver aberto.
   const [orbitOpen, setOrbitOpenNow] = useState(false);
   orbitOpenRef.current = orbitOpen;
+  useLayoutEffect(
+    () => setGesturePanes(activeTab?.root ? leafSessions(activeTab.root).length : 0),
+    [activeTab],
+  );
   useLayoutEffect(gestureCommit, [layout, sidebar, inboxOpen, orbitOpen]);
   // B7 (D2): fechar o Orbit com marcas no Design Mode pergunta antes; o
   // "Descartar" fecha.
   const setOrbitOpen = useCallback((next: boolean | ((open: boolean) => boolean)) => {
     const value = typeof next === "function" ? next(orbitOpenRef.current) : next;
-    if (!value && orbitOpenRef.current && guardDesignExit(() => setOrbitOpenNow(false))) return;
+    if (!value && orbitOpenRef.current && guardDesignExit(() => {
+      startGesture("orbit_fechar");
+      setOrbitOpenNow(false);
+    })) return;
     if (value !== orbitOpenRef.current) startGesture(value ? "orbit_abrir" : "orbit_fechar");
     setOrbitOpenNow(value);
   }, []);
@@ -6975,7 +6989,7 @@ export default function App() {
         // Abre as Configurações junto: sem versão nova o toast não aparece, e
         // um item de menu que não responde parece quebrado.
         void updateCheck().then(applyUpdate).catch(() => {});
-        void openViewTab("settings").catch(() => {});
+        void openSettingsTab().catch(() => {});
       } else if (id === "menu:docs") {
         void openExternalUrl(docsUrl(i18n.language)).catch(() => {});
       } else if (id === "menu:changelog") {
@@ -8923,7 +8937,7 @@ export default function App() {
         onNewWorktreeSession={() => openNewSession(true)}
         onNewTab={() => void newTab()}
         onCloseActive={() => void closeActivePane()}
-        onOpenSettings={() => void gestureIpc(startGesture("config_abrir"), openViewTab("settings")).catch(() => {})}
+        onOpenSettings={() => void openSettingsTab().catch(() => {})}
         onOpenAgentsBoard={() =>
           void openViewTab("agent-board").catch(() => {})
         }
@@ -9372,7 +9386,7 @@ export default function App() {
                 {accountName.trim() && (
                   <div className="px-2 py-1.5 text-[13px] font-semibold text-tyba-text">{accountName.trim()}</div>
                 )}
-                <DropdownMenuItem onSelect={() => void gestureIpc(startGesture("config_abrir"), openViewTab("settings")).catch(() => {})}>
+                <DropdownMenuItem onSelect={() => void openSettingsTab().catch(() => {})}>
                   <GearSix size={16} />
                   <span className="flex-1">{t("settings")}</span>
                   <span className="text-[12px] text-tyba-text-faint">{formatCombo(bindings.settings)}</span>
